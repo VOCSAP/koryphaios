@@ -9,6 +9,11 @@ import type { ApprovalAuthProof, AtomicDispatchIntent, RoadmapItem } from "./typ
 export const DEFAULT_ROADMAP_LOT_ID = "default";
 
 export const ROADMAP_LOT_COLOR_COUNT = 8;
+export const ROADMAP_LOT_NAME_MAX = 120;
+/** A card or lot id: what randomUUID produces, plus the dashed-hex tolerance. */
+export const ROADMAP_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+/** `format` of an export carrying its lots; /roadmap/import-lots takes no other. */
+export const ROADMAP_FILE_FORMAT = "koryphaios-roadmap/2";
 
 export interface RoadmapLot {
   /** Unique within its project; two lots may share a name. */
@@ -249,6 +254,37 @@ export interface RoadmapLotMoveResponse {
   items: RoadmapItem[];
 }
 
+export interface RoadmapExportResponse {
+  format: typeof ROADMAP_FILE_FORMAT;
+  project_key: string;
+  exported_at: string;
+  items: RoadmapItem[];
+  lots: RoadmapLotFileEntry[];
+}
+
+/**
+ * /roadmap/import-lots: items and lots written together or not at all. A broker
+ * without the route answers 404 before writing anything.
+ */
+export interface RoadmapImportLotsRequest extends RoadmapLotAuthorFields {
+  format: typeof ROADMAP_FILE_FORMAT;
+  project_key: string;
+  /** Absent: the lots are restored over the cards as they are stored. */
+  items?: unknown[];
+  lots: RoadmapLotFileEntry[];
+  /** Overrides the lock of a card, and nothing else. */
+  force?: boolean;
+}
+
+export interface RoadmapImportLotsResponse {
+  imported: number;
+  /** Items left as stored; none of them is a member of an imported lot. */
+  skipped: string[];
+  lots_created: string[];
+  /** Members whose lot or rank this import wrote. */
+  cards_placed: string[];
+}
+
 export type RoadmapLotMoveResult<C extends RoadmapLotCard> =
   | { ok: true; cards: C[] }
   | { ok: false; code: "same_lot" }
@@ -288,6 +324,65 @@ export function moveLotMembers<C extends RoadmapLotCard>(
     ok: true,
     cards: cards.map((card) => (moved.has(card.id) ? { ...card, lot_id: move.to, queue: null } : card)),
   };
+}
+
+export interface RoadmapLotMember {
+  /** A card id; an import also takes a prefix that names one card of the project. */
+  card: string;
+  /** Positive integer shared by the cards of one wave; null: not in the queue. */
+  rank: number | null;
+}
+
+/** One lot of an export file. Its members alone say which cards it holds. */
+export interface RoadmapLotFileEntry extends Omit<RoadmapLot, "project_key"> {
+  members: RoadmapLotMember[];
+}
+
+const isDate = (value: unknown): value is string => typeof value === "string" && !Number.isNaN(Date.parse(value));
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+function readLotMember(raw: unknown): RoadmapLotMember | null {
+  if (!isRecord(raw) || typeof raw.card !== "string" || !raw.card) return null;
+  const { rank } = raw;
+  if (rank !== null && !(typeof rank === "number" && Number.isSafeInteger(rank) && rank >= 1)) return null;
+  return { card: raw.card, rank };
+}
+
+/** The field at fault, or the entry rebuilt field by field. A closed lot holds no colour. */
+function readLotEntry(raw: unknown): RoadmapLotFileEntry | string {
+  if (!isRecord(raw)) return "entry";
+  const { id, name, created_by, created_at, closed_at, color, members } = raw;
+  if (typeof id !== "string" || !ROADMAP_ID_REGEX.test(id) || id === DEFAULT_ROADMAP_LOT_ID) return "id";
+  if (typeof name !== "string" || !name || name !== name.trim() || name.length > ROADMAP_LOT_NAME_MAX) return "name";
+  if (typeof created_by !== "string" || !/^[a-z0-9:_-]+$/.test(created_by)) return "created_by";
+  if (!isDate(created_at)) return "created_at";
+  if (closed_at !== null && !isDate(closed_at)) return "closed_at";
+  const slot = color ?? null;
+  if (
+    slot !== null &&
+    !(typeof slot === "number" && Number.isInteger(slot) && slot >= 0 && slot < ROADMAP_LOT_COLOR_COUNT)
+  ) {
+    return "color";
+  }
+  if (!Array.isArray(members)) return "members";
+  const read = members.map(readLotMember);
+  if (!read.every((member): member is RoadmapLotMember => member !== null)) return "members";
+  return { id, name, created_by, created_at, closed_at, color: closed_at === null ? slot : null, members: read };
+}
+
+/** The `lots` of an export file, refused whole on any fault. */
+export function readRoadmapLotEntries(raw: unknown): { lots: RoadmapLotFileEntry[] } | { error: string } {
+  if (!Array.isArray(raw)) return { error: "lots must be an array" };
+  const lots: RoadmapLotFileEntry[] = [];
+  for (const [index, entry] of raw.entries()) {
+    const lot = readLotEntry(entry);
+    if (typeof lot === "string") return { error: `invalid lot at index ${index}: ${lot}` };
+    if (lots.some((read) => read.id === lot.id)) return { error: `lot '${lot.id}' is listed twice` };
+    lots.push(lot);
+  }
+  return { lots };
 }
 
 /** Throws on a stored colour outside the palette: it would silently skew every later allocation. */

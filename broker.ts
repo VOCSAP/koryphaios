@@ -143,7 +143,15 @@ import {
 import {
   DEFAULT_ROADMAP_LOT_ID,
   allocateLotColor,
+  ROADMAP_FILE_FORMAT,
+  ROADMAP_ID_REGEX,
   ROADMAP_LOT_COLOR_COUNT,
+  ROADMAP_LOT_NAME_MAX,
+  readRoadmapLotEntries,
+  type RoadmapExportResponse,
+  type RoadmapImportLotsRequest,
+  type RoadmapImportLotsResponse,
+  type RoadmapLotFileEntry,
   isNamedRoadmapLot,
   lotForRank,
   moveLotMembers,
@@ -8077,8 +8085,6 @@ function namedLotRankRefusal(id: string): string {
   return `item '${id}' belongs to a named lot -- a rank cannot be written there`;
 }
 
-const ROADMAP_LOT_NAME_MAX = 120;
-
 /** A lot route's refusal: the whole object but `status` is the answer's body. */
 interface LotRouteRefusal {
   error: string;
@@ -8128,14 +8134,14 @@ function listRoadmapLots(projectKey: string): RoadmapLot[] {
 function resolveLotWrite(
   body: { by?: unknown; instance_token?: unknown; project_key?: unknown },
   route: string
-): { by: string; groupId: string | null; projectKey: string } | LotRouteRefusal {
+): { by: string; groupId: string | null; projectKey: string; author: RoadmapAuthor } | LotRouteRefusal {
   const author = resolveRoadmapAuthor(body, route);
   if ("error" in author) return refusedLotAuthor(author);
   // A lot written on a replica would exist on this broker only.
   if (BROKER_MODE === "replica") return refusedOnReplica(route);
   const projectKey = readLotProjectKey(body.project_key);
   if (typeof projectKey !== "string") return projectKey;
-  return { by: author.by, groupId: author.group_id ?? null, projectKey };
+  return { by: author.by, groupId: author.group_id ?? null, projectKey, author };
 }
 
 function handleRoadmapLotCreate(
@@ -8730,20 +8736,67 @@ function handleRoadmapLotMove(
 }
 
 /** Full export of a project's roadmap (archived included) for backup/migration. */
-function handleRoadmapExport(projectKey: string): {
-  project_key: string;
-  exported_at: string;
-  items: RoadmapItem[];
-} {
-  const rows = db
-    .query("SELECT * FROM roadmap_items WHERE project_key = ? ORDER BY created_at, id")
-    .all(projectKey) as RoadmapRow[];
-  return {
-    project_key: projectKey,
-    exported_at: new Date().toISOString(),
-    // A backup carries the stored rank, a named lot's included.
-    items: rows.map(rowToRoadmapItem),
-  };
+function handleRoadmapExport(projectKey: string): RoadmapExportResponse {
+  const read = db.transaction((): RoadmapExportResponse => {
+    const rows = db
+      .query("SELECT * FROM roadmap_items WHERE project_key = ? ORDER BY created_at, id")
+      .all(projectKey) as RoadmapRow[];
+    const members = db.query(
+      `SELECT id AS card, queue AS rank FROM roadmap_items WHERE project_key = ? AND lot_id = ?
+        ORDER BY queue IS NULL, queue, id`
+    );
+    return {
+      format: ROADMAP_FILE_FORMAT,
+      project_key: projectKey,
+      exported_at: new Date().toISOString(),
+      // A backup carries the stored rank, a named lot's included.
+      items: rows.map(rowToRoadmapItem),
+      lots: listRoadmapLots(projectKey).map(({ project_key: _, ...lot }) => ({
+        ...lot,
+        members: members.all(projectKey, lot.id) as RoadmapLotFileEntry["members"],
+      })),
+    };
+  });
+  return read();
+}
+
+type ImportSkipCode = LotExecutionRefusal | "lot_card_locked" | "lot_card_inactive";
+
+interface ImportPlacement {
+  /** Resolved once by that route: an operator proof is good for a single resolution. */
+  author: RoadmapAuthor;
+  /** The lots the file carries: a stored member of one of them may change project. */
+  brought: ReadonlySet<string>;
+  place: (skipped: ReadonlyMap<string, ImportSkipCode>) => LotRouteRefusal | null;
+}
+
+/** Thrown inside the import's transaction, so that a refusal undoes the rows already written. */
+class ImportRefused {
+  constructor(readonly refusal: LotRouteRefusal) {}
+}
+
+/**
+ * What no import writes over a member of a named lot: a directive command, or a
+ * project that holds no such lot.
+ */
+function importLotBreach(
+  stored: RoadmapRow,
+  item: Partial<RoadmapItem>,
+  projectKey: string,
+  brought: ReadonlySet<string>
+): LotRouteRefusal | null {
+  if (!isNamedRoadmapLot(stored.lot_id)) return null;
+  if (item.kind === "directive" && stored.kind !== "directive") {
+    return { error: `directive item '${stored.id}' cannot join a named lot`, status: 400, code: "lot_directive" };
+  }
+  if (stored.project_key !== projectKey && !brought.has(stored.lot_id!)) {
+    return {
+      error: `item '${stored.id}' is in lot '${stored.lot_id}' of another project: import its lot with it, or move it out first`,
+      status: 409,
+      code: "lot_mismatch",
+    };
+  }
+  return null;
 }
 
 /**
@@ -8751,13 +8804,16 @@ function handleRoadmapExport(projectKey: string): {
  * authors and timestamps -- the migration path between a local broker and a
  * central one. Every item is re-keyed to the given project_key.
  */
-function handleRoadmapImport(body: {
-  project_key?: string;
-  items?: unknown;
-  by?: unknown;
-  instance_token?: unknown;
-  force?: unknown;
-}): { imported: number; skipped: string[] } | { error: string; status: number } {
+function handleRoadmapImport(
+  body: {
+    project_key?: string;
+    items?: unknown;
+    by?: unknown;
+    instance_token?: unknown;
+    force?: unknown;
+  },
+  placement?: ImportPlacement
+): { imported: number; skipped: string[] } | LotRouteRefusal | { error: string; status: number } {
   const rawImportProjectKey = typeof body.project_key === "string" ? body.project_key : "";
   if (!rawImportProjectKey) return { error: "project_key is required", status: 400 };
   // Same refuse-don't-trim and lowercase discipline as the create branch
@@ -8777,7 +8833,7 @@ function handleRoadmapImport(body: {
   // resolveRoadmapAuthor refuses a `by` that impersonates a real registered
   // peer without proof, and binds created_by/updated_by below to something
   // other than raw, untrusted file content.
-  const author = resolveRoadmapAuthor(body, "/roadmap/import");
+  const author = placement?.author ?? resolveRoadmapAuthor(body, "/roadmap/import");
   if ("error" in author) return author;
   const by = author.by;
   // The declared author here is never a proven one -- no instance_token flows
@@ -8876,6 +8932,11 @@ function handleRoadmapImport(body: {
   const importAll = db.transaction((rows: Partial<RoadmapItem>[]) => {
     const dependencyIds = [...new Set([...projectRoadmapIds(projectKey), ...rows.map((it) => it.id!.trim())])];
     const skipped: string[] = [];
+    const skipCodes = new Map<string, ImportSkipCode>();
+    const skip = (id: string, code: ImportSkipCode): void => {
+      skipped.push(id);
+      skipCodes.set(id, code);
+    };
     let imported = 0;
     for (const it of rows) {
       const id = it.id!.trim();
@@ -8887,8 +8948,10 @@ function handleRoadmapImport(body: {
       const existing = existingRow ? rowToRoadmapItem(existingRow) : null;
       // Judged on the stored row, whose project may differ from the one this import re-keys to; force
       // never reaches it.
-      if (existingRow && beginOrContinueExecution(existingRow, UNPROVEN_WRITER, "restructure", "/roadmap/import")) {
-        skipped.push(id);
+      const held =
+        existingRow && beginOrContinueExecution(existingRow, UNPROVEN_WRITER, "restructure", "/roadmap/import");
+      if (held) {
+        skip(id, held.code);
         continue;
       }
       // Unconditional skip on a locked card, no author comparison -- comparing
@@ -8898,9 +8961,11 @@ function handleRoadmapImport(body: {
       // card in place: a parked card is, by construction, locked, so this same
       // skip already refuses it, with force as the one conscious exemption.
       if (existing?.locked && !force) {
-        skipped.push(id);
+        skip(id, "lot_card_locked");
         continue;
       }
+      const breach = existingRow && importLotBreach(existingRow, it, projectKey, placement?.brought ?? new Set());
+      if (breach) throw new ImportRefused(breach);
       // Only carry the directive over for a coherent directive card (CT1);
       // ignore a stray directive on any other kind, matching upsert's rule.
       const importDirective =
@@ -8975,13 +9040,13 @@ function handleRoadmapImport(body: {
       const nextInactiveVal = typeof it.inactive === "boolean" ? it.inactive : existingInactive;
       const nextStatusVal = it.status ?? existing?.status ?? "idea";
       if (refusesInactiveToggle(existingInactive, nextInactiveVal, author.operator_id !== undefined)) {
-        skipped.push(id);
+        skip(id, "lot_card_inactive");
         continue;
       }
       if (
         refusesInactiveClaim(existingInactive, existingStatusVal, existingLockedVal, nextStatusVal, lockedVal)
       ) {
-        skipped.push(id);
+        skip(id, "lot_card_inactive");
         continue;
       }
       // Membership is never read from the file. A rank belongs to its lot, so
@@ -9138,9 +9203,161 @@ function handleRoadmapImport(body: {
     if (imported > 0) {
       db.run(`INSERT INTO roadmap_fts(roadmap_fts) VALUES('rebuild')`);
     }
+    const refusal = placement?.place(skipCodes);
+    if (refusal) throw new ImportRefused(refusal);
     return { imported, skipped };
   });
-  return importAll(items);
+  try {
+    return importAll(items);
+  } catch (e) {
+    if (!(e instanceof ImportRefused)) throw e;
+    const route = placement ? "/roadmap/import-lots" : "/roadmap/import";
+    log.warn(`${route}: refused the whole file (${e.refusal.code}): ${e.refusal.error}`);
+    return e.refusal;
+  }
+}
+
+/**
+ * The lot half of an import, in the transaction of its rows: every member is
+ * judged against what the rows left stored, and a refusal undoes the whole file.
+ * Bearer and `by` suffice, so a ranked lot's queue is never rewritten and a lot
+ * under execution takes no change.
+ */
+function handleRoadmapImportLots(body: RoadmapImportLotsRequest): RoadmapImportLotsResponse | LotRouteRefusal {
+  const route = "/roadmap/import-lots";
+  const write = resolveLotWrite(body, route);
+  if ("error" in write) return write;
+  const { by, projectKey, author } = write;
+  if (body.format !== ROADMAP_FILE_FORMAT) return invalidLotRequest(`format must be '${ROADMAP_FILE_FORMAT}'`);
+  const file = readRoadmapLotEntries(body.lots);
+  if ("error" in file) return invalidLotRequest(file.error);
+  const force = body.force === true;
+  const lotsCreated: string[] = [];
+  const cardsPlaced: string[] = [];
+  const carried = new Set<string>(
+    (Array.isArray(body.items) ? body.items : []).flatMap((item) => {
+      const id = (item as { id?: unknown } | null)?.id;
+      return typeof id === "string" ? [id.trim()] : [];
+    })
+  );
+
+  const place = (skipped: ReadonlyMap<string, ImportSkipCode>): LotRouteRefusal | null => {
+    const ids = projectRoadmapIds(projectKey);
+    const named = new Set<string>();
+    for (const { members, ...lot } of file.lots) {
+      const stored = db
+        .query("SELECT closed_at FROM roadmap_lots WHERE project_key = ? AND id = ?")
+        .get(projectKey, lot.id) as { closed_at: string | null } | null;
+      const closed = lot.closed_at !== null;
+      if (stored && (stored.closed_at !== null) !== closed) {
+        return {
+          error: `lot '${lot.id}' is ${closed ? "open" : "closed"} here and ${closed ? "closed" : "open"} in the file`,
+          status: 409,
+          code: "lot_closed",
+        };
+      }
+      const moves: { row: RoadmapRow; rank: number | null }[] = [];
+      const ranks = new Map<string, number>();
+      for (const { card, rank } of members) {
+        const match = matchDependency(card, ids);
+        if ("ambiguous" in match) {
+          return invalidLotRequest(`ambiguous card prefix '${card}' (${match.ambiguous} matches)`);
+        }
+        const row = "id" in match ? getRoadmapRow(match.id) : null;
+        if (!row) {
+          return { error: `no card of this project matches '${card}'`, status: 404, code: "lot_unknown_card" };
+        }
+        if (named.has(row.id)) return invalidLotRequest(`card '${row.id}' is named twice`);
+        named.add(row.id);
+        const skippedAs = skipped.get(row.id);
+        if (skippedAs) {
+          return { error: `item '${row.id}' would be left as stored`, status: 409, code: skippedAs };
+        }
+        if (isNamedRoadmapLot(row.lot_id) && row.lot_id !== lot.id) {
+          return { error: `item '${row.id}' is in another lot`, status: 409, code: "lot_mismatch" };
+        }
+        if (row.kind === "directive") {
+          return { error: `directive item '${row.id}' cannot join a named lot`, status: 400, code: "lot_directive" };
+        }
+        const terminal = isTerminalStatus(row.status);
+        if (rank !== null && terminal) {
+          return { error: `item '${row.id}' is ${row.status} and cannot be queued`, status: 400, code: "lot_card_terminal" };
+        }
+        if (closed && !terminal) {
+          return { error: `lot '${lot.id}' is closed and takes no open card ('${row.id}')`, status: 409, code: "lot_closed" };
+        }
+        if (rank !== null && row.inactive === 1) {
+          return { error: `item '${row.id}' is inactive and cannot be queued`, status: 403, code: "lot_card_inactive" };
+        }
+        if (rank !== null) ranks.set(row.id, rank);
+        if (row.lot_id !== lot.id || (rank !== null && row.queue !== rank)) moves.push({ row, rank });
+      }
+      // A written row keeps its stored lot, so one its members leave out would stay in it unjudged.
+      const held = db
+        .query("SELECT id FROM roadmap_items WHERE project_key = ? AND lot_id = ?")
+        .all(projectKey, lot.id) as { id: string }[];
+      const unlisted = held.find(({ id }) => carried.has(id) && !skipped.has(id) && !named.has(id));
+      if (unlisted) {
+        return {
+          error: `item '${unlisted.id}' is in lot '${lot.id}' but is not one of its members in the file`,
+          status: 409,
+          code: "lot_mismatch",
+        };
+      }
+
+      const ranked = db
+        .query("SELECT id, queue FROM roadmap_items WHERE project_key = ? AND lot_id = ? AND queue IS NOT NULL")
+        .all(projectKey, lot.id) as { id: string; queue: number }[];
+      if (ranked.length > 0 && (ranked.length !== ranks.size || ranked.some((c) => ranks.get(c.id) !== c.queue))) {
+        return {
+          error: `lot '${lot.id}' already holds ranked cards the file does not repeat`,
+          status: 409,
+          code: "lot_queue_stale",
+        };
+      }
+      if (moves.length > 0) {
+        const judged = judgeNamedLot(projectKey, lot.id, UNPROVEN_WRITER, { kind: "restructure" }, route, "the lot");
+        if ("error" in judged) return judged;
+      }
+      for (const { row } of moves) {
+        if (strandsOpenSend(row, lot.id)) {
+          return { error: `item '${row.id}' has a send still open`, status: 409, code: "lot_open_send" };
+        }
+        // A row this file carried was judged on its lock when it was written.
+        if (row.locked === 1 && !force && !carried.has(row.id)) {
+          return { error: `item '${row.id}' is locked`, status: 409, code: "lot_card_locked" };
+        }
+      }
+
+      if (!stored) {
+        const open = db
+          .query("SELECT color FROM roadmap_lots WHERE project_key = ? AND closed_at IS NULL")
+          .all(projectKey) as { color: number | null }[];
+        const color = closed ? null : (lot.color ?? allocateLotColor(open));
+        db.run(
+          "INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at, color) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          [projectKey, lot.id, lot.name, lot.created_by, lot.created_at, lot.closed_at, color]
+        );
+        lotsCreated.push(lot.id);
+      }
+      for (const { row, rank } of moves) {
+        db.run("UPDATE roadmap_items SET lot_id = ?, queue = ? WHERE id = ?", [lot.id, rank, row.id]);
+        // A restored row keeps the author and date its file gave it.
+        if (!carried.has(row.id)) {
+          db.run("UPDATE roadmap_items SET updated_by = ?, updated_at = datetime('now') WHERE id = ?", [by, row.id]);
+        }
+        cardsPlaced.push(row.id);
+      }
+    }
+    return null;
+  };
+
+  const written = handleRoadmapImport(
+    { ...body, items: body.items ?? [] },
+    { author, brought: new Set(file.lots.map((lot) => lot.id)), place }
+  );
+  if ("error" in written) return "code" in written ? written : invalidLotRequest(written.error);
+  return { ...written, lots_created: lotsCreated, cards_placed: cardsPlaced };
 }
 
 // --- Roadmap replication: the routes an upstream broker serves (§7) ---
@@ -9152,8 +9369,6 @@ function handleRoadmapImport(body: {
  * quote would corrupt an entry the operator reads.
  */
 const REPLICA_ID_REGEX = /^[a-z0-9][a-z0-9_-]{7,63}$/;
-/** roadmap_items.id: what randomUUID produces, plus the dashed-hex tolerance. */
-const ROADMAP_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 /** Upstream round-trip budget. A pass that hangs here delays every later pass. */
 const SYNC_HTTP_TIMEOUT_MS = 10_000;
 
@@ -17563,7 +17778,16 @@ const server = Bun.serve<WsData>({
             body as { project_key?: string; items?: unknown; by?: unknown; instance_token?: unknown; force?: unknown }
           );
           if ("error" in result) {
-            return Response.json({ error: result.error }, { status: result.status });
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
+          }
+          return Response.json(result);
+        }
+        case "/roadmap/import-lots": {
+          const result = handleRoadmapImportLots(body as RoadmapImportLotsRequest);
+          if ("error" in result) {
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
           }
           return Response.json(result);
         }

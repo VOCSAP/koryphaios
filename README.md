@@ -674,3 +674,9 @@ git remote set-url origin https://github.com/vocsap/koryphaios.git
 bun cli.ts roadmap-export github.com/vocsap/claude-peers-mcp > roadmap-rename.json
 bun cli.ts roadmap-import roadmap-rename.json --by <your-name> --project-key github.com/vocsap/koryphaios
 ```
+
+The export carries the named lots and the import moves them with their cards.
+One refused lot member (a locked one without `--force`, a card of a lot under
+execution) writes nothing and is named; an item outside the lots may still be
+skipped while the rest is written. An import with lots needs a broker that has
+`/roadmap/import-lots`; an older one is reported and left untouched.

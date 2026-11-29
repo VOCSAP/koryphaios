@@ -19,6 +19,7 @@ import {
   livePid,
   type TestBroker,
   deckAuthored,
+  scrubEnv,
   openBrokerDb,
   createNamedLot,
   seedLotExecution,
@@ -28,6 +29,8 @@ import {
   findUncoveredRoadmapColumns,
   type RoadmapItem,
 } from "../shared/types.ts";
+import { ROADMAP_FILE_FORMAT, type RoadmapLot, type RoadmapLotFileEntry } from "../shared/roadmap-lot.ts";
+import { join } from "node:path";
 
 let broker: TestBroker;
 
@@ -845,3 +848,460 @@ test("an import skips a card of a lot under execution, force and a re-keying pro
   expect(rekeyed.body, JSON.stringify(rekeyed.body)).toEqual({ imported: 0, skipped: [heldId] });
   expect(stored()).toEqual({ project_key: PK, title: "held on import", status: "planned" });
 });
+
+type LotsRes = {
+  imported: number;
+  skipped: string[];
+  lots_created: string[];
+  cards_placed: string[];
+  error?: string;
+  code?: string;
+};
+
+let lotProjects = 0;
+const freshProject = () => `github.com/vocsap/import-lots-${++lotProjects}`;
+
+const importLots = (projectKey: string, body: Record<string, unknown>) =>
+  post<LotsRes>(`${broker.url}/roadmap/import-lots`, {
+    format: ROADMAP_FILE_FORMAT,
+    project_key: projectKey,
+    by: "restorer",
+    ...body,
+  });
+
+const lotEntry = (fields: Partial<RoadmapLotFileEntry> = {}): RoadmapLotFileEntry => ({
+  id: crypto.randomUUID(),
+  name: "restored",
+  created_by: "deck",
+  created_at: "2026-01-01T00:00:00.000Z",
+  closed_at: null,
+  color: 2,
+  members: [],
+  ...fields,
+});
+
+const newCard = (title: string, fields: Record<string, unknown> = {}) => ({
+  id: crypto.randomUUID() as string,
+  kind: "feature",
+  title,
+  status: "planned",
+  ...fields,
+});
+
+const member = (card: { id: string }, rank: number | null) => ({ card: card.id, rank });
+
+function onDb<T>(work: (db: ReturnType<typeof openBrokerDb>) => T): T {
+  const db = openBrokerDb(broker.dbPath);
+  try {
+    return work(db);
+  } finally {
+    db.close();
+  }
+}
+
+const written = () =>
+  onDb((db) => {
+    const tables = db
+      .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'roadmap%' ORDER BY name")
+      .all() as { name: string }[];
+    return Object.fromEntries(tables.map(({ name }) => [name, db.query(`SELECT * FROM "${name}"`).all()]));
+  });
+
+const placesOf = (projectKey: string) =>
+  Object.fromEntries(
+    onDb(
+      (db) =>
+        db.query("SELECT title, lot_id, queue FROM roadmap_items WHERE project_key = ?").all(projectKey) as {
+          title: string;
+          lot_id: string | null;
+          queue: number | null;
+        }[]
+    ).map((c) => [c.title, [c.lot_id, c.queue]])
+  );
+
+const lotRows = (projectKey: string) =>
+  onDb((db) => db.query("SELECT * FROM roadmap_lots WHERE project_key = ? ORDER BY created_at, id").all(projectKey) as RoadmapLot[]);
+
+async function refusedWhole(projectKey: string, body: Record<string, unknown>, status: number, code: string, label = code) {
+  const before = written();
+  const res = await importLots(projectKey, body);
+  expect([label, res.status, res.body.code], res.body.error).toEqual([label, status, code]);
+  expect(written(), `${label}: a refused file wrote in a roadmap table`).toEqual(before);
+  return res.body.error!;
+}
+
+test("import-lots creates a lot with its new cards in their waves, and leaves a default-queue card where it was", async () => {
+  const pk = freshProject();
+  const [a, b, c, plain] = [newCard("a"), newCard("b"), newCard("c"), newCard("plain", { queue: 4 })];
+  const lot = lotEntry({ members: [member(a, 1), member(b, 1), member(c, 2)] });
+
+  const res = await importLots(pk, { items: [a, b, c, plain], lots: [lot] });
+
+  expect(res.status, res.body.error).toBe(200);
+  expect(res.body).toEqual({ imported: 4, skipped: [], lots_created: [lot.id], cards_placed: [a.id, b.id, c.id] });
+  expect(placesOf(pk)).toEqual({ a: [lot.id, 1], b: [lot.id, 1], c: [lot.id, 2], plain: ["default", 4] });
+  const { members: _members, ...fields } = lot;
+  expect(lotRows(pk)).toEqual([{ ...fields, project_key: pk }]);
+});
+
+test("a member names a card by id or unique prefix; an ambiguous or unknown one refuses the whole file", async () => {
+  const pk = freshProject();
+  const one = newCard("one", { id: "abcdef12-0000-4000-8000-000000000001" });
+  const two = newCard("two", { id: "abcdef12-1111-4000-8000-000000000002" });
+  const elsewhere = await createNamedLot(broker, freshProject(), "other project", [{ title: "foreign" }]);
+  const file = (card: string) => ({ items: [one, two], lots: [lotEntry({ members: [{ card, rank: 1 }] })] });
+
+  await refusedWhole(pk, file("abcdef12"), 400, "lot_invalid_request", "an ambiguous prefix");
+  await refusedWhole(pk, file("abcdef1"), 404, "lot_unknown_card", "a prefix too short");
+  await refusedWhole(pk, file("99999999"), 404, "lot_unknown_card", "no such card");
+  await refusedWhole(pk, file(elsewhere.ids[0]!), 404, "lot_unknown_card", "a card of another project");
+
+  const res = await importLots(pk, file("abcdef12-1"));
+  expect(res.status, res.body.error).toBe(200);
+  expect(res.body.cards_placed).toEqual([two.id]);
+});
+
+test("a card named twice, in one lot or in two, refuses the file", async () => {
+  const pk = freshProject();
+  const card = newCard("twice", { id: "0badcafe-0000-4000-8000-000000000001" });
+  const byPrefix = { card: "0badcafe", rank: 2 };
+
+  await refusedWhole(pk, { items: [card], lots: [lotEntry({ members: [member(card, 1), byPrefix] })] }, 400, "lot_invalid_request", "one lot");
+  await refusedWhole(
+    pk,
+    { items: [card], lots: [lotEntry({ members: [member(card, 1)] }), lotEntry({ members: [byPrefix] })] },
+    400,
+    "lot_invalid_request",
+    "two lots"
+  );
+});
+
+test("a card of another named lot is refused, and the rest of the file with it", async () => {
+  const pk = freshProject();
+  const held = await createNamedLot(broker, pk, "holder", [{ title: "held elsewhere" }]);
+  const fresh = newCard("fresh");
+
+  const error = await refusedWhole(
+    pk,
+    { items: [fresh], lots: [lotEntry({ members: [member(fresh, 1), { card: held.ids[0]!, rank: 2 }] })] },
+    409,
+    "lot_mismatch"
+  );
+
+  expect(error).toContain(held.ids[0]!);
+});
+
+test("a fault in the last lot leaves no trace of the first, nor of any card", async () => {
+  const pk = freshProject();
+  const [good, directive] = [newCard("good"), newCard("order", { kind: "directive", directive: "clear" })];
+
+  await refusedWhole(
+    pk,
+    { items: [good, directive], lots: [lotEntry({ members: [member(good, 1)] }), lotEntry({ members: [member(directive, 1)] })] },
+    400,
+    "lot_directive"
+  );
+  expect([placesOf(pk), lotRows(pk)]).toEqual([{}, []]);
+});
+
+test("a ranked card is open, active, and in an open lot", async () => {
+  const pk = freshProject();
+  const done = newCard("done", { status: "done" });
+  const parked = newCard("parked", { inactive: true });
+  const live = newCard("live");
+  const closed = { closed_at: "2026-02-01T00:00:00.000Z", color: null };
+
+  await refusedWhole(pk, { items: [done], lots: [lotEntry({ members: [member(done, 1)] })] }, 400, "lot_card_terminal");
+  await refusedWhole(
+    pk,
+    deckAuthored({ project_key: pk, format: ROADMAP_FILE_FORMAT, items: [parked], lots: [lotEntry({ members: [member(parked, 1)] })] }),
+    403,
+    "lot_card_inactive"
+  );
+  await refusedWhole(pk, { items: [live], lots: [lotEntry({ ...closed, members: [member(live, null)] })] }, 409, "lot_closed", "a live member");
+  await refusedWhole(pk, { items: [done], lots: [lotEntry({ ...closed, members: [member(done, 1)] })] }, 400, "lot_card_terminal", "a ranked member");
+
+  const lot = lotEntry({ ...closed, members: [member(done, null)] });
+  const res = await importLots(pk, { items: [done], lots: [lot] });
+  expect(res.status, res.body.error).toBe(200);
+  expect(placesOf(pk)).toEqual({ done: [lot.id, null] });
+  expect(lotRows(pk).map((l) => [l.closed_at, l.color])).toEqual([[closed.closed_at, null]]);
+});
+
+test("a stored lot keeps its name and colour, takes ranks only while it has none, and takes the same file again", async () => {
+  const pk = freshProject();
+  const stored = await createNamedLot(broker, pk, "held name", [{ title: "member" }]);
+  const [card] = stored.ids as [string];
+  const before = lotRows(pk);
+  const file = (rank: number, fields: Partial<RoadmapLotFileEntry> = {}) => ({
+    lots: [lotEntry({ id: stored.lotId, name: "file name", color: 7, members: [{ card, rank }], ...fields })],
+  });
+
+  const first = await importLots(pk, file(2));
+  expect(first.body, first.body.error).toEqual({ imported: 0, skipped: [], lots_created: [], cards_placed: [card] });
+  expect(lotRows(pk)).toEqual(before);
+  const after = written();
+
+  const again = await importLots(pk, file(2));
+  expect(again.body.cards_placed, again.body.error).toEqual([]);
+  expect(written()).toEqual(after);
+
+  await refusedWhole(pk, file(3), 409, "lot_queue_stale");
+  const closedInFile = file(2, { closed_at: "2026-02-01T00:00:00.000Z", members: [] });
+  await refusedWhole(pk, closedInFile, 409, "lot_closed", "closed in the file, open here");
+  onDb((db) => db.run("UPDATE roadmap_lots SET closed_at = ? WHERE id = ?", ["2026-02-01T00:00:00.000Z", stored.lotId]));
+  await refusedWhole(pk, file(2, { members: [] }), 409, "lot_closed", "open in the file, closed here");
+});
+
+test("an organisation file moves cards without touching what they say", async () => {
+  const pk = freshProject();
+  const created = await post<UpsertRes>(`${broker.url}/roadmap/upsert`, {
+    project_key: pk,
+    by: "author",
+    title: "kept text",
+    description: "kept description",
+    queue: 3,
+  });
+  const lot = lotEntry({ members: [{ card: created.body.item.id.slice(0, 8), rank: 1 }] });
+
+  const res = await importLots(pk, { lots: [lot] });
+
+  expect(res.status, res.body.error).toBe(200);
+  expect(onDb((db) => db.query("SELECT title, description, lot_id, queue, updated_by FROM roadmap_items WHERE project_key = ?").get(pk))).toEqual({
+    title: "kept text",
+    description: "kept description",
+    lot_id: lot.id,
+    queue: 1,
+    updated_by: "restorer",
+  });
+});
+
+test("a lot under execution takes no card and no rank, and takes an unchanged file", async () => {
+  const pk = freshProject();
+  const held = await createNamedLot(broker, pk, "running", [{ title: "running member" }]);
+  const [card] = held.ids as [string];
+  seedLotExecution(broker, held, {
+    run: { group: "lots-holder-group", run: crypto.randomUUID() },
+    controller: { instance_token: crypto.randomUUID(), peer_id: "lots-holder" },
+  });
+  const free = newCard("free");
+  const file = (members: RoadmapLotFileEntry["members"]) => ({ items: [free], lots: [lotEntry({ id: held.lotId, members })] });
+
+  // The seeded holder has no live run, so the broker records the execution as interrupted.
+  await refusedWhole(pk, file([member(free, null)]), 409, "lot_execution_interrupted", "a card joining");
+  await refusedWhole(pk, file([{ card, rank: 1 }]), 409, "lot_execution_interrupted", "a rank written");
+  await refusedWhole(
+    pk,
+    { items: [{ id: card, kind: "feature", title: "rewritten" }], lots: [lotEntry({ id: held.lotId, members: [{ card, rank: null }] })] },
+    409,
+    "lot_execution_interrupted",
+    "a skipped member"
+  );
+
+  const same = await importLots(pk, { lots: [lotEntry({ id: held.lotId, members: [{ card, rank: null }] })] });
+  expect([same.status, same.body.cards_placed], same.body.error).toEqual([200, []]);
+});
+
+test("a card whose send is still open cannot leave the default queue for a lot", async () => {
+  const pk = freshProject();
+  const sent = await post<UpsertRes>(`${broker.url}/roadmap/upsert`, { project_key: pk, by: "author", title: "sent", queue: 1 });
+  const card = sent.body.item.id;
+  onDb((db) =>
+    db.run(
+      `INSERT INTO roadmap_lot_dispatched
+         (project_key, lot_id, epoch, card_id, operator_id, operation_id, mode, target_peer_id, sent_at)
+       VALUES (?, 'default', 0, ?, 'op', 'operation-1', 'wave', 'peer', '2026-01-01T00:00:00.000Z')`,
+      [pk, card]
+    )
+  );
+
+  await refusedWhole(pk, { lots: [lotEntry({ members: [{ card, rank: 1 }] })] }, 409, "lot_open_send");
+});
+
+test("a locked member refuses the file unless forced, whether the file rewrites it or moves it", async () => {
+  const pk = freshProject();
+  const claimed = await post<UpsertRes>(`${broker.url}/roadmap/upsert`, {
+    project_key: pk,
+    by: "holder-peer",
+    title: "claimed",
+    status: "in_progress",
+  });
+  const card = claimed.body.item.id;
+  const lot = lotEntry({ members: [{ card, rank: 1 }] });
+  const rewrite = { items: [{ id: card, kind: "feature", title: "rewritten" }], lots: [lot] };
+
+  await refusedWhole(pk, rewrite, 409, "lot_card_locked", "rewritten");
+  await refusedWhole(pk, { lots: [lot] }, 409, "lot_card_locked", "moved");
+
+  const forced = await importLots(pk, { ...rewrite, force: true });
+  expect(forced.status, forced.body.error).toBe(200);
+  expect(placesOf(pk)).toEqual({ rewritten: [lot.id, 1] });
+});
+
+test("a lot without a colour gets a free one, and the file's own shape is validated before any write", async () => {
+  const pk = freshProject();
+  const lots = [lotEntry({ color: null }), lotEntry({ color: null, created_at: "2026-01-02T00:00:00.000Z" })];
+
+  const res = await importLots(pk, { lots });
+  expect(res.status, res.body.error).toBe(200);
+  expect(lotRows(pk).map((l) => l.color)).toEqual([0, 1]);
+
+  const card = newCard("never");
+  await refusedWhole(pk, { items: [card], lots: [lotEntry({ color: 9 })] }, 400, "lot_invalid_request", "a colour");
+  await refusedWhole(pk, { items: [card], lots: [lotEntry({ id: "not an id" })] }, 400, "lot_invalid_request", "an id");
+  await refusedWhole(pk, { items: [card], format: "koryphaios-roadmap/3", lots: [] }, 400, "lot_invalid_request", "a format");
+  await refusedWhole(pk, { items: [{ id: card.id }], lots: [] }, 400, "lot_invalid_request", "an item");
+  await refusedWhole(pk, { items: {}, lots: [] }, 400, "lot_invalid_request", "items");
+});
+
+test("import turns no member of a named lot into a directive, on either route, and says why by code", async () => {
+  const pk = freshProject();
+  const held = await createNamedLot(broker, pk, "no directive", [{ title: "member" }]);
+  const [card] = held.ids as [string];
+  const items = [newCard("beside"), { id: card, kind: "directive", directive: "clear", title: "member" }];
+  const before = written();
+
+  const legacy = await post<LotsRes>(`${broker.url}/roadmap/import`, { project_key: pk, by: "restorer", items });
+  expect([legacy.status, legacy.body.code], legacy.body.error).toEqual([400, "lot_directive"]);
+  expect(written()).toEqual(before);
+  await refusedWhole(pk, { items, lots: [] }, 400, "lot_directive");
+});
+
+test("a member of a named lot changes project only when the file brings its lot along", async () => {
+  const from = freshProject();
+  const to = freshProject();
+  const held = await createNamedLot(broker, from, "renamed project", [{ title: "travels" }]);
+  const [card] = held.ids as [string];
+  onDb((db) => db.run("UPDATE roadmap_items SET queue = 1 WHERE id = ?", [card]));
+  const exported = (await (await fetch(`${broker.url}/roadmap/export?project_key=${encodeURIComponent(from)}`)).json()) as {
+    items: Record<string, unknown>[];
+    lots: RoadmapLotFileEntry[];
+  };
+  const before = written();
+
+  const legacy = await post<LotsRes>(`${broker.url}/roadmap/import`, { project_key: to, by: "restorer", items: exported.items });
+  expect([legacy.status, legacy.body.code], legacy.body.error).toEqual([409, "lot_mismatch"]);
+  await refusedWhole(to, { items: exported.items, lots: [] }, 409, "lot_mismatch", "without the lot");
+  expect(written()).toEqual(before);
+
+  const moved = await importLots(to, { items: exported.items, lots: exported.lots });
+  expect(moved.status, moved.body.error).toBe(200);
+  expect(placesOf(to)).toEqual({ travels: [held.lotId, 1] });
+  expect(lotRows(to).map((l) => l.id)).toEqual([held.lotId]);
+});
+
+test("a stored member of a lot the file carries is one of its members there, or the file is refused", async () => {
+  const from = freshProject();
+  const to = freshProject();
+  const held = await createNamedLot(broker, from, "closed in the file", [{ title: "still open" }]);
+  const [card] = held.ids as [string];
+  const items = [{ id: card, kind: "feature", title: "still open", status: "planned" }];
+  const closed = lotEntry({ id: held.lotId, closed_at: "2026-02-01T00:00:00.000Z", color: null });
+
+  const legacy = await post<LotsRes>(`${broker.url}/roadmap/import`, { project_key: to, by: "restorer", items });
+  expect([legacy.status, legacy.body.code], legacy.body.error).toEqual([409, "lot_mismatch"]);
+  await refusedWhole(to, { items, lots: [closed] }, 409, "lot_mismatch", "into another project");
+  await refusedWhole(from, { items, lots: [lotEntry({ id: held.lotId })] }, 409, "lot_mismatch", "in its own project");
+
+  const free = await post<UpsertRes>(`${broker.url}/roadmap/upsert`, { project_key: from, by: "author", title: "joins" });
+  const joined = await importLots(from, {
+    lots: [lotEntry({ id: held.lotId, members: [{ card: free.body.item.id, rank: null }] })],
+  });
+  expect(joined.body.cards_placed, joined.body.error).toEqual([free.body.item.id]);
+
+  onDb((db) => db.run("UPDATE roadmap_items SET locked = 1, locked_by = 'holder' WHERE id = ?", [card]));
+  const skipped = await importLots(from, { items, lots: [lotEntry({ id: held.lotId })] });
+  expect([skipped.status, skipped.body.skipped], skipped.body.error).toEqual([200, [card]]);
+});
+
+test("two lots, one of them closed, come back from an export into an empty broker as they left", async () => {
+  const pk = freshProject();
+  const open = await createNamedLot(broker, pk, "open", [{ title: "w1" }, { title: "w2" }, { title: "w3" }]);
+  const shut = await createNamedLot(broker, pk, "shut", [{ title: "s1", status: "done" }]);
+  await post(`${broker.url}/roadmap/upsert`, deckAuthored({ project_key: pk, title: "loose", queue: 2 }));
+  open.ids.forEach((id, i) => onDb((db) => db.run("UPDATE roadmap_items SET queue = ? WHERE id = ?", [[1, 1, 2][i]!, id])));
+  onDb((db) => db.run("UPDATE roadmap_lots SET closed_at = ?, color = NULL WHERE id = ?", ["2026-02-01T00:00:00.000Z", shut.lotId]));
+  // An old date, so that a restore stamping its own would differ whatever the clock reads.
+  onDb((db) => db.run("UPDATE roadmap_items SET updated_at = '2026-01-15 10:00:00' WHERE project_key = ?", [pk]));
+  type Dump = { format: string; exported_at: string; items: Record<string, unknown>[]; lots: RoadmapLotFileEntry[] };
+  const exportOf = async (url: string) =>
+    (await (await fetch(`${url}/roadmap/export?project_key=${encodeURIComponent(pk)}`)).json()) as Dump;
+  /** Revisions and the tag derived from them belong to the broker that stores the card. */
+  const carried = (dump: Dump) => {
+    const { exported_at: _at, items, ...rest } = dump;
+    return { ...rest, items: items.map(({ content_rev: _rev, dispatch_state_tag: _tag, ...item }) => item) };
+  };
+  const source = await exportOf(broker.url);
+  expect(source.format).toBe(ROADMAP_FILE_FORMAT);
+  expect(source.lots.map((l) => [l.name, l.closed_at === null, l.members.map((m) => m.rank)])).toEqual([
+    ["open", true, [1, 1, 2]],
+    ["shut", false, [null]],
+  ]);
+
+  const empty = await startBroker();
+  try {
+    const res = await post<LotsRes>(
+      `${empty.url}/roadmap/import-lots`,
+      deckAuthored({ format: source.format, project_key: pk, items: source.items, lots: source.lots })
+    );
+    expect(res.status, res.body.error).toBe(200);
+
+    expect(carried(await exportOf(empty.url))).toEqual(carried(source));
+  } finally {
+    await stopBroker(empty);
+  }
+}, 30_000);
+
+async function cliImport(brokerUrl: string, dump: unknown) {
+  const file = join(broker.tmpDir, `dump-${crypto.randomUUID()}.json`);
+  await Bun.write(file, JSON.stringify(dump));
+  const proc = Bun.spawn(["bun", join(import.meta.dir, "..", "cli.ts"), "roadmap-import", file, "--by", "restorer"], {
+    env: scrubEnv(broker.tmpDir, { CLAUDE_PEERS_BROKER_URL: brokerUrl }),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  return { code: await proc.exited, out, err };
+}
+
+test("roadmap-import sends a file with lots to the lot route, and a broker without it is reported as untouched", async () => {
+  const pk = freshProject();
+  const card = newCard("through the cli");
+  const lot = lotEntry({ members: [member(card, 1)] });
+  const dump = { format: ROADMAP_FILE_FORMAT, project_key: pk, items: [card], lots: [lot] };
+
+  const done = await cliImport(broker.url, dump);
+  expect([done.code, done.err]).toEqual([0, ""]);
+  expect(done.out).toContain("1 lot(s) created");
+  expect(placesOf(pk)).toEqual({ "through the cli": [lot.id, 1] });
+
+  const refused = await cliImport(broker.url, { ...dump, lots: [lotEntry({ members: [{ card: "99999999", rank: 1 }] })] });
+  expect(refused.code).toBe(1);
+  expect(refused.err).toContain("lot_unknown_card");
+  expect(refused.err).not.toContain("nothing was written");
+
+  const paths: string[] = [];
+  const older = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req) {
+      const path = new URL(req.url).pathname;
+      paths.push(path);
+      if (path === "/roadmap/import") return Response.json({ imported: 1, skipped: [] });
+      return Response.json({ error: "not found" }, { status: 404 });
+    },
+  });
+  try {
+    const url = `http://127.0.0.1:${older.port}`;
+    const untouched = await cliImport(url, dump);
+    expect(untouched.code).toBe(1);
+    expect(untouched.err).toContain("this broker has no lot import, nothing was written");
+    expect(paths).toEqual(["/roadmap/import-lots"]);
+
+    const plain = await cliImport(url, { project_key: pk, items: [card], lots: [] });
+    expect([plain.code, plain.err]).toEqual([0, ""]);
+    expect(paths).toEqual(["/roadmap/import-lots", "/roadmap/import"]);
+  } finally {
+    older.stop(true);
+  }
+}, 30_000);

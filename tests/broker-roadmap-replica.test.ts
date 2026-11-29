@@ -5357,6 +5357,16 @@ test("lot writes are refused on a replica", async () => {
 
   expect([created.status, moved.status]).toEqual([403, 403]);
   expect(created.body.error).toContain("replica");
+  const unwritten = crypto.randomUUID();
+  const imported = await post<{ code?: string }>(`${replica.url}/roadmap/import-lots`, {
+    format: "koryphaios-roadmap/2",
+    project_key: PK,
+    by: "agent-local",
+    items: [{ id: unwritten, kind: "feature", title: "never written on a replica" }],
+    lots: [],
+  });
+  expect([imported.status, imported.body.code]).toEqual([403, "lot_replica_read_only"]);
+  expect(await itemOn(replica, unwritten)).toBeFalsy();
   expect((await itemOn(replica, card.id))?.lot_id).toBe("default");
 
   sqlOn(
@@ -5815,6 +5825,75 @@ test("a local database turned into a replica keeps its own lot, names it once, a
     await stopBroker(local);
   }
 }, 90_000);
+
+test("a lot exported before the database turned replica is restored upstream, and its card comes back with its rank", async () => {
+  const local = await startBroker();
+  let switched: TestBroker | undefined;
+  try {
+    const card = await createOn(local, { by: "agent-local", title: "ranked before the switch" });
+    const own = await post<{ lot: { id: string } }>(`${local.url}/roadmap/lot/create`, {
+      project_key: PK,
+      by: "agent-local",
+      name: "saved before the switch",
+    });
+    const lotId = own.body.lot.id;
+    const moved = await post(`${local.url}/roadmap/lot/move`, {
+      project_key: PK,
+      by: "agent-local",
+      ids: [card.id],
+      from: null,
+      to: lotId,
+    });
+    expect([own.status, moved.status]).toEqual([200, 200]);
+    sqlOn(local, "UPDATE roadmap_items SET queue = 1 WHERE id = ?", card.id);
+    const dump = (await (await fetch(`${local.url}/roadmap/export?project_key=${encodeURIComponent(PK)}`)).json()) as {
+      format: string;
+      lots: unknown[];
+    };
+    local.proc.kill();
+    await local.proc.exited;
+    switched = await startBroker({
+      CLAUDE_PEERS_DB: local.dbPath,
+      CLAUDE_PEERS_BROKER_URL: `http://127.0.0.1:${proxy.port}`,
+      CLAUDE_PEERS_BROKER_TOKEN: TOKEN,
+      CLAUDE_PEERS_OFFLINE_REPLICA: "1",
+      CLAUDE_PEERS_SYNC_TICK_MS: "200",
+    });
+    const replicaNow = switched;
+    const placeOnReplica = () => {
+      const db = openBrokerDb(local.dbPath, { readonly: true });
+      try {
+        return db.query("SELECT lot_id, queue FROM roadmap_items WHERE id = ?").get(card.id) as {
+          lot_id: string | null;
+          queue: number | null;
+        };
+      } finally {
+        db.close();
+      }
+    };
+    await pollUntil("the card reaches the upstream and the replica copy loses its lot", 40_000, async () => {
+      const value = [Boolean(await itemOn(upstream, card.id)), placeOnReplica().lot_id];
+      return { done: value[0] === true && value[1] !== lotId, value };
+    });
+
+    const restored = await post<{ cards_placed?: string[]; error?: string }>(`${upstream.url}/roadmap/import-lots`, {
+      format: dump.format,
+      project_key: PK,
+      by: "agent-restorer",
+      lots: dump.lots,
+    });
+    expect(restored.body.cards_placed, restored.body.error).toEqual([card.id]);
+
+    await pollUntil("the replica pulls the card back into its lot at its rank", 40_000, async () => {
+      const value = placeOnReplica();
+      return { done: value.lot_id === lotId && value.queue === 1, value };
+    });
+    expect(((await lotsOn(replicaNow)) as { id: string }[]).map((lot) => lot.id)).toContain(lotId);
+  } finally {
+    if (switched) await stopBroker(switched);
+    await stopBroker(local);
+  }
+}, 120_000);
 
 test("when the upstream starts taking lots, the replica pulls every card again, once", async () => {
   const card = await createOn(upstream, { by: "agent-upstream", title: "ranked before the replica read lots", queue: 1 });

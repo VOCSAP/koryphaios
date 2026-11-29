@@ -1779,6 +1779,7 @@ const ROUTES_WITHOUT_CARD: Record<string, string> = {
   "/roadmap/context-document/sync/push": "returns one document, no card",
   "/roadmap/dispatch-atomic": "returns id, title and kind per card, after the write released the lock",
   "/roadmap/import": "returns the imported count and the skipped ids",
+  "/roadmap/import-lots": "returns the imported count, lot ids and card ids, no card",
   "/roadmap/lock-park": "returns peer ids",
   "/roadmap/lock-release": "returns peer ids",
   "/roadmap/lot/close": "returns the lot record and card ids, no card",

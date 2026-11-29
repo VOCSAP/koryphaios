@@ -384,6 +384,23 @@ une version 1 et son refus defait le geste. Un lot cree sur cette base avant qu'
 soit une replique est garde et nomme dans le journal; ses cartes, elles, perdent
 leur lot au premier echange, l'amont ne le connaissant pas.
 
+Pour garder ces lots, les porter sur l'amont:
+
+1. Avant le passage en replique, sur le broker local:
+   `bun cli.ts roadmap-export <project_key> > lots.json`.
+2. Passer le broker en replique et attendre que ses cartes soient arrivees sur
+   l'amont.
+3. Retirer la cle `items` de `lots.json`: l'import ne pose alors que les lots,
+   sans reecrire le contenu plus recent des cartes.
+4. Lancer l'import contre l'amont:
+   `CLAUDE_PEERS_BROKER_URL=<url de l'amont> bun cli.ts roadmap-import lots.json --by <nom>`.
+   Une replique refuse cet import (`lot_replica_read_only`).
+5. Verifier la ligne `N lot(s) created, M card(s) placed`. La replique recoit
+   ensuite les lots et leurs rangs.
+
+Un refus n'ecrit rien et nomme sa cause. Une carte verrouillee demande
+`--force`.
+
 ### Execution des lots
 
 Au demarrage, le broker cree `roadmap_lot_executions` et
@@ -400,7 +417,6 @@ poste client. Les deux ne protegent pas de la meme chose: la sauvegarde vit
 sur la LXC, a cote de ce qu'elle protege; l'export vit ailleurs et survit a la
 perte de la machine. Et `roadmap-import` conserve les ids, donc c'est une
 vraie restauration, pas une archive.
-Avant le lot L8, cette restauration par `roadmap-import` ne rend ni les lots (table `roadmap_lots` non exportee) ni le rang d'une carte d'un lot nomme.
 
 ```bash
 bun cli.ts roadmap-export <project_key> > /chemin/roadmap-<date>-<projet>.json

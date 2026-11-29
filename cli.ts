@@ -61,6 +61,21 @@ async function brokerPost<T>(path: string, body: unknown): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+/** A 404 carrying no refusal code comes from a broker that has no such route. */
+async function importLots(
+  body: Record<string, unknown>
+): Promise<{ imported: number; skipped: string[]; lots_created: string[]; cards_placed: string[] }> {
+  try {
+    return await brokerPost("/roadmap/import-lots", body);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    if (message.startsWith("404:") && !message.includes('"code"')) {
+      throw new Error(`this broker has no lot import, nothing was written (${message})`);
+    }
+    throw e;
+  }
+}
+
 /**
  * KNOWN, TRACKED DUPLICATE (card 51fd7b65), not an oversight: a second
  * implementation of "find the git root", the other being server.ts's own
@@ -540,8 +555,10 @@ switch (cmd) {
     }
     try {
       const dump = JSON.parse(await Bun.file(file).text()) as {
+        format?: unknown;
         project_key?: string;
         items?: unknown[];
+        lots?: unknown;
       };
       const keyFlagIdx = flags.indexOf("--project-key");
       const projectKey = keyFlagIdx !== -1 ? flags[keyFlagIdx + 1] : dump.project_key;
@@ -562,11 +579,16 @@ switch (cmd) {
       // loud, but has not closed: a real capability check on this route is
       // card 39c40571's scope, not this one's.
       const force = flags.includes("--force");
-      const result = await brokerPost<{ imported: number; skipped: string[] }>(
-        "/roadmap/import",
-        { project_key: projectKey, items: dump.items ?? [], by, force }
-      );
+      // A file with lots goes to the lot route alone: /roadmap/import would drop them in silence.
+      const carriesLots = dump.lots !== undefined && !(Array.isArray(dump.lots) && dump.lots.length === 0);
+      const result: { imported: number; skipped: string[]; lots_created?: string[]; cards_placed?: string[] } =
+        carriesLots
+          ? await importLots({ format: dump.format, project_key: projectKey, items: dump.items, lots: dump.lots, by, force })
+          : await brokerPost("/roadmap/import", { project_key: projectKey, items: dump.items ?? [], by, force });
       console.log(`Imported ${result.imported} item(s) into ${projectKey}.`);
+      if (result.lots_created) {
+        console.log(`${result.lots_created.length} lot(s) created, ${result.cards_placed?.length ?? 0} card(s) placed.`);
+      }
       if (result.skipped.length > 0) {
         console.log(
           `Skipped ${result.skipped.length} card(s) (locked, or inactive -- --force only overrides the lock): ${result.skipped.join(", ")}`

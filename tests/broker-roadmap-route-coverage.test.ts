@@ -102,6 +102,7 @@ const GUARDED_PROBES: Record<string, (ctx: ProbeCtx) => Record<string, unknown>>
   // an omitted/malformed items field would 400 for the wrong reason and pass
   // this probe without ever exercising the identity guard.
   "/roadmap/import": (c) => ({ project_key: PK, by: c.victimPeerId, items: [] }),
+  "/roadmap/import-lots": (c) => ({ format: "koryphaios-roadmap/2", project_key: PK, by: c.victimPeerId, lots: [] }),
   // Card 562fd9b5: goes through resolveRoadmapAuthor exactly like the four
   // above (same function, same order -- checked before id/text validation),
   // so it belongs HERE, not in EXEMPT_ROUTES. Its only difference from
@@ -187,6 +188,7 @@ const EXPECTED_ROUTES = [
   "/roadmap/dispatch-atomic",
   "/roadmap/export",
   "/roadmap/import",
+  "/roadmap/import-lots",
   "/roadmap/list",
   "/roadmap/lock-park",
   "/roadmap/lock-release",
@@ -493,6 +495,8 @@ const EXEMPT_INACTIVE_HANDLERS = new Set([
 
 /** Card writers shown by a request in this file to claim nothing. */
 const PROVEN_NON_CLAIMING_HANDLERS = new Set([
+  // Places cards in lots; the rows themselves go through handleRoadmapImport.
+  "handleRoadmapImportLots",
   "handleRoadmapLotClose",
   "handleRoadmapLotMove",
   "handleRoadmapLotOrder",
@@ -557,6 +561,7 @@ const EXPECTED_INACTIVE_HANDLERS = [
   "handleRoadmapDispatchAtomic",
   "handleRoadmapExport",
   "handleRoadmapImport",
+  "handleRoadmapImportLots",
   "handleRoadmapList",
   "handleRoadmapLockPark",
   "handleRoadmapLockRelease",
@@ -663,7 +668,7 @@ test("every DELEGATING handler writes no card itself and reaches handleRoadmapUp
   }
 });
 
-test("a lot move, order and close leave an inactive card unclaimed: status, lock and flag unchanged", async () => {
+test("a lot move, order, close and import leave an inactive card unclaimed: status, lock and flag unchanged", async () => {
   const create = await post<{ item: RoadmapItem }>(
     `${broker.url}/roadmap/upsert`,
     deckAuthored({ project_key: PK, title: "inactive card moved to a lot", status: "planned", inactive: true })
@@ -710,6 +715,21 @@ test("a lot move, order and close leave an inactive card unclaimed: status, lock
   const closed = await lotRoute("close", {});
   expect([closed.status, closed.body.released]).toEqual([200, [id]]);
   expect(claimColumns()).toEqual(before);
+  const entry = {
+    id: "restored-lot",
+    name: "restored around an inactive card",
+    created_by: "deck",
+    created_at: "2026-01-01T00:00:00.000Z",
+    closed_at: null,
+    color: null,
+    members: [{ card: id, rank: null }],
+  };
+  const restored = await post<{ cards_placed: string[] }>(
+    `${broker.url}/roadmap/import-lots`,
+    deckAuthored({ format: "koryphaios-roadmap/2", project_key: PK, lots: [entry] })
+  );
+  expect(restored.body.cards_placed, JSON.stringify(restored.body)).toEqual([id]);
+  expect(claimColumns()).toEqual(before);
 });
 
 test("every READ-ONLY handler's body writes neither UPDATE nor INSERT on roadmap_items", () => {
@@ -755,6 +775,7 @@ const LOT_GUARDED_HANDLERS: Record<string, string> = {
   handleRoadmapLockPark: "lotRefusesLockedCards(",
   handleRoadmapLockRelease: "lotRefusesLockedCards(",
   handleRoadmapImport: "beginOrContinueExecution(",
+  handleRoadmapImportLots: "judgeNamedLot(",
   handleRoadmapLotMove: "beginOrContinueExecution(",
   // A whole lot, not one card: judged on the lot itself.
   handleRoadmapLotClose: "judgeNamedLot(",
@@ -815,7 +836,7 @@ const RANK_STATEMENTS_WITHOUT_LOT: Record<string, string> = {
 };
 
 // A dropped extraction would hide a statement from the rule below.
-const EXPECTED_RANK_STATEMENTS = 38;
+const EXPECTED_RANK_STATEMENTS = 41;
 
 test("the rank statement extractor bites: it finds both quote styles and skips other tables", () => {
   const fixture = `

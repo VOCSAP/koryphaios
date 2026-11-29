@@ -8,6 +8,7 @@ import {
   lotMembers,
   moveLotMembers,
   type RoadmapLotCard,
+  readRoadmapLotEntries,
 } from "../shared/roadmap-lot.ts";
 
 function card(id: string, lot_id: string | null, queue: number | null = null): RoadmapLotCard {
@@ -114,5 +115,64 @@ describe("lot of a rank", () => {
       false,
       true,
     ]);
+  });
+});
+
+describe("lot entries of an export file", () => {
+  const entry = (fields: Record<string, unknown> = {}) => ({
+    id: "lot-a",
+    name: "release",
+    created_by: "deck",
+    created_at: "2026-01-01T00:00:00.000Z",
+    closed_at: null,
+    color: 3,
+    members: [
+      { card: "abcdef12", rank: 1 },
+      { card: "abcdef13", rank: null },
+    ],
+    ...fields,
+  });
+
+  test("a list is read field by field, a missing colour as none and a closed lot without one", () => {
+    const open = entry({ color: undefined, extra: "dropped" });
+    const closed = entry({ id: "lot-b", closed_at: "2026-01-02T00:00:00.000Z", color: 4, members: [] });
+
+    expect(readRoadmapLotEntries([open, closed])).toEqual({
+      lots: [
+        { ...entry({ color: null }) },
+        { ...entry({ id: "lot-b", closed_at: "2026-01-02T00:00:00.000Z", color: null, members: [] }) },
+      ],
+    });
+  });
+
+  test.each([
+    ["a list that is no array", { lots: [] }],
+    ["an entry that is no object", ["lot-a"]],
+    ["the default lot", [entry({ id: "default" })]],
+    ["an id outside the id shape", [entry({ id: "lot a" })]],
+    ["an id too long", [entry({ id: "a".repeat(65) })]],
+    ["an empty name", [entry({ name: "" })]],
+    ["a name with outer blanks", [entry({ name: " release " })]],
+    ["a name too long", [entry({ name: "n".repeat(121) })]],
+    ["an author outside the author shape", [entry({ created_by: "someone@else" })]],
+    ["an upper-case author", [entry({ created_by: "Deck" })]],
+    ["no author", [entry({ created_by: undefined })]],
+    ["a creation date that is no date", [entry({ created_at: "soon" })]],
+    ["a closing date that is no date", [entry({ closed_at: "soon" })]],
+    ["no closing field", [entry({ closed_at: undefined })]],
+    ["a colour past the palette", [entry({ color: 8 })]],
+    ["a negative colour", [entry({ color: -1 })]],
+    ["a fractional colour", [entry({ color: 1.5 })]],
+    ["a colour given as text", [entry({ color: "1" })]],
+    ["members that are no array", [entry({ members: "abcdef12" })]],
+    ["a member that is no object", [entry({ members: ["abcdef12"] })]],
+    ["an empty card", [entry({ members: [{ card: "", rank: 1 }] })]],
+    ["a rank of zero", [entry({ members: [{ card: "abcdef12", rank: 0 }] })]],
+    ["a fractional rank", [entry({ members: [{ card: "abcdef12", rank: 1.5 }] })]],
+    ["a rank given as text", [entry({ members: [{ card: "abcdef12", rank: "1" }] })]],
+    ["a member without a rank field", [entry({ members: [{ card: "abcdef12" }] })]],
+    ["a lot listed twice", [entry(), entry({ name: "again" })]],
+  ])("%s refuses the whole list", (_name, raw) => {
+    expect(readRoadmapLotEntries(raw)).toEqual({ error: expect.any(String) });
   });
 });
