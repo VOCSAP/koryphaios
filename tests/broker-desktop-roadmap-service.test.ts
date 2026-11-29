@@ -1475,10 +1475,18 @@ const hungCalls: [string, (endpoint: { url: string; token: null }) => Promise<un
 ];
 const stallCases = hungCalls.flatMap(([call, run]) => stalled.map(([how, respond]) => [call, how, run, respond] as const));
 
+/** The Deck error listener is process-wide: a timer left by another test file can report into it. */
+function listenToRoadmapTraces(): string[] {
+  const traces: string[] = [];
+  onDeckError((scope, text) => {
+    if (scope === "roadmap") traces.push(`${scope} ${text}`);
+  });
+  return traces;
+}
+
 test.each(stallCases)("%s that gets %s ends at the default deadline and is traced", async (_call, _how, run, respond) => {
   const stub = Bun.serve({ port: 0, idleTimeout: 30, fetch: respond });
-  const traces: string[] = [];
-  onDeckError((scope, text) => traces.push(`${scope} ${text}`));
+  const traces = listenToRoadmapTraces();
   setRoadmapRequestTimeout(100);
   try {
     const outcome = await reachedWithin(
@@ -1542,8 +1550,7 @@ test("with nothing injected, a roadmap call is given between thirty seconds and 
 
 test("a call that is given its own signal is aborted by it and traces nothing itself", async () => {
   const stub = Bun.serve({ port: 0, idleTimeout: 30, fetch: () => new Promise<Response>(() => {}) });
-  const traces: string[] = [];
-  onDeckError((scope, text) => traces.push(`${scope} ${text}`));
+  const traces = listenToRoadmapTraces();
   const controller = new AbortController();
   const endpoint = { url: `http://127.0.0.1:${stub.port}`, token: null };
   try {
@@ -1825,10 +1832,13 @@ test("the Deck's gestures compose, order, rename and delete a named lot on a rea
     const listed = await gestures.list();
     if (!listed.ok) throw new Error(listed.code);
     expect(listed.writable).toBe(true);
-    expect(listed.lots.map((l) => [l.id, l.name, l.color === null, l.closed_at === null])).toEqual([
-      [lotId, "next", true, false],
-      [twin.lot.id, "release", false, true]
-    ]);
+    // Sorted by id on both sides: two lots created in the same millisecond are listed in random id order.
+    expect(listed.lots.map((l) => [l.id, l.name, l.color === null, l.closed_at === null]).sort()).toEqual(
+      [
+        [lotId, "next", true, false],
+        [twin.lot.id, "release", false, true]
+      ].sort()
+    );
     expect([traced.length, journalled]).toEqual([7, []]);
   } finally {
     signAs(deckOperator);
