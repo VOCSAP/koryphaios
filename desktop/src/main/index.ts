@@ -150,7 +150,6 @@ import {
   invalidateRoadmapSigner,
   listRoadmap,
   fetchLotExecutionState,
-  listRoadmapLots,
   RoadmapRequestError,
   upsertRoadmap
 } from './roadmap-service'
@@ -163,6 +162,8 @@ import {
   createDispatcher,
   createDispatchWatcher,
   deckWatcherDeps,
+  windowSigner,
+  readLotName,
   createDispatchRequestPoller,
   runDispatchRequestPoll,
   runStop,
@@ -2386,9 +2387,6 @@ const resolveAtomicPort = async (endpoint: BrokerEndpoint, key: string): Promise
   })
 }
 
-const readLotName = async (endpoint: BrokerEndpoint, key: string, lotId: string): Promise<string | null> =>
-  (await listRoadmapLots(endpoint, key)).lots.find((lot) => lot.id === lotId)?.name ?? null
-
 const dispatcher = createDispatcher({
   openRun: async () => {
     const endpoint = resolveBrokerEndpoint()
@@ -2416,7 +2414,7 @@ const dispatcher = createDispatcher({
     }
   },
   target: resolveLeadTarget,
-  track: (members) => dispatchWatcher.track(members),
+  track: (lotId, members) => dispatchWatcher.track(lotId, members),
   journal: (line) => journal.add('dispatch', line),
   warn: warnDispatch,
   trace: (line) => logInfo('dispatch', line),
@@ -2426,21 +2424,27 @@ const dispatcher = createDispatcher({
 
 
 // The automatic dispatch: the watcher and the agents' requests, never the operator's button.
-const dispatchNext = (): Promise<DispatchResult> => dispatcher.dispatch(false)
+const dispatchNext = (lotId?: string): Promise<DispatchResult> => dispatcher.dispatch(false, lotId)
 
-// ----- Dispatch requests poll (card bf76d37f) -----
-// An agent asks the Deck, through its MCP tool, to dispatch the next wave; the
-// broker parks the request and this poller serves it on the same 10 s cadence
-// as the four pollers above. `inFlight` READS the dispatcher's guard: it is not a
-// second guard, and not a queue behind the first (see runDispatchRequestPoll).
+// How a read of a named lot proves which window asks.
+const currentWindow = windowSigner({
+  run: () => approvals.inboxRun(),
+  groupId: () => activeScope.groupId,
+  sign: (payload, gate) => approvals.signAsRun(payload, gate)
+})
+
+// ----- Dispatch requests poll -----
+// An agent asks the Deck, through its MCP tool, to dispatch a wave; the broker
+// parks the request until a poll on the inbox timer serves it.
 const pollDispatchRequests = createDispatchRequestPoller({
   run: async () => {
     const endpoint = resolveBrokerEndpoint()
     const key = computeDeckProjectKey(config.projectDir)
     await runDispatchRequestPoll({
-      list: () => fetchDispatchRequests(key, { endpoint }),
+      list: () => fetchDispatchRequests(key, { endpoint }, currentWindow),
       inFlight: dispatcher.inFlight,
-      dispatch: () => dispatchNext(),
+      holds: (lotId) => dispatchWatcher.holds(lotId),
+      dispatch: (lotId) => dispatchNext(lotId),
       resolve: (id, outcome) => resolveDispatchRequest(id, outcome, { endpoint }),
       reportError: (message, error) => reportError('dispatch', message, error)
     })
@@ -2452,10 +2456,12 @@ const dispatchWatcher = createDispatchWatcher(
   deckWatcherDeps({
     endpoint: () => resolveBrokerEndpoint(),
     projectKey: () => computeDeckProjectKey(config.projectDir),
-    dispatch: () => dispatchNext(),
+    window: currentWindow,
+    dispatch: (lotId) => dispatchNext(lotId),
     journal,
     warn: warnDispatch,
-    reportError
+    reportError,
+    traceError: logWarn
   })
 )
 let dispatchTimer: NodeJS.Timeout | null = null
@@ -3718,6 +3724,7 @@ app.whenReady().then(async () => {
       }),
       lead: () => resolveLeadTarget()?.peerId ?? null,
       dispatch: (lotId) => dispatcher.dispatch(true, lotId),
+      resumed: (lotId) => void dispatchWatcher.holds(lotId),
       trace: (message, error) => logWarn('roadmap', message, error),
       reportError: (message) => reportError('roadmap', message)
     }),

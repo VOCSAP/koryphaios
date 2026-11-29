@@ -553,7 +553,7 @@ test("buildMintTeamLeadBridge mints with mintCaller('team-lead', TEAM_LEAD_DECK_
 
     const written = JSON.parse(readFileSync(result!.mcpConfig, "utf-8"));
     const toolsEnv: string = written.mcpServers["kory-deck"].env.DECK_CONTROL_TOOLS;
-    expect(toolsEnv.split(",")).toEqual([...TEAM_LEAD_DECK_TOOLS, "roadmap_dispatch"]);
+    expect(toolsEnv.split(",")).toEqual([...TEAM_LEAD_DECK_TOOLS, "roadmap_dispatch", "roadmap_lot_grant"]);
     expect(written.mcpServers["kory-deck"].env.DECK_CONTROL_ROLE).toBe("lead");
     expect(written.mcpServers["kory-operator"].env.KORY_OPERATOR_TOOLS.split(",")).toEqual([...OPERATOR_TOOLS]);
     expect(

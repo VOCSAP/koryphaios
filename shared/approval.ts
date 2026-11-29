@@ -202,6 +202,8 @@ export const INBOX_GATES = {
   purge: "POST /operator-inbox/purge",
   reply: "POST /operator-inbox/reply",
   tileTelemetry: "POST /tile-telemetry",
+  dispatchRequestList: "POST /dispatch-request/list:window",
+  lotExecutionState: "POST /roadmap/lot/execution/state:window",
 } as const;
 
 export type InboxGate = (typeof INBOX_GATES)[keyof typeof INBOX_GATES];
@@ -338,6 +340,8 @@ export const INBOX_OPERATIONS = [
   "inbox-author-proof",
   "inbox-list",
   "inbox-close",
+  // A window reading what is its own: only its run credential names it.
+  "inbox-window-proof",
 ] as const;
 
 /**
@@ -420,6 +424,7 @@ const PURPOSE_ALLOWED: Readonly<Record<ApprovalTokenPurpose, ReadonlySet<Approva
     "inbox-register",
     "inbox-deposit",
     "inbox-author-proof",
+    "inbox-window-proof",
   ]),
   mandate: new Set<ApprovalOperation>(["inbox-list", "inbox-close"]),
 };

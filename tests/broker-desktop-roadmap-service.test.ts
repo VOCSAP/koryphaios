@@ -22,11 +22,16 @@ import {
   FIXTURE_OPERATOR,
   mintRunCredential,
   registerAttestedInstance,
+  runInboxProof,
   type TestBroker
 } from "./_helper.ts";
 import { reachedWithin } from "./_bounded-await.ts";
 import { onDeckError } from "../desktop/src/main/log.ts";
-import { fetchAtomicDispatchCapability } from "../desktop/src/main/broker-client.ts";
+import {
+  fetchAtomicDispatchCapability,
+  fetchDispatchRequests,
+  resolveDispatchRequest
+} from "../desktop/src/main/broker-client.ts";
 import {
   atomicOperationId,
   brokerAtomicPort,
@@ -35,11 +40,14 @@ import {
   createDispatchWatcher,
   deckWatcherDeps,
   dispatchWave,
+  windowSigner,
   runAssign,
+  runDispatchRequestPoll,
   settleUnconfirmed,
   type AssignDeps,
   type AtomicPort,
-  type AtomicWaveDeps
+  type AtomicWaveDeps,
+  type DispatchWatcher
 } from "../desktop/src/main/dispatch.ts";
 import { queuedItems, wavesOf } from "../desktop/src/shared/workflow.ts";
 import type { AtomicDispatchIntent } from "../shared/types.ts";
@@ -81,7 +89,7 @@ import {
 import type { RoadmapItem, RoadmapUpsertFields } from "../desktop/src/shared/types";
 import { isRoadmapStaleSaveError } from "../shared/roadmap-append.ts";
 import { normalizeRemoteUrl as coreNormalize } from "../shared/summarize.ts";
-import { buildAuthProof, deriveOperatorId, generateCredential } from "../shared/approval.ts";
+import { buildAuthProof, deriveOperatorId, generateCredential, INBOX_GATES } from "../shared/approval.ts";
 
 let broker: TestBroker;
 const tmpDirs: string[] = [];
@@ -1136,13 +1144,15 @@ test("the send register of a real wave is read back, and a watcher started after
     deckWatcherDeps({
       endpoint: () => s.endpoint,
       projectKey: () => s.project,
+      window: () => null,
       dispatch: async () => {
         dispatched++;
         return { sent: false };
       },
       journal: { add: (_kind, line) => journal.push(line) },
       warn: () => {},
-      reportError: (_source, _message, error) => void errors.push(error)
+      reportError: (_source, _message, error) => void errors.push(error),
+      traceError: () => {}
     })
   );
   await watcher.tick();
@@ -1231,6 +1241,66 @@ test("fetchLotExecutionState signs the read as the operator and returns a readab
   expect(typeof sent.auth).toBe("object");
 });
 
+test("a window read proves the project and the lot alone, under the operator's own signature", async () => {
+  const signedByRun: [Record<string, unknown>, string][] = [];
+  const signedByOperator: Record<string, unknown>[] = [];
+  const proof = { kind: "session" } as never;
+  configureRoadmapSigner(() => (payload) => {
+    signedByOperator.push({ ...payload });
+    return { public_key: "key", auth: {} } as never;
+  });
+  const bodies: Record<string, unknown>[] = [];
+  const stub = Bun.serve({
+    port: 0,
+    fetch: async (req) => {
+      bodies.push((await req.json()) as Record<string, unknown>);
+      return Response.json({ ...REGISTER_ANSWER, lot_id: (bodies.at(-1) as { lot_id: string }).lot_id });
+    }
+  });
+  try {
+    const source = deckWatcherDeps({
+      endpoint: () => ({ url: `http://127.0.0.1:${stub.port}`, token: null }),
+      projectKey: () => "p",
+      window: (payload, gate) => {
+        signedByRun.push([{ ...payload }, gate]);
+        return proof;
+      },
+      dispatch: async () => ({ sent: false }),
+      journal: { add: () => {} },
+      warn: () => {},
+      reportError: () => {},
+      traceError: () => {}
+    }).openRead();
+    const { signal } = new AbortController();
+    await source.state("lot-1", signal);
+    await source.state("default", signal);
+    expect(signedByRun).toEqual([[{ project_key: "p", lot_id: "lot-1" }, INBOX_GATES.lotExecutionState]]);
+    expect(signedByOperator.map((p) => p.window_auth)).toEqual([proof, undefined]);
+    expect(bodies.map((b) => "window_auth" in b)).toEqual([true, false]);
+    expect(bodies.flatMap((b) => ["run_ref", "group_id"].filter((k) => k in b))).toEqual([]);
+  } finally {
+    stub.stop(true);
+    signAs(deckOperator);
+  }
+});
+
+test("a window with no proof to give reads the lot state without one", async () => {
+  let sent: Record<string, unknown> = {};
+  const stub = Bun.serve({
+    port: 0,
+    fetch: async (req) => {
+      sent = (await req.json()) as Record<string, unknown>;
+      return Response.json(REGISTER_ANSWER);
+    }
+  });
+  try {
+    await fetchLotExecutionState({ url: `http://127.0.0.1:${stub.port}`, token: null }, "p", "lot-1", undefined, () => null);
+    expect(sent).not.toHaveProperty("window_auth");
+  } finally {
+    stub.stop(true);
+  }
+});
+
 test("fetchLotExecutionState keeps the queue revision an order signs", async () => {
   const { answer } = await readRegisterFrom({ ...REGISTER_ANSWER, queue_rev: 0 });
   expect(answer as unknown).toEqual({ ...REGISTER_ANSWER, queue_rev: 0 });
@@ -1251,6 +1321,7 @@ test.each<[string, unknown]>([
   ["an unknown send mode", sendsWith({ ...REGISTER_SEND, mode: "assignx" })],
   ["no execution field", { ...REGISTER_ANSWER, execution: undefined }],
   ["an unknown execution state", { ...REGISTER_ANSWER, execution: { ...REGISTER_ANSWER.execution, state: "closed" } }],
+  ["a textual window flag", { ...REGISTER_ANSWER, execution: { ...REGISTER_ANSWER.execution, held_by_window: "true" } }],
   ["a rank of zero", { ...REGISTER_ANSWER, queue: [{ ...REGISTER_ANSWER.queue[0], queue: 0 }] }],
   ["a textual queue revision", { ...REGISTER_ANSWER, queue_rev: "3" }],
   ["a malformed state tag", { ...REGISTER_ANSWER, queue: [{ ...REGISTER_ANSWER.queue[0], dispatch_state_tag: "x" }] }]
@@ -1276,15 +1347,18 @@ test("each broker read the Deck lends the watcher rejects when the broker refuse
     const source = deckWatcherDeps({
       endpoint: () => ({ url: `http://127.0.0.1:${stub.port}`, token: null }),
       projectKey: () => "p",
+      window: () => null,
       dispatch: async () => ({ sent: false }),
       journal: { add: () => {} },
       warn: () => {},
-      reportError: () => {}
+      reportError: () => {},
+      traceError: () => {}
     }).openRead();
     const { signal } = new AbortController();
     await expect(source.capability(signal)).rejects.toThrow("500");
     await expect(source.state("default", signal)).rejects.toThrow("refused");
     await expect(source.list(signal)).rejects.toThrow("refused");
+    await expect(source.lotName("lot-1", signal)).rejects.toThrow("refused");
   } finally {
     stub.stop(true);
   }
@@ -1329,10 +1403,12 @@ test.each(BARRIER_ROUTES)(
       ...deckWatcherDeps({
         endpoint: () => ({ url: `http://127.0.0.1:${stub.port}`, token: null }),
         projectKey: () => "p",
+        window: () => null,
         dispatch: async () => ({ sent: false }),
         journal: { add: () => {} },
         warn: () => {},
-        reportError: (_source, _message, error) => void errors.push((error as Error).message)
+        reportError: (_source, _message, error) => void errors.push((error as Error).message),
+        traceError: () => {}
       }),
       readTimeoutMs: 100
     });
@@ -1350,6 +1426,48 @@ test.each(BARRIER_ROUTES)(
     }
   }
 );
+
+test("a lot name read that hangs is aborted at the barrier deadline, and the lot is then named by its id", async () => {
+  let onAbort = () => {};
+  const aborted = new Promise<void>((resolve) => (onAbort = resolve));
+  const stub = Bun.serve({
+    port: 0,
+    idleTimeout: 30,
+    fetch: async (req) => {
+      const path = new URL(req.url).pathname;
+      if (path === "/roadmap/lot/list") {
+        req.signal.addEventListener("abort", () => onAbort());
+        return new Promise<Response>(() => {});
+      }
+      if (path === "/health") return Response.json({ atomic_dispatch: LOT_CAPABILITY });
+      if (path === "/roadmap/list") return Response.json({ items: [{ id: REGISTER_SEND.card_id, project_key: "p", title: "sent card", status: "planned" }] });
+      const { lot_id: lotId } = (await req.json()) as { lot_id: string };
+      return Response.json({ lot_id: lotId, closed_epoch: 0, execution: null, open_sends: lotId === "lot-1" ? [REGISTER_SEND] : [], queue: [] });
+    }
+  });
+  const journal: string[] = [];
+  const watcher = createDispatchWatcher({
+    ...deckWatcherDeps({
+      endpoint: () => ({ url: `http://127.0.0.1:${stub.port}`, token: null }),
+      projectKey: () => "p",
+      window: () => null,
+      dispatch: async () => ({ sent: false }),
+      journal: { add: (_kind, line) => journal.push(line) },
+      warn: () => {},
+      reportError: () => {},
+      traceError: () => {}
+    }),
+    readTimeoutMs: 100
+  });
+  try {
+    watcher.track("lot-1", [{ id: REGISTER_SEND.card_id, title: "sent card", kind: "feature" }]);
+    await reachedWithin(watcher.tick(), "the tick");
+    await reachedWithin(aborted, "the abort of the name read as the broker sees it", 1000);
+    expect(journal.filter((l) => l.startsWith('lot "lot-1": wave barrier: waiting on 1'))).toHaveLength(1);
+  } finally {
+    stub.stop(true);
+  }
+});
 
 const hungCalls: [string, (endpoint: { url: string; token: null }) => Promise<unknown>][] = [
   ["a list", (endpoint) => listRoadmap(endpoint, "p", {})],
@@ -1486,9 +1604,7 @@ async function deckOnALot() {
         legacy: undefined as never
       }),
       target: () => ({ peerId: lead.peer_id, kind: "lead" }),
-      track: () => {
-        throw new Error("a named send is never tracked");
-      },
+      track: (lotId, members) => watcher.track(lotId, members),
       journal: () => {},
       warn: () => {},
       trace: () => {},
@@ -1514,7 +1630,38 @@ async function deckOnALot() {
       reportError: () => {},
       trace: () => {}
     });
-    return { run, lead, dispatcher, assign };
+    const identity = windowSigner({
+      run: () => ({ runRef: run.run, groupId: group.id }),
+      groupId: () => group.id,
+      sign: (payload, gate) => runInboxProof(run, payload, gate)
+    });
+    const journal: string[] = [];
+    const watcher: DispatchWatcher = createDispatchWatcher(
+      deckWatcherDeps({
+        endpoint: () => endpoint,
+        projectKey: () => project,
+        window: identity,
+        dispatch: (lotId) => dispatcher.dispatch(false, lotId),
+        journal: { add: (_kind, line) => journal.push(line) },
+        warn: () => {},
+        reportError: (_source, message, error) => {
+          throw new Error(`${message}: ${(error as Error)?.message}`);
+        },
+        traceError: (_source, message, error) => void journal.push(`${message}: ${(error as Error).message}`)
+      })
+    );
+    const poll = () =>
+      runDispatchRequestPoll({
+        list: () => fetchDispatchRequests(project, { endpoint }, identity),
+        inFlight: dispatcher.inFlight,
+        holds: watcher.holds,
+        dispatch: (lotId) => dispatcher.dispatch(false, lotId),
+        resolve: (id, outcome) => resolveDispatchRequest(id, outcome, { endpoint }),
+        reportError: (message, error) => {
+          throw new Error(`${message}: ${(error as Error).message}`);
+        }
+      });
+    return { run, lead, dispatcher, assign, identity, journal, watcher, poll };
   };
   return { group, project, endpoint, state: (lotId: string) => fetchLotExecutionState(endpoint, project, lotId), writeDb, openWindow };
 }
@@ -1640,6 +1787,7 @@ test("the Deck's gestures compose, order, rename and delete a named lot on a rea
       open: () => ({ endpoint: s.endpoint, projectKey: s.project, groupId: s.group.id, groupSecretHash: s.group.hash, run: null }),
       lead: () => null,
       dispatch: async () => ({ sent: false }),
+      resumed: () => {},
       trace: (message) => traced.push(message),
       reportError: (message) => journalled.push(message)
     });
@@ -1766,5 +1914,108 @@ test.each(lotWrites)("the lot %s write is operator-signed and rejects an answer 
   for (const body of bad) {
     const answer = await against(() => Response.json(body), run);
     expect([body, (answer as Error).message]).toEqual([body, expect.stringContaining("is not readable")]);
+  }
+});
+
+test("a named lot's requests and automatic advance wait on its sends, in the window that holds it alone", async () => {
+  signAs(FIXTURE_OPERATOR);
+  try {
+    const s = await deckOnALot();
+    const titles = ["first", "second", "third", "fourth"];
+    const lot = await createNamedLot(broker, s.project, "release", titles.map((title) => ({ title })));
+    const [first, second, third, fourth] = lot.ids as [string, string, string, string];
+    lot.ids.forEach((id, i) => s.writeDb("UPDATE roadmap_items SET queue = ? WHERE id = ?", i + 1, id));
+    const done = (id: string) => s.writeDb("UPDATE roadmap_items SET status = 'done' WHERE id = ?", id);
+    const sent = async () => (await s.state(lot.lotId)).open_sends.map((x) => x.card_id);
+    const one = await s.openWindow("one");
+    const two = await s.openWindow("two");
+
+    expect(await one.dispatcher.dispatch(true, lot.lotId)).toMatchObject({ sent: true, dispatched: [{ id: first }] });
+    const ask = async () => {
+      const res = await post<{ request: { id: string } }>(`${broker.url}/dispatch-request/add-lot`, {
+        instance_token: one.lead.instance_token,
+        lot_id: lot.lotId,
+        wait_sec: 0
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      return res.body.request.id;
+    };
+    const pending = async (window: typeof one) =>
+      (await fetchDispatchRequests(s.project, { endpoint: s.endpoint }, window.identity)).map((r) => [r.id, r.lot_id]);
+    const answered = async (id: string) => {
+      const asked = { project_key: s.project, include_done: true, lots: true };
+      const res = await post<{ requests: { id: string; outcome: { cards: { id: string }[] } | null }[] }>(
+        `${broker.url}/dispatch-request/list`,
+        { ...asked, auth: runInboxProof(one.run, asked, INBOX_GATES.dispatchRequestList) }
+      );
+      return res.body.requests.find((r) => r.id === id)?.outcome?.cards.map((c) => c.id);
+    };
+
+    const early = await ask();
+    expect(await pending(two)).toEqual([]);
+    expect(await pending(one)).toEqual([[early, lot.lotId]]);
+    await one.poll();
+    await one.watcher.tick();
+    expect([await sent(), (await pending(one)).length]).toEqual([[first], 1]);
+    done(first);
+    await one.watcher.tick();
+    expect([await sent(), await pending(one), await answered(early)]).toEqual([[second], [], [second]]);
+
+    const later = await ask();
+    await one.poll();
+    expect(await sent()).toEqual([second]);
+    done(second);
+    await one.poll();
+    expect([await sent(), await pending(one), await answered(later)]).toEqual([[third], [], [third]]);
+
+    two.watcher.track(lot.lotId, [{ id: third, title: "third", kind: "feature" }]);
+    await two.watcher.tick();
+    done(third);
+    await two.watcher.tick();
+    expect(await sent()).toEqual([]);
+    await one.watcher.tick();
+    expect(await sent()).toEqual([fourth]);
+    expect(two.journal.filter((l) => l.startsWith(`lot "release" (${lot.lotId.slice(0, 8)}): dispatched item done`))).toHaveLength(1);
+  } finally {
+    signAs(deckOperator);
+  }
+});
+
+test("a lot resumed in another window is watched from its register, and advances once the earlier send is settled", async () => {
+  signAs(FIXTURE_OPERATOR);
+  try {
+    const s = await deckOnALot();
+    const lot = await createNamedLot(broker, s.project, "release", [{ title: "first" }, { title: "second" }]);
+    const [first, second] = lot.ids as [string, string];
+    lot.ids.forEach((id, i) => s.writeDb("UPDATE roadmap_items SET queue = ? WHERE id = ?", i + 1, id));
+    const sent = async () => (await s.state(lot.lotId)).open_sends.map((x) => x.card_id);
+    const one = await s.openWindow("one");
+    expect(await one.dispatcher.dispatch(true, lot.lotId)).toMatchObject({ sent: true });
+    const two = await s.openWindow("two");
+    s.writeDb("UPDATE approval_session_tokens SET revoked_at = ? WHERE run_ref = ?", new Date().toISOString(), one.run.run);
+    let watched: Promise<boolean> | undefined;
+    const gestures = createLotGestures({
+      open: () => ({
+        endpoint: s.endpoint,
+        projectKey: s.project,
+        groupId: s.group.id,
+        groupSecretHash: s.group.hash,
+        run: { runRef: two.run.run, groupId: s.group.id }
+      }),
+      lead: () => two.lead.peer_id,
+      dispatch: async () => ({ sent: false }),
+      resumed: (lotId) => void (watched = two.watcher.holds(lotId)),
+      trace: () => {},
+      reportError: () => {}
+    });
+    expect(await gestures.resume(lot.lotId, 1)).toEqual({ ok: true, epoch: 2 });
+    expect(await watched).toBe(true);
+    await two.watcher.tick();
+    expect(await sent()).toEqual([first]);
+    s.writeDb("UPDATE roadmap_items SET status = 'done' WHERE id = ?", first);
+    await two.watcher.tick();
+    expect(await sent()).toEqual([second]);
+  } finally {
+    signAs(deckOperator);
   }
 });

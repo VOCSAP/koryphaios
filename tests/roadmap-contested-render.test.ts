@@ -113,6 +113,14 @@ test("the rendered list is bounded: a runaway lock_contested_by is capped and co
   ).toBe(false);
 });
 
+test("a card of a named lot shows the lot's whole id, and no other card names a lot", () => {
+  const lotId = "9f1c2b7a-5d3e-4a21-8c44-0e6f7a1b2c3d";
+  expect(formatRoadmapItemLine(item({ lot_id: lotId }))).toContain(` lot:${lotId}`);
+  for (const lot_id of [undefined, null, "default"]) {
+    expect([lot_id, formatRoadmapItemLine(item({ lot_id })).includes("lot:")]).toEqual([lot_id, false]);
+  }
+});
+
 test("a field an older broker never sends renders exactly like an uncontested card", () => {
   // The MCP client tolerates a broker that predates the column: undefined must
   // read as 'nothing contests it', never as a crash or a stray suffix.

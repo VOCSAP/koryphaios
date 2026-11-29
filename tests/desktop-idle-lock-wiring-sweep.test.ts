@@ -115,7 +115,7 @@ test("the status-write sites of index.ts call their orchestration and guarded wr
   const src = readFileSync(INDEX_PATH, "utf-8");
   const dispatcher = /const\s+dispatcher\s*=\s*createDispatcher\(\{/;
   const sites: [string, RegExp, RegExp[]][] = [
-    ["dispatcher", dispatcher, [/markDone:\s*async\s*\(item\)\s*=>\s*\(\(await markDirectiveDone\(item,\s*io\)\)\.written\s*\?\s*undefined\s*:\s*'skipped'\)/, /upsert:\s*async\s*\(item\)\s*=>\s*\(\(await unqueueDispatched\(item,\s*io\)\)\.written\s*\?\s*undefined\s*:\s*'skipped'\)/, /warn:\s*warnDispatch\b/, /^ {2}track: \(members\) => dispatchWatcher\.track\(members\),\r?$/m, /^ {6}state: \(lotId\) => fetchLotExecutionState\(endpoint, key, lotId\),\r?$/m, /^ {6}lotName: \(lotId\) => readLotName\(endpoint, key, lotId\),\r?$/m, /^ {2}traceError: \(message, error\) => logWarn\('dispatch', message, error\)\r?$/m]],
+    ["dispatcher", dispatcher, [/markDone:\s*async\s*\(item\)\s*=>\s*\(\(await markDirectiveDone\(item,\s*io\)\)\.written\s*\?\s*undefined\s*:\s*'skipped'\)/, /upsert:\s*async\s*\(item\)\s*=>\s*\(\(await unqueueDispatched\(item,\s*io\)\)\.written\s*\?\s*undefined\s*:\s*'skipped'\)/, /warn:\s*warnDispatch\b/, /^ {2}track: \(lotId, members\) => dispatchWatcher\.track\(lotId, members\),\r?$/m, /^ {6}state: \(lotId\) => fetchLotExecutionState\(endpoint, key, lotId\),\r?$/m, /^ {6}lotName: \(lotId\) => readLotName\(endpoint, key, lotId\),\r?$/m, /^ {2}traceError: \(message, error\) => logWarn\('dispatch', message, error\)\r?$/m]],
     ["assignRoadmapItem", /const\s+assignRoadmapItem\s*=\s*createAssigner\(\{/, [/write:\s*\(item\)\s*=>\s*assignInProgress\(item,\s*guardedWriteIo\(endpoint,\s*key\)\)/, /^ {6}state: \(lotId\) => fetchLotExecutionState\(endpoint, key, lotId\),\r?$/m, /^ {6}lotName: \(lotId\) => readLotName\(endpoint, key, lotId\)\r?$/m, /warn:\s*warnDispatch\b/, /^ {2}traceError: \(message, error\) => logWarn\('dispatch', message, error\),\r?$/m]],
     ["stopRoadmapItem", /const\s+stopRoadmapItem\s*=\s*async\s*\([^)]*\)\s*:\s*Promise<StopResult>\s*=>\s*\{/, [/runStop\(id,/, /write:\s*\(item\)\s*=>\s*requestOperatorStop\(item,\s*guardedWriteIo\(endpoint\(\),\s*key\(\)\)\),/]],
     ["warnDispatch", /const\s+warnDispatch\s*=\s*\(line:\s*string\)\s*:\s*void\s*=>\s*\{/, [/logWarn\('dispatch',\s*line\)/, /journal\.add\('dispatch',/]],
@@ -130,19 +130,26 @@ test("the status-write sites of index.ts call their orchestration and guarded wr
 });
 
 // index.ts imports electron, so what it lends the watcher (its config, journal and sinks) cannot be executed.
-test("index.ts hands the watcher its broker endpoint, project, automatic dispatch and three traces", () => {
+test("index.ts hands the watcher its broker endpoint, project, window, automatic dispatch and its traces", () => {
   const src = readFileSync(INDEX_PATH, "utf-8").replace(/\r\n/g, "\n");
   const body = bodyOf(src, /const dispatchWatcher = createDispatchWatcher\(\n {2}deckWatcherDeps\(\{/);
   expect(body.split("\n").map((l) => l.trim()).filter(Boolean)).toEqual([
     "endpoint: () => resolveBrokerEndpoint(),",
     "projectKey: () => computeDeckProjectKey(config.projectDir),",
-    "dispatch: () => dispatchNext(),",
+    "window: currentWindow,",
+    "dispatch: (lotId) => dispatchNext(lotId),",
     "journal,",
     "warn: warnDispatch,",
-    "reportError"
+    "reportError,",
+    "traceError: logWarn"
   ]);
   expect(src.match(/^const dispatchNext = .*$/gm)).toEqual([
-    "const dispatchNext = (): Promise<DispatchResult> => dispatcher.dispatch(false)"
+    "const dispatchNext = (lotId?: string): Promise<DispatchResult> => dispatcher.dispatch(false, lotId)"
+  ]);
+  expect(bodyOf(src, /const currentWindow = windowSigner\(\{/).split("\n").map((l) => l.trim()).filter(Boolean)).toEqual([
+    "run: () => approvals.inboxRun(),",
+    "groupId: () => activeScope.groupId,",
+    "sign: (payload, gate) => approvals.signAsRun(payload, gate)"
   ]);
 });
 
@@ -176,6 +183,7 @@ test("index.ts lends the lot gestures the live scope, the window's run, its lead
     "}),",
     "lead: () => resolveLeadTarget()?.peerId ?? null,",
     "dispatch: (lotId) => dispatcher.dispatch(true, lotId),",
+    "resumed: (lotId) => void dispatchWatcher.holds(lotId),",
     "trace: (message, error) => logWarn('roadmap', message, error),",
     "reportError: (message) => reportError('roadmap', message)"
   ]);

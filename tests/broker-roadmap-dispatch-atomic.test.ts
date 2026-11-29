@@ -1,7 +1,14 @@
 // Faults are real SQLite triggers on the broker's own database: the broker carries no fault hook.
 
 import { test, describe, expect, beforeAll, afterAll } from "bun:test";
-import { buildAuthProof, deriveInstanceRef, deriveOperatorId, generateCredential } from "../shared/approval.ts";
+import {
+  buildAuthProof,
+  deriveInstanceRef,
+  deriveOperatorId,
+  generateCredential,
+  INBOX_GATES,
+  type InboxGate,
+} from "../shared/approval.ts";
 import { OPERATOR_INSTANCE_TOKEN, type AtomicDispatchCapability, type AtomicDispatchIntent, type RoadmapItem } from "../shared/types.ts";
 import type { RoadmapLotExecutionStateResponse } from "../shared/roadmap-lot.ts";
 import {
@@ -11,6 +18,7 @@ import {
   deckAuthored,
   mintRunCredential,
   registerAttestedInstance,
+  runInboxProof,
   type NamedLot,
   type RunCredential,
   get,
@@ -980,6 +988,7 @@ describe("dispatching a named lot", () => {
         interrupted_at: null,
         interrupted_reason: null,
         own: true,
+        held_by_window: false,
       });
       expect(view.closed_epoch).toBe(0);
       expect(view.open_sends).toEqual([
@@ -1003,6 +1012,52 @@ describe("dispatching a named lot", () => {
         signedBy(otherOperator, named(s))
       );
       expect([theirs.body.execution?.own, theirs.body.open_sends[0]?.own]).toEqual([false, false]);
+    });
+
+    test("state says a window holds the execution only on that run's own proof", async () => {
+      const s = await started();
+      const proofOf = (run: RunCredential, signed: Record<string, unknown> = named(s), gate: InboxGate = INBOX_GATES.lotExecutionState) =>
+        runInboxProof(run, signed, gate);
+      const held = async (fields: Record<string, unknown>) => {
+        const res = await route("state", { ...named(s), ...fields });
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        return (res.body as unknown as RoadmapLotExecutionStateResponse).execution!.held_by_window;
+      };
+      const otherRun = await mintRunCredential(broker, s.group, s.project);
+      const holder = { run_ref: s.run.run, group_id: s.group.id };
+
+      expect(await held({ window_auth: proofOf(s.run) })).toBe(true);
+      expect(await held({}), "no proof").toBe(false);
+      expect(await held(holder), "the holder's identifiers, signed by the same operator").toBe(false);
+      expect(await held({ ...holder, window_auth: proofOf(otherRun) }), "another window of the operator").toBe(false);
+
+      for (const [name, window_auth] of [
+        ["a proof for another door", proofOf(s.run, named(s), INBOX_GATES.dispatchRequestList)],
+        ["a proof of another lot", proofOf(s.run, { ...named(s), lot_id: "elsewhere" })],
+        ["no proof at all", "holder"],
+      ] as const) {
+        const res = await route("state", { ...named(s), window_auth });
+        expect([name, res.status, res.body.code]).toEqual([name, 401, "lot_execution_unproven"]);
+      }
+
+      const theirs = await post<RoadmapLotExecutionStateResponse>(
+        `${broker.url}/roadmap/lot/execution/state`,
+        signedBy(otherOperator, { ...named(s), window_auth: proofOf(s.run) })
+      );
+      expect(theirs.body.execution?.held_by_window).toBe(false);
+    });
+
+    test("state refuses a run proof of another project, under the same operator, group and run", async () => {
+      const s = await started();
+      const other = await mintRunCredential(broker, s.group, `${s.project}-elsewhere`);
+      writeDb(`UPDATE roadmap_lot_executions SET run_ref = '${other.run}' WHERE project_key = '${s.project}'`);
+
+      const res = await route("state", {
+        ...named(s),
+        window_auth: runInboxProof(other, named(s), INBOX_GATES.lotExecutionState),
+      });
+
+      expect([res.status, res.body.code, res.body.execution]).toEqual([403, "lot_execution_unproven", undefined]);
     });
 
     test("state records an interruption already due", async () => {

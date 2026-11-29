@@ -15,6 +15,7 @@ import { join } from 'node:path'
 // types travel with them: they are what makes each POST body below a checked
 // shape instead of an object literal nobody validates.
 import type {
+  ApprovalAuthProof,
   AtomicDispatchCapability,
   DispatchRequest,
   DispatchRequestListRequest,
@@ -25,6 +26,9 @@ import type {
   TilePeersRequest,
   TilePeersResponse
 } from '../../../shared/types'
+import { INBOX_GATES, type InboxGate } from '../../../shared/approval'
+import { isNamedRoadmapLot } from '../../../shared/roadmap-lot'
+import { logWarn } from './log'
 import type { DeckBrokerMode } from '../shared/types'
 import type { PeerTelemetrySnapshot } from '../../../shared/peer-telemetry'
 
@@ -32,6 +36,12 @@ export interface BrokerEndpoint {
   url: string
   token: string | null
 }
+
+/**
+ * Proves one request as the Deck window's own run, for one broker door; null while
+ * the window publishes no run for the group it works in. A proof serves once.
+ */
+export type WindowSigner = (payload: Record<string, unknown>, gate: InboxGate) => ApprovalAuthProof | null
 
 export const OPERATOR_TRUST_PROTOCOL_VERSION = 1
 
@@ -68,6 +78,20 @@ export async function fetchOperatorTrustHealth(
 /** Slack an operation deadline keeps under the broker's maximum lifetime. */
 export const ATOMIC_OPERATION_MARGIN_MS = 5_000
 
+/** A broker's /health within two seconds; rejects when it cannot be read as an object. */
+async function readBrokerHealth(
+  endpoint: BrokerEndpoint,
+  fetchImpl: typeof fetch,
+  signal?: AbortSignal
+): Promise<object> {
+  const limit = AbortSignal.timeout(2000)
+  const res = await fetchImpl(`${endpoint.url}/health`, { signal: signal ? AbortSignal.any([signal, limit]) : limit })
+  if (!res.ok) throw new Error(`broker /health answered ${res.status}`)
+  const health: unknown = await res.json()
+  if (!health || typeof health !== 'object') throw new Error('broker /health is not an object')
+  return health
+}
+
 /**
  * What a broker's /health says about the atomic dispatch route. null means the
  * property is absent: an old broker. Anything else that is not a usable
@@ -79,11 +103,7 @@ export async function fetchAtomicDispatchCapability(
   fetchImpl: typeof fetch = fetch,
   signal?: AbortSignal
 ): Promise<AtomicDispatchCapability | null> {
-  const limit = AbortSignal.timeout(2000)
-  const res = await fetchImpl(`${endpoint.url}/health`, { signal: signal ? AbortSignal.any([signal, limit]) : limit })
-  if (!res.ok) throw new Error(`broker /health answered ${res.status}`)
-  const health: unknown = await res.json()
-  if (!health || typeof health !== 'object') throw new Error('broker /health is not an object')
+  const health = await readBrokerHealth(endpoint, fetchImpl, signal)
   if (!('atomic_dispatch' in health)) return null
   const c = (health as { atomic_dispatch: unknown }).atomic_dispatch as Record<string, unknown> | null
   const positive = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0
@@ -725,37 +745,106 @@ export async function markGraphDraftOpened(
   return ((await res.json()) as { draft: BrokerGraphDraft }).draft
 }
 
+// Lasting conditions already traced: every poll meets them again, and the log file rotates.
+const tracedConditions = new Set<string>()
+
+function traceOnce(condition: string, message: string, error?: unknown): void {
+  if (tracedConditions.has(condition)) return
+  tracedConditions.add(condition)
+  logWarn('dispatch', message, error)
+}
+
+/** Deadline of each list and resolve call: a poll runs alone, so one never answered would hold every later poll. */
+const DISPATCH_REQUEST_TIMEOUT_MS = 10_000
+
+export interface DispatchRequestDeps extends AnnounceDeps {
+  /** Deadline of each list and resolve call, body included; DISPATCH_REQUEST_TIMEOUT_MS when absent. */
+  timeoutMs?: number
+}
+
+/** Whether /health says the broker serves lot requests; one that cannot be read is traced and counts as not. */
+async function servesLotRequests(endpoint: BrokerEndpoint, fetchImpl: typeof fetch): Promise<boolean> {
+  const condition = `health ${endpoint.url}`
+  try {
+    const health = await readBrokerHealth(endpoint, fetchImpl)
+    tracedConditions.delete(condition)
+    return 'dispatch_request_lots' in health && health.dispatch_request_lots === 1
+  } catch (e) {
+    traceOnce(condition, 'dispatch requests: /health cannot be read, reading the default requests alone', e)
+    return false
+  }
+}
+
+/** Whether the broker refused the run proof itself, which says nothing against the default requests. */
+async function refusesRunProof(res: Response): Promise<boolean> {
+  if (res.status !== 401 && res.status !== 403) return false
+  // An unreadable body names no such refusal, so the caller fails on the status.
+  const refusal = (await res.json().catch(() => null)) as { code?: unknown } | null
+  return refusal?.code === 'lot_execution_unproven'
+}
+
+/** Answers a request whose lot cannot be told, so its agent is not left waiting; each outcome is traced once. */
+async function refuseUnusableRequest(id: string, deps: DispatchRequestDeps): Promise<void> {
+  traceOnce(`request ${id}`, `dispatch request ${id} refused: its lot_id is empty or the default queue's`)
+  try {
+    await resolveDispatchRequest(id, { cards: [], note: 'lot_id names no lot' }, deps)
+  } catch (e) {
+    traceOnce(`unanswered ${id}`, `dispatch request ${id} could not be answered`, e)
+  }
+}
+
 /**
- * POST /dispatch-request/list: the PENDING dispatch requests of this project
- * (card bf76d37f). Non-destructive, like /graph-draft/list: a request only
- * leaves the pending set when resolveDispatchRequest is called on it, which is
- * what makes the PARK semantics work -- a tick that cannot dispatch simply
- * returns, and the request is still there on the next one.
- *
- * `include_done` exists broker-side and is deliberately NOT sent: the Deck
- * only ever wants what it still has to serve.
+ * The pending dispatch requests of this project. Those of named lots are asked
+ * for with a proof of this window's run, and only of a broker whose /health says
+ * it serves them; a refused proof is traced and the default requests are read
+ * without one. A request whose `lot_id` is empty or the default queue's is
+ * answered and left out: served as it is, it would send the default queue.
  */
 export async function fetchDispatchRequests(
   projectKey: string,
-  deps: AnnounceDeps
+  deps: DispatchRequestDeps,
+  window: WindowSigner | null = null
 ): Promise<DispatchRequest[]> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (deps.endpoint.token) headers['Authorization'] = `Bearer ${deps.endpoint.token}`
   const f = deps.fetchFn ?? fetch
-  const body: DispatchRequestListRequest = { project_key: projectKey }
-  const res = await f(`${deps.endpoint.url}/dispatch-request/list`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body)
-  })
+  const asked = { project_key: projectKey, lots: true }
+  const auth =
+    window && (await servesLotRequests(deps.endpoint, f)) ? window(asked, INBOX_GATES.dispatchRequestList) : null
+  // The proof covers the body as sent. Without one no lot is asked for: the broker would refuse the whole list.
+  const defaults: DispatchRequestListRequest = { project_key: projectKey }
+  const list = (body: DispatchRequestListRequest): Promise<Response> =>
+    f(`${deps.endpoint.url}/dispatch-request/list`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(deps.timeoutMs ?? DISPATCH_REQUEST_TIMEOUT_MS)
+    })
+  let res = await list(auth ? { ...asked, auth } : defaults)
+  if (auth) {
+    const condition = `proof ${deps.endpoint.url} ${projectKey}`
+    if (await refusesRunProof(res)) {
+      traceOnce(condition, `dispatch-request/list refused the run proof (${res.status}): reading the default requests alone`)
+      res = await list(defaults)
+    } else if (res.ok) {
+      tracedConditions.delete(condition)
+    }
+  }
   if (!res.ok) throw new Error(`dispatch-request/list failed: ${res.status}`)
-  return ((await res.json()) as DispatchRequestListResponse).requests
+  const { requests } = (await res.json()) as DispatchRequestListResponse
+  const served: DispatchRequest[] = []
+  for (const request of requests) {
+    const lotId = request.lot_id
+    if (lotId === undefined || (lotId !== '' && isNamedRoadmapLot(lotId))) served.push(request)
+    else await refuseUnusableRequest(request.id, deps)
+  }
+  return served
 }
 
 /**
- * POST /dispatch-request/resolve: hand one request its outcome (card
- * bf76d37f). Throws on a non-2xx so the caller reports it instead of believing
- * the requester was answered.
+ * POST /dispatch-request/resolve: hand one request its outcome. Throws on a
+ * non-2xx so the caller reports it instead of believing the requester was
+ * answered.
  *
  * Returns void on purpose. The broker answers with a
  * `DispatchRequestResolveResponse` carrying the updated row, and the Deck has
@@ -766,7 +855,7 @@ export async function fetchDispatchRequests(
 export async function resolveDispatchRequest(
   id: string,
   outcome: DispatchRequestOutcome,
-  deps: AnnounceDeps
+  deps: DispatchRequestDeps
 ): Promise<void> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (deps.endpoint.token) headers['Authorization'] = `Bearer ${deps.endpoint.token}`
@@ -775,7 +864,8 @@ export async function resolveDispatchRequest(
   const res = await f(`${deps.endpoint.url}/dispatch-request/resolve`, {
     method: 'POST',
     headers,
-    body: JSON.stringify(body)
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(deps.timeoutMs ?? DISPATCH_REQUEST_TIMEOUT_MS)
   })
   if (!res.ok) throw new Error(`dispatch-request/resolve failed: ${res.status}`)
 }

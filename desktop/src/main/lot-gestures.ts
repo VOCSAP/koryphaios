@@ -76,6 +76,8 @@ export interface LotGestureDeps {
   lead: () => string | null
   /** The operator's own dispatch of one lot. */
   dispatch: (lotId: string) => Promise<DispatchResult>
+  /** Called once the broker handed a resumed lot to this window, whose watcher may now advance it. */
+  resumed: (lotId: string) => void
   /** The log file alone: an error may quote the broker, and a paired phone reads the journal. */
   trace: (message: string, error: unknown) => void
   /** The journal: constant text only. */
@@ -255,6 +257,7 @@ export function createLotGestures(deps: LotGestureDeps): LotGestures {
           groupSecretHash,
           runRef
         })
+        deps.resumed(request.lotId)
         return { epoch }
       }),
     closeExecution: (lotId, expectedEpoch, confirmCardIds) =>

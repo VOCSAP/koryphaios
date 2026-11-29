@@ -7,7 +7,9 @@
 // raw-args ack lies on all five.
 
 import { test, expect, describe, afterAll } from "bun:test";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { TEAM_LEAD_DECK_TOOLS, writeTeamLeadMcpConfig } from "../desktop/src/main/supervisor.ts";
 import { startBroker, stopBroker, scrubEnv, awaitCoreRegistered, type TestBroker, openBrokerDb } from "./_helper.ts";
 import {
   ROADMAP_ADD_ACK_FIELDS,
@@ -24,7 +26,8 @@ import {
 /**
  * Maps every roadmap_ tool to its ack field domain, or null when the ack is not
  * RoadmapItem-field-pick-list shaped at all (roadmap_get/list/archive have no
- * per-field ack, roadmap_append_context reports a byte count).
+ * per-field ack, roadmap_append_context reports a byte count, roadmap_dispatch
+ * and roadmap_lot_grant answer with a sentence).
  * null is an exemption that must be justified by the ack's shape, never used
  * just because no domain was defined.
  */
@@ -35,6 +38,8 @@ const ROADMAP_TOOL_ACK_DOMAINS: Record<string, readonly string[] | null> = {
   roadmap_update: ROADMAP_UPDATE_ACK_FIELDS,
   roadmap_archive: null,
   roadmap_append_context: null,
+  roadmap_dispatch: null,
+  roadmap_lot_grant: null,
 };
 
 const brokers: TestBroker[] = [];
@@ -152,6 +157,16 @@ async function boot(): Promise<Harness> {
   const b = await startBroker();
   brokers.push(b);
   return bootOnBroker(b);
+}
+
+function spawnLeadDeck(b: TestBroker): Promise<Harness> {
+  const config = writeTeamLeadMcpConfig(
+    { dir: b.tmpDir, execPath: "bun", mcpScriptPath: "deck-control-mcp.mjs", controlUrl: "http://127.0.0.1:9", controlToken: "t" },
+    "ack-lead-mcp.json",
+    TEAM_LEAD_DECK_TOOLS
+  );
+  const written = JSON.parse(readFileSync(config, "utf8")) as { mcpServers: Record<string, { env: Record<string, string> }> };
+  return spawnMcp("desktop/mcp/deck-control-mcp.ts", b, written.mcpServers["kory-deck"]!.env);
 }
 
 async function callTool(
@@ -432,9 +447,13 @@ describe.skipIf(NO_MEASURABLE_GENERATION)(`roadmap_add/roadmap_update MCP ack ($
     h.send({ jsonrpc: "2.0", id: nextRpcId, method: "tools/list", params: {} });
     const res = await readUntil(h.reader, nextRpcId, h.buffer);
     nextRpcId++;
-    const tools = res.result?.tools ?? [];
-    const roadmapTools = tools.filter((t) => t.name.startsWith("roadmap_"));
-    expect(roadmapTools.length).toBeGreaterThan(0);
+    const leadDeck = await spawnLeadDeck(h.b);
+    leadDeck.send({ jsonrpc: "2.0", id: nextRpcId, method: "tools/list", params: {} });
+    const deckRes = await readUntil(leadDeck.reader, nextRpcId, leadDeck.buffer);
+    nextRpcId++;
+    const surfaces = [res.result?.tools ?? [], deckRes.result?.tools ?? []];
+    for (const surface of surfaces) expect(surface.some((t) => t.name.startsWith("roadmap_"))).toBe(true);
+    const roadmapTools = surfaces.flat().filter((t) => t.name.startsWith("roadmap_"));
 
     const roadmapToolNames = roadmapTools.map((t) => t.name);
     for (const name of roadmapToolNames) {

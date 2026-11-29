@@ -1127,6 +1127,9 @@ test("team-lead prompt and close-all description state the served surface and pr
 
   expect(mcpSource).toContain("a team-lead also preserves lead tiles");
   expect(embeddedSource).toContain("complete Deck surface plus roadmap_dispatch");
+  expect(getEmbeddedAgent("team-lead")!.prompt, "the lead is not told it can grant a worker its lot's cards").toContain(
+    "roadmap_lot_grant"
+  );
   expect(embeddedSource).toContain("cannot pass free-form args");
   expect(embeddedSource).toContain("approval dialog");
   expect(embeddedSource).toContain("cannot close, restart, or clear_reload a lead or supervisor tile");
@@ -2241,7 +2244,7 @@ test("writeSupervisorMcpConfig mounts the separated kory operator and deck serve
     DECK_CONTROL_TOKEN: "tok"
   });
   expect(deck.env.DECK_CONTROL_TOOLS, "the supervisor perimeter is posted explicitly, never deduced from an absent variable").toBe(
-    [...TEAM_LEAD_DECK_TOOLS, "roadmap_dispatch"].join(",")
+    SUPERVISOR_MOUNT
   );
   expect(deck.env.DECK_CONTROL_ROLE).toBe("supervisor");
   expect(parsed.mcpServers["kory-operator"]!.args).toEqual([join(dirname(mcpScriptPath), "server-deck.mjs")]);
@@ -2281,18 +2284,14 @@ test("writeTeamLeadMcpConfig writes its OWN file, scoped to TEAM_LEAD_DECK_TOOLS
   const parsed = JSON.parse(readFileSync(leadFile, "utf-8")) as {
     mcpServers: Record<string, { env: Record<string, string> }>;
   };
-  expect(parsed.mcpServers["kory-deck"]!.env.DECK_CONTROL_TOOLS).toBe(
-    [...TEAM_LEAD_DECK_TOOLS, "roadmap_dispatch"].join(",")
-  );
+  expect(parsed.mcpServers["kory-deck"]!.env.DECK_CONTROL_TOOLS).toBe(LEAD_MOUNT);
   expect(parsed.mcpServers["kory-deck"]!.env.DECK_CONTROL_ROLE).toBe("lead");
   // The supervisor's own file keeps its explicit ceiling and role even after the
   // team-lead's is written -- the two writers must not share mutable state.
   const supParsed = JSON.parse(readFileSync(supFile, "utf-8")) as {
     mcpServers: Record<string, { env: Record<string, string> }>;
   };
-  expect(supParsed.mcpServers["kory-deck"]!.env.DECK_CONTROL_TOOLS).toBe(
-    [...TEAM_LEAD_DECK_TOOLS, "roadmap_dispatch"].join(",")
-  );
+  expect(supParsed.mcpServers["kory-deck"]!.env.DECK_CONTROL_TOOLS, "the grant is the lead's alone").toBe(SUPERVISOR_MOUNT);
   expect(supParsed.mcpServers["kory-deck"]!.env.DECK_CONTROL_ROLE).toBe("supervisor");
 });
 
@@ -2317,8 +2316,7 @@ test("writeTeamLeadMcpConfig keeps an empty Deck allow-list empty", () => {
   expect(parsed.mcpServers["kory-deck"]!.env.DECK_CONTROL_TOOLS).toBe(encodeMountCeiling([]));
 });
 
-// Coverage mutation: add roadmap_dispatch only when the caller grants more than one Deck tool.
-test("writeTeamLeadMcpConfig adds roadmap_dispatch to a one-tool Deck allow-list", () => {
+test("writeTeamLeadMcpConfig adds the dispatch and the grant to a one-tool Deck allow-list", () => {
   const dir = mkdtempSync(join(tmpdir(), "cp-lead-one-tool-"));
   tmpDirs.push(dir);
   const file = writeTeamLeadMcpConfig(
@@ -2335,7 +2333,9 @@ test("writeTeamLeadMcpConfig adds roadmap_dispatch to a one-tool Deck allow-list
   const parsed = JSON.parse(readFileSync(file, "utf-8")) as {
     mcpServers: Record<string, { env: Record<string, string> }>;
   };
-  expect(parsed.mcpServers["kory-deck"]!.env.DECK_CONTROL_TOOLS).toBe(encodeMountCeiling(["deck_announce", "roadmap_dispatch"]));
+  expect(parsed.mcpServers["kory-deck"]!.env.DECK_CONTROL_TOOLS).toBe(
+    encodeMountCeiling(["deck_announce", "roadmap_dispatch", "roadmap_lot_grant"])
+  );
 });
 
 test("writeSupervisorMcpConfig also writes the deck-lead key, deck-control untouched", () => {
@@ -2395,7 +2395,7 @@ test("writeTeamLeadMcpConfig also writes the deck-lead key, same shape as the su
     DECK_CONTROL_TOKEN: "tok",
     [OPERATOR_CEILING_ENV]: encodeMountCeiling(OPERATOR_TOOLS)
   });
-  expect(parsed.mcpServers["kory-deck"]!.env.DECK_CONTROL_TOOLS).toBe([...TEAM_LEAD_DECK_TOOLS, "roadmap_dispatch"].join(","));
+  expect(parsed.mcpServers["kory-deck"]!.env.DECK_CONTROL_TOOLS).toBe(LEAD_MOUNT);
   expect(parsed.mcpServers["kory-deck"]!.env.DECK_CONTROL_ROLE).toBe("lead");
 });
 
@@ -2531,6 +2531,7 @@ test("deck-control-mcp speaks MCP over stdio and forwards tools/call", async () 
 });
 
 const SUPERVISOR_MOUNT = [...TEAM_LEAD_DECK_TOOLS, "roadmap_dispatch"].join(",");
+const LEAD_MOUNT = [...TEAM_LEAD_DECK_TOOLS, "roadmap_dispatch", "roadmap_lot_grant"].join(",");
 
 async function speakMcp(
   env: Record<string, string | undefined>,
@@ -2942,35 +2943,39 @@ for (const [label, mountEnv, variable] of BAD_DECK_MOUNTS) {
   });
 }
 
-test("the supervisor ceiling is exactly the registry the bridge declares, so it loses no capability", async () => {
+test("the lead ceiling is exactly the registry the bridge declares, and the supervisor's lacks the grant alone", async () => {
   const srv = await startDeckControl(makeDeps({ sessions: [] }));
   servers.push(srv);
-  const { send, recv, stderr } = await speakMcp({
-    DECK_CONTROL_URL: srv.url,
-    DECK_CONTROL_TOKEN: srv.token,
-    DECK_CONTROL_TOOLS: SUPERVISOR_MOUNT,
-    DECK_CONTROL_ROLE: "supervisor"
-  });
-  send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-  const tools = (await recv()) as { result: { tools: { name: string }[] } };
-  const trace = mountTrace(await stderr()) as { registry: string[]; retained: string[] };
-  expect([...trace.registry].sort(), "the bridge declares a tool the supervisor ceiling does not post, or the reverse").toEqual(
-    SUPERVISOR_MOUNT.split(",").sort()
-  );
-  expect(tools.result.tools.map((t) => t.name).sort()).toEqual(SUPERVISOR_MOUNT.split(",").sort());
+  for (const [role, mount] of [["lead", LEAD_MOUNT], ["supervisor", SUPERVISOR_MOUNT]] as const) {
+    const { send, recv, stderr } = await speakMcp({
+      DECK_CONTROL_URL: srv.url,
+      DECK_CONTROL_TOKEN: srv.token,
+      DECK_CONTROL_TOOLS: mount,
+      DECK_CONTROL_ROLE: role
+    });
+    send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    const tools = (await recv()) as { result: { tools: { name: string }[] } };
+    const trace = mountTrace(await stderr()) as { registry: string[]; retained: string[] };
+    expect([...trace.registry].sort(), "the bridge declares a tool the lead ceiling does not post, or the reverse").toEqual(
+      LEAD_MOUNT.split(",").sort()
+    );
+    expect([role, tools.result.tools.map((t) => t.name).sort()]).toEqual([role, mount.split(",").sort()]);
+  }
 });
 
 interface DispatchProbe {
   url: string;
   paths: string[];
   adds: Array<{ authorization: string | null; body: Record<string, unknown> }>;
+  grants: Array<Record<string, unknown>>;
+  lotRoute: boolean;
 }
 
 const SIBLING_TOKEN = `sibling-${crypto.randomUUID()}`;
 const CONTROL_TOKEN_FOR_DISPATCH = `control-${crypto.randomUUID()}`;
 
 function startDispatchBroker(): DispatchProbe {
-  const probe: DispatchProbe = { url: "", adds: [], paths: [] };
+  const probe: DispatchProbe = { url: "", adds: [], paths: [], grants: [], lotRoute: true };
   const srv = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -2978,7 +2983,16 @@ function startDispatchBroker(): DispatchProbe {
       const path = new URL(req.url).pathname;
       probe.paths.push(path);
       const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
-      if (path !== "/dispatch-request/add") return new Response(`unexpected route ${path}`, { status: 404 });
+      if (path === "/roadmap/lot/execution/grant") {
+        probe.grants.push(body);
+        if (body.to_peer_id === "stranger") {
+          return Response.json({ error: "no such session", code: "lot_execution_grantee" }, { status: 403 });
+        }
+        return Response.json({ lot_id: body.lot_id, epoch: 3, peer_id: body.to_peer_id });
+      }
+      if (path !== "/dispatch-request/add" && !(path === "/dispatch-request/add-lot" && probe.lotRoute)) {
+        return Response.json({ error: "not found" }, { status: 404 });
+      }
       probe.adds.push({ authorization: req.headers.get("authorization"), body });
       if (body.instance_token !== SIBLING_TOKEN) return new Response("unknown instance_token", { status: 401 });
       return Response.json({
@@ -3031,9 +3045,10 @@ async function speakKoryDeckWithSibling(opts: {
 async function callTool(
   mcp: Awaited<ReturnType<typeof speakMcp>>,
   id: number,
-  name: string
+  name: string,
+  args: Record<string, unknown> = {}
 ): Promise<{ isError?: boolean; text: string }> {
-  mcp.send({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: {} } });
+  mcp.send({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
   const res = (await mcp.recv()) as { result: { isError?: boolean; content: { text: string }[] } };
   return { isError: res.result.isError, text: res.result.content[0]!.text };
 }
@@ -3058,7 +3073,9 @@ async function servedInstructionsMatchTools(
   });
   const init = (await mcp.recv()) as { result: { instructions: string } };
   const served = await listedToolNames(mcp, id + 1);
-  const cited = [...new Set(init.result.instructions.match(/\b(?:deck_[a-z_]+|roadmap_dispatch)\b/g) ?? [])];
+  const cited = [
+    ...new Set(init.result.instructions.match(/\b(?:deck_[a-z_]+|roadmap_dispatch|roadmap_lot_grant)\b/g) ?? [])
+  ];
   expect(
     cited.filter((name) => !served.includes(name)),
     `${label}: the instructions name tools that tools/list does not serve`
@@ -3164,17 +3181,134 @@ test("kory-deck keeps roadmap_dispatch private when DECK_CONTROL_TOOLS omits it,
   expect(probe.adds, "the union of P and DECK_CONTROL_TOOLS opened dispatch").toEqual([]);
 });
 
-test("every tool the bridge serves to the supervisor is refused to a caller granted none or granted no valid ceiling, with no traffic to the Deck or the broker", async () => {
+test("roadmap_dispatch and roadmap_lot_grant declare their arguments over tools/list", async () => {
   const probe = startDispatchBroker();
-  const supervisor = await speakKoryDeckWithSibling({
+  const mcp = await speakKoryDeckWithSibling({ probe, deckControlTools: LEAD_MOUNT });
+  mcp.send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  const listed = (await mcp.recv()) as { result: { tools: { name: string; inputSchema: unknown }[] } };
+  const schemaOf = (name: string) => listed.result.tools.find((t) => t.name === name)?.inputSchema;
+
+  expect(schemaOf("roadmap_dispatch")).toEqual({ type: "object", properties: { lot_id: { type: "string" } } });
+  expect(schemaOf("roadmap_lot_grant")).toEqual({
+    type: "object",
+    properties: { lot_id: { type: "string" }, peer_id: { type: "string" } },
+    required: ["lot_id", "peer_id"]
+  });
+});
+
+test("a dispatch naming a lot posts it to the lot route alone, with the sibling proof", async () => {
+  const probe = startDispatchBroker();
+  const mcp = await speakKoryDeckWithSibling({ probe, deckControlTools: LEAD_MOUNT });
+
+  const ran = await callTool(mcp, 1, "roadmap_dispatch", { lot_id: "lot-7" });
+
+  expect(ran.isError, ran.text).toBeUndefined();
+  expect(probe.paths).toEqual(["/dispatch-request/add-lot"]);
+  expect(probe.adds.map((add) => add.body)).toEqual([{ lot_id: "lot-7", instance_token: SIBLING_TOKEN, wait_sec: 25 }]);
+});
+
+test("a broker without the lot route gets nothing requested, and the answer says so", async () => {
+  const probe = startDispatchBroker();
+  probe.lotRoute = false;
+  const mcp = await speakKoryDeckWithSibling({ probe, deckControlTools: LEAD_MOUNT });
+
+  const ran = await callTool(mcp, 1, "roadmap_dispatch", { lot_id: "lot-7" });
+
+  expect([ran.isError, ran.text.includes("404"), ran.text.includes("nothing was requested")], ran.text).toEqual([
+    true,
+    true,
+    true
+  ]);
+  expect(probe.paths, "a refused lot request fell back to another route").toEqual(["/dispatch-request/add-lot"]);
+  expect(probe.adds).toEqual([]);
+});
+
+test("a dispatch naming no lot, or the default one, posts no lot to the default route", async () => {
+  const probe = startDispatchBroker();
+  const mcp = await speakKoryDeckWithSibling({ probe, deckControlTools: LEAD_MOUNT });
+
+  for (const [index, args] of [{}, { lot_id: "default" }].entries()) {
+    const ran = await callTool(mcp, index + 1, "roadmap_dispatch", args);
+    expect(ran.isError, ran.text).toBeUndefined();
+  }
+
+  expect(probe.paths).toEqual(["/dispatch-request/add", "/dispatch-request/add"]);
+  expect(probe.adds.map((add) => "lot_id" in add.body)).toEqual([false, false]);
+});
+
+test("a lot id that is not a non-empty string reaches no broker, for either tool", async () => {
+  const probe = startDispatchBroker();
+  const mcp = await speakKoryDeckWithSibling({ probe, deckControlTools: LEAD_MOUNT });
+  const calls: [string, Record<string, unknown>][] = [
+    ["roadmap_dispatch", { lot_id: 7 }],
+    ["roadmap_dispatch", { lot_id: "" }],
+    ["roadmap_dispatch", { lot_id: null }],
+    ["roadmap_lot_grant", { peer_id: "worker" }],
+    ["roadmap_lot_grant", { lot_id: 7, peer_id: "worker" }],
+    ["roadmap_lot_grant", { lot_id: "lot-7" }],
+    ["roadmap_lot_grant", { lot_id: "lot-7", peer_id: "" }]
+  ];
+  for (const [index, [name, args]] of calls.entries()) {
+    const ran = await callTool(mcp, index + 1, name, args);
+    expect([name, args, ran.isError], ran.text).toEqual([name, args, true]);
+  }
+  expect(probe.paths).toEqual([]);
+});
+
+test("roadmap_lot_grant proves the lead with the sibling token, names no project and reports the broker's refusal", async () => {
+  const probe = startDispatchBroker();
+  const mcp = await speakKoryDeckWithSibling({ probe, deckControlTools: LEAD_MOUNT });
+
+  const granted = await callTool(mcp, 1, "roadmap_lot_grant", { lot_id: "lot-7", peer_id: "worker" });
+
+  expect(granted.isError, granted.text).toBeUndefined();
+  expect(granted.text).toContain("worker");
+  expect(granted.text).toContain("lot-7");
+  expect(probe.grants).toEqual([{ lot_id: "lot-7", to_peer_id: "worker", by: "lead-peer", instance_token: SIBLING_TOKEN }]);
+  expect(JSON.stringify(probe.grants)).not.toContain(CONTROL_TOKEN_FOR_DISPATCH);
+
+  const refused = await callTool(mcp, 2, "roadmap_lot_grant", { lot_id: "lot-7", peer_id: "stranger" });
+  expect(refused.isError).toBe(true);
+  expect(refused.text).toContain("lot_execution_grantee");
+  expect(refused.text).not.toContain(SIBLING_TOKEN);
+
+  const unproven = await speakKoryDeckWithSibling({ probe, deckControlTools: LEAD_MOUNT, siblingToken: null });
+  const absent = await callTool(unproven, 1, "roadmap_lot_grant", { lot_id: "lot-7", peer_id: "worker" });
+  expect(absent.isError).toBe(true);
+  expect(probe.grants, "with no sibling identity nothing is posted").toHaveLength(2);
+});
+
+test("kory-deck serves roadmap_lot_grant only when both its ceiling and CLAUDE_PEERS_TOOLS grant it", async () => {
+  const probe = startDispatchBroker();
+  for (const [label, deckControlTools, peersTools] of [
+    ["the peer list excludes it", LEAD_MOUNT, "list_peers,roadmap_dispatch"],
+    ["the supervisor ceiling lacks it", SUPERVISOR_MOUNT, "roadmap_lot_grant,roadmap_dispatch"]
+  ] as const) {
+    const mcp = await speakKoryDeckWithSibling({ probe, deckControlTools, peersTools });
+    expect([label, (await listedToolNames(mcp, 1)).includes("roadmap_lot_grant")]).toEqual([label, false]);
+    const refused = await callTool(mcp, 2, "roadmap_lot_grant", { lot_id: "lot-7", peer_id: "worker" });
+    expect(refused.text).toBe("Error: tool not available: roadmap_lot_grant");
+  }
+  expect(probe.paths).toEqual([]);
+
+  const granted = await speakKoryDeckWithSibling({ probe, deckControlTools: LEAD_MOUNT, peersTools: "roadmap_lot_grant" });
+  expect(await servedInstructionsMatchTools(granted, 1, "P grants the lot grant alone among the roadmap tools", false)).toContain(
+    "roadmap_lot_grant"
+  );
+});
+
+test("every tool the bridge declares is refused to a caller granted none or granted no valid ceiling, with no traffic to the Deck or the broker", async () => {
+  const probe = startDispatchBroker();
+  const lead = await speakKoryDeckWithSibling({
     probe,
-    deckControlTools: SUPERVISOR_MOUNT,
-    role: "supervisor",
+    deckControlTools: LEAD_MOUNT,
     controlUrl: probe.url
   });
-  const registry = await listedToolNames(supervisor, 1);
-  expect(registry, "the supervisor bridge does not serve the Deck tools").toContain("deck_spawn_session");
-  expect(registry, "roadmap_dispatch is not in the registry this walk derives").toContain("roadmap_dispatch");
+  const registry = await listedToolNames(lead, 1);
+  expect(registry, "the lead bridge does not serve the Deck tools").toContain("deck_spawn_session");
+  expect(registry, "the roadmap tools are not in the registry this walk derives").toEqual(
+    expect.arrayContaining(["roadmap_dispatch", "roadmap_lot_grant"])
+  );
 
   for (const ceiling of ["none", undefined, "", "deck_bogus"]) {
     const ungranted = await speakKoryDeckWithSibling({ probe, deckControlTools: ceiling, controlUrl: probe.url });
@@ -4840,6 +4974,24 @@ function writtenLeadToolsEnv(): string {
 
 const TEAM_LEAD_TOOLS_ENV = writtenLeadToolsEnv();
 
+function writtenSupervisorToolsEnv(): string {
+  const dir = mkdtempSync(join(tmpdir(), "cp-sup-budget-"));
+  tmpDirs.push(dir);
+  const file = writeSupervisorMcpConfig({
+    dir,
+    mcpScriptPath: "/res/deck-plugin/mcp/deck-control-mcp.mjs",
+    execPath: "/usr/bin/electron",
+    controlUrl: "http://127.0.0.1:1",
+    controlToken: "unused"
+  });
+  const parsed = JSON.parse(readFileSync(file, "utf-8")) as {
+    mcpServers: Record<string, { env: Record<string, string> }>;
+  };
+  return parsed.mcpServers["kory-deck"]!.env.DECK_CONTROL_TOOLS!;
+}
+
+const SUPERVISOR_TOOLS_ENV = writtenSupervisorToolsEnv();
+
 async function servedSurface(tools: string, role: "lead" | "supervisor", script?: string): Promise<number> {
   const { send, recv } = await speakMcp(
     { DECK_CONTROL_URL: "http://127.0.0.1:1", DECK_CONTROL_TOKEN: "unused", DECK_CONTROL_TOOLS: tools, DECK_CONTROL_ROLE: role },
@@ -4857,7 +5009,7 @@ test("the supervisor surface stays between its floor and its ceiling, even run f
   process.env.DECK_CONTROL_TOOLS = TEAM_LEAD_TOOLS_ENV;
   let total: number;
   try {
-    total = await servedSurface(SUPERVISOR_MOUNT, "supervisor");
+    total = await servedSurface(SUPERVISOR_TOOLS_ENV, "supervisor");
   } finally {
     if (ambient === undefined) delete process.env.DECK_CONTROL_TOOLS;
     else process.env.DECK_CONTROL_TOOLS = ambient;
@@ -4869,8 +5021,8 @@ test("the supervisor surface stays between its floor and its ceiling, even run f
 test("the team-lead surface stays between its floor and its ceiling", async () => {
   expect(
     TEAM_LEAD_TOOLS_ENV.split(","),
-    "the lead profile measured here is not the one supervisor.ts writes: it must serve roadmap_dispatch"
-  ).toContain("roadmap_dispatch");
+    "the lead profile measured here is not the one supervisor.ts writes: it must serve both roadmap tools"
+  ).toEqual(expect.arrayContaining(["roadmap_dispatch", "roadmap_lot_grant"]));
   const total = await servedSurface(TEAM_LEAD_TOOLS_ENV, "lead");
   expect(total, "below the floor, the bridge served a truncated surface").toBeGreaterThan(TEAM_LEAD_FLOOR_CHARS);
   expect(total, "shorten the instructions or tool descriptions; never raise the ceiling").toBeLessThanOrEqual(TEAM_LEAD_CEILING_CHARS);

@@ -15,10 +15,12 @@ import {
   composeDispatchText,
   composeMultiDispatchText,
   composeStopText,
+  answerLotRequests,
   createAssignGate,
   createAssigner,
   createDispatcher,
   createDispatchWatcher,
+  windowSigner,
   deckWatcherDeps,
   createDispatchRequestPoller,
   createFailureReporter,
@@ -50,7 +52,7 @@ import {
   type DispatchWatcher,
   type StopDeps
 } from "../desktop/src/main/dispatch.ts";
-import { fetchAtomicDispatchCapability } from "../desktop/src/main/broker-client.ts";
+import { fetchAtomicDispatchCapability, fetchDispatchRequests, resolveDispatchRequest } from "../desktop/src/main/broker-client.ts";
 import { findMatchingClose } from "./_braced-body.ts";
 import { reachedWithin } from "./_bounded-await.ts";
 import {
@@ -80,6 +82,7 @@ import type {
   DispatchRequestOutcome
 } from "../shared/types";
 import type { RoadmapLotExecutionStateResponse, RoadmapLotOpenSend } from "../shared/roadmap-lot";
+import { INBOX_GATES } from "../shared/approval.ts";
 
 function item(over: Partial<RoadmapItem>): RoadmapItem {
   return {
@@ -932,7 +935,8 @@ test("composeDispatchOutcome: nothing eligible is a SUCCESS with an empty cards 
 function pollDeps(
   opts: {
     requests?: DispatchRequest[];
-    inFlight?: boolean;
+    inFlight?: boolean | string[];
+    held?: string[];
     dispatch?: () => Promise<DispatchResult>;
     resolveThrows?: boolean;
   } = {}
@@ -949,11 +953,16 @@ function pollDeps(
         calls.push("list");
         return opts.requests ?? [];
       },
-      inFlight: () => opts.inFlight ?? false,
+      inFlight: (lotId?: string) =>
+        Array.isArray(opts.inFlight) ? opts.inFlight.includes(lotId ?? "default") : (opts.inFlight ?? false),
+      holds: async (lotId: string) => {
+        calls.push(`holds:${lotId}`);
+        return opts.held?.includes(lotId) ?? false;
+      },
       dispatch:
         opts.dispatch ??
-        (async () => {
-          calls.push("dispatch");
+        (async (lotId?: string) => {
+          calls.push(lotId === undefined ? "dispatch" : `dispatch:${lotId}`);
           return { sent: false, reason: "empty-queue" } as DispatchResult;
         }),
       resolve: async (id: string, outcome: DispatchRequestOutcome) => {
@@ -1026,12 +1035,8 @@ test("runDispatchRequestPoll: a throwing resolve is reported and does not silenc
   ]);
 });
 
-// Weak: proves the poll decision, not that it is ever called -- index.ts
-// imports electron and cannot be imported under bun.
-// A first version counted occurrences over the whole file and stayed green
-// under four mutations: a wrong project key, a stubbed dispatch call, both call
-// sites made dead code, and a discarded result. The refined scan closes those
-// four but still cannot prove the values are right at runtime.
+// Weak: index.ts imports electron and cannot be imported under bun, so its
+// wiring is read as text, which cannot prove the values are right at runtime.
 
 /** index.ts with its comments removed -- see stripComments' own note. */
 function indexSource(): string {
@@ -1095,11 +1100,9 @@ test("SOURCE SCAN (weak): the poller is called INSIDE the 10 s timer body, not m
 
 test("SOURCE SCAN (weak): the poller's three deps are the REAL ones, not stubs", () => {
   const src = indexSource();
-  // Each of these was a green mutation before: a wrong key queries another
-  // project, a stubbed dispatch answers the agent without dispatching, a
-  // stubbed resolve never answers at all.
-  expect(src).toContain("list: () => fetchDispatchRequests(key, { endpoint })");
-  expect(src).toContain("dispatch: () => dispatchNext()");
+  expect(src).toContain("list: () => fetchDispatchRequests(key, { endpoint }, currentWindow)");
+  expect(src).toContain("holds: (lotId) => dispatchWatcher.holds(lotId)");
+  expect(src).toMatch(/dispatch: \(lotId\) => dispatchNext\(lotId\),\r?\n {6}resolve:/);
   expect(src).toContain("resolve: (id, outcome) => resolveDispatchRequest(id, outcome, { endpoint })");
   // The park branch reads the EXISTING guard rather than declaring a new one.
   expect(src).toContain("inFlight: dispatcher.inFlight");
@@ -1137,7 +1140,14 @@ function watched(readTimeoutMs?: number) {
     onSnapshot: () => {},
     signals: [] as AbortSignal[]
   };
-  const log = { reads: [] as string[], dispatched: 0, journal: [] as string[], warns: [] as string[], errors: [] as string[] };
+  const log = {
+    reads: [] as string[],
+    dispatched: 0,
+    journal: [] as string[],
+    warns: [] as string[],
+    errors: [] as string[],
+    answered: [] as string[]
+  };
   const source: BarrierSource = {
     capability: async (signal) => {
       broker.signals.push(signal);
@@ -1151,12 +1161,13 @@ function watched(readTimeoutMs?: number) {
       broker.onSnapshot();
       if (broker.gate) await broker.gate;
       if (broker.failure) throw broker.failure;
-      return { open_sends };
+      return { open_sends, execution: null, queue: [] };
     },
     list: async () => {
       if (broker.hung === "list") await never();
       return broker.cards.map((c) => ({ ...c }));
-    }
+    },
+    lotName: async () => null
   };
   const watcher: DispatchWatcher = createDispatchWatcher({
     openRead: () => source,
@@ -1164,13 +1175,15 @@ function watched(readTimeoutMs?: number) {
       log.dispatched++;
       if (broker.dispatchFailure) throw broker.dispatchFailure;
       const members = broker.result.dispatched ?? [];
-      watcher.track(members);
+      watcher.track("default", members);
       broker.open.push(...members.map((m) => sendOf(m.id)));
       return broker.result;
     },
+    answerRequests: async (lotId) => void log.answered.push(lotId),
     journal: (l) => log.journal.push(l),
     warn: (l) => log.warns.push(l),
     reportError: (_m, e) => log.errors.push((e as Error).message),
+    traceError: () => {},
     ...(readTimeoutMs === undefined ? {} : { readTimeoutMs })
   });
   const settle = (id: string) => {
@@ -1208,6 +1221,7 @@ test("watcher: a restarted Deck names the open send it waits on, and advances on
   expect(h.log.journal).toContain('dispatched item done: "Sent before restart"');
   expect(h.log.journal).toContain('auto-dispatched next queued item: "Next head"');
   expect(h.log.reads).toEqual(["default", "default", "default"]);
+  expect(h.log.answered).toEqual([]);
 });
 
 test("watcher: after a restart, a manual send that settles does not open the barrier while an older send is open", async () => {
@@ -1215,7 +1229,7 @@ test("watcher: after a restart, a manual send that settles does not open the bar
   h.broker.open = [sendOf(SENT)];
   h.broker.cards = [sentCard(), laterCard(), nextHead()];
   await h.watcher.tick();
-  h.watcher.track([{ id: LATER, title: "Sent by hand", kind: "feature" }]);
+  h.watcher.track("default", [{ id: LATER, title: "Sent by hand", kind: "feature" }]);
   h.broker.open.push(sendOf(LATER));
   await h.watcher.tick();
   h.settle(LATER);
@@ -1330,7 +1344,7 @@ test("watcher: a send tracked while the register is being read is not released b
   const snapshot = new Promise<void>((resolve) => (h.broker.onSnapshot = resolve));
   const reading = h.watcher.tick();
   await reachedWithin(snapshot, "the register snapshot");
-  h.watcher.track([{ id: LATER, title: "Sent by hand", kind: "feature" }]);
+  h.watcher.track("default", [{ id: LATER, title: "Sent by hand", kind: "feature" }]);
   h.broker.open.push(sendOf(LATER));
   release();
   await reading;
@@ -1362,7 +1376,7 @@ test.each<[string, (b: ReturnType<typeof watched>["broker"], on: boolean) => voi
   h.broker.cards = [sentCard({ status: "done" }), nextHead()];
   serve(h.broker, false);
   await h.watcher.tick();
-  h.watcher.track([{ id: SENT, title: "Sent before restart", kind: "feature" }]);
+  h.watcher.track("default", [{ id: SENT, title: "Sent before restart", kind: "feature" }]);
   await h.watcher.tick();
   await h.watcher.tick();
   expect(h.log.dispatched).toBe(0);
@@ -1374,7 +1388,7 @@ test.each<[string, (b: ReturnType<typeof watched>["broker"], on: boolean) => voi
   expect(h.log.dispatched).toBe(0);
   expect(h.log.reads).toEqual(["default"]);
   serve(h.broker, false);
-  h.watcher.track([{ id: LATER, title: "Sent by hand", kind: "feature" }]);
+  h.watcher.track("default", [{ id: LATER, title: "Sent by hand", kind: "feature" }]);
   await h.watcher.tick();
   expect(h.log.warns).toHaveLength(2);
 });
@@ -1435,16 +1449,20 @@ test("deckWatcherDeps names the dispatch channel on the journal and the error si
   const deps = deckWatcherDeps({
     endpoint: () => ({ url: "http://127.0.0.1:1", token: null }),
     projectKey: () => "p",
+    window: () => null,
     dispatch,
     journal: { add: (kind, line) => lines.push(["journal", kind, line]) },
     warn,
-    reportError: (source, message, error) => void lines.push(["error", source, message, error])
+    reportError: (source, message, error) => void lines.push(["error", source, message, error]),
+    traceError: (source, message, error) => void lines.push(["trace", source, message, error])
   });
   deps.journal("a line");
   deps.reportError("a message", "a cause");
+  deps.traceError("a traced message", "its cause");
   expect(lines).toEqual([
     ["journal", "dispatch", "a line"],
-    ["error", "dispatch", "a message", "a cause"]
+    ["error", "dispatch", "a message", "a cause"],
+    ["trace", "dispatch", "a traced message", "its cause"]
   ]);
   expect(deps.dispatch).toBe(dispatch);
   expect(deps.warn).toBe(warn);
@@ -2375,7 +2393,7 @@ function harness(over: HarnessOver = {}, queue: RoadmapItem[] = [A, B]) {
         };
       }),
     target: () => ({ peerId: "lead-1", kind: "lead" }),
-    track: (members) => tracked.push(...members.map((m) => m.id)),
+    track: (_lotId, members) => tracked.push(...members.map((m) => m.id)),
     journal: (l) => journal.push(l),
     warn: () => {},
     trace: () => calls.push("trace"),
@@ -2841,7 +2859,14 @@ function lotDispatch(
   cards = [A, NAMED_FIRST, NAMED_SECOND],
   lotName: (lotId: string) => Promise<string | null> = async () => null
 ) {
-  const h = { tracked: [] as string[], journal: [] as string[], calls: [] as string[], states: [] as string[], traced: [] as string[] };
+  const h = {
+    tracked: [] as string[],
+    trackedLots: [] as string[],
+    journal: [] as string[],
+    calls: [] as string[],
+    states: [] as string[],
+    traced: [] as string[]
+  };
   const dispatcher = createDispatcher({
     openRun: async () => ({
       port: typeof port === "function" ? port() : port,
@@ -2871,7 +2896,10 @@ function lotDispatch(
       }
     }),
     target: () => ({ peerId: "lead-1", kind: "lead" }),
-    track: (members) => h.tracked.push(...members.map((m) => m.id)),
+    track: (lotId, members) => {
+      h.tracked.push(...members.map((m) => m.id));
+      h.trackedLots.push(...members.map(() => lotId));
+    },
     journal: (l) => h.journal.push(l),
     warn: (l) => h.journal.push(`warn: ${l}`),
     trace: () => {},
@@ -2902,7 +2930,7 @@ test("a manual dispatch of a lot with no execution starts it on the lot's own he
     { id: NAMED_FIRST.id, expected_content_rev: 8, expected_dispatch_state_tag: "b".repeat(64) }
   ]);
   expect(h.states).toEqual([LOT]);
-  expect(h.tracked).toEqual([]);
+  expect([h.trackedLots, h.tracked]).toEqual([[LOT], [NAMED_FIRST.id]]);
 });
 
 test.each([true, false])("a dispatch of a lot under execution (manual: %p) sends under its open epoch", async (manual) => {
@@ -2971,14 +2999,14 @@ test("an unconfirmed delivery of one lot holds that lot alone", async () => {
   expect(again.posted.map((p) => p.action)).toEqual(["resolve"]);
 });
 
-test("a lot delivery that resolve confirms is reported and never tracked", async () => {
+test("a lot delivery that resolve confirms is reported and tracked for its lot", async () => {
   const first = lotPort([(_a, i) => unknownOf(i), (_a, i) => unknownOf(i)]);
   const second = lotPort([(_a, i) => sentOf(i)]);
   const ports = [first.port, second.port];
   const h = lotDispatch(() => ports.shift() ?? null);
   await h.dispatcher.dispatch(true, LOT);
   expect(await h.dispatcher.dispatch(true, LOT)).toMatchObject({ sent: true, delivery: "sent" });
-  expect(h.tracked).toEqual([]);
+  expect([h.trackedLots, h.tracked]).toEqual([[LOT], [NAMED_FIRST.id]]);
 });
 
 test("each lot has its own run: a lot in flight neither answers nor blocks the default queue", async () => {
@@ -2997,7 +3025,10 @@ test("each lot has its own run: a lot in flight neither answers nor blocks the d
   release();
   expect(await lot).toMatchObject({ dispatched: [{ id: NAMED_FIRST.id }] });
   expect(h.dispatcher.inFlight(LOT)).toBe(false);
-  expect(h.tracked).toEqual([A.id]);
+  expect([h.trackedLots, h.tracked]).toEqual([
+    ["default", LOT],
+    [A.id, NAMED_FIRST.id]
+  ]);
 });
 
 const named = async (): Promise<string> => "Release";
@@ -3488,4 +3519,603 @@ test.each([null, "default"])("assigning a card of lot %p carries no lot and read
   expect(await h.assign(A.id, "worker-9", true)).toMatchObject({ sent: true });
   expect(posted[0]!.intent.lot).toBeUndefined();
   expect(h.states).toEqual([]);
+});
+
+// ----- named lots behind their barrier -----
+
+const OTHER_LOT = "lot-other";
+const BROKER_ERROR_TEXT = "broker refusal text";
+const OLD_SEND = tokened({ id: "ffffffff-0000-0000-0000-00000000000f", title: "Sent earlier", queue: null, lot_id: LOT });
+const heldHere = () => ({ ...openExecution(2), held_by_window: true });
+
+/** The real dispatcher, watcher and request poll over one fake broker holding a lot's register, queue and execution. */
+function lotWorld(readTimeoutMs?: number) {
+  const broker = {
+    requests: [lotRequest("r1")] as DispatchRequest[],
+    answering: "works" as "works" | "fails" | "hangs",
+    execution: heldHere() as RoadmapLotExecutionStateResponse["execution"],
+    open: [] as RoadmapLotOpenSend[],
+    queue: [rankOf(NAMED_FIRST, 1), rankOf(NAMED_SECOND, 2)],
+    cards: [NAMED_FIRST, NAMED_SECOND, OLD_SEND] as RoadmapItem[],
+    capable: true,
+    failure: null as Error | null,
+    gate: null as Promise<void> | null,
+    onRead: () => {}
+  };
+  const log = { sent: [] as string[], journal: [] as string[], traced: [] as string[], reads: [] as string[] };
+  const stateOf = (lotId: string) =>
+    lotId === LOT
+      ? lotState({ execution: broker.execution, open_sends: [...broker.open], queue: [...broker.queue] })
+      : lotState({ lot_id: lotId, queue: [] });
+  const list = async () => broker.cards.map((c) => ({ ...c }));
+  const { port } = lotPort([]);
+  port.post = async (_action, intent) => {
+    for (const { id } of intent.members) {
+      log.sent.push(id);
+      broker.queue = broker.queue.filter((q) => q.card_id !== id);
+      broker.open.push(sendOf(id, { epoch: 2 }));
+    }
+    return sentOf(intent);
+  };
+  const source: BarrierSource = {
+    capability: async () => (broker.capable ? { ...CAPABILITY, lots: 1 } : CAPABILITY),
+    state: async (lotId) => {
+      log.reads.push(lotId);
+      const snapshot = stateOf(lotId);
+      if (lotId === LOT) {
+        broker.onRead();
+        if (broker.gate) await broker.gate;
+        if (broker.failure) throw broker.failure;
+      }
+      return snapshot;
+    },
+    list,
+    lotName: named
+  };
+  const dispatcher = createDispatcher({
+    openRun: async () => ({
+      port,
+      list,
+      state: async (lotId) => stateOf(lotId),
+      lotName: named,
+      directives: undefined as never,
+      legacy: undefined as never
+    }),
+    target: () => ({ peerId: "lead-1", kind: "lead" }),
+    track: (lotId, members) => watcher.track(lotId, members),
+    journal: (l) => log.journal.push(l),
+    warn: (l) => log.journal.push(l),
+    trace: () => {},
+    reportError: () => {},
+    traceError: () => {}
+  });
+  const watcher: DispatchWatcher = createDispatchWatcher({
+    openRead: () => source,
+    dispatch: (lotId) => dispatcher.dispatch(false, lotId),
+    answerRequests: async (lotId, result, failed) => {
+      if (broker.answering === "fails") throw new Error(BROKER_TEXT);
+      if (broker.answering === "hangs") await never();
+      await answerLotRequests(lotId, result, { list: pending, resolve, failed });
+    },
+    journal: (l) => log.journal.push(l),
+    warn: () => {},
+    reportError: (m, e) => log.journal.push(journalledError(m, e)),
+    traceError: (m, e) => log.traced.push(journalledError(m, e)),
+    ...(readTimeoutMs === undefined ? {} : { readTimeoutMs })
+  });
+  const resolved: [string, string[]][] = [];
+  const pending = async () => [...broker.requests];
+  const resolve = async (id: string, outcome: DispatchRequestOutcome) => {
+    broker.requests = broker.requests.filter((r) => r.id !== id);
+    resolved.push([id, outcome.cards.map((c) => c.id)]);
+  };
+  const poll = () =>
+    runDispatchRequestPoll({
+      list: pending,
+      inFlight: dispatcher.inFlight,
+      holds: watcher.holds,
+      dispatch: (lotId) => dispatcher.dispatch(false, lotId),
+      resolve,
+      reportError: (m, e) => log.journal.push(journalledError(m, e))
+    });
+  const settle = (id: string) => {
+    broker.open = broker.open.filter((s) => s.card_id !== id);
+    broker.cards = broker.cards.map((c) => (c.id === id ? { ...c, status: "done" as const } : c));
+  };
+  const gateReads = () => {
+    let release!: () => void;
+    broker.gate = new Promise<void>((resolve) => (release = resolve));
+    const read = new Promise<void>((resolve) => (broker.onRead = resolve));
+    return {
+      read,
+      release: () => {
+        broker.gate = null;
+        broker.onRead = () => {};
+        release();
+      }
+    };
+  };
+  return { broker, log, dispatcher, watcher, poll, resolved, settle, gateReads };
+}
+
+const [FIRST_ID, SECOND_ID] = [NAMED_FIRST.id, NAMED_SECOND.id];
+
+test("a lot started by hand advances one wave at a time, waiting on a send nobody claimed", async () => {
+  const w = lotWorld();
+  await w.dispatcher.dispatch(true, LOT);
+  await w.watcher.tick();
+  await w.watcher.tick();
+  expect(w.log.sent).toEqual([FIRST_ID]);
+  w.settle(FIRST_ID);
+  await w.watcher.tick();
+  expect(w.log.sent).toEqual([FIRST_ID, SECOND_ID]);
+  await w.watcher.tick();
+  expect(w.log.sent).toEqual([FIRST_ID, SECOND_ID]);
+});
+
+test("a send of an earlier epoch holds the lot after the last wave is settled", async () => {
+  const w = lotWorld();
+  await w.dispatcher.dispatch(true, LOT);
+  w.broker.open.push(sendOf(OLD_SEND.id, { epoch: 1, claimed_at: "2026-11-27T10:05:00.000Z" }));
+  await w.watcher.tick();
+  w.settle(FIRST_ID);
+  await w.watcher.tick();
+  expect(w.log.sent).toEqual([FIRST_ID]);
+  w.settle(OLD_SEND.id);
+  await w.watcher.tick();
+  expect(w.log.sent).toEqual([FIRST_ID, SECOND_ID]);
+});
+
+test.each<[string, RoadmapLotExecutionStateResponse["execution"]]>([
+  ["is closed", null],
+  ["is interrupted", { ...heldHere(), state: "interrupted" }],
+  ["is held by another window", { ...heldHere(), held_by_window: false }],
+  ["is not said to be held by this window", openExecution(2)]
+])("a lot whose execution %s is released without being sent again", async (_name, execution) => {
+  const w = lotWorld();
+  await w.dispatcher.dispatch(true, LOT);
+  await w.watcher.tick();
+  w.broker.execution = execution;
+  w.settle(FIRST_ID);
+  await w.watcher.tick();
+  await w.watcher.tick();
+  expect(w.log.sent).toEqual([FIRST_ID]);
+  expect(w.log.journal).toContain(`${LOT_TAG}: dispatched item done: "Named first"`);
+  // The watcher itself holds back: no dispatch is asked, so none is refused.
+  expect(w.log.journal.filter((l) => l.includes(" not sent: "))).toEqual([]);
+});
+
+test("an execution closed between the watcher's read and its dispatch is not started again", async () => {
+  const w = lotWorld();
+  await w.dispatcher.dispatch(true, LOT);
+  await w.watcher.tick();
+  w.settle(FIRST_ID);
+  w.broker.onRead = () => (w.broker.execution = null);
+  await w.watcher.tick();
+  expect(w.log.sent).toEqual([FIRST_ID]);
+  expect(w.log.journal).toContain(`${LOT_TAG} not sent: only the operator starts a lot`);
+});
+
+test("a lot never sent nor requested is not read by the watcher, nor started", async () => {
+  const w = lotWorld();
+  w.broker.execution = null;
+  await w.watcher.tick();
+  await w.watcher.tick();
+  expect([w.log.reads, w.log.sent]).toEqual([["default"], []]);
+});
+
+test("a request for a lot with an open send stays parked, and the lot advances once the send is settled", async () => {
+  const w = lotWorld();
+  w.broker.open = [sendOf(OLD_SEND.id, { epoch: 1 })];
+  await w.poll();
+  expect([w.log.sent, w.resolved]).toEqual([[], []]);
+  w.settle(OLD_SEND.id);
+  await w.watcher.tick();
+  expect([w.log.sent, w.resolved]).toEqual([[FIRST_ID], [["r1", [FIRST_ID]]]]);
+});
+
+test("a parked request is served by the poll once its lot's sends are settled, and only then", async () => {
+  const w = lotWorld();
+  await w.dispatcher.dispatch(true, LOT);
+  await w.poll();
+  expect([w.log.sent, w.resolved]).toEqual([[FIRST_ID], []]);
+  w.settle(FIRST_ID);
+  await w.poll();
+  expect([w.log.sent, w.resolved]).toEqual([[FIRST_ID, SECOND_ID], [["r1", [SECOND_ID]]]]);
+});
+
+test("an automatic advance answers the request parked on the lot with its wave, which then asks no further one", async () => {
+  const w = lotWorld();
+  w.broker.queue.push(rankOf(OLD_SEND, 3));
+  await w.dispatcher.dispatch(true, LOT);
+  await w.poll();
+  await w.watcher.tick();
+  w.settle(FIRST_ID);
+  await w.watcher.tick();
+  expect(w.resolved).toEqual([["r1", [SECOND_ID]]]);
+  w.settle(SECOND_ID);
+  await w.poll();
+  expect([w.log.sent, w.resolved]).toEqual([[FIRST_ID, SECOND_ID], [["r1", [SECOND_ID]]]]);
+});
+
+test("an automatic advance leaves the requests of the default queue and of another lot pending", async () => {
+  const w = lotWorld();
+  w.broker.requests = [request("d1"), { ...request("o1"), lot_id: OTHER_LOT }, lotRequest("r1")];
+  await w.dispatcher.dispatch(true, LOT);
+  await w.watcher.tick();
+  w.settle(FIRST_ID);
+  await w.watcher.tick();
+  expect([w.resolved.map(([id]) => id), w.broker.requests.map((r) => r.id)]).toEqual([["r1"], ["d1", "o1"]]);
+});
+
+test.each<["fails" | "hangs", string]>([
+  ["fails", BROKER_ERROR_TEXT],
+  ["hangs", "answering the lot's requests did not answer within 20 ms"]
+])("an advance whose requests cannot be answered (the call %s) is traced, and the lot goes on", async (answering, traced) => {
+  const w = lotWorld(20);
+  w.broker.queue.push(rankOf(OLD_SEND, 3));
+  w.broker.answering = answering;
+  await w.dispatcher.dispatch(true, LOT);
+  await w.watcher.tick();
+  w.settle(FIRST_ID);
+  await reachedWithin(w.watcher.tick(), "the advance");
+  const what = `the auto-dispatch watcher failed for lot "${LOT}"`;
+  expect(w.log.journal).toContain(`error: ${what}, detail in the Deck log file`);
+  expect(w.log.journal).toContain(`${LOT_TAG}: auto-dispatched next queued item: "Named second"`);
+  expect(w.log.traced.join()).toContain(traced);
+  w.settle(SECOND_ID);
+  await reachedWithin(w.watcher.tick(), "the next advance");
+  expect(w.log.sent).toEqual([FIRST_ID, SECOND_ID, OLD_SEND.id]);
+});
+
+test.each<[string, (b: ReturnType<typeof lotWorld>["broker"]) => void, boolean]>([
+  ["an own wave nobody claimed", (b) => void (b.open = [sendOf(OLD_SEND.id)]), true],
+  ["another operator's wave", (b) => void (b.open = [sendOf(OLD_SEND.id, { own: false })]), false],
+  ["an assignment", (b) => void (b.open = [sendOf(OLD_SEND.id, { mode: "assign" })]), false],
+  ["a send on a card the roadmap no longer lists", (b) => void (b.open = [sendOf("unlisted")]), false],
+  ["a broker with no send register", (b) => void (b.capable = false), false],
+  ["a register that cannot be read", (b) => void (b.failure = new Error(BROKER_TEXT)), true]
+])("holds: %s answers %p", async (_name, arrange, expected) => {
+  const w = lotWorld();
+  arrange(w.broker);
+  expect(await w.watcher.holds(LOT)).toBe(expected);
+});
+
+test("an unreadable lot register parks the request, journals one constant line and traces the broker's text", async () => {
+  const w = lotWorld();
+  w.broker.failure = new Error(BROKER_TEXT);
+  await w.poll();
+  await w.poll();
+  await w.watcher.tick();
+  expect([w.log.sent, w.resolved]).toEqual([[], []]);
+  const what = `the auto-dispatch watcher failed for lot "${LOT}"`;
+  expect(w.log.journal).toEqual([`error: ${what}, detail in the Deck log file`]);
+  expect(w.log.traced).toEqual([`error: ${what}: ${BROKER_TEXT}`]);
+});
+
+test("a failure on a lot that recurs after a good read is journalled again", async () => {
+  const w = lotWorld();
+  w.broker.failure = new Error(BROKER_TEXT);
+  await w.watcher.holds(LOT);
+  w.broker.failure = null;
+  await w.watcher.holds(LOT);
+  w.broker.failure = new Error(BROKER_TEXT);
+  await w.watcher.holds(LOT);
+  expect(w.log.journal).toHaveLength(2);
+});
+
+test("a lot send tracked while its register is being read for a request keeps that request parked", async () => {
+  const w = lotWorld();
+  const held = w.gateReads();
+  const answer = w.watcher.holds(LOT);
+  await reachedWithin(held.read, "the register snapshot");
+  w.watcher.track(LOT, [{ id: FIRST_ID, title: "Named first", kind: "feature" }]);
+  held.release();
+  expect(await answer).toBe(true);
+});
+
+test("a lot send tracked while the watcher reads that lot is not released by the older answer", async () => {
+  const w = lotWorld();
+  await w.dispatcher.dispatch(true, LOT);
+  await w.watcher.tick();
+  w.settle(FIRST_ID);
+  const held = w.gateReads();
+  const reading = w.watcher.tick();
+  await reachedWithin(held.read, "the register snapshot");
+  w.watcher.track(LOT, [{ id: OLD_SEND.id, title: "Sent earlier", kind: "feature" }]);
+  w.broker.open.push(sendOf(OLD_SEND.id));
+  held.release();
+  await reading;
+  expect(w.log.sent).toEqual([FIRST_ID]);
+});
+
+test("a send tracked for another queue does not discard a lot's read", async () => {
+  const w = lotWorld();
+  await w.dispatcher.dispatch(true, LOT);
+  await w.watcher.tick();
+  w.settle(FIRST_ID);
+  const held = w.gateReads();
+  const reading = w.watcher.tick();
+  await reachedWithin(held.read, "the register snapshot");
+  w.watcher.track("default", [{ id: A.id, title: "Card A", kind: "feature" }]);
+  held.release();
+  await reading;
+  expect(w.log.sent).toEqual([FIRST_ID, SECOND_ID]);
+});
+
+test("a repeated request for a held lot does not discard the watcher's own read of it", async () => {
+  const w = lotWorld();
+  await w.dispatcher.dispatch(true, LOT);
+  w.broker.open.push(sendOf(OLD_SEND.id));
+  await w.watcher.tick();
+  w.settle(FIRST_ID);
+  const held = w.gateReads();
+  const reading = w.watcher.tick();
+  await reachedWithin(held.read, "the register snapshot");
+  w.broker.onRead = () => {};
+  w.broker.gate = null;
+  expect(await w.watcher.holds(LOT)).toBe(true);
+  held.release();
+  await reading;
+  expect(w.log.journal).toContain(`${LOT_TAG}: dispatched item done: "Named first"`);
+});
+
+test("a lot whose read hangs holds back neither the default queue nor another lot", async () => {
+  const w = lotWorld();
+  for (const lotId of [LOT, OTHER_LOT]) w.watcher.track(lotId, [{ id: A.id, title: "Card A", kind: "feature" }]);
+  const held = w.gateReads();
+  const reading = w.watcher.tick();
+  await reachedWithin(held.read, "the hung lot read");
+  await Bun.sleep(0);
+  expect([...w.log.reads].sort()).toEqual(["default", LOT, OTHER_LOT].sort());
+  held.release();
+  await reachedWithin(reading, "the tick");
+});
+
+test("every journal line of a lot's barrier names the lot, stays on one line and points to the lot's own dispatch", async () => {
+  const w = lotWorld();
+  await w.dispatcher.dispatch(true, LOT);
+  w.broker.cards = [
+    { ...NAMED_FIRST, title: `Named${BREAKS}first` },
+    { ...NAMED_SECOND, depends_on: [`dead${BREAKS}beef`] }
+  ];
+  w.log.journal.length = 0;
+  await w.watcher.tick();
+  w.settle(FIRST_ID);
+  await w.watcher.tick();
+  expect(w.log.journal).toHaveLength(3);
+  expect(w.log.journal.filter((l) => CONTROL.test(l))).toEqual([]);
+  expect(w.log.journal.filter((l) => l.startsWith(`${LOT_TAG}: `))).toHaveLength(3);
+  expect(w.log.journal.at(-1)).toContain("depends on an id that matches no card");
+  expect(w.log.journal.at(-1)).toEndWith("(dispatch the lot by hand to override)");
+  expect(w.log.sent).toEqual([FIRST_ID]);
+});
+
+test.each<[string, { runRef: string; groupId: string } | null, number]>([
+  ["the run published for the active group", { runRef: RUN, groupId: "group-1" }, 1],
+  ["a run published for another group", { runRef: RUN, groupId: "group-2" }, 0],
+  ["no published run", null, 0]
+])("windowSigner signs for %s: %p time(s)", (_name, run, times) => {
+  const proof = { kind: "session" } as never;
+  const signed: unknown[] = [];
+  const sign = windowSigner({
+    run: () => run,
+    groupId: () => "group-1",
+    sign: (payload, gate) => {
+      signed.push([payload, gate]);
+      return proof;
+    }
+  });
+  const answer = sign({ project_key: "k" }, INBOX_GATES.dispatchRequestList);
+  expect([answer, signed]).toEqual(
+    times === 1 ? [proof, [[{ project_key: "k" }, INBOX_GATES.dispatchRequestList]]] : [null, []]
+  );
+});
+
+test("windowSigner judges the group and the run as they are when it signs", () => {
+  const live = { group: "group-1", run: { runRef: RUN, groupId: "group-1" } };
+  const sign = windowSigner({ run: () => live.run, groupId: () => live.group, sign: () => ({}) as never });
+  const answers = () => sign({}, INBOX_GATES.lotExecutionState) !== null;
+  const before = answers();
+  live.group = "group-2";
+  const switched = answers();
+  live.run = { runRef: RUN, groupId: "group-2" };
+  expect([before, switched, answers()]).toEqual([true, false, true]);
+});
+
+const lotRequest = (id: string) => ({ ...request(id), lot_id: LOT });
+
+test("runDispatchRequestPoll: a lot request reads that lot's barrier and dispatches that lot", async () => {
+  const { calls, deps } = pollDeps({ requests: [lotRequest("r1")] });
+  await runDispatchRequestPoll(deps);
+  expect(calls).toEqual(["list", `holds:${LOT}`, `dispatch:${LOT}`, "resolve:r1"]);
+});
+
+test.each<[string, { held?: string[]; inFlight?: string[] }]>([
+  ["waits on its sends", { held: [LOT] }],
+  ["has a dispatch in flight", { inFlight: [LOT] }]
+])("runDispatchRequestPoll: a request whose lot %s is parked, and the default queue is still served", async (_name, over) => {
+  const { calls, deps } = pollDeps({ requests: [lotRequest("r1"), request("r2")], ...over });
+  await runDispatchRequestPoll(deps);
+  expect(calls).toEqual(["list", `holds:${LOT}`, "dispatch", "resolve:r2"]);
+});
+
+test("runDispatchRequestPoll: a default dispatch in flight does not park a lot request", async () => {
+  const { calls, deps } = pollDeps({ requests: [request("r1"), lotRequest("r2")], inFlight: ["default"] });
+  await runDispatchRequestPoll(deps);
+  expect(calls).toEqual(["list", `holds:${LOT}`, `dispatch:${LOT}`, "resolve:r2"]);
+});
+
+test("the dispatch request poller runs one poll at a time, and again once it has ended, even in failure", async () => {
+  const runs: { end: () => void; fail: (e: Error) => void }[] = [];
+  const reported: unknown[] = [];
+  const poll = createDispatchRequestPoller({
+    run: () => new Promise<void>((end, fail) => runs.push({ end, fail })),
+    reportFailure: (e) => reported.push(e)
+  });
+  const first = poll();
+  const second = poll();
+  expect([runs.length, second === first]).toEqual([1, true]);
+  runs[0]!.fail(new Error("broker down"));
+  await reachedWithin(second, "the shared poll");
+  const third = poll();
+  expect(runs).toHaveLength(2);
+  runs[1]!.end();
+  await reachedWithin(third, "the next poll");
+  void poll();
+  expect([runs.length, reported.length]).toEqual([3, 1]);
+});
+
+test("an automatic advance that sends nothing answers no request", async () => {
+  const w = lotWorld();
+  await w.dispatcher.dispatch(true, LOT);
+  await w.watcher.tick();
+  w.settle(FIRST_ID);
+  w.broker.onRead = () => (w.broker.execution = null);
+  await w.watcher.tick();
+  expect([w.log.sent, w.resolved, w.broker.requests.map((r) => r.id)]).toEqual([[FIRST_ID], [], ["r1"]]);
+});
+
+test("a request that cannot be answered is reported, and the lot's other requests are still answered", async () => {
+  const boom = new Error("resolve exploded");
+  const resolved: string[] = [];
+  const failed: unknown[] = [];
+  await answerLotRequests(
+    LOT,
+    { sent: true },
+    {
+      list: async () => [lotRequest("r1"), lotRequest("r2")],
+      resolve: async (id) => {
+        if (id === "r1") throw boom;
+        resolved.push(id);
+      },
+      failed: (e) => failed.push(e)
+    }
+  );
+  expect([resolved, failed]).toEqual([["r2"], [boom]]);
+});
+
+test.each<[string, boolean, number]>([
+  ["an automatic dispatch", false, 0],
+  ["the operator's own dispatch", true, 1]
+])("%s of an interrupted lot (manual: %p) posts %p order(s)", async (_name, manual, orders) => {
+  const { port, posted } = lotPort([(_a, i) => notSentOf(i, "lot_execution_interrupted")]);
+  const h = lotDispatch(port, lotState({ execution: { ...openExecution(2), state: "interrupted" } }));
+  expect(await h.dispatcher.dispatch(manual, LOT)).toMatchObject({ sent: false, reason: "lot_execution_interrupted" });
+  expect(posted).toHaveLength(orders);
+});
+
+test("runDispatchRequestPoll: one poll reads a lot's barrier once, whatever the number of its requests", async () => {
+  const { calls, deps } = pollDeps({ requests: [lotRequest("r1"), lotRequest("r2")], held: [LOT] });
+  await runDispatchRequestPoll(deps);
+  expect(calls).toEqual(["list", `holds:${LOT}`]);
+  await runDispatchRequestPoll(deps);
+  expect(calls).toEqual(["list", `holds:${LOT}`, "list", `holds:${LOT}`]);
+});
+
+test("runDispatchRequestPoll: one poll sends at most one wave of a lot", async () => {
+  const other = { ...request("r3"), lot_id: OTHER_LOT };
+  const { calls, deps } = pollDeps({ requests: [lotRequest("r1"), lotRequest("r2"), other] });
+  await runDispatchRequestPoll(deps);
+  expect(calls).toEqual([
+    "list",
+    `holds:${LOT}`,
+    `dispatch:${LOT}`,
+    "resolve:r1",
+    `holds:${OTHER_LOT}`,
+    `dispatch:${OTHER_LOT}`,
+    "resolve:r3"
+  ]);
+});
+
+/** A list route that refuses each signed list, then never answers the read that follows. */
+function refusingThenSilent() {
+  let asked = 0;
+  return () => (asked++ % 2 === 0 ? Response.json({ code: "lot_execution_unproven" }, { status: 401 }) : never());
+}
+
+test.each<[string, "list" | "resolve", () => Response | Promise<Response>, boolean]>([
+  ["a list that never answers", "list", never, false],
+  [
+    "a list whose body never ends",
+    "list",
+    () => new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode("{")) })),
+    false
+  ],
+  ["a default list that never answers after a refused proof", "list", refusingThenSilent(), true],
+  ["a resolve that never answers", "resolve", never, false]
+])("%s frees the request poller at its deadline, and the next poll runs", async (_name, hung, respond, proving) => {
+  const asked: string[] = [];
+  const stub = Bun.serve({
+    port: 0,
+    idleTimeout: 30,
+    fetch: (req) => {
+      const route = new URL(req.url).pathname.split("/").at(-1)!;
+      asked.push(route);
+      if (route === "health") return Response.json({ dispatch_request_lots: 1 });
+      return route === hung ? respond() : Response.json({ requests: [request("r1")] });
+    }
+  });
+  const deps = { endpoint: { url: `http://127.0.0.1:${stub.port}`, token: null }, timeoutMs: 100 };
+  const window = proving ? () => ({}) as never : null;
+  const reported: string[] = [];
+  const poll = createDispatchRequestPoller({
+    run: () =>
+      runDispatchRequestPoll({
+        list: () => fetchDispatchRequests("k", deps, window),
+        inFlight: () => false,
+        holds: async () => false,
+        dispatch: async () => ({ sent: false, reason: "empty-queue" }),
+        resolve: (id, outcome) => resolveDispatchRequest(id, outcome, deps),
+        reportError: (message) => reported.push(message)
+      }),
+    reportFailure: (e) => reported.push((e as Error).name)
+  });
+  try {
+    await reachedWithin(poll(), "the first poll", 1000);
+    await reachedWithin(poll(), "the next poll", 1000);
+    const unresolved = "dispatch request r1 could not be resolved";
+    const onePoll = proving ? ["health", "list", "list"] : ["list"];
+    expect([asked, reported]).toEqual(
+      hung === "list"
+        ? [[...onePoll, ...onePoll], ["TimeoutError"]]
+        : [["list", "resolve", "list", "resolve"], [unresolved, unresolved]]
+    );
+  } finally {
+    stub.stop(true);
+  }
+});
+
+test("with no deadline given, a list and a resolve each get more than a second and less than the watch interval", async () => {
+  const fetchFn = (async () => Response.json({ requests: [] })) as unknown as typeof fetch;
+  const deps = { endpoint: { url: "http://x", token: null }, fetchFn };
+  const timers = spyOn(AbortSignal, "timeout");
+  try {
+    await fetchDispatchRequests("k", deps);
+    await resolveDispatchRequest("r1", { cards: [], note: "" }, deps);
+    const delays = timers.mock.calls.map((call) => call[0]);
+    expect(delays).toHaveLength(2);
+    for (const delay of delays) {
+      expect(delay).toBeGreaterThan(1_000);
+      expect(delay).toBeLessThan(20_000);
+    }
+  } finally {
+    timers.mockRestore();
+  }
+});
+
+test("runDispatchRequestPoll: a lot found in flight is not dispatched later in the same poll, whatever ends meanwhile", async () => {
+  let flying = true;
+  const { calls, deps } = pollDeps({
+    requests: [lotRequest("r1"), { ...request("r2"), lot_id: OTHER_LOT }, lotRequest("r3")]
+  });
+  await runDispatchRequestPoll({
+    ...deps,
+    inFlight: (lotId) => lotId === LOT && flying,
+    dispatch: async (lotId) => {
+      flying = false;
+      return deps.dispatch(lotId);
+    }
+  });
+  expect(calls).toEqual(["list", `holds:${LOT}`, `holds:${OTHER_LOT}`, `dispatch:${OTHER_LOT}`, "resolve:r2"]);
 });

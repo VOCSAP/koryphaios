@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   formatLotExecutionRefusal,
+  isHeldByWindow,
   judgeLotExecution,
   lotExecutionInterruption,
   lotExecutionRefusalStatus,
@@ -436,6 +437,43 @@ describe("granting a worker", () => {
     expect(code({ execution: null, act: grant })).toBe("lot_execution_not_started");
     expect(code({ execution: { ...EXECUTION, state: "interrupted" }, act: grant })).toBe("lot_execution_interrupted");
     expect(lotExecutionRefusalStatus("lot_execution_grantee")).toBe(403);
+  });
+});
+
+describe("requesting a wave", () => {
+  const request = { kind: "request" as const };
+  const worker: LotInstanceSubject = { ...CONTROLLER, instance_ref: "instance-worker" };
+
+  test("the controller alone requests one, a granted worker and the operator included in the refused", () => {
+    expect(code({ act: request })).toBe("continue");
+    expect(code({ subject: worker, participants: new Set(["instance-worker"]), act: request })).toBe("lot_execution_held");
+    expect(code({ subject: HOLDING_WINDOW, act: request })).toBe("lot_execution_held");
+    expect(code({ subject: { ...CONTROLLER, run_ref: "run-b" }, act: request })).toBe("lot_execution_held");
+    expect(code({ subject: { kind: "unproven" }, act: request })).toBe("lot_execution_unproven");
+  });
+
+  test("a lot nobody processes, an interrupted lot and a replica take no request", () => {
+    expect(code({ execution: null, act: request })).toBe("lot_execution_not_started");
+    expect(code({ execution: { ...EXECUTION, state: "interrupted" }, act: request })).toBe("lot_execution_interrupted");
+    expect(code({ replica: true, act: request })).toBe("lot_execution_replica");
+  });
+});
+
+describe("the window holding an execution", () => {
+  const proven = { operator_id: "operator-a", run_ref: "run-a", group_id: "group-a" };
+
+  test("is the proven run and group, read by the operator they belong to, nothing less", () => {
+    expect(isHeldByWindow("operator-a", proven, EXECUTION)).toBe(true);
+    for (const [reader, window] of [
+      ["operator-a", null],
+      ["operator-b", proven],
+      ["operator-a", { ...proven, operator_id: "operator-b" }],
+      ["operator-b", { ...proven, operator_id: "operator-b" }],
+      ["operator-a", { ...proven, run_ref: "run-b" }],
+      ["operator-a", { ...proven, group_id: "group-b" }],
+    ] as const) {
+      expect([reader, window, isHeldByWindow(reader, window, EXECUTION)]).toEqual([reader, window, false]);
+    }
   });
 });
 

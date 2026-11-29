@@ -26,6 +26,9 @@ import { teamLeadInstanceToken } from './team-lead-mcp-sweep'
 import type { SecretCipher } from './scope-secrets'
 import type { BrokerEndpoint } from './broker-client'
 import { reportError } from './log'
+import type { InboxGate } from '../../../shared/approval'
+import { loadApprovalCredential, signInboxBody } from '../../../shared/approval-client'
+import type { ApprovalAuthProof } from '../../../shared/types'
 
 const CRED_FILE = 'session-approval.json'
 const RENEWAL_INTERVAL_MS = 6 * 3600_000
@@ -174,6 +177,7 @@ export class ApprovalRuntime {
   private readonly preparationWaiters = new Set<() => void>()
   private reportedRefusal: OperatorTrustStatus | null = null
   private root: RunRoot | null = null
+  private unsignableRoot: RunRoot | null = null
   private mandateRenewalAbort: AbortController | null = null
   // Keyed by the deck-control callerId, which carries a random suffix: two
   // callers sharing a label are two entries and two broker tokens.
@@ -228,6 +232,25 @@ export class ApprovalRuntime {
   inboxRun():{ runRef: string; groupId: string } | null {
     if (!this.armed || !this.root) return null
     return { runRef: this.root.runRef, groupId: this.root.groupId }
+  }
+
+  /**
+   * A session proof of the published run credential for one broker door, or null
+   * while this window publishes none. The broker reads the window from the
+   * credential, so a caller sends no run or group beside it.
+   */
+  signAsRun(payload: Record<string, unknown>, gate: InboxGate): ApprovalAuthProof | null {
+    if (!this.armed || !this.root || !this.credPath) return null
+    const cred = loadApprovalCredential(this.credPath)
+    if (cred?.tokenId !== this.root.tokenId) {
+      if (this.unsignableRoot !== this.root) {
+        this.unsignableRoot = this.root
+        reportError('approvals', 'the published run credential file is unreadable or holds another run')
+      }
+      return null
+    }
+    this.unsignableRoot = null
+    return signInboxBody(cred, payload, gate).auth
   }
 
   publishedRootStatus(target: ScopeTarget): PublishedRootStatus {

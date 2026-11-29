@@ -44,8 +44,15 @@ import {
   composeDispatchText,
   composeMultiDispatchText
 } from '../../../shared/roadmap-dispatch-message'
-import { ATOMIC_OPERATION_MARGIN_MS, fetchAtomicDispatchCapability, type BrokerEndpoint } from './broker-client'
-import { fetchLotExecutionState, listRoadmap, postAtomicDispatch } from './roadmap-service'
+import {
+  ATOMIC_OPERATION_MARGIN_MS,
+  fetchAtomicDispatchCapability,
+  fetchDispatchRequests,
+  resolveDispatchRequest,
+  type BrokerEndpoint,
+  type WindowSigner
+} from './broker-client'
+import { fetchLotExecutionState, listRoadmap, listRoadmapLots, postAtomicDispatch } from './roadmap-service'
 import { dispatchedTargetsTail } from './directive-journal'
 import { directiveKeys, isDirectiveCommand } from './directive'
 
@@ -95,8 +102,13 @@ export function autoDispatchHold(items: RoadmapItem[], dispatchedIds: { size: nu
   return unknown.length > 0 || pending.length > 0 ? { kind: 'dependency', head, unknown, pending } : null
 }
 
+const DEFAULT_QUEUE_OVERRIDE = 'use "send first to team-lead" to override'
+
 /** The journal reason for a queue held by the head's dependencies. */
-export function dependencyHoldReason(hold: Extract<AutoDispatchHold, { kind: 'dependency' }>): string {
+export function dependencyHoldReason(
+  hold: Extract<AutoDispatchHold, { kind: 'dependency' }>,
+  override: string = DEFAULT_QUEUE_OVERRIDE
+): string {
   const parts: string[] = []
   if (hold.unknown.length > 0) {
     parts.push(`depends on an id that matches no card: ${hold.unknown.join(', ')}; fix the card's depends_on`)
@@ -104,7 +116,7 @@ export function dependencyHoldReason(hold: Extract<AutoDispatchHold, { kind: 'de
   if (hold.pending.length > 0) {
     parts.push(`waiting on unfinished dependencies: ${hold.pending.map((i) => `"${i.title}"`).join(', ')}`)
   }
-  return `next queued item "${hold.head.title}" ${parts.join('; ')} (use "send first to team-lead" to override)`
+  return `next queued item "${hold.head.title}" ${parts.join('; ')} (${override})`
 }
 
 export function canAutoDispatchNext(items: RoadmapItem[], dispatchedIds: { size: number }): boolean {
@@ -236,6 +248,18 @@ export interface AtomicPortHost {
 /** A run published for another group would bind a lot to a window that does not lead this one. */
 export function windowRunRef(run: AtomicPortHost['run'], groupId: string): string | null {
   return run && run.groupId === groupId ? run.runRef : null
+}
+
+/**
+ * Signs as this window for the group it works in at the time of signing: a run
+ * published for another group proves nothing about the window leading this one.
+ */
+export function windowSigner(host: {
+  run: () => AtomicPortHost['run']
+  groupId: () => string
+  sign: WindowSigner
+}): WindowSigner {
+  return (payload, gate) => (windowRunRef(host.run(), host.groupId()) === null ? null : host.sign(payload, gate))
 }
 
 export function brokerAtomicPort(host: AtomicPortHost): AtomicPort {
@@ -644,30 +668,31 @@ function dispatchOutcomeNote(result: DispatchResult, cardCount: number): string 
 }
 
 /**
- * Everything runDispatchRequestPoll touches, injected. index.ts owns the
- * Electron-coupled wiring (broker endpoint, project key, the real dispatchNext
- * and its re-entrancy guard); this function owns the DECISION, which is why it
- * is here and not there -- index.ts imports electron and cannot be imported
- * under `bun test`, so a decision left inline would only ever be source-scanned.
+ * Everything runDispatchRequestPoll touches, injected: a decision left beside
+ * the Electron wiring could not run under `bun test`.
  */
 export interface DispatchRequestPollDeps {
   /** The pending requests parked broker-side for this project. */
   list: () => Promise<DispatchRequest[]>
   /**
-   * True while a dispatch is already running. READ, never re-implemented: the
-   * re-entrancy guard lives on dispatchNext in index.ts and stays the single
-   * one. See the park branch below for why this is a read and not a lock.
+   * True while a dispatch of this lot, the default queue when absent, is already
+   * running. READ, never re-implemented: the re-entrancy guard is the
+   * dispatcher's and stays the single one. See the park branch below for why
+   * this is a read and not a lock.
    */
-  inFlight: () => boolean
-  dispatch: () => Promise<DispatchResult>
+  inFlight: (lotId?: string) => boolean
+  /** True while the next wave of a named lot must wait on its sends; never rejects. */
+  holds: (lotId: string) => Promise<boolean>
+  /** The lot the request names, the default queue when absent. */
+  dispatch: (lotId?: string) => Promise<DispatchResult>
   resolve: (id: string, outcome: DispatchRequestOutcome) => Promise<void>
   reportError: (message: string, error: unknown) => void
 }
 
 /**
- * Park, not drain: when a dispatch is already in flight the tick resolves
- * nothing and leaves requests pending for the next tick, rather than queuing
- * behind the in-flight run.
+ * Park, not drain: a request whose lot has a dispatch in flight, or whose named
+ * lot waits on its sends, is not resolved and stays pending for a later tick,
+ * rather than queuing behind that run.
  * A dispatch that throws is still answered with a failure note; silence is the
  * one outcome that's never acceptable, since a swallowed exception would look
  * identical to an honest timeout.
@@ -676,15 +701,21 @@ export interface DispatchRequestPollDeps {
  */
 export async function runDispatchRequestPoll(deps: DispatchRequestPollDeps): Promise<void> {
   const requests = await deps.list()
-  // No early return on an empty list: the loop below IS the mechanism that
-  // never triggers a dispatch nobody asked for. A `requests.length === 0`
-  // guard here was measured REDUNDANT -- removing it left every probe green,
-  // which makes it a line no test can falsify rather than a guarantee.
-  if (deps.inFlight()) return
+  // One barrier read per lot and per poll.
+  const waiting = new Map<string, boolean>()
   for (const req of requests) {
+    const lotId = req.lot_id
+    if (lotId !== undefined) {
+      const held = waiting.get(lotId) ?? (await deps.holds(lotId))
+      waiting.set(lotId, held)
+      if (held) continue
+    }
+    // A lot taken up here waits for the next poll, parked or not: its run may end while a later request is served.
+    if (lotId !== undefined) waiting.set(lotId, true)
+    if (deps.inFlight(lotId)) continue
     let outcome: DispatchRequestOutcome
     try {
-      outcome = composeDispatchOutcome(await deps.dispatch())
+      outcome = composeDispatchOutcome(await deps.dispatch(lotId))
     } catch (e) {
       deps.reportError(`dispatch request ${req.id} failed to dispatch`, e)
       outcome = { cards: [], note: `dispatch failed: ${e instanceof Error ? e.message : String(e)}` }
@@ -693,6 +724,26 @@ export async function runDispatchRequestPoll(deps: DispatchRequestPollDeps): Pro
       await deps.resolve(req.id, outcome)
     } catch (e) {
       deps.reportError(`dispatch request ${req.id} could not be resolved`, e)
+    }
+  }
+}
+
+/**
+ * Answers the requests waiting on a lot with an automatic send of its wave: left
+ * pending, one would be served later and send a further wave.
+ */
+export async function answerLotRequests(
+  lotId: string,
+  result: DispatchResult,
+  deps: Pick<DispatchRequestPollDeps, 'list' | 'resolve'> & { failed: (error: unknown) => void }
+): Promise<void> {
+  const outcome = composeDispatchOutcome(result)
+  for (const req of await deps.list()) {
+    if (req.lot_id !== lotId) continue
+    try {
+      await deps.resolve(req.id, outcome)
+    } catch (e) {
+      deps.failed(e)
     }
   }
 }
@@ -718,9 +769,14 @@ export function nextBarrierPending(
 /** What one barrier read uses: all derived from a single endpoint and project key. */
 export interface BarrierSource {
   capability: (signal: AbortSignal) => Promise<AtomicDispatchCapability | null>
-  state: (lotId: string, signal: AbortSignal) => Promise<Pick<RoadmapLotExecutionStateResponse, 'open_sends'>>
+  state: (
+    lotId: string,
+    signal: AbortSignal
+  ) => Promise<Pick<RoadmapLotExecutionStateResponse, 'open_sends' | 'execution' | 'queue'>>
   /** Archived cards included. */
   list: (signal: AbortSignal) => Promise<RoadmapItem[]>
+  /** Read for the journal lines of a named lot alone. */
+  lotName: (lotId: string, signal: AbortSignal) => Promise<string | null>
 }
 
 /** The sends the barrier waits on: this operator's own waves, on cards the roadmap still lists. */
@@ -734,23 +790,34 @@ const BARRIER_READ_TIMEOUT_MS = 10_000
 
 interface BarrierRead {
   openSends: RoadmapLotOpenSend[]
+  execution: RoadmapLotExecutionStateResponse['execution']
+  /** Queued as the lot read here orders them. */
   items: RoadmapItem[]
 }
 
 /** null: this broker keeps no send register. */
-async function readBarrier(source: BarrierSource, signal: AbortSignal): Promise<BarrierRead | null> {
+async function readBarrier(source: BarrierSource, lotId: string, signal: AbortSignal): Promise<BarrierRead | null> {
   if ((await source.capability(signal))?.lots !== 1) return null
   // Sends before cards: a card sent after an older list would read as absent.
-  const { open_sends } = await source.state(DEFAULT_ROADMAP_LOT_ID, signal)
-  return { openSends: open_sends, items: await source.list(signal) }
+  const { open_sends, execution, queue } = await source.state(lotId, signal)
+  const items = await source.list(signal)
+  return {
+    openSends: open_sends,
+    execution,
+    items: isNamedRoadmapLot(lotId) ? overlayLotQueue(items, queue) : items
+  }
 }
 
 /** Past the deadline, rejects and aborts the work, so no request stays open behind the next tick. */
-function withinDeadline<T>(work: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+function withinDeadline<T>(
+  work: (signal: AbortSignal) => Promise<T>,
+  ms: number,
+  step = 'the barrier read'
+): Promise<T> {
   const controller = new AbortController()
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      const late = new Error(`the barrier read did not answer within ${ms} ms`)
+      const late = new Error(`${step} did not answer within ${ms} ms`)
       // Rejected first: the abort makes the work fail too, with a less telling error.
       reject(late)
       controller.abort(late)
@@ -764,23 +831,39 @@ function withinDeadline<T>(work: (signal: AbortSignal) => Promise<T>, ms: number
 export interface DispatchWatcherDeps {
   /** Called once per reading tick. */
   openRead: () => BarrierSource
-  /** The automatic dispatch. */
-  dispatch: () => Promise<DispatchResult>
+  /** The automatic dispatch of one lot; it never starts a named one. */
+  dispatch: (lotId: string) => Promise<DispatchResult>
+  /** Answers the requests pending on a named lot with the wave just sent for it; `failed` takes each one it could not. */
+  answerRequests: (lotId: string, result: DispatchResult, failed: (error: unknown) => void) => Promise<void>
   journal: (line: string) => void
   warn: (line: string) => void
   reportError: (message: string, error: unknown) => void
+  /** The log file alone, for a lot error: it may quote the broker, and a paired phone reads the journal. */
+  traceError: (message: string, error: unknown) => void
   /** Deadline of one whole read; 10 seconds when absent. */
   readTimeoutMs?: number
 }
 
-/** What the Deck lends the watcher; the endpoint and project key are read once per tick. */
+/** What the Deck lends the watcher; the endpoint and project key are read once per read. */
 export interface DeckWatcherHost {
   endpoint: () => BrokerEndpoint
   projectKey: () => string
+  /** Proves this window, which a named lot must be held by to advance. */
+  window: WindowSigner
   dispatch: DispatchWatcherDeps['dispatch']
   journal: { add: (kind: 'dispatch', line: string) => unknown }
   warn: DispatchWatcherDeps['warn']
   reportError: (source: 'dispatch', message: string, error: unknown) => void
+  traceError: (source: 'dispatch', message: string, error: unknown) => void
+}
+
+export async function readLotName(
+  endpoint: BrokerEndpoint,
+  projectKey: string,
+  lotId: string,
+  signal?: AbortSignal
+): Promise<string | null> {
+  return (await listRoadmapLots(endpoint, projectKey, signal)).lots.find((lot) => lot.id === lotId)?.name ?? null
 }
 
 export function deckWatcherDeps(host: DeckWatcherHost): DispatchWatcherDeps {
@@ -790,62 +873,150 @@ export function deckWatcherDeps(host: DeckWatcherHost): DispatchWatcherDeps {
       const key = host.projectKey()
       return {
         capability: (signal) => fetchAtomicDispatchCapability(endpoint, fetch, signal),
-        state: (lotId, signal) => fetchLotExecutionState(endpoint, key, lotId, signal),
-        list: (signal) => listRoadmap(endpoint, key, { include_archived: true }, signal)
+        // The default queue has no holder, and a rejected proof must not stop its barrier.
+        state: (lotId, signal) =>
+          fetchLotExecutionState(endpoint, key, lotId, signal, isNamedRoadmapLot(lotId) ? host.window : null),
+        list: (signal) => listRoadmap(endpoint, key, { include_archived: true }, signal),
+        lotName: (lotId, signal) => readLotName(endpoint, key, lotId, signal)
       }
     },
     dispatch: host.dispatch,
+    answerRequests: (lotId, result, failed) => {
+      const endpoint = host.endpoint()
+      const key = host.projectKey()
+      return answerLotRequests(lotId, result, {
+        list: () => fetchDispatchRequests(key, { endpoint }, host.window),
+        resolve: (id, outcome) => resolveDispatchRequest(id, outcome, { endpoint }),
+        failed
+      })
+    },
     journal: (line) => void host.journal.add('dispatch', line),
     warn: host.warn,
-    reportError: (message, error) => host.reportError('dispatch', message, error)
+    reportError: (message, error) => host.reportError('dispatch', message, error),
+    traceError: (message, error) => host.traceError('dispatch', message, error)
   }
 }
 
 export interface DispatchWatcher {
-  /** Members confirmed sent: waited on until a later register read releases them. */
-  track: (members: DispatchedWaveMember[]) => void
+  /** Members of a lot confirmed sent: waited on until a later register read releases them. */
+  track: (lotId: string, members: DispatchedWaveMember[]) => void
+  /**
+   * Whether the next wave of a named lot must wait: its register holds an own wave
+   * send, or cannot be read. A lot found waiting is watched from then on. Never rejects.
+   */
+  holds: (lotId: string) => Promise<boolean>
   tick: () => Promise<void>
 }
 
+/** What the watcher remembers of one lot's queue. */
+interface LotBarrier {
+  waiting: Set<string>
+  // Until one read succeeds, sends from before a restart may be open.
+  registerRead: boolean
+  // A head no send accounts for (a dependency, no lead) is retried on every tick.
+  pending: boolean
+  tracked: number
+  ticking: boolean
+  blockers: string
+  failures: ReturnType<typeof createFailureReporter>
+}
+
 /**
- * Advances the default queue once the waves it waits on are settled in the
- * broker's send register, so the wait survives a restart. A broker that keeps
- * no register gets no automatic advance.
+ * Advances a queue once the waves it waits on are settled in the broker's send
+ * register, so the wait survives a restart. The default queue is always watched; a
+ * named lot from its first send or held request in this process, and it advances
+ * only while its execution runs and this window holds it. A broker that keeps no
+ * register gets no automatic advance.
  */
 export function createDispatchWatcher(deps: DispatchWatcherDeps): DispatchWatcher {
-  const waiting = new Set<string>()
-  // Until one read succeeds, sends from before a restart may be open.
-  let registerRead = false
-  // A head no send accounts for (a dependency, no lead) is retried on every tick.
-  let barrierPending = false
-  let tracked = 0
-  let ticking = false
+  const barriers = new Map<string, LotBarrier>()
+  const timeoutMs = deps.readTimeoutMs ?? BARRIER_READ_TIMEOUT_MS
   let suspensionTraced = false
-  let namedBlockers = ''
-  const failures = createFailureReporter((e) => deps.reportError('the auto-dispatch watcher failed', e))
 
-  const advance = async (items: RoadmapItem[], completed: boolean): Promise<void> => {
-    if (!completed && !(waiting.size === 0 && barrierPending)) return
+  const reportFailure = (lotId: string, error: unknown): void => {
+    if (!isNamedRoadmapLot(lotId)) {
+      deps.reportError('the auto-dispatch watcher failed', error)
+      return
+    }
+    const what = `the auto-dispatch watcher failed for ${idTag(lotId)}`
+    deps.traceError(what, error)
+    deps.reportError(`${what}, detail in the Deck log file`, undefined)
+  }
+
+  const barrierOf = (lotId: string): LotBarrier => {
+    const known = barriers.get(lotId)
+    if (known) return known
+    const barrier: LotBarrier = {
+      waiting: new Set(),
+      registerRead: false,
+      pending: false,
+      tracked: 0,
+      ticking: false,
+      blockers: '',
+      failures: createFailureReporter((e) => reportFailure(lotId, e))
+    }
+    barriers.set(lotId, barrier)
+    return barrier
+  }
+  // Before any send: the default register may hold some from before a restart.
+  barrierOf(DEFAULT_ROADMAP_LOT_ID)
+
+  const waitOn = (barrier: LotBarrier, cardIds: string[]): void => {
+    if (cardIds.length === 0) return
+    barrier.tracked++
+    for (const id of cardIds) barrier.waiting.add(id)
+  }
+
+  const readFresh = async (lotId: string): Promise<{ source: BarrierSource; answer: BarrierRead | null }> => {
+    const source = deps.openRead()
+    return { source, answer: await withinDeadline((signal) => readBarrier(source, lotId, signal), timeoutMs) }
+  }
+
+  /** Journals for one read: a named lot's lines carry its name and stay on one line. */
+  const speaker = (lotId: string, source: BarrierSource): ((line: string) => Promise<void>) => {
+    if (!isNamedRoadmapLot(lotId)) return async (line) => deps.journal(line)
+    let tag: Promise<string> | undefined
+    return async (line) => {
+      tag ??= lotTag(lotId, (id) => withinDeadline((signal) => source.lotName(id, signal), timeoutMs), deps)
+      const named = await tag
+      deps.journal(oneLine(`${named}: ${line}`))
+    }
+  }
+
+  const advance = async (
+    lotId: string,
+    barrier: LotBarrier,
+    items: RoadmapItem[],
+    completed: boolean,
+    say: (line: string) => Promise<void>
+  ): Promise<void> => {
+    if (!completed && !(barrier.waiting.size === 0 && barrier.pending)) return
+    const override = isNamedRoadmapLot(lotId) ? 'dispatch the lot by hand to override' : DEFAULT_QUEUE_OVERRIDE
     let dispatchSucceeded = false
     let attempted = false
     let dispatchReason: DispatchResult['reason'] | undefined
-    const hold = autoDispatchHold(items, waiting)
+    const hold = autoDispatchHold(items, barrier.waiting)
     if (hold === null) {
       attempted = true
-      const r = await deps.dispatch()
+      const r = await deps.dispatch(lotId)
       dispatchSucceeded = dispatchTracked(r)
       dispatchReason = r.reason ?? (r.sent && !dispatchSucceeded ? 'every announced card closed meanwhile' : undefined)
       if (dispatchSucceeded) {
-        deps.journal(
+        if (isNamedRoadmapLot(lotId)) {
+          const failed = (e: unknown): void => reportFailure(lotId, e)
+          const answering = (): Promise<void> => deps.answerRequests(lotId, r, failed)
+          await withinDeadline(answering, timeoutMs, "answering the lot's requests").catch(failed)
+        }
+        await say(
           r.count
             ? `auto-dispatched next queued wave: ${r.count} items (${(r.titles ?? []).join(', ')})`
             : `auto-dispatched next queued item: "${r.title}"`
         )
       }
     }
-    const wasBarrierPending = barrierPending
-    barrierPending = nextBarrierPending(barrierPending, waiting.size, dispatchSucceeded, firstQueued(items) !== null)
-    if (barrierPending && !wasBarrierPending) {
+    const wasPending = barrier.pending
+    barrier.pending = nextBarrierPending(wasPending, barrier.waiting.size, dispatchSucceeded, firstQueued(items) !== null)
+    if (barrier.pending && !wasPending) {
       // A hold and a failed attempt are different diagnoses. The manual override
       // is no advice without a lead: it would fail the same way.
       const reason =
@@ -854,85 +1025,113 @@ export function createDispatchWatcher(deps: DispatchWatcherDeps): DispatchWatche
             ? 'no team-lead connected, waiting for a lead to connect'
             : dispatchReason === 'unconfirmed'
               ? 'last wave delivery unconfirmed, automatic advance suspended until the broker settles it or the operator dispatches by hand'
-              : `dispatch failed (${dispatchReason ?? 'unknown'}), will retry (use "send first to team-lead" to override)`
+              : `dispatch failed (${dispatchReason ?? 'unknown'}), will retry (${override})`
           : hold?.kind === 'dependency'
-            ? dependencyHoldReason(hold)
-            : 'next queued item has unmet dependencies, waiting (use "send first to team-lead" to override)'
-      deps.journal(`wave barrier: ${reason}`)
-    } else if (!barrierPending && wasBarrierPending && !dispatchSucceeded) {
+            ? dependencyHoldReason(hold, override)
+            : `next queued item has unmet dependencies, waiting (${override})`
+      await say(`wave barrier: ${reason}`)
+    } else if (!barrier.pending && wasPending && !dispatchSucceeded) {
       // A successful dispatch has already written its own line.
-      deps.journal('wave barrier: cleared, queue advancing')
+      await say('wave barrier: cleared, queue advancing')
     }
   }
 
-  const read = async (): Promise<void> => {
-    if (registerRead && waiting.size === 0 && !barrierPending) return
-    const trackedBefore = tracked
-    const source = deps.openRead()
-    const answer = await withinDeadline(
-      (signal) => readBarrier(source, signal),
-      deps.readTimeoutMs ?? BARRIER_READ_TIMEOUT_MS
-    )
+  const read = async (lotId: string, barrier: LotBarrier): Promise<void> => {
+    if (barrier.registerRead && barrier.waiting.size === 0 && !barrier.pending) return
+    const trackedBefore = barrier.tracked
+    const { source, answer } = await readFresh(lotId)
     if (!answer) {
       if (!suspensionTraced) {
         deps.warn('automatic dispatch suspended: this broker keeps no send register (use "send first to team-lead")')
       }
       suspensionTraced = true
       // Nothing tracked here can appear in a register the broker gains later.
-      waiting.clear()
-      barrierPending = false
-      registerRead = false
+      barrier.waiting.clear()
+      barrier.pending = false
+      barrier.registerRead = false
       return
     }
     suspensionTraced = false
     // A send tracked during this read may be missing from it.
-    if (tracked !== trackedBefore) return
-    const { openSends, items } = answer
+    if (barrier.tracked !== trackedBefore) return
+    const { openSends, execution, items } = answer
     const byId = new Map(items.map((i) => [i.id, i]))
     const blocking = waitingSends(openSends, items)
     const blockingIds = new Set(blocking.map((s) => s.card_id))
-    const released = [...waiting].filter((id) => !blockingIds.has(id))
-    for (const id of released) {
+    const released = [...barrier.waiting].filter((id) => !blockingIds.has(id))
+    const lines = released.map((id) => {
       const card = byId.get(id)
-      if (!card) {
-        deps.journal(`dispatched item vanished from the roadmap: ${id.slice(0, 8)}`)
-        continue
-      }
+      if (!card) return `dispatched item vanished from the roadmap: ${id.slice(0, 8)}`
       const closed = card.status === 'done' || card.status === 'archived'
-      deps.journal(`dispatched item ${closed ? card.status : 'released by the send register'}: "${card.title}"`)
-    }
-    waiting.clear()
-    for (const id of blockingIds) waiting.add(id)
-    registerRead = true
+      return `dispatched item ${closed ? card.status : 'released by the send register'}: "${card.title}"`
+    })
+    barrier.waiting.clear()
+    for (const id of blockingIds) barrier.waiting.add(id)
+    barrier.registerRead = true
     const blockers = [...blockingIds].sort().join(' ')
-    if (blockers !== namedBlockers && blocking.length > 0) {
+    if (blockers !== barrier.blockers && blocking.length > 0) {
       const named = blocking.map((s) => `${s.card_id.slice(0, 8)} "${byId.get(s.card_id)!.title}" (sent ${s.sent_at})`)
-      deps.journal(
+      lines.push(
         `wave barrier: waiting on ${blocking.length} sent item(s) before advancing the queue: ${named.join(', ')}; close a card or send it again if its order is lost`
       )
     }
-    namedBlockers = blockers
-    await advance(items, released.length > 0)
-    failures.recovered()
+    barrier.blockers = blockers
+    const say = speaker(lotId, source)
+    for (const line of lines) await say(line)
+    // A named lot that is interrupted, closed or held by another window is the operator's to move.
+    if (isNamedRoadmapLot(lotId) && !(execution?.state === 'running' && execution.held_by_window === true)) {
+      barrier.pending = false
+    } else {
+      await advance(lotId, barrier, items, released.length > 0, say)
+    }
+    barrier.failures.recovered()
+  }
+
+  const tickLot = async (lotId: string, barrier: LotBarrier): Promise<void> => {
+    // Overlapping reads could apply an older answer over a newer one.
+    if (barrier.ticking) return
+    barrier.ticking = true
+    try {
+      await read(lotId, barrier)
+    } catch (e) {
+      barrier.failures.failed(e)
+    } finally {
+      barrier.ticking = false
+    }
   }
 
   return {
-    track: (members) => {
+    track: (lotId, members) => {
       if (members.length === 0) return
-      tracked++
-      for (const m of members) waiting.add(m.id)
+      waitOn(
+        barrierOf(lotId),
+        members.map((m) => m.id)
+      )
     },
-    tick: async () => {
-      // Overlapping reads could apply an older answer over a newer one.
-      if (ticking) return
-      ticking = true
+    holds: async (lotId) => {
+      const barrier = barrierOf(lotId)
+      const trackedBefore = barrier.tracked
       try {
-        await read()
+        const { answer } = await readFresh(lotId)
+        if (barrier.tracked !== trackedBefore) return true
+        barrier.failures.recovered()
+        // A broker with no register takes no lot send: the dispatch says so.
+        if (!answer) return false
+        const blocking = waitingSends(answer.openSends, answer.items).map((s) => s.card_id)
+        // Only an id not yet waited on, so a repeated request never discards the tick's own reads.
+        waitOn(
+          barrier,
+          blocking.filter((id) => !barrier.waiting.has(id))
+        )
+        return blocking.length > 0
       } catch (e) {
-        failures.failed(e)
-      } finally {
-        ticking = false
+        barrier.failures.failed(e)
+        return true
       }
+    },
+    // Side by side, so a lot whose read hangs does not hold the others back.
+    tick: async () => {
+      await Promise.all([...barriers].map(([lotId, barrier]) => tickLot(lotId, barrier)))
     }
   }
 }
@@ -1235,8 +1434,8 @@ export interface DispatcherDeps {
   /** Called once per run; rejects when the capability cannot be read. */
   openRun: () => Promise<DispatchRun>
   target: AtomicWaveDeps['target']
-  /** Registers members the broker confirmed sent, so the auto-dispatch barrier waits on them. */
-  track: (members: DispatchedWaveMember[]) => void
+  /** Registers members of a lot the broker confirmed sent, so the auto-dispatch barrier waits on them. */
+  track: (lotId: string, members: DispatchedWaveMember[]) => void
   journal: (line: string) => void
   warn: (line: string) => void
   trace: (line: string) => void
@@ -1285,14 +1484,16 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
       const run = await deps.openRun()
       const port = run.port
       const gate = gateOf(lotId)
-      // A named send is never tracked: the watcher's barrier waits on the default queue alone.
-      const early = await gate.beforeDispatch(port, manual, () => {})
+      const early = await gate.beforeDispatch(port, manual, (members) => deps.track(lotId, members))
       if (early) return early
       tag = await lotTag(lotId, run.lotName, deps)
       if (port?.capability.lots !== 1) return refuse('lot_execution_not_started', 'this broker takes no lot send')
       if (port.runRef === null) return refuse('lot_execution_unproven', 'this window has no live run for its group')
       const state = await run.state(lotId)
       if (!state.execution && !manual) return refuse('lot_execution_not_started', 'only the operator starts a lot')
+      if (!manual && state.execution?.state !== 'running') {
+        return refuse('lot_execution_interrupted', 'its execution is interrupted until the operator resumes it')
+      }
       const lot: AtomicDispatchLot = state.execution
         ? { lot_id: lotId, epoch: state.execution.epoch }
         : { lot_id: lotId, epoch: null, closed_epoch: state.closed_epoch }
@@ -1309,7 +1510,7 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
           wave.map(toMember)
         )
       }
-      const { result, pending } = await dispatchWaveAtomic(normal, {
+      const { result, dispatched, pending } = await dispatchWaveAtomic(normal, {
         port,
         lot,
         target: deps.target,
@@ -1318,6 +1519,7 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
         warn: (line) => deps.warn(oneLine(`${tag}: ${line}`))
       })
       gate.remember(pending && { ...pending, label: `${tag}: ` })
+      deps.track(lotId, dispatched.map(toMember))
       return result
     } catch (e) {
       deps.traceError(`dispatch of ${tag} failed`, e)
@@ -1340,7 +1542,9 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
       const run = await deps.openRun()
       const port = run.port
       const gate = gateOf(DEFAULT_ROADMAP_LOT_ID)
-      const early = await gate.beforeDispatch(port, manual, deps.track)
+      const early = await gate.beforeDispatch(port, manual, (members) =>
+        deps.track(DEFAULT_ROADMAP_LOT_ID, members)
+      )
       if (early) return withReports(early)
       // Directive-only waves drain first; the guard bounds the loop should a done-write fail to advance it.
       for (let guard = 0; guard < 64; guard++) {
@@ -1368,7 +1572,7 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
         gate.remember(pending)
         // The same `dispatched` array feeds the barrier and the outcome reported to a
         // requesting agent, so the two can never name different cards.
-        deps.track(dispatched.map(toMember))
+        deps.track(DEFAULT_ROADMAP_LOT_ID, dispatched.map(toMember))
         announcedMembers.push(...dispatched.map(toMember))
         for (const { item, error } of failed) {
           deps.reportError(`wave member "${item.title}" failed to unqueue, not tracked`, error)
@@ -1473,17 +1677,25 @@ export function createAssigner(deps: AssignerDeps): Assigner {
   }
 }
 
+/** A call made while a poll runs shares it: two polls could serve one request twice. */
 export function createDispatchRequestPoller(deps: {
   run: () => Promise<void>
   reportFailure: (error: unknown) => void
 }): () => Promise<void> {
   const failures = createFailureReporter(deps.reportFailure)
-  return async () => {
+  let current: Promise<void> | null = null
+  const poll = async (): Promise<void> => {
     try {
       await deps.run()
       failures.recovered()
     } catch (e) {
       failures.failed(e)
     }
+  }
+  return () => {
+    current ??= poll().finally(() => {
+      current = null
+    })
+    return current
   }
 }

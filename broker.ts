@@ -174,6 +174,7 @@ import {
 } from "./shared/roadmap-lot.ts";
 import {
   formatLotExecutionRefusal,
+  isHeldByWindow,
   judgeLotExecution,
   lotExecutionInterruption,
   lotExecutionRefusalStatus,
@@ -183,6 +184,7 @@ import {
   type LotExecutionRefusal,
   type LotExecutionSubject,
   type LotInstanceSubject,
+  type LotRunWindow,
 } from "./shared/roadmap-execution.ts";
 import { resolveRoadmapDateFilter, type RoadmapDateWindow } from "./shared/roadmap-date-filter.ts";
 import {
@@ -329,6 +331,7 @@ import type {
   GraphDraftOpenResponse,
   GraphDraftStatus,
   DispatchRequest,
+  DispatchRequestAddLotRequest,
   DispatchRequestAddRequest,
   DispatchRequestAddResponse,
   DispatchRequestListRequest,
@@ -1967,6 +1970,16 @@ db.run(`
 db.run(
   `CREATE INDEX IF NOT EXISTS idx_dispatch_requests_project ON dispatch_requests(project_key, status)`
 );
+// All null for the default queue. A named lot's request records the execution it
+// was made to: its window (operator, group, run) and its epoch.
+for (const column of ["lot_id TEXT", "operator_id TEXT", "group_id TEXT", "run_ref TEXT", "epoch INTEGER"]) {
+  try {
+    db.run(`ALTER TABLE dispatch_requests ADD COLUMN ${column}`);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!msg.includes("duplicate column name")) log.error(`migration: ${msg}`);
+  }
+}
 
 // operator_id names a PERSON, not a host: two OS accounts on one machine share
 // a hostname but must never see each other's approvals.
@@ -2946,6 +2959,29 @@ function lotExecutionSubject(
     project_key: binding.project_key,
     instance_ref: instanceRef,
   };
+}
+
+type ProvenRunWindow = LotRunWindow & { operator_id: string; project_key: string };
+
+/**
+ * The window a run-credential proof over `body` speaks for, read from the stored
+ * token: a run_ref or group_id the body declares decides nothing, and the project
+ * it asks about must be the token's. Every tile of the window holds that
+ * credential, so this names a window, not its Deck.
+ */
+function proveRunWindow(
+  body: { auth?: ApprovalAuthProof } & Record<string, unknown>,
+  gate: InboxGate
+): ProvenRunWindow | LotRouteRefusal {
+  const identity = approvalAuth.authenticateInbox(body, "inbox-window-proof", gate);
+  if (isAuthError(identity)) return { ...identity, code: "lot_execution_unproven" };
+  // The operation table opens this gate to a run credential alone, which carries its run and project.
+  const { run_ref, group_id } = identity.inbox!;
+  const project_key = identity.project_key!;
+  if (project_key !== body.project_key) {
+    return { error: "this run credential was minted for another project", status: 403, code: "lot_execution_unproven" };
+  }
+  return { operator_id: identity.operator_id, project_key, run_ref, group_id };
 }
 
 /** The lot's execution that is not closed, with an interruption already due recorded. */
@@ -8153,7 +8189,14 @@ function handleRoadmapLotGrant(
   const route = "/roadmap/lot/execution/grant";
   const author = resolveRoadmapAuthor(body, "/roadmap/lot/execution/grant");
   if ("error" in author) return refusedLotAuthor(author);
-  const projectKey = readLotProjectKey(body.project_key);
+  // A caller that does not know its project key is read from its own registration.
+  const registered =
+    body.project_key === undefined && author.instance_token
+      ? (db.query("SELECT project_key FROM peers WHERE instance_token = ?").get(author.instance_token) as {
+          project_key: string | null;
+        } | null)
+      : null;
+  const projectKey = readLotProjectKey(body.project_key ?? registered?.project_key);
   if (typeof projectKey !== "string") return projectKey;
   const { lot_id: lotId, to_peer_id: toPeerId } = body;
   if (typeof lotId !== "string" || !isNamedRoadmapLot(lotId) || !lotId) {
@@ -8213,7 +8256,7 @@ function resolveExecutionRequest(
     isNamedRoadmapLot(lotId) &&
     !db.query("SELECT 1 FROM roadmap_lots WHERE project_key = ? AND id = ?").get(projectKey, lotId)
   ) {
-    return { error: `unknown lot '${lotId}' in this project`, status: 404, code: "lot_unknown" };
+    return unknownLot(lotId);
   }
   return { operatorId: author.operator_id, author, projectKey, lotId };
 }
@@ -8230,11 +8273,18 @@ function resolveNamedLotWrite(
   return request;
 }
 
-/** Read in the caller's transaction: a closed lot takes no further write. */
+const unknownLot = (lotId: string): LotRouteRefusal => ({
+  error: `unknown lot '${lotId}' in this project`,
+  status: 404,
+  code: "lot_unknown",
+});
+
+/** The lot while it is open. Read in the caller's transaction: a closed lot takes no further write. */
 function openRoadmapLot(projectKey: string, lotId: string): RoadmapLot | LotRouteRefusal {
   const lot = db
     .query("SELECT * FROM roadmap_lots WHERE project_key = ? AND id = ?")
-    .get(projectKey, lotId) as RoadmapLot;
+    .get(projectKey, lotId) as RoadmapLot | null;
+  if (!lot) return unknownLot(lotId);
   return lot.closed_at === null ? lot : { error: `lot '${lotId}' is closed`, status: 409, code: "lot_closed" };
 }
 
@@ -8400,7 +8450,18 @@ function handleRoadmapLotExecutionState(
 ): RoadmapLotExecutionStateResponse | LotRouteRefusal {
   const request = resolveExecutionRequest(body, "/roadmap/lot/execution/state");
   if ("error" in request) return request;
-  const { operatorId, projectKey, lotId } = request;
+  const { operatorId, lotId } = request;
+  let window: ProvenRunWindow | null = null;
+  if (body.window_auth !== undefined) {
+    // The run signs the project and the lot it asks about, nothing the operator's proof covers.
+    const proven = proveRunWindow(
+      { project_key: request.projectKey, lot_id: lotId, auth: body.window_auth },
+      INBOX_GATES.lotExecutionState
+    );
+    if ("error" in proven) return proven;
+    window = proven;
+  }
+  const projectKey = window?.project_key ?? request.projectKey;
   const read = db.transaction((): RoadmapLotExecutionStateResponse => {
     const execution = isNamedRoadmapLot(lotId) ? openLotExecution(projectKey, lotId) : null;
     const ranked = db
@@ -8424,6 +8485,7 @@ function handleRoadmapLotExecutionState(
             interrupted_at: execution.interrupted_at,
             interrupted_reason: execution.interrupted_reason,
             own: execution.operator_id === operatorId,
+            held_by_window: isHeldByWindow(operatorId, window, execution),
           }
         : null,
       open_sends: openLotSends(projectKey, lotId).map((send) => ({
@@ -13959,6 +14021,11 @@ type DispatchRequestRow = {
   resolved_at: string | null;
   /** JSON of a DispatchRequestOutcome, or NULL while pending. */
   outcome: string | null;
+  lot_id: string | null;
+  operator_id: string | null;
+  group_id: string | null;
+  run_ref: string | null;
+  epoch: number | null;
 };
 
 /** How long /dispatch-request/add may hold its response open. */
@@ -13996,6 +14063,8 @@ function rowToDispatchRequest(row: DispatchRequestRow): DispatchRequest {
     created_at: row.created_at,
     resolved_at: row.resolved_at,
     outcome,
+    // Field by field: the window and the epoch of a lot request never leave the broker.
+    ...(row.lot_id === null ? {} : { lot_id: row.lot_id }),
   };
 }
 
@@ -16841,17 +16910,14 @@ function handleGraphDraftOpen(
  * Authorization is deliberately not widened: who may trigger a wave that
  * contains cards it didn't write is closed by visibility, not permission -- the
  * response names the cards dispatched and tiles hit, so a caller triggering
- * someone else's wave sees exactly that in its own reply.
+ * someone else's wave sees exactly that in its own reply. A named lot's wave is
+ * the exception: the controller of its execution alone requests it.
  */
 async function handleDispatchRequestAdd(
-  body: DispatchRequestAddRequest
-): Promise<DispatchRequestAddResponse | { error: string; status: number }> {
-  const peer = resolveProvenGraphDraftPeer(
-    graphDraftScopeDeps,
-    body,
-    "/dispatch-request/add",
-    (message, meta) => log.warn(message, meta)
-  );
+  body: DispatchRequestAddRequest | DispatchRequestAddLotRequest,
+  route: "/dispatch-request/add" | "/dispatch-request/add-lot"
+): Promise<DispatchRequestAddResponse | { error: string; status: number } | LotRouteRefusal> {
+  const peer = resolveProvenGraphDraftPeer(graphDraftScopeDeps, body, route, (message, meta) => log.warn(message, meta));
   if (isGraphDraftAuthError(peer)) return peer;
   if (!peer.projectKey) {
     return {
@@ -16860,20 +16926,69 @@ async function handleDispatchRequestAdd(
     };
   }
 
-  const row: DispatchRequestRow = {
-    id: randomUUID(),
-    project_key: peer.projectKey,
-    from_peer: peer.peerId,
-    status: "pending",
-    created_at: new Date().toISOString(),
-    resolved_at: null,
-    outcome: null,
-  };
-  db.run(
-    `INSERT INTO dispatch_requests (id, project_key, from_peer, status, created_at, resolved_at, outcome)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [row.id, row.project_key, row.from_peer, row.status, row.created_at, row.resolved_at, row.outcome]
-  );
+  const asked = "lot_id" in body ? body.lot_id : undefined;
+  let lotId: string | null = null;
+  if (route === "/dispatch-request/add-lot") {
+    if (typeof asked !== "string" || !asked || !isNamedRoadmapLot(asked)) {
+      return invalidLotRequest("lot_id must name a lot");
+    }
+    lotId = asked;
+  } else if (asked !== undefined) {
+    return invalidLotRequest("a named lot is requested through /dispatch-request/add-lot");
+  }
+  const projectKey = peer.projectKey;
+
+  const park = db.transaction((): DispatchRequestRow | LotRouteRefusal => {
+    let held: LotExecution | null = null;
+    if (lotId !== null) {
+      const admitted = admitLotWaveRequest(peer.peerId, String(body.instance_token).trim(), projectKey, lotId);
+      if ("error" in admitted) return admitted;
+      held = admitted;
+      // The Deck sends one wave per pending request: a repeat is the same request.
+      const pending = db
+        .query(
+          "SELECT * FROM dispatch_requests WHERE project_key = ? AND lot_id = ? AND epoch = ? AND status = 'pending'"
+        )
+        .get(projectKey, lotId, held.epoch) as DispatchRequestRow | null;
+      if (pending) return pending;
+    }
+    const parked: DispatchRequestRow = {
+      id: randomUUID(),
+      project_key: projectKey,
+      from_peer: peer.peerId,
+      status: "pending",
+      created_at: new Date().toISOString(),
+      resolved_at: null,
+      outcome: null,
+      lot_id: lotId,
+      operator_id: held?.operator_id ?? null,
+      group_id: held?.group_id ?? null,
+      run_ref: held?.run_ref ?? null,
+      epoch: held?.epoch ?? null,
+    };
+    db.run(
+      `INSERT INTO dispatch_requests
+         (id, project_key, from_peer, status, created_at, resolved_at, outcome, lot_id, operator_id, group_id, run_ref, epoch)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        parked.id,
+        parked.project_key,
+        parked.from_peer,
+        parked.status,
+        parked.created_at,
+        parked.resolved_at,
+        parked.outcome,
+        parked.lot_id,
+        parked.operator_id,
+        parked.group_id,
+        parked.run_ref,
+        parked.epoch,
+      ]
+    );
+    return parked;
+  });
+  const row = park();
+  if ("error" in row) return row;
 
   const waitSec = Math.max(
     0,
@@ -16897,10 +17012,10 @@ async function handleDispatchRequestAdd(
     const onResolved = (request: DispatchRequest): void => settle(request);
     const timer = setTimeout(() => {
       // Re-read rather than settle on the in-memory `row`, which is a snapshot
-      // taken at INSERT time and says "pending" forever. Today no resolve can
-      // slip past us -- the INSERT, this executor and the set.add below all run
-      // in ONE synchronous tick, so a waiter is always registered before the
-      // event loop can serve /dispatch-request/resolve -- but that invariant is
+      // taken when it was parked or found, and says "pending" forever. Today no
+      // resolve can slip past us -- that read, this executor and the set.add
+      // below all run in ONE synchronous tick, so a waiter is always registered
+      // before the event loop can serve a settlement -- but that invariant is
       // a property of this function's current shape, not of the feature: a
       // future path that flips the row WITHOUT going through
       // resolveDispatchRequestWaiters would make the snapshot a lie. Reading
@@ -16922,17 +17037,107 @@ async function handleDispatchRequestAdd(
   });
 }
 
-/** The Deck's read: what is parked and waiting for it on this project. */
+/**
+ * The execution a lot's wave is requested from, given to its proven controller
+ * alone. Read in the caller's transaction.
+ */
+function admitLotWaveRequest(
+  peerId: string,
+  token: string,
+  projectKey: string,
+  lotId: string
+): LotExecution | LotRouteRefusal {
+  const lot = openRoadmapLot(projectKey, lotId);
+  if ("error" in lot) return lot;
+  const { group_id } = db.query("SELECT group_id FROM peers WHERE instance_token = ?").get(token) as {
+    group_id: string;
+  };
+  const judged = judgeNamedLot(
+    projectKey,
+    lotId,
+    lotExecutionSubject({ by: peerId, proven: true, instance_token: token, group_id }),
+    { kind: "request" },
+    "/dispatch-request/add-lot",
+    `a wave request from '${peerId}'`
+  );
+  return "error" in judged ? judged : judged.execution!;
+}
+
+/** Why the execution a pending lot request was made to cannot serve it, or null while it runs. */
+function staleLotRequest(row: DispatchRequestRow): LotRouteRefusal["code"] | null {
+  const lot = openRoadmapLot(row.project_key, row.lot_id!);
+  if ("error" in lot) return lot.code;
+  const execution = openLotExecution(row.project_key, row.lot_id!);
+  if (!execution) return "lot_execution_not_started";
+  if (execution.epoch !== row.epoch) return "lot_execution_stale";
+  return execution.state === "interrupted" ? "lot_execution_interrupted" : null;
+}
+
+/** No window serves a request of an execution that ended, so the broker answers it. */
+function settleStaleLotRequests(projectKey: string): void {
+  const pending = db
+    .query("SELECT * FROM dispatch_requests WHERE project_key = ? AND status = 'pending' AND lot_id IS NOT NULL")
+    .all(projectKey) as DispatchRequestRow[];
+  for (const row of pending) {
+    const code = staleLotRequest(row);
+    if (code === null) continue;
+    log.info(`dispatch-request: settled a lot request its execution cannot serve (${code})`, {
+      id: row.id,
+      lot_id: row.lot_id,
+    });
+    settleDispatchRequest(row, { cards: [], note: code });
+  }
+}
+
+function settleDispatchRequest(row: DispatchRequestRow, outcome: DispatchRequestOutcome): DispatchRequest {
+  const settled: DispatchRequestRow = {
+    ...row,
+    status: "done",
+    resolved_at: new Date().toISOString(),
+    outcome: JSON.stringify(outcome),
+  };
+  db.run("UPDATE dispatch_requests SET status = 'done', resolved_at = ?, outcome = ? WHERE id = ?", [
+    settled.resolved_at,
+    settled.outcome,
+    row.id,
+  ]);
+  const request = rowToDispatchRequest(settled);
+  resolveDispatchRequestWaiters(request);
+  return request;
+}
+
+/**
+ * The Deck's read: what is parked and waiting for it on this project. A named
+ * lot's request is served only to a caller proving the run credential of the
+ * window that holds it, so neither a bearer alone nor a Deck without lots reads
+ * its id or sends it into the default queue.
+ */
 function handleDispatchRequestList(
   body: DispatchRequestListRequest
-): DispatchRequestListResponse | { error: string; status: number } {
+): DispatchRequestListResponse | { error: string; status: number } | LotRouteRefusal {
   if (!body.project_key || typeof body.project_key !== "string") {
     return { error: "project_key is required", status: 400 };
   }
+  if (body.lots !== undefined && typeof body.lots !== "boolean") return invalidLotRequest("lots must be a boolean");
+  let window: ProvenRunWindow | null = null;
+  if (body.lots === true) {
+    const proven = proveRunWindow(
+      body as unknown as { auth?: ApprovalAuthProof } & Record<string, unknown>,
+      INBOX_GATES.dispatchRequestList
+    );
+    if ("error" in proven) return proven;
+    window = proven;
+  }
+  const projectKey = window?.project_key ?? body.project_key;
+  settleStaleLotRequests(projectKey);
   let sql = "SELECT * FROM dispatch_requests WHERE project_key = ?";
+  sql += window
+    ? " AND (lot_id IS NULL OR (operator_id = ? AND group_id = ? AND run_ref = ?))"
+    : " AND lot_id IS NULL";
   if (!body.include_done) sql += " AND status = 'pending'";
   sql += " ORDER BY created_at, id";
-  const rows = db.query(sql).all(body.project_key) as DispatchRequestRow[];
+  const own = window ? [window.operator_id, window.group_id, window.run_ref] : [];
+  const rows = db.query(sql).all(projectKey, ...own) as DispatchRequestRow[];
   return { requests: rows.map(rowToDispatchRequest) };
 }
 
@@ -16956,22 +17161,7 @@ function handleDispatchRequestResolve(
     .get(body.id) as DispatchRequestRow | null;
   if (!row) return { error: "unknown dispatch request", status: 404 };
   if (row.status === "done") return { request: rowToDispatchRequest(row) };
-
-  const outcome = sanitizeDispatchOutcome(body.outcome);
-  const resolvedAt = new Date().toISOString();
-  db.run("UPDATE dispatch_requests SET status = 'done', resolved_at = ?, outcome = ? WHERE id = ?", [
-    resolvedAt,
-    JSON.stringify(outcome),
-    row.id,
-  ]);
-  const request = rowToDispatchRequest({
-    ...row,
-    status: "done",
-    resolved_at: resolvedAt,
-    outcome: JSON.stringify(outcome),
-  });
-  resolveDispatchRequestWaiters(request);
-  return { request };
+  return { request: settleDispatchRequest(row, sanitizeDispatchOutcome(body.outcome)) };
 }
 
 const TILE_PEERS_MAX = 64;
@@ -17155,6 +17345,7 @@ const server = Bun.serve<WsData>({
           delegation_policy: DELEGATION_POLICY,
           untracked_reply_version: UNTRACKED_REPLY_VERSION,
           atomic_dispatch: atomicDispatchCapability(BROKER_ID),
+          dispatch_request_lots: 1,
           // Only a replica has an upstream to be online against; on the other
           // modes the field is absent rather than a misleading `true`.
           ...(BROKER_MODE === "replica"
@@ -17711,17 +17902,20 @@ const server = Bun.serve<WsData>({
           }
           return Response.json(result);
         }
-        case "/dispatch-request/add": {
-          const result = await handleDispatchRequestAdd(body as DispatchRequestAddRequest);
+        case "/dispatch-request/add":
+        case "/dispatch-request/add-lot": {
+          const result = await handleDispatchRequestAdd(body as DispatchRequestAddRequest, path);
           if ("error" in result) {
-            return Response.json({ error: result.error }, { status: result.status });
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
           }
           return Response.json(result);
         }
         case "/dispatch-request/list": {
           const result = handleDispatchRequestList(body as DispatchRequestListRequest);
           if ("error" in result) {
-            return Response.json({ error: result.error }, { status: result.status });
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
           }
           return Response.json(result);
         }

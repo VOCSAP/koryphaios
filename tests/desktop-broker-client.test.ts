@@ -1,8 +1,9 @@
 import { test, expect, afterEach } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { initDeckLog, onDeckError } from "../desktop/src/main/log.ts";
 import {
   resolveBrokerEndpoint,
   adoptedBrokerNotice,
@@ -14,8 +15,11 @@ import {
   purgeOperatorInbox,
   replyOperatorInbox,
   fetchDispatchRequests,
-  resolveDispatchRequest
+  resolveDispatchRequest,
+  type WindowSigner
 } from "../desktop/src/main/broker-client.ts";
+import { INBOX_GATES } from "../shared/approval.ts";
+import type { ApprovalAuthProof } from "../shared/types.ts";
 
 const dirs: string[] = [];
 function tmpConfig(content: object): string {
@@ -585,4 +589,233 @@ test("resolveDispatchRequest throws on a non-2xx response, so the caller never b
       { endpoint: { url: "http://x", token: null }, fetchFn }
     )
   ).rejects.toThrow("dispatch-request/resolve failed: 409");
+});
+
+// ----- requests of named lots -----
+
+const PROOF = { kind: "session" } as unknown as ApprovalAuthProof;
+
+/** A window signer answering `proof`, recording what it was asked to sign, as it was at that time. */
+function windowProving(proof: ApprovalAuthProof | null) {
+  const signed: [Record<string, unknown>, string][] = [];
+  const sign: WindowSigner = (payload, gate) => {
+    signed.push([{ ...payload }, gate]);
+    return proof;
+  };
+  return { signed, sign };
+}
+
+/** A broker answering /health with `health` and the list with `requests`, recording what it was asked. */
+function requestBroker(health: Record<string, unknown>, requests: unknown[] = []) {
+  const asked: string[] = [];
+  const bodies: Record<string, unknown>[] = [];
+  const fetchFn = (async (u: string | URL | Request, init?: RequestInit) => {
+    const path = new URL(String(u)).pathname;
+    asked.push(path);
+    if (path === "/health") return Response.json(health);
+    bodies.push(JSON.parse(init!.body as string));
+    return Response.json({ requests });
+  }) as unknown as typeof fetch;
+  return { asked, bodies, deps: { endpoint: { url: "http://broker:7899", token: null }, fetchFn } };
+}
+
+test("fetchDispatchRequests asks for lot requests with a proof over exactly the rest of the body it sends", async () => {
+  const broker = requestBroker({ dispatch_request_lots: 1 });
+  const window = windowProving(PROOF);
+  await fetchDispatchRequests("k", broker.deps, window.sign);
+  expect(window.signed).toEqual([[{ project_key: "k", lots: true }, INBOX_GATES.dispatchRequestList]]);
+  expect(broker.bodies).toEqual([{ ...window.signed[0]![0], auth: PROOF }]);
+});
+
+test("fetchDispatchRequests signs every list anew", async () => {
+  const broker = requestBroker({ dispatch_request_lots: 1 });
+  const window = windowProving(PROOF);
+  await fetchDispatchRequests("k", broker.deps, window.sign);
+  await fetchDispatchRequests("k", broker.deps, window.sign);
+  expect(window.signed).toHaveLength(2);
+});
+
+test.each<[string, Record<string, unknown>]>([
+  ["says nothing of lot requests", {}],
+  ["names another version of them", { dispatch_request_lots: 2 }]
+])("fetchDispatchRequests never asks for lot requests a broker whose health %s", async (_name, health) => {
+  const broker = requestBroker(health);
+  const window = windowProving(PROOF);
+  await fetchDispatchRequests("k", broker.deps, window.sign);
+  expect([window.signed, broker.bodies]).toEqual([[], [{ project_key: "k" }]]);
+});
+
+test("fetchDispatchRequests asks for the default requests alone when the window has no proof to give", async () => {
+  const broker = requestBroker({ dispatch_request_lots: 1 });
+  await fetchDispatchRequests("k", broker.deps, windowProving(null).sign);
+  expect(broker.bodies).toEqual([{ project_key: "k" }]);
+});
+
+test("fetchDispatchRequests without a window reads no health and asks for the default requests alone", async () => {
+  const broker = requestBroker({ dispatch_request_lots: 1 });
+  await fetchDispatchRequests("k", broker.deps, null);
+  expect([broker.asked, broker.bodies]).toEqual([["/dispatch-request/list"], [{ project_key: "k" }]]);
+});
+
+test("fetchDispatchRequests keeps the lot a request names", async () => {
+  const requests = [{ id: "r1" }, { id: "r2", lot_id: "lot-release" }];
+  const read = await fetchDispatchRequests("k", requestBroker({}, requests).deps);
+  expect(read.map((r) => r.lot_id)).toEqual([undefined, "lot-release"]);
+});
+
+test.each<[string, unknown]>([
+  ["a number", 7],
+  ["null", null],
+  ["empty", ""],
+  ["the default queue's id", "default"]
+])("fetchDispatchRequests answers and leaves out a request whose lot_id is %s, traced to the file once", async (_name, lotId) => {
+  const dir = mkdtempSync(join(tmpdir(), "dispatch-request-log-"));
+  const journal: string[] = [];
+  initDeckLog(dir);
+  onDeckError((scope, text) => journal.push(`[${scope}] ${text}`));
+  try {
+    const bad = `bad-${JSON.stringify(lotId)}`;
+    const requests = [{ id: "r1" }, { id: bad, lot_id: lotId }, { id: "r3", lot_id: "lot-release" }];
+    const broker = requestBroker({}, requests);
+    const read = await fetchDispatchRequests("k", broker.deps);
+    expect(read.map((r) => r.id)).toEqual(["r1", "r3"]);
+    await fetchDispatchRequests("k", broker.deps);
+    const answer = { id: bad, outcome: { cards: [], note: "lot_id names no lot" } };
+    expect(broker.bodies.filter((b) => "id" in b)).toEqual([answer, answer]);
+    expect(broker.asked.filter((p) => p === "/dispatch-request/resolve")).toHaveLength(2);
+    const traced = readFileSync(join(dir, "main.log"), "utf-8").split(
+      `dispatch request ${bad} refused: its lot_id is empty or the default queue's`
+    );
+    expect(traced).toHaveLength(2);
+    expect(journal).toEqual([]);
+  } finally {
+    onDeckError(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** A broker serving lot requests whose list route gives the next of `answers`, recording each body. */
+function listAnswering(...answers: (() => Response)[]) {
+  const bodies: Record<string, unknown>[] = [];
+  const fetchFn = (async (u: string | URL | Request, init?: RequestInit) => {
+    if (new URL(String(u)).pathname === "/health") return Response.json({ dispatch_request_lots: 1 });
+    bodies.push(JSON.parse(init!.body as string));
+    return answers.shift()!();
+  }) as unknown as typeof fetch;
+  return { bodies, deps: { endpoint: { url: "http://broker:7899", token: null }, fetchFn } };
+}
+
+const refusedWith = (status: number, code: string) => () => Response.json({ error: "refused", code }, { status });
+const defaultsOnly = () => Response.json({ requests: [{ id: "r1" }] });
+
+test.each([401, 403])("a run proof refused with %p rereads the list without lots, traced to the file alone", async (status) => {
+  const dir = mkdtempSync(join(tmpdir(), "dispatch-proof-log-"));
+  const journal: string[] = [];
+  initDeckLog(dir);
+  onDeckError((scope, text) => journal.push(`[${scope}] ${text}`));
+  try {
+    const broker = listAnswering(refusedWith(status, "lot_execution_unproven"), defaultsOnly);
+    const read = await fetchDispatchRequests(`refused-${status}`, broker.deps, windowProving(PROOF).sign);
+    expect(read.map((r) => r.id)).toEqual(["r1"]);
+    expect(broker.bodies).toEqual([
+      { project_key: `refused-${status}`, lots: true, auth: PROOF },
+      { project_key: `refused-${status}` }
+    ]);
+    expect(readFileSync(join(dir, "main.log"), "utf-8")).toContain(`refused the run proof (${status})`);
+    expect(journal).toEqual([]);
+  } finally {
+    onDeckError(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.each<[string, () => Response, string]>([
+  ["a broker failure", refusedWith(500, "lot_execution_unproven"), "failed: 500"],
+  ["a refused body", refusedWith(400, "lot_invalid_request"), "failed: 400"],
+  ["a 401 with no code", () => Response.json({ error: "bad token" }, { status: 401 }), "failed: 401"],
+  ["a 403 of another code", refusedWith(403, "lot_execution_held"), "failed: 403"],
+  ["a 403 that is not JSON", () => new Response("denied", { status: 403 }), "failed: 403"],
+  [
+    "a lost connection",
+    () => {
+      throw new TypeError("connection refused");
+    },
+    "connection refused"
+  ],
+  ["an unreadable answer", () => new Response("{", { status: 200 }), "JSON"]
+])("a list answered by %s is not reread", async (_name, answer, message) => {
+  const broker = listAnswering(answer, defaultsOnly);
+  await expect(fetchDispatchRequests("k", broker.deps, windowProving(PROOF).sign)).rejects.toThrow(message);
+  expect(broker.bodies).toHaveLength(1);
+});
+
+test("a refused list that carried no proof is not reread", async () => {
+  const broker = listAnswering(refusedWith(401, "lot_execution_unproven"), defaultsOnly);
+  await expect(fetchDispatchRequests("k", broker.deps, windowProving(null).sign)).rejects.toThrow("failed: 401");
+  expect(broker.bodies).toHaveLength(1);
+});
+
+/** Reads `times` lists in a row, and says how many lines of the Deck's log hold `line` after each. */
+async function tracedAfterEach(line: string, reads: (() => Promise<unknown>)[]) {
+  const dir = mkdtempSync(join(tmpdir(), "dispatch-edge-log-"));
+  const journal: string[] = [];
+  initDeckLog(dir);
+  onDeckError((scope, text) => journal.push(`[${scope}] ${text}`));
+  try {
+    const counts: number[] = [];
+    for (const read of reads) {
+      await read();
+      const file = join(dir, "main.log");
+      counts.push(existsSync(file) ? readFileSync(file, "utf-8").split(line).length - 1 : 0);
+    }
+    expect(journal).toEqual([]);
+    return counts;
+  } finally {
+    onDeckError(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("a lasting refusal of the run proof is traced once, and again after a signed list was accepted", async () => {
+  const refused = refusedWith(401, "lot_execution_unproven");
+  const broker = listAnswering(refused, defaultsOnly, refused, defaultsOnly, defaultsOnly, refused, defaultsOnly);
+  const read = () => fetchDispatchRequests("lasting-refusal", broker.deps, windowProving(PROOF).sign);
+  expect(await tracedAfterEach("refused the run proof", [read, read, read, read])).toEqual([1, 1, 1, 2]);
+});
+
+test("a health that cannot be read leaves the default requests served, traced to the file once per outage", async () => {
+  let healthy = false;
+  const bodies: unknown[] = [];
+  const fetchFn = (async (u: string | URL | Request, init?: RequestInit) => {
+    if (new URL(String(u)).pathname === "/health") {
+      return healthy ? Response.json({ dispatch_request_lots: 1 }) : new Response("down", { status: 503 });
+    }
+    bodies.push(JSON.parse(init!.body as string));
+    return defaultsOnly();
+  }) as unknown as typeof fetch;
+  const window = windowProving(PROOF);
+  const read = async () => {
+    const requests = await fetchDispatchRequests("sick-health", { endpoint: { url: "http://sick:1", token: null }, fetchFn }, window.sign);
+    expect(requests.map((r) => r.id)).toEqual(["r1"]);
+  };
+  const recover = async () => {
+    healthy = true;
+    await read();
+    healthy = false;
+  };
+  expect(await tracedAfterEach("/health cannot be read", [read, read, recover, read])).toEqual([1, 1, 1, 2]);
+  expect(bodies[0]).toEqual({ project_key: "sick-health" });
+  expect(window.signed).toHaveLength(1);
+});
+
+test("an unusable request that cannot be answered is traced once, and the others are still served", async () => {
+  const fetchFn = (async (u: string | URL | Request) =>
+    String(u).endsWith("/dispatch-request/resolve")
+      ? new Response("down", { status: 500 })
+      : Response.json({ requests: [{ id: "r1" }, { id: "stuck", lot_id: "" }] })) as unknown as typeof fetch;
+  const read = async () => {
+    const requests = await fetchDispatchRequests("k", { endpoint: { url: "http://stuck:1", token: null }, fetchFn });
+    expect(requests.map((r) => r.id)).toEqual(["r1"]);
+  };
+  expect(await tracedAfterEach("dispatch request stuck could not be answered", [read, read])).toEqual([1, 1]);
 });

@@ -246,6 +246,8 @@ const GATE_OPERATIONS = {
   [INBOX_GATES.purge]: ["inbox-purge"],
   [INBOX_GATES.reply]: ["inbox-reply"],
   [INBOX_GATES.tileTelemetry]: ["tile-telemetry"],
+  [INBOX_GATES.dispatchRequestList]: ["inbox-window-proof"],
+  [INBOX_GATES.lotExecutionState]: ["inbox-window-proof"],
 } as const satisfies Record<InboxGate, readonly ApprovalOperation[]>;
 
 const V1_ONLY_OPERATIONS: ReadonlySet<ApprovalOperation> = new Set<ApprovalOperation>([

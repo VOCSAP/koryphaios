@@ -22,6 +22,7 @@ import {
   getRoadmapContextLiveLength,
   parseRoadmapContext,
 } from "./roadmap-append.ts";
+import { isNamedRoadmapLot } from "./roadmap-lot.ts";
 import { queuedItems, wavesOf } from "../desktop/src/shared/workflow.ts";
 import { coreLogDir, createLogger } from "./logger.ts";
 
@@ -82,8 +83,10 @@ export function formatRoadmapItemLine(item: RoadmapItem): string {
   const alsoHeld = contested ? ` [also held elsewhere: ${contested}]` : "";
   const inactive = item.inactive ? " [INACTIVE -- do not claim]" : "";
   const queueRank = item.queue !== null ? ` queue:${item.queue}` : "";
+  // The whole id: the lot routes match it exactly.
+  const lot = isNamedRoadmapLot(item.lot_id) ? ` lot:${item.lot_id}` : "";
   const triage = item.triage !== null ? ` triage:${item.triage}` : "";
-  return `[${item.id.slice(0, 8)}] ${item.kind} · ${item.priority} · value:${item.value} effort:${item.effort} · ${item.status}${triage}${queueRank}${lock}${alsoHeld}${inactive} — ${item.title}${tags}`;
+  return `[${item.id.slice(0, 8)}] ${item.kind} · ${item.priority} · value:${item.value} effort:${item.effort} · ${item.status}${triage}${queueRank}${lot}${lock}${alsoHeld}${inactive} — ${item.title}${tags}`;
 }
 
 function formatRoadmapQueueOrder(items: RoadmapItem[]): string {

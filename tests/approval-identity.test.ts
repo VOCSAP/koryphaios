@@ -397,7 +397,7 @@ describe("token purpose x operation (stored purpose decides, refusal by default)
   // Written out in full on purpose: the table under test is not re-derived here.
   const EXPECTED: Record<ApprovalTokenPurpose, ApprovalOperation[]> = {
     legacy: ["add", "wait", "withdraw"],
-    run: ["add", "wait", "withdraw", "inbox-register", "inbox-deposit", "inbox-author-proof"],
+    run: ["add", "wait", "withdraw", "inbox-register", "inbox-deposit", "inbox-author-proof", "inbox-window-proof"],
     mandate: ["inbox-list", "inbox-close"],
   };
 

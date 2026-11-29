@@ -61,6 +61,7 @@ export type LotExecutionAct =
   | { kind: "grant"; grantee: LotInstanceSubject | null }
   | { kind: "start"; controller: LotInstanceSubject | null; after: number; lastClosed: number }
   | { kind: "dispatch"; target: LotInstanceSubject | null; epoch: number }
+  | { kind: "request" }
   | { kind: "resume"; controller: LotInstanceSubject | null; epoch: number }
   | { kind: "close"; epoch: number }
   | { kind: "settle"; epoch: number };
@@ -95,6 +96,24 @@ const refuse = (code: LotExecutionRefusal): LotExecutionVerdict => ({ ok: false,
 
 const signsRunOf = (window: LotRunWindow | null, holder: LotRunWindow): boolean =>
   window !== null && window.run_ref === holder.run_ref && window.group_id === holder.group_id;
+
+/**
+ * Whether the window that proved itself with its run credential processes the
+ * lot. An operator names a person who may run several windows, so `window` is
+ * never what a signed body declares.
+ */
+export function isHeldByWindow(
+  readerOperatorId: string,
+  window: (LotRunWindow & { operator_id: string }) | null,
+  execution: LotExecution
+): boolean {
+  return (
+    window !== null &&
+    readerOperatorId === execution.operator_id &&
+    window.operator_id === execution.operator_id &&
+    signsRunOf(window, execution)
+  );
+}
 
 /** An operator names as controller only its own proven session, in this project and in the run it signs. */
 const isSignedController = (
@@ -166,6 +185,11 @@ export function judgeLotExecution(request: LotExecutionRequest): LotExecutionVer
     if (subject.operator_id !== execution.operator_id) return blocked("lot_execution_held");
     if (act.epoch !== execution.epoch) return refuse("lot_execution_stale");
     return { ok: true, effect: act.kind === "close" ? "close" : "continue" };
+  }
+  if (act.kind === "request") {
+    if (subject.kind !== "instance" || !isController(subject)) return blocked("lot_execution_held");
+    if (execution.state === "interrupted") return refuse("lot_execution_interrupted");
+    return { ok: true, effect: "continue" };
   }
   if (act.kind === "grant") {
     if (subject.kind !== "instance" || !isController(subject)) return blocked("lot_execution_held");

@@ -60,6 +60,7 @@ function harness(over: { context?: Partial<LotGestureContext>; lead?: string | n
   const traced: { message: string; error: unknown }[] = [];
   const journalled: string[] = [];
   const dispatched: string[] = [];
+  const resumed: string[] = [];
   const gestures = createLotGestures({
     open: () => ({
       endpoint: { url: over.url ?? `http://127.0.0.1:${stub.port}`, token: null },
@@ -74,10 +75,11 @@ function harness(over: { context?: Partial<LotGestureContext>; lead?: string | n
       dispatched.push(lotId);
       return { sent: true, title: lotId };
     },
+    resumed: (lotId) => resumed.push(lotId),
     trace: (message, error) => traced.push({ message, error }),
     reportError: (message) => journalled.push(message)
   });
-  return { gestures, traced, journalled, dispatched };
+  return { gestures, traced, journalled, dispatched, resumed };
 }
 
 /** Each channel with the arguments a renderer sends, the route it must reach and the fields it must carry. */
@@ -165,8 +167,18 @@ test.each<[string, Parameters<typeof harness>[0], string]>([
   ["a run published for another group", { context: { run: { ...RUN, groupId: "other" } } }, "lot_execution_unproven"],
   ["no session to hand the lot to", { lead: null }, "no_lead"]
 ])("a resume with %s sends nothing", async (_name, over, code) => {
-  expect(await harness(over).gestures.resume("lot-1", 4)).toEqual({ ok: false, code } as never);
-  expect(requests).toEqual([]);
+  const h = harness(over);
+  expect(await h.gestures.resume("lot-1", 4)).toEqual({ ok: false, code } as never);
+  expect([requests, h.resumed]).toEqual([[], []]);
+});
+
+test("a resume tells the watcher its lot once the broker accepted it, and never when it refused", async () => {
+  const h = harness();
+  await h.gestures.resume("lot-1", 4);
+  expect(h.resumed).toEqual(["lot-1"]);
+  respond = () => Response.json({ error: "held", code: "lot_execution_held" }, { status: 409 });
+  await h.gestures.resume("lot-2", 4);
+  expect(h.resumed).toEqual(["lot-1"]);
 });
 
 const DETAIL = "broker detail that stays in main";
@@ -226,6 +238,7 @@ test("through the Deck's own sinks, a broker's refusal text reaches main.log and
       open: () => ({ endpoint: { url: `http://127.0.0.1:${stub.port}`, token: null }, projectKey: "project", groupId: "group", groupSecretHash: null, run: null }),
       lead: () => null,
       dispatch: async () => ({ sent: false }),
+      resumed: () => {},
       trace: (message, error) => logWarn("roadmap", message, error),
       reportError: (message) => reportError("roadmap", message)
     });

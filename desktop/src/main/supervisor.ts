@@ -131,7 +131,14 @@ export function deckLeadScriptPath(mcpScriptPath: string): string {
   return join(dirname(mcpScriptPath), 'server-deck.mjs')
 }
 
-const DECK_MOUNT_REGISTRY = [...TEAM_LEAD_DECK_TOOLS, 'roadmap_dispatch']
+/** The roadmap tools each role's kory-deck mount adds to its Deck tools. */
+const ROADMAP_MOUNT_TOOLS: Record<DeckRole, readonly string[]> = {
+  // Only a lead controls a lot, so only a lead grants a worker its cards.
+  lead: ['roadmap_dispatch', 'roadmap_lot_grant'],
+  supervisor: ['roadmap_dispatch']
+}
+
+const DECK_MOUNT_REGISTRY = [...TEAM_LEAD_DECK_TOOLS, ...ROADMAP_MOUNT_TOOLS.lead]
 
 /**
  * The writers are the only author of a ceiling, so an invalid one is raised
@@ -157,7 +164,7 @@ function buildDeckControlMcpConfig(
     DECK_CONTROL_TOKEN: input.controlToken,
     [DECK_CEILING_ENV]: checkedCeiling(
       DECK_CEILING_ENV,
-      toolsAllowlist.length === 0 ? [] : [...toolsAllowlist, 'roadmap_dispatch'],
+      toolsAllowlist.length === 0 ? [] : [...toolsAllowlist, ...ROADMAP_MOUNT_TOOLS[role]],
       DECK_MOUNT_REGISTRY
     ),
     [DECK_ROLE_ENV]: role

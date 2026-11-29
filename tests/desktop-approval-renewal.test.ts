@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ApprovalRuntime, approvalCredFileName, MANDATE_WAIT_MS } from "../desktop/src/main/approval-runtime.ts";
 import { deriveTokenId } from "../desktop/src/main/approval-auth.ts";
+import { INBOX_GATES } from "../shared/approval.ts";
 import { onDeckError } from "../desktop/src/main/log.ts";
 import type { SecretCipher } from "../desktop/src/main/scope-secrets.ts";
 import { reachedWithin } from "./_bounded-await.ts";
@@ -91,6 +92,30 @@ afterAll(() => {
 });
 
 describe("ApprovalRuntime token renewal", () => {
+  test("a run proof asked while disarm clears the renewal timer is refused", async () => {
+    const timing = clock();
+    globalThis.fetch = withOperatorTrustBroker((async () =>
+      response({
+        token_id: "token-run",
+        expires_at: "2030-01-02T00:00:00.000Z",
+        capabilities: { renew_only: true, inbox_provenance: 1 }
+      })) as typeof fetch);
+    const sign = (): unknown => instance.signAsRun({ project_key: projectKey, lots: true }, INBOX_GATES.dispatchRequestList);
+    const duringClear: unknown[] = [];
+    const clear = timing.options.clearTimeout;
+    timing.options.clearTimeout = (timer: unknown): void => {
+      duringClear.push(sign());
+      clear(timer);
+    };
+    const instance = runtime(stateDir(), "sign-teardown", timing);
+    expect(await instance.arm()).toBe(true);
+    expect(sign(), "non-vacuity: the armed window signs").not.toBeNull();
+
+    await instance.disarm();
+
+    expect(duringClear).toEqual([null]);
+  });
+
   test("a broker without renew_only capability arms once without scheduling renewal", async () => {
     const timing = clock();
     const errors: string[] = [];

@@ -7,7 +7,8 @@
 import { execFileSync } from 'node:child_process'
 import { reportError } from './log'
 import { normalizeRemoteUrl, resolveProjectKey } from '../../../shared/project-key'
-import type { BrokerEndpoint } from './broker-client'
+import { INBOX_GATES } from '../../../shared/approval'
+import type { BrokerEndpoint, WindowSigner } from './broker-client'
 import type {
   AtomicDispatchDelivery,
   AtomicDispatchIntent,
@@ -732,7 +733,8 @@ function lotExecutionView(raw: unknown): RoadmapLotExecutionView | null {
     !isText(e.started_at) ||
     !isTextOrNull(e.interrupted_at) ||
     !isTextOrNull(e.interrupted_reason) ||
-    typeof e.own !== 'boolean'
+    typeof e.own !== 'boolean' ||
+    (e.held_by_window !== undefined && typeof e.held_by_window !== 'boolean')
   ) {
     return null
   }
@@ -744,7 +746,8 @@ function lotExecutionView(raw: unknown): RoadmapLotExecutionView | null {
     started_at: e.started_at,
     interrupted_at: e.interrupted_at,
     interrupted_reason: e.interrupted_reason,
-    own: e.own
+    own: e.own,
+    ...(e.held_by_window === undefined ? {} : { held_by_window: e.held_by_window })
   }
 }
 
@@ -789,19 +792,27 @@ function lotQueuedCard(q: Record<string, unknown>): RoadmapLotQueuedCard | null 
   }
 }
 
-/** What the broker's send register and execution say of one lot; an answer that is not wholly readable throws. */
+/**
+ * What the broker's send register and execution say of one lot; an answer that is
+ * not wholly readable throws. `held_by_window` is answered to a `window` proof
+ * alone, and a proof the broker rejects refuses the whole read.
+ */
 export async function fetchLotExecutionState(
   endpoint: BrokerEndpoint,
   projectKey: string,
   lotId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  window?: WindowSigner | null
 ): Promise<RoadmapLotExecutionStateResponse> {
   const path = '/roadmap/lot/execution/state'
+  // The run proof covers these two fields alone, and the operator's proof covers it.
+  const asked = { project_key: projectKey, lot_id: lotId }
+  const windowAuth = window?.(asked, INBOX_GATES.lotExecutionState)
   const res = recordOf(
     await roadmapPost<unknown>(
       endpoint,
       path,
-      await signedAsOperator({ by: DECK_AUTHOR, project_key: projectKey, lot_id: lotId }),
+      await signedAsOperator({ by: DECK_AUTHOR, ...asked, ...(windowAuth ? { window_auth: windowAuth } : {}) }),
       signal
     )
   )
@@ -879,10 +890,11 @@ const answeredCards = (raw: unknown): RoadmapItem[] | null => wholeList(raw, san
 /** Every lot of the project, closed ones included. A broker that says nothing of writing takes no write. */
 export async function listRoadmapLots(
   endpoint: BrokerEndpoint,
-  projectKey: string
+  projectKey: string,
+  signal?: AbortSignal
 ): Promise<RoadmapLotListResponse> {
   const path = '/roadmap/lot/list'
-  const res = recordOf(await roadmapPost<unknown>(endpoint, path, { project_key: projectKey }))
+  const res = recordOf(await roadmapPost<unknown>(endpoint, path, { project_key: projectKey }, signal))
   const lots = res ? wholeList(res.lots, lotRecord) : null
   if (!res || !lots || lots.some((lot) => lot.project_key !== projectKey)) {
     throw new Error(`${path}: the answer is not readable`)

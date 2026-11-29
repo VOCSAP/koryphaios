@@ -1029,6 +1029,31 @@ describe("lot execution identity", () => {
     expect(closed.status, JSON.stringify(closed.body)).toBe(200);
   });
 
+  test("a grant naming no project is judged in the project of the caller's own registration", async () => {
+    const lot = await createNamedLot(broker, PK, "grant without project", [{ title: "granted card" }]);
+    seedLotExecution(broker, lot, { run, controller });
+    const worker = await attest(run, "/work/lot-grant-no-project");
+    const grant = (fields: Record<string, unknown>) =>
+      post<{ code?: string; epoch?: number }>(`${broker.url}/roadmap/lot/execution/grant`, {
+        lot_id: lot.lotId,
+        to_peer_id: worker.peer_id,
+        by: controller.peer_id,
+        instance_token: controller.instance_token,
+        ...fields,
+      });
+
+    const unknown = await grant({ instance_token: crypto.randomUUID() });
+    expect([unknown.status, unknown.body.code]).toEqual([401, "lot_unauthorized"]);
+    const elsewhere = await grant({ project_key: "github.com/vocsap/grant-elsewhere" });
+    expect([elsewhere.status, elsewhere.body.code]).toEqual([409, "lot_execution_not_started"]);
+    expect((await grant({ project_key: "" })).body.code).toBe("lot_invalid_request");
+
+    const res = await grant({});
+
+    expect([res.status, res.body.epoch], JSON.stringify(res.body)).toEqual([200, 1]);
+    expect((await claim(worker, lot.ids[0]!)).status).toBe(200);
+  });
+
   test("the controller alone grants a worker, and only a session of its own run and group", async () => {
     const mandated = await createNamedLot(broker, PK, "mandated lot", [{ title: "mandated card" }]);
     seedLotExecution(broker, mandated, { run, controller });

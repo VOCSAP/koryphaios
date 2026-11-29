@@ -2089,6 +2089,8 @@ export interface DispatchRequest {
   resolved_at: string | null; // ISO timestamp
   /** Null until the Deck resolves it — never an empty success. */
   outcome: DispatchRequestOutcome | null;
+  /** The named lot whose wave is requested; absent for the default queue. */
+  lot_id?: string;
 }
 
 export interface DispatchRequestAddRequest {
@@ -2104,6 +2106,17 @@ export interface DispatchRequestAddRequest {
   wait_sec?: number;
 }
 
+/**
+ * /dispatch-request/add-lot: a named lot's wave, accepted from the controller of
+ * its running execution alone. A broker without lot requests answers 404, where
+ * its /dispatch-request/add would park the request for the default queue.
+ */
+export interface DispatchRequestAddLotRequest {
+  instance_token?: unknown;
+  wait_sec?: number;
+  lot_id: string;
+}
+
 export interface DispatchRequestAddResponse {
   request: DispatchRequest;
 }
@@ -2111,6 +2124,10 @@ export interface DispatchRequestAddResponse {
 export interface DispatchRequestListRequest {
   project_key?: string;
   include_done?: boolean;
+  /** Also lists the requests of the named lots the proving window holds. */
+  lots?: boolean;
+  /** With `lots: true`, a session proof of the window's run credential over the rest of this body. */
+  auth?: ApprovalAuthProof;
 }
 
 export interface DispatchRequestListResponse {

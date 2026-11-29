@@ -1,6 +1,6 @@
 // Membership is independent of the queue rank: a dispatched card leaves the queue and stays in its lot.
 
-import type { AtomicDispatchIntent, RoadmapItem } from "./types.ts";
+import type { ApprovalAuthProof, AtomicDispatchIntent, RoadmapItem } from "./types.ts";
 
 /**
  * Lot of the queue that carries no name. A real id and never null, because
@@ -124,7 +124,8 @@ export interface RoadmapLotOrderResponse {
 
 /** The controller of a lot's execution mandates one session of its own Kory run. */
 export interface RoadmapLotGrantRequest extends RoadmapLotAuthorFields {
-  project_key: string;
+  /** Absent: the project of the caller's own registration. */
+  project_key?: string;
   lot_id: string;
   to_peer_id: string;
 }
@@ -140,6 +141,11 @@ export interface RoadmapLotExecutionStateRequest extends RoadmapLotAuthorFields 
   project_key: string;
   /** The default queue is accepted: it has sends and no execution. */
   lot_id: string;
+  /**
+   * A session proof of the window's run credential over `{ project_key, lot_id }`,
+   * for `held_by_window`.
+   */
+  window_auth?: ApprovalAuthProof;
 }
 
 /** What an operator reads of an execution: no run, no instance digest. */
@@ -153,6 +159,8 @@ export interface RoadmapLotExecutionView {
   interrupted_reason: string | null;
   /** The signing operator holds it. */
   own: boolean;
+  /** The window whose run proof the read carries holds it; false without one, absent from a broker that does not say. */
+  held_by_window?: boolean;
 }
 
 /** One send still waited on: its card is neither closed, sent again nor set aside. */

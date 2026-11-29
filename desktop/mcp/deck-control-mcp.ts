@@ -1,7 +1,7 @@
 import { createInterface } from 'node:readline'
 import { hostname } from 'node:os'
 import { readSessionIdentityFile } from '../../shared/peer-cache.ts'
-import { handleRoadmapDispatch, type CompanionIdentity } from '../../shared/roadmap-dispatch.ts'
+import { handleRoadmapDispatch, handleRoadmapLotGrant, type CompanionIdentity } from '../../shared/roadmap-dispatch.ts'
 import { isToolAllowed, resolveToolAllowlist, TOOLS_ENV_VAR } from '../../shared/tool-allowlist.ts'
 import { brokerHeaders, brokerUrl, loadBrokerConfig } from '../../shared/broker-config.ts'
 import { DECK_CEILING_ENV, DECK_ROLE_ENV, resolveMountCeiling, resolveMountRole } from '../../shared/mount-ceiling.ts'
@@ -282,13 +282,28 @@ const TOOLS = [
   },
   {
     name: 'roadmap_dispatch',
-    description: "Run the roadmap queue's head wave in this Deck. It has no arguments.",
-    inputSchema: { type: 'object', properties: {} }
+    description: 'Run the head wave of the queue, or of a named lot you control, in this Deck.',
+    inputSchema: { type: 'object', properties: { lot_id: { type: 'string' } } }
+  },
+  {
+    name: 'roadmap_lot_grant',
+    description: 'Let a worker of your run claim cards of a running lot you control.',
+    inputSchema: {
+      type: 'object',
+      properties: { lot_id: { type: 'string' }, peer_id: { type: 'string' } },
+      required: ['lot_id', 'peer_id']
+    }
   }
 ]
 
+/** Served by this process straight from the broker, on the tile's own peer proof, never through the Deck. */
+const BROKER_TOOLS: Record<string, typeof handleRoadmapDispatch> = {
+  roadmap_dispatch: handleRoadmapDispatch,
+  roadmap_lot_grant: handleRoadmapLotGrant
+}
+
 // The Deck writes the ceiling and the role into this entry's env; a missing or
-// malformed one serves nothing. CLAUDE_PEERS_TOOLS only narrows roadmap_dispatch further.
+// malformed one serves nothing. CLAUDE_PEERS_TOOLS only narrows the broker tools further.
 const REGISTRY = TOOLS.map((t) => t.name)
 const CEILING = resolveMountCeiling(DECK_CEILING_ENV, process.env[DECK_CEILING_ENV], REGISTRY)
 const ROLE = resolveMountRole(process.env[DECK_ROLE_ENV])
@@ -297,7 +312,7 @@ const FILTERED_TOOLS: typeof TOOLS =
   GRANTED === null
     ? []
     : TOOLS.filter((t) => GRANTED.includes(t.name)).filter(
-        (t) => t.name !== 'roadmap_dispatch' || isToolAllowed(PEERS_ALLOWLIST, t.name)
+        (t) => !(t.name in BROKER_TOOLS) || isToolAllowed(PEERS_ALLOWLIST, t.name)
       )
 
 const SUPERVISOR_INSTRUCTIONS =
@@ -402,8 +417,9 @@ async function handle(req: JsonRpcRequest): Promise<void> {
         })
       }
       try {
-        if (name === 'roadmap_dispatch') {
-          return reply(req.id, await handleRoadmapDispatch(await resolveCompanionIdentity(), ROADMAP_DISPATCH_ENDPOINT))
+        const brokerTool = BROKER_TOOLS[name]
+        if (brokerTool) {
+          return reply(req.id, await brokerTool(await resolveCompanionIdentity(), ROADMAP_DISPATCH_ENDPOINT, args))
         }
         const result = await callControl(name, args)
         return reply(req.id, {

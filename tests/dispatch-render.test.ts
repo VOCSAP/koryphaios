@@ -34,6 +34,42 @@ test("dispatch rendering keeps refused and pending targets outside the hit line"
   expect(text).toContain("pending: slow");
 });
 
+test("a parked request for a lot promises no run from a Deck that does not hold it", () => {
+  const parked = { ...request(null), status: "pending" as const, resolved_at: null };
+
+  const named = renderDispatchOutcome({ ...parked, lot_id: "lot-7" });
+
+  expect(named).toContain("lot lot-7");
+  expect(named).toContain("only the Deck window holding that lot can run it");
+  expect(named).toContain("Do not assume it ran");
+  expect(named).not.toContain("the Deck runs it and announces");
+  expect(renderDispatchOutcome(parked)).toContain("the Deck runs it and announces");
+});
+
+test("a lot request answered with a lot code says that nothing ran and why", () => {
+  for (const [code, why] of [
+    ["lot_closed", "the lot is closed"],
+    ["lot_execution_not_started", "the execution it was made to is closed"],
+    ["lot_execution_stale", "a new execution replaced the one it was made to"],
+    ["lot_execution_interrupted", "the execution is interrupted until the operator resumes it"],
+    ["lot_execution_held", "the broker refused it"],
+  ] as const) {
+    const text = renderDispatchOutcome({ ...request({ cards: [], note: code }), lot_id: "lot-7" });
+
+    expect(text).toContain("Nothing ran for lot lot-7");
+    expect(text).toContain(`${why} (${code})`);
+    expect(text).not.toContain("Dispatch ran");
+    expect(text).not.toContain("Nothing in the queue was eligible");
+  }
+
+  for (const other of [
+    request({ cards: [], note: "lot_closed" }),
+    { ...request({ cards: [], note: "the head wave holds no card" }), lot_id: "lot-7" },
+  ]) {
+    expect(renderDispatchOutcome(other)).toContain("Dispatch ran, and dispatched NOTHING");
+  }
+});
+
 test("dispatch rendering treats omitted supplemental outcomes as empty", () => {
   const text = renderDispatchOutcome(request({
     cards: [{
