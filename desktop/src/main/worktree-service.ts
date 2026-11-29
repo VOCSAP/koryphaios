@@ -145,6 +145,6 @@ export function runWorktreeInit(worktreePath: string, command: string): void {
   const cmd = command.trim()
   if (!cmd) return
   exec(cmd, { cwd: worktreePath, timeout: 10 * 60_000 }, (err) => {
-    if (err) reportError('worktree', `init '${cmd}' failed in ${worktreePath}: ${err.message}`)
+    if (err) reportError('worktree', `init '${cmd}' failed in ${worktreePath}`, err)
   })
 }

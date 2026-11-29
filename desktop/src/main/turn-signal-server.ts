@@ -8,7 +8,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Socket } from 'node:net'
 import { parseTurnSignal, TURN_SIGNAL_LIMITS, type TurnSignal, type TurnSignalRefusal } from '../../hooks/turn-signal-wire'
 import { loopbackSocketOwner, runSocketOwnerHelper, type SocketOwnerDeps } from './avatar-socket-owner'
-import { logInfo, reportError } from './log'
+import { logInfo, logWarn, reportError } from './log'
 import { tileOfClaude, type ProcessRow, type TilePty } from './tile-process-owner'
 
 export const TURN_SIGNAL_PLATFORM_SUPPORT: Readonly<Record<string, boolean>> = {
@@ -30,7 +30,6 @@ export const HEADERS_TIMEOUT_MS = 5_000
 
 const LOAD_ID = /^[A-Za-z0-9_-]{8,64}$/
 const MAX_ANNOUNCED_LOADS = 8
-const MAX_FAILURE_DETAIL = 200
 const LOOPBACK = '127.0.0.1'
 
 export interface TileRef {
@@ -148,9 +147,9 @@ function readBody(req: IncomingMessage, limit: number): Promise<Body> {
 }
 
 /** One line per key and window, naming how many were held back since the last one. */
-function limitedTrace(emit: (message: string) => void, now: () => number, label: string) {
+function limitedTrace(emit: (message: string, error?: unknown) => void, now: () => number, label: string) {
   const last = new Map<string, { at: number; suppressed: number }>()
-  return (key: string, detail?: string): void => {
+  return (key: string, error?: unknown): void => {
     const entry = last.get(key)
     if (entry && now() - entry.at < REFUSAL_TRACE_WINDOW_MS) {
       entry.suppressed++
@@ -158,7 +157,7 @@ function limitedTrace(emit: (message: string) => void, now: () => number, label:
     }
     const more = entry && entry.suppressed > 0 ? ` (${entry.suppressed} more since the last trace)` : ''
     last.set(key, { at: now(), suppressed: 0 })
-    emit(`${label}: ${key}${detail === undefined ? '' : ` [${detail}]`}${more}`)
+    emit(`${label}: ${key}${more}`, error)
   }
 }
 
@@ -169,7 +168,15 @@ export function startTurnSignalServer(deps: TurnSignalServerDeps, opts: { port?:
   const report = deps.report ?? ((message, error) => reportError('turn-signal', message, error))
   const now = deps.now ?? Date.now
   const traceRefusal = limitedTrace(deps.trace ?? ((message) => logInfo('turn-signal', message)), now, 'turn signal refused')
-  const traceFailure = limitedTrace((message) => report(message), now, 'turn signal failure')
+  // An identity error can quote a command's output: the log file alone keeps it.
+  const traceFailure = limitedTrace(
+    (message, error) => {
+      logWarn('turn-signal', message, error)
+      report(`${message}, detail in the Deck log file`)
+    },
+    now,
+    'turn signal failure'
+  )
   const listeners = new Map<string, (event: TurnSignalEvent) => void>()
   const sources = new Map<string, TileSource>()
   const identities = new WeakMap<Socket, Promise<TileRef | null>>()
@@ -242,7 +249,7 @@ export function startTurnSignalServer(deps: TurnSignalServerDeps, opts: { port?:
       tile = await identify(req.socket)
     } catch (error) {
       if (error instanceof IdentityBusy) return refuse(503, 'identity-busy')
-      traceFailure('identity-unavailable', (error instanceof Error ? error.message : String(error)).slice(0, MAX_FAILURE_DETAIL))
+      traceFailure('identity-unavailable', error)
       return refuse(503, 'identity-unavailable', false)
     }
     if (!tile) return refuse(403, 'unknown-process')

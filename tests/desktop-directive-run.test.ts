@@ -306,8 +306,9 @@ test("context clear reports a refused /clear and releases its reservation", asyn
 
   expect(outcome).toBe("busy-timeout");
   expect(releases).toEqual(["deposit-1:attempt-1"]);
-  expect(errors).toHaveLength(1);
-  expect(errors[0]?.message).toContain("busy-timeout");
+  expect(errors).toEqual([
+    { message: 'context clear failed for "lead-a1b2"', error: new Error("/clear not injected (busy-timeout)") }
+  ]);
 });
 
 test("context clear releases after a rotation wait fails and reports the failure", async () => {

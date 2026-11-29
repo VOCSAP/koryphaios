@@ -145,7 +145,7 @@ test('returns missing without logging an error and reports read JSON validation 
   expect(log).not.toContain('[serve-config] serve.json is missing')
   expect(log).toContain('[serve-config] could not read serve.json')
   expect(log).toContain('[serve-config] invalid serve.json')
-  expect(log).toContain('[serve-config] rejected serve.json: version: must be 1')
+  expect(log).toMatch(/\[serve-config\] rejected serve\.json .*version: must be 1/)
 })
 
 test('rejects an invalid type for every declared field', async () => {

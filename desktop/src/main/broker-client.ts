@@ -28,7 +28,7 @@ import type {
 } from '../../../shared/types'
 import { INBOX_GATES, type InboxGate } from '../../../shared/approval'
 import { isNamedRoadmapLot } from '../../../shared/roadmap-lot'
-import { logWarn } from './log'
+import { BrokerAnswerError, logWarn } from './log'
 import type { DeckBrokerMode } from '../shared/types'
 import type { PeerTelemetrySnapshot } from '../../../shared/peer-telemetry'
 
@@ -199,7 +199,7 @@ export async function readContextTransactionResponse(
         : typeof body.reason === 'string'
           ? `context transaction ${request.action} refused: ${body.reason}`
           : ''
-    throw new Error(detail || `context transaction ${request.action} failed: ${response.status}`)
+    throw new BrokerAnswerError(detail || `context transaction ${request.action} failed: ${response.status}`, response.status)
   }
   const result = (await response.json()) as { state?: unknown; attempt_id?: unknown; resume_delivery?: unknown }
   if (request.action === 'reserve') {

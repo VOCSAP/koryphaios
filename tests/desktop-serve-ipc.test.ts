@@ -222,6 +222,7 @@ test('reports a run that failed during its preparation as a failure', async () =
   const h = harness({ allowed: [dir], stateAfter: { status: 'failed', error: 'login shell environment capture failed' } })
 
   expect(await h.ipc.start(dir)).toMatchObject({ ok: false, reason: 'failed', message: 'login shell environment capture failed' })
+  expect(h.errors).toEqual(['serve start refused (failed)'])
 })
 
 test('re-reads serve.json on every start, so a changed command needs a new approval', async () => {

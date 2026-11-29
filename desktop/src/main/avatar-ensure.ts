@@ -65,7 +65,7 @@ export type AvatarEnsureOutcome =
   | { action: 'already-running' }
   | { action: 'started' }
   | { action: 'no-rendezvous'; waitedMs: number }
-  | { action: 'failed'; reason: string }
+  | { action: 'failed'; error: unknown }
 
 export interface AvatarEnsureDeps {
   autoAttachEnabled(): boolean
@@ -83,7 +83,7 @@ export async function ensureAvatar(deps: AvatarEnsureDeps): Promise<AvatarEnsure
   try {
     await deps.spawn(launch)
   } catch (error) {
-    return { action: 'failed', reason: error instanceof Error ? error.message : String(error) }
+    return { action: 'failed', error }
   }
   for (let attempt = 0; attempt < AVATAR_ENSURE_ATTEMPTS; attempt += 1) {
     await deps.sleep(AVATAR_ENSURE_POLL_MS)

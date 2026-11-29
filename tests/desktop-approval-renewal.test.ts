@@ -217,7 +217,7 @@ describe("ApprovalRuntime token renewal", () => {
     timing.planned[0]!.callback();
     await nextTurn();
     expect(errors).toEqual([
-      "could not renew the session credential: /approval/token-mint failed: broker unavailable: 503"
+      "could not renew the session credential (HTTP 503), detail in the Deck log file"
     ]);
     expect(timing.planned).toEqual([
       expect.objectContaining({ cleared: false }),

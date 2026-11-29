@@ -33,9 +33,11 @@ export function createServeIpc(deps: ServeIpcDeps) {
 
   const status = (): ServeChannelState => ({ ...deps.serve.state(), dir: servedDir })
 
+  const refused = (reason: ServeStartRefusal, message: string): ServeChannelStartResult => ({ ok: false, reason, message, state: status() })
+
   const refuse = (reason: ServeStartRefusal, message: string, error?: unknown): ServeChannelStartResult => {
     deps.reportError('serve', `serve start refused (${reason}): ${message}`, error)
-    return { ok: false, reason, message, state: status() }
+    return refused(reason, message)
   }
 
   const start = async (requested: unknown): Promise<ServeChannelStartResult> => {
@@ -73,7 +75,11 @@ export function createServeIpc(deps: ServeIpcDeps) {
     if (started.outcome === 'quitting') return refuse('quitting', 'the Deck is quitting')
     if (started.outcome === 'refused') return refuse('refused', 'the serve action was not approved')
     servedDir = dir
-    if (started.state.status === 'failed') return refuse('failed', started.state.error ?? 'the dev server failed to start')
+    if (started.state.status === 'failed') {
+      // The run reported its error when it failed; the state text quotes it, so it stays out of this line.
+      deps.reportError('serve', 'serve start refused (failed)')
+      return refused('failed', started.state.error ?? 'the dev server failed to start')
+    }
     return { ok: true, dir, state: { ...started.state, dir } }
   }
 

@@ -32,7 +32,7 @@ export interface LocateDeps {
   /** The operator's home directory, so a hand-written `~/...` entry resolves. */
   homeDir: string
   /** Trace sink for a claude.json that cannot be parsed (the fallback still runs). */
-  warn: (message: string) => void
+  warn: (message: string, error: unknown) => void
 }
 
 /**
@@ -52,7 +52,7 @@ export function locateBrokerScript(
     try {
       parsed = JSON.parse(raw)
     } catch (e) {
-      deps.warn(`${claudeJsonPath} is not valid JSON, the claude-peers MCP entry cannot be read: ${e instanceof Error ? e.message : String(e)}`)
+      deps.warn(`${claudeJsonPath} is not valid JSON, the claude-peers MCP entry cannot be read`, e)
       parsed = null
     }
     const entry = mcpEntry(parsed, 'claude-peers')
@@ -180,7 +180,7 @@ export type EnsureOutcome =
   | { action: 'already-running' }
   | { action: 'not-found' }
   | { action: 'started'; script: string; source: BrokerScriptLocation['source'] }
-  | { action: 'failed'; script: string; reason: string }
+  | { action: 'failed'; script: string; reason: string; error?: unknown }
 
 export interface EnsureDeps {
   /** GET <url>/health: true when the broker answers 2xx. */
@@ -214,7 +214,7 @@ export async function ensureLoopbackBroker(
   try {
     deps.spawn(located.command, located.script, located.env)
   } catch (e) {
-    return { action: 'failed', script: located.script, reason: e instanceof Error ? e.message : String(e) }
+    return { action: 'failed', script: located.script, reason: e instanceof Error ? e.message : String(e), error: e }
   }
   const attempts = deps.attempts ?? 30
   const pollMs = deps.pollMs ?? 200

@@ -110,7 +110,7 @@ export function runClearReloadInTurn(
       if (cleared !== 'written') {
         const error = new Error(`/clear not injected (${cleared})`)
         journal(`clear_reload -> "${peerId}": /clear not injected (${cleared})`)
-        host.reportError?.(`context clear failed for "${peerId}": ${error.message}`, error)
+        host.reportError?.(`context clear failed for "${peerId}"`, error)
         announceFailure?.(peerId, cleared)
         return cleared
       }

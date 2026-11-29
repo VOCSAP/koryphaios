@@ -220,15 +220,29 @@ export function logWarn(scope: string, message: string, context?: unknown): void
   else console.error(logLine(`[${scope}] ${message}` + renderContext(context)))
 }
 
+export class BrokerAnswerError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
+  ) {
+    super(message)
+  }
+}
+
+// A paired phone reads the journal, so a message quoting the broker stays out of it.
+// A SyntaxError message quotes the text that failed to parse.
+function journalDetail(error: unknown): string {
+  if (error === undefined) return ''
+  if (error instanceof BrokerAnswerError) return ` (HTTP ${error.status}), detail in the Deck log file`
+  if (error instanceof SyntaxError) return ' (unreadable JSON), detail in the Deck log file'
+  return `: ${error instanceof Error ? error.message : String(error)}`
+}
+
 export function reportError(scope: string, message: string, error?: unknown): void {
   try {
     if (current) current.error(`[${scope}] ${message}`, error)
     else console.error(logLine(`[${scope}] ${message}` + renderContext(error)))
-    const detail =
-      error === undefined
-        ? ''
-        : `: ${error instanceof Error ? error.message : String(error)}`
-    errorListener?.(scope, `${message}${detail}`)
+    errorListener?.(scope, `${message}${journalDetail(error)}`)
   } catch {
     // A reporting failure must never cascade.
   }

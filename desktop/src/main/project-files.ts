@@ -36,9 +36,9 @@ export function isWorkspaceId(id: unknown): id is string {
 export function assertWorkspaceId(id: unknown): asserts id is string {
   if (isWorkspaceId(id)) return
   const shown = typeof id === 'string' ? JSON.stringify(id.slice(0, 80)) : typeof id
-  const error = new Error(`refused workspace id ${shown}`)
-  reportError('workspace', error.message)
-  throw error
+  const refusal = `refused workspace id ${shown}`
+  reportError('workspace', refusal)
+  throw new Error(refusal)
 }
 
 /** Two refs name the same stored workspace only when project, folder and id all agree. */

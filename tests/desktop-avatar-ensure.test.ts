@@ -144,13 +144,14 @@ test('gives a cold start fifteen seconds before reporting no rendezvous, which i
 })
 
 test('fails with the real reason, without polling, when the spawn emits error asynchronously', async () => {
+  const missing = new Error('spawn C:/missing/electron.exe ENOENT')
   const { deps, sleeps } = ensureDeps({
     spawn: () =>
       new Promise<void>((_resolve, reject) => {
-        setTimeout(() => reject(new Error('spawn C:/missing/electron.exe ENOENT')), 0)
+        setTimeout(() => reject(missing), 0)
       })
   })
-  expect(await ensureAvatar(deps)).toEqual({ action: 'failed', reason: 'spawn C:/missing/electron.exe ENOENT' })
+  expect(await ensureAvatar(deps)).toEqual({ action: 'failed', error: missing })
   expect(sleeps).toEqual([])
 })
 

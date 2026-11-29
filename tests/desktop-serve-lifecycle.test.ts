@@ -61,18 +61,18 @@ const stop: Step = () => ({ kind: 'Stop' })
 const quit: Step = () => ({ kind: 'Quit' })
 const quitDeadline: Step = () => ({ kind: 'QuitDeadline' })
 const prepared: Step = (s) => ({ kind: 'Prepared', op: s.op, launch: LAUNCH })
-const prepareFailed: Step = (s) => ({ kind: 'PrepareFailed', op: s.op, message: 'no free port' })
+const prepareFailed: Step = (s) => ({ kind: 'PrepareFailed', op: s.op, error: 'no free port' })
 const spawned: Step = (s) => ({ kind: 'Spawned', op: s.op, pid: PID })
-const spawnFailed: Step = (s) => ({ kind: 'SpawnFailed', op: s.op, message: 'spawn ENOENT' })
-const logFailed: Step = (s) => ({ kind: 'LogFailed', op: s.op, message: 'session dir closed' })
+const spawnFailed: Step = (s) => ({ kind: 'SpawnFailed', op: s.op, error: 'spawn ENOENT' })
+const logFailed: Step = (s) => ({ kind: 'LogFailed', op: s.op, error: 'session dir closed' })
 const probeAnswered = (status: number): Step => (s) => ({ kind: 'ProbeAnswered', op: s.op, status })
-const probeFailed: Step = (s) => ({ kind: 'ProbeFailed', op: s.op, message: 'ECONNREFUSED' })
+const probeFailed: Step = (s) => ({ kind: 'ProbeFailed', op: s.op, error: 'ECONNREFUSED' })
 const signalResult = (signal: ServePosixSignal, outcome: 'sent' | 'absent' | 'failed', code?: string): Step => (s) => ({
   kind: 'SignalResult',
   op: s.op,
   signal,
   outcome,
-  ...(code ? { code, message: code } : {})
+  ...(code ? { code, error: code } : {})
 })
 function probeOf(state: ServeLifecycleState): number | null {
   return state.phase.kind === 'stopping' ? state.phase.probe : null
@@ -96,7 +96,7 @@ const groupProbedWith = (outcome: 'present' | 'absent' | 'failed', code: string 
   op: s.op,
   probeId: probeId(s),
   outcome,
-  ...(code ? { code, message: code } : {})
+  ...(code ? { code, error: code } : {})
 })
 const groupProbed = (outcome: 'present' | 'absent' | 'failed', code?: string): Step =>
   groupProbedWith(outcome, code, (s) => {
@@ -106,7 +106,7 @@ const groupProbed = (outcome: 'present' | 'absent' | 'failed', code?: string): S
   })
 const taskkillDone = (code: number): Step => (s) => ({ kind: 'TaskkillDone', op: s.op, code, stderr: code === 0 ? '' : 'Access denied.\r\n' })
 const childExited: Step = (s) => ({ kind: 'ChildExited', op: s.op, code: 1, signal: null })
-const childError: Step = (s) => ({ kind: 'ChildError', op: s.op, message: 'EPIPE' })
+const childError: Step = (s) => ({ kind: 'ChildError', op: s.op, error: 'EPIPE' })
 const fire = (kind: 'readyDeadline' | 'probeDelay' | 'grace'): Step => (s) => {
   const timerId = timerOf(s, kind)
   if (timerId === null) throw new Error(`no ${kind} timer armed`)

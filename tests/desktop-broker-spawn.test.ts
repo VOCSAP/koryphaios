@@ -3,7 +3,11 @@
 // how often a dead broker is relaunched.
 
 import { test, expect } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { Journal } from "../desktop/src/main/journal";
+import { initDeckLog, onDeckError, reportError } from "../desktop/src/main/log";
 import {
   ensureLoopbackBroker,
   locateBrokerScript,
@@ -98,6 +102,33 @@ test("an entry whose server.ts sibling does not exist is not trusted, and invali
   const invalid = locateDeps({ [CLAUDE_JSON]: "{ not json" }, [sibling]);
   expect(locateBrokerScript(CLAUDE_JSON, APP_ROOT, invalid.deps)?.source, "invalid JSON still reaches the fallback").toBe("app-root");
   expect(invalid.warnings.length, "the unreadable claude.json is traced, never swallowed").toBe(1);
+});
+
+test("a token beside the fault of an unparsable claude.json is in main.log and absent from the journal", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cp-claude-json-"));
+  try {
+    const claudeJson = join(dir, ".claude.json");
+    const token = ["fake", "Token", "Q7vX2mR9kL4p"].join("");
+    writeFileSync(claudeJson, `{"mcpServers":{"claude-peers":{"env":{"CLAUDE_PEERS_BROKER_TOKEN": ${token}}}}}`);
+    const main = initDeckLog(dir);
+    const journal = new Journal();
+    onDeckError((scope, text) => void journal.add("error", `[${scope}] ${text}`));
+
+    locateBrokerScript(claudeJson, APP_ROOT, {
+      readFile: (path) => readFileSync(path, "utf8"),
+      exists: () => false,
+      homeDir: dir,
+      warn: (message, error) => reportError("broker", message, error),
+    });
+    onDeckError(() => {});
+
+    expect(journal.list().map((e) => e.text)).toEqual([
+      `[broker] ${claudeJson} is not valid JSON, the claude-peers MCP entry cannot be read (unreadable JSON), detail in the Deck log file`,
+    ]);
+    expect(readFileSync(main.file, "utf8")).toContain(token);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 const RELAY_ROOT = "/home/op/koryphaios";
@@ -197,11 +228,13 @@ test("a silent loopback is spawned from the located script and reported once /he
 test("no script, a spawn that throws, or a broker that never answers are three distinct explicit failures", async () => {
   const none = ensureDeps({ locate: () => null });
   expect(await ensureLoopbackBroker("local", "http://127.0.0.1:7899", none.deps)).toEqual({ action: "not-found" });
-  const enoent = ensureDeps({ spawn: () => { throw new Error("spawn bun ENOENT"); } });
+  const thrown = new Error("spawn bun ENOENT");
+  const enoent = ensureDeps({ spawn: () => { throw thrown; } });
   expect(await ensureLoopbackBroker("local", "http://127.0.0.1:7899", enoent.deps)).toEqual({
     action: "failed",
     script: "/x/broker.ts",
     reason: "spawn bun ENOENT",
+    error: thrown,
   });
   const mute = ensureDeps({});
   const outcome = await ensureLoopbackBroker("local", "http://127.0.0.1:7899", mute.deps);

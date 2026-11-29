@@ -1792,7 +1792,7 @@ async function startLoopbackBroker(reason: 'startup' | 'outage' | 'manual'): Pro
         readFile: (p) => (existsSync(p) ? readFileSync(p, 'utf8') : null),
         exists: (p) => existsSync(p),
         homeDir: homedir(),
-        warn: (m) => reportError('broker', m)
+        warn: (m, e) => reportError('broker', m, e)
       }),
     spawn: (command, script, entryEnv) =>
       spawnDetachedBroker(command, script, entryEnv, {
@@ -1838,7 +1838,7 @@ async function startLoopbackBroker(reason: 'startup' | 'outage' | 'manual'): Pro
       }
       break
     case 'failed':
-      if (reason !== 'manual') reportError('broker', `loopback broker did not start from ${outcome.script}: ${outcome.reason}`)
+      if (reason !== 'manual') reportError('broker', `loopback broker did not start from ${outcome.script}`, outcome.error ?? outcome.reason)
       break
   }
   return outcome
@@ -3405,7 +3405,7 @@ async function startAvatarProcess(): Promise<void> {
       logWarn('avatar', `no Avatar rendezvous ${outcome.waitedMs} ms after spawning; the client keeps retrying`)
       break
     case 'failed':
-      reportError('avatar', `the Avatar did not start: ${outcome.reason}`)
+      reportError('avatar', 'the Avatar did not start', outcome.error)
       break
   }
 }

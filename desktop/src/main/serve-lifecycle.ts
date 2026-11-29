@@ -50,6 +50,7 @@ export type ServePhase =
       readonly deadlineTimer: number
       readonly delayTimer: number | null
       readonly lastStatus: string
+      readonly lastError?: unknown
     }
   | { readonly kind: 'ready'; readonly run: ServeRun }
   | {
@@ -84,19 +85,19 @@ export type ServeLifecycleEvent =
   | { readonly kind: 'Quit' }
   | { readonly kind: 'QuitDeadline' }
   | { readonly kind: 'Prepared'; readonly op: number; readonly launch: ServeLaunch }
-  | { readonly kind: 'PrepareFailed'; readonly op: number; readonly message: string }
+  | { readonly kind: 'PrepareFailed'; readonly op: number; readonly error: unknown }
   | { readonly kind: 'Spawned'; readonly op: number; readonly pid: number }
-  | { readonly kind: 'SpawnFailed'; readonly op: number; readonly message: string }
-  | { readonly kind: 'LogFailed'; readonly op: number; readonly message: string }
+  | { readonly kind: 'SpawnFailed'; readonly op: number; readonly error: unknown }
+  | { readonly kind: 'LogFailed'; readonly op: number; readonly error: unknown }
   | { readonly kind: 'ProbeAnswered'; readonly op: number; readonly status: number }
-  | { readonly kind: 'ProbeFailed'; readonly op: number; readonly message: string }
+  | { readonly kind: 'ProbeFailed'; readonly op: number; readonly error: unknown }
   | {
       readonly kind: 'SignalResult'
       readonly op: number
       readonly signal: ServePosixSignal
       readonly outcome: 'sent' | 'absent' | 'failed'
       readonly code?: string
-      readonly message?: string
+      readonly error?: unknown
     }
   | {
       readonly kind: 'GroupProbed'
@@ -104,14 +105,28 @@ export type ServeLifecycleEvent =
       readonly probeId: number
       readonly outcome: 'present' | 'absent' | 'failed'
       readonly code?: string
-      readonly message?: string
+      readonly error?: unknown
     }
   | { readonly kind: 'TaskkillDone'; readonly op: number; readonly code: number; readonly stderr: string }
   | { readonly kind: 'ChildExited'; readonly op: number; readonly code: number | null; readonly signal: string | null }
-  | { readonly kind: 'ChildError'; readonly op: number; readonly message: string }
+  | { readonly kind: 'ChildError'; readonly op: number; readonly error: unknown }
   | { readonly kind: 'TimerFired'; readonly timerId: number }
 
 export type ServeLifecycleEventKind = ServeLifecycleEvent['kind']
+
+export type ServeReportCode =
+  | 'prepare'
+  | 'spawn'
+  | 'log'
+  | 'healthTimeout'
+  | 'childError'
+  | 'exited'
+  | 'signal'
+  | 'groupUnreachable'
+  | 'taskkill'
+  | 'leaderStuck'
+  | 'leaderOrphans'
+  | 'quitDeadline'
 
 export type ServeLifecycleEffect =
   | { readonly kind: 'prepare'; readonly op: number; readonly action: ServeAction }
@@ -139,7 +154,7 @@ export type ServeLifecycleEffect =
   | { readonly kind: 'killLeader'; readonly op: number }
   | { readonly kind: 'armTimer'; readonly timer: ServeTimerKind; readonly timerId: number; readonly delayMs: number }
   | { readonly kind: 'cancelTimer'; readonly timerId: number }
-  | { readonly kind: 'report'; readonly message: string }
+  | { readonly kind: 'report'; readonly code: ServeReportCode; readonly error?: unknown }
 
 export type ServeReply =
   | { readonly kind: 'none' }
@@ -222,8 +237,12 @@ function emit(d: Draft, effect: ServeLifecycleEffect): void {
   d.effects.push(effect)
 }
 
-function report(d: Draft, message: string): void {
-  emit(d, { kind: 'report', message })
+function report(d: Draft, code: ServeReportCode, error?: unknown): void {
+  emit(d, { kind: 'report', code, error })
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 function arm(d: Draft, timer: ServeTimerKind, delayMs: number): number {
@@ -279,11 +298,17 @@ function probeGroup(d: Draft, pid: number): number {
   return probeId
 }
 
-function stopProbing(d: Draft, run: ServeRun, reason: ServeStopReason, failure: string | null, fired: number | null = null): void {
+interface ProbeFault {
+  readonly failure: string
+  readonly code: ServeReportCode
+  readonly error: unknown
+}
+
+function stopProbing(d: Draft, run: ServeRun, reason: ServeStopReason, fault: ProbeFault | null, fired: number | null = null): void {
   emit(d, { kind: 'abortProbe', op: d.s.op })
   cancelArmed(d, fired)
-  if (failure !== null) report(d, failure)
-  beginStop(d, run, reason, failure, false)
+  if (fault !== null) report(d, fault.code, fault.error)
+  beginStop(d, run, reason, fault?.failure ?? null, false)
 }
 
 type StoppingPhase = Extract<ServePhase, { kind: 'stopping' }>
@@ -377,7 +402,7 @@ export function reduce(state: ServeLifecycleState, event: ServeLifecycleEvent): 
       } else if (!phase.acts.includes('killLeader') && !phase.leaderExited) {
         emit(d, { kind: 'killLeader', op: state.op })
       }
-      report(d, message)
+      report(d, 'quitDeadline')
       enterIdle(d, phase.failure ?? message)
       break
     }
@@ -396,8 +421,8 @@ export function reduce(state: ServeLifecycleState, event: ServeLifecycleEvent): 
       break
     case 'PrepareFailed':
       if (phase.kind !== 'preparing') break
-      report(d, event.message)
-      enterIdle(d, event.message)
+      report(d, 'prepare', event.error)
+      enterIdle(d, errorText(event.error))
       break
     case 'Spawned': {
       if (phase.kind !== 'spawning') break
@@ -415,22 +440,22 @@ export function reduce(state: ServeLifecycleState, event: ServeLifecycleEvent): 
     }
     case 'SpawnFailed':
       if (phase.kind !== 'spawning') break
-      report(d, event.message)
-      enterIdle(d, event.message)
+      report(d, 'spawn', event.error)
+      enterIdle(d, errorText(event.error))
       break
     case 'LogFailed': {
       if (phase.kind !== 'probing' && phase.kind !== 'ready' && phase.kind !== 'stopping') break
-      const message = `could not open the serve log: ${event.message}`
+      const message = `could not open the serve log: ${errorText(event.error)}`
       set(d, { logOpen: null })
       if (phase.kind === 'stopping') {
-        report(d, message)
+        report(d, 'log', event.error)
         break
       }
       if (phase.kind === 'probing') {
-        stopProbing(d, phase.run, 'logSetup', message)
+        stopProbing(d, phase.run, 'logSetup', { failure: message, code: 'log', error: event.error })
         break
       }
-      report(d, message)
+      report(d, 'log', event.error)
       beginStop(d, phase.run, 'logSetup', message, false)
       break
     }
@@ -441,11 +466,11 @@ export function reduce(state: ServeLifecycleState, event: ServeLifecycleEvent): 
         set(d, { phase: { kind: 'ready', run: phase.run } })
         break
       }
-      set(d, { phase: { ...phase, lastStatus: `HTTP ${event.status}`, delayTimer: arm(d, 'probeDelay', PROBE_INTERVAL_MS) } })
+      set(d, { phase: { ...phase, lastStatus: `HTTP ${event.status}`, lastError: undefined, delayTimer: arm(d, 'probeDelay', PROBE_INTERVAL_MS) } })
       break
     case 'ProbeFailed':
       if (phase.kind !== 'probing' || phase.delayTimer !== null) break
-      set(d, { phase: { ...phase, lastStatus: event.message, delayTimer: arm(d, 'probeDelay', PROBE_INTERVAL_MS) } })
+      set(d, { phase: { ...phase, lastStatus: errorText(event.error), lastError: event.error, delayTimer: arm(d, 'probeDelay', PROBE_INTERVAL_MS) } })
       break
     case 'TimerFired':
       if (phase.kind === 'probing') {
@@ -454,7 +479,12 @@ export function reduce(state: ServeLifecycleState, event: ServeLifecycleEvent): 
           emit(d, { kind: 'probe', op: state.op, url: phase.run.launch.health, timeoutMs: phase.run.launch.readyTimeoutMs })
           break
         }
-        stopProbing(d, phase.run, 'readinessTimeout', `health check ${phase.run.launch.health} timed out after ${phase.lastStatus}`, event.timerId)
+        const fault: ProbeFault = {
+          failure: `health check ${phase.run.launch.health} timed out after ${phase.lastStatus}`,
+          code: 'healthTimeout',
+          error: phase.lastError ?? phase.lastStatus
+        }
+        stopProbing(d, phase.run, 'readinessTimeout', fault, event.timerId)
         break
       }
       if (phase.kind === 'stopping' && phase.step.kind === 'grace' && phase.step.timerId === event.timerId) {
@@ -463,7 +493,7 @@ export function reduce(state: ServeLifecycleState, event: ServeLifecycleEvent): 
       }
       if (phase.kind === 'stopping' && phase.step.kind === 'leaderGrace' && phase.step.timerId === event.timerId) {
         const message = 'serve leader did not exit after taskkill failed'
-        report(d, message)
+        report(d, 'leaderStuck')
         enterIdle(d, phase.failure ?? message, event.timerId)
       }
       break
@@ -483,7 +513,7 @@ export function reduce(state: ServeLifecycleState, event: ServeLifecycleEvent): 
         updateStopping(d, phase, { step: { kind: 'grace', signal: event.signal as 'SIGINT' | 'SIGTERM', timerId }, probe })
         break
       }
-      report(d, `could not send ${event.signal} to serve process group ${phase.run.pid}: ${event.message ?? event.code ?? 'unknown error'}`)
+      report(d, 'signal', event.error ?? event.code)
       if (event.signal === 'SIGKILL') {
         const probe = probeGroup(d, phase.run.pid)
         updateStopping(d, phase, { step: { kind: 'killProbe' }, probe })
@@ -503,7 +533,7 @@ export function reduce(state: ServeLifecycleState, event: ServeLifecycleEvent): 
         break
       }
       const message = `serve process group ${phase.run.pid} is unreachable after SIGKILL`
-      report(d, message)
+      report(d, 'groupUnreachable')
       enterIdle(d, phase.failure ?? message)
       break
     }
@@ -514,7 +544,7 @@ export function reduce(state: ServeLifecycleState, event: ServeLifecycleEvent): 
         break
       }
       const message = `taskkill failed for serve pid ${phase.run.pid}: ${event.stderr.trim()}`
-      report(d, message)
+      report(d, 'taskkill', event.stderr.trim())
       if (phase.leaderExited) {
         enterIdle(d, phase.failure ?? message)
         break
@@ -531,15 +561,16 @@ export function reduce(state: ServeLifecycleState, event: ServeLifecycleEvent): 
     case 'ChildExited': {
       const exit = exitDescription(event.code, event.signal)
       if (phase.kind === 'probing' || phase.kind === 'ready') {
-        const message = `serve process exited with ${exit}${phase.kind === 'probing' ? ' before readiness' : ''}`
+        const how = `${exit}${phase.kind === 'probing' ? ' before readiness' : ''}`
+        const message = `serve process exited with ${how}`
         if (phase.kind === 'probing') emit(d, { kind: 'abortProbe', op: state.op })
         if (isPosix(state)) {
           cancelArmed(d)
-          report(d, message)
+          report(d, 'exited', how)
           beginStop(d, phase.run, 'leaderExited', message, true)
           break
         }
-        report(d, message)
+        report(d, 'exited', how)
         enterIdle(d, message)
         break
       }
@@ -551,23 +582,23 @@ export function reduce(state: ServeLifecycleState, event: ServeLifecycleEvent): 
       updateStopping(d, phase, { leaderExited: true })
       if (phase.step.kind === 'leaderGrace') {
         const message = 'serve leader exited after taskkill failed; its descendants may survive'
-        report(d, message)
+        report(d, 'leaderOrphans')
         enterIdle(d, phase.failure ?? message)
       }
       break
     }
     case 'ChildError': {
       if (phase.kind !== 'probing' && phase.kind !== 'ready' && phase.kind !== 'stopping') break
-      const message = `serve process error: ${event.message}`
+      const message = `serve process error: ${errorText(event.error)}`
       if (phase.kind === 'stopping') {
-        report(d, message)
+        report(d, 'childError', event.error)
         break
       }
       if (phase.kind === 'probing') {
-        stopProbing(d, phase.run, 'childError', message)
+        stopProbing(d, phase.run, 'childError', { failure: message, code: 'childError', error: event.error })
         break
       }
-      report(d, message)
+      report(d, 'childError', event.error)
       beginStop(d, phase.run, 'childError', message, false)
       break
     }

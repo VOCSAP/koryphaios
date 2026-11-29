@@ -992,7 +992,7 @@ describe("ApprovalRuntime prepared root lifecycle", () => {
       const runtime = runtimeWith(tmp());
 
       expect(await runtime.prepareScope(target)).toMatchObject({ state: "refused", cause: "mint-refused" });
-      expect(errors.filter((text) => text.startsWith(`${UNCONFIRMED_DEBT_TEXT}: `))).toHaveLength(failure.keepsDebt ? 1 : 0);
+      expect(errors.filter((text) => text.startsWith(UNCONFIRMED_DEBT_TEXT))).toHaveLength(failure.keepsDebt ? 1 : 0);
     });
   }
 

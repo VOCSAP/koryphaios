@@ -106,7 +106,7 @@ export function deleteSnippet(
     rmSync(path, { force: true })
     return true
   } catch (error) {
-    reportError('snippet', `delete ${String(JSON.stringify(path)).slice(0, 300)} failed: ${error instanceof Error ? error.message : String(error)}`)
+    reportError('snippet', `delete ${String(JSON.stringify(path)).slice(0, 300)} failed`, error)
     return false
   }
 }

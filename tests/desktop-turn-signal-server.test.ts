@@ -1,7 +1,12 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createConnection, type Socket } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { TURN_SIGNAL_LIMITS } from '../desktop/hooks/turn-signal-wire.ts'
+import { Journal } from '../desktop/src/main/journal.ts'
+import { initDeckLog, onDeckError } from '../desktop/src/main/log.ts'
 import {
   createSharedRuns,
   MAX_CONNECTIONS,
@@ -78,6 +83,7 @@ interface Rig {
   listing: Probe
   traces: string[]
   reports: string[]
+  reportedErrors: unknown[]
 }
 
 const freshRig = (): Rig => ({
@@ -87,7 +93,8 @@ const freshRig = (): Rig => ({
   netstat: freshProbe(),
   listing: freshProbe(),
   traces: [],
-  reports: []
+  reports: [],
+  reportedErrors: []
 })
 
 let rig = freshRig()
@@ -116,7 +123,10 @@ beforeAll(async () => {
     listProcesses: () => probed(rig.listing, () => [...rig.rows]),
     now: () => clock,
     trace: (message) => rig.traces.push(message),
-    report: (message) => rig.reports.push(message)
+    report: (message, error) => {
+      rig.reports.push(message)
+      rig.reportedErrors.push(error)
+    }
   })
   if (!started) throw new Error('the server did not start on win32')
   server = started
@@ -419,12 +429,40 @@ describe('who a request is believed to come from', () => {
 
     for (let i = 0; i < 4; i++) await exchange(START, {}, PID_A)
     expect(rig.reports).toHaveLength(1)
-    expect(rig.reports[0]).toMatch(/^turn signal failure: identity-unavailable \[the run failed\]( \(\d+ more since the last trace\))?$/)
+    expect(rig.reports[0]).toMatch(/^turn signal failure: identity-unavailable( \(\d+ more since the last trace\))?, detail in the Deck log file$/)
+    expect(rig.reportedErrors).toEqual([undefined])
 
     clock += REFUSAL_TRACE_WINDOW_MS + 1
     await exchange(START, {}, PID_A)
-    expect(rig.reports.at(-1)).toBe('turn signal failure: identity-unavailable [the run failed] (3 more since the last trace)')
+    expect(rig.reports.at(-1)).toBe('turn signal failure: identity-unavailable (3 more since the last trace), detail in the Deck log file')
     expect(rig.traces, 'a failure is not also a refusal line').toEqual([])
+  })
+
+  test('an identity failure reaches the journal as a fixed line, and main.log with the detail', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp-turn-signal-'))
+    const detail = 'netstat said C:\\Users\\op\\secret-project is busy '.repeat(8)
+    const main = initDeckLog(dir)
+    const journal = new Journal()
+    onDeckError((scope, text) => void journal.add('error', `[${scope}] ${text}`))
+    const own = await startTurnSignalServer({
+      platform: 'win32',
+      socketOwner: { env: { SystemRoot: 'C:\\Windows' }, run: async () => { throw new Error(detail) } },
+      tiles: () => [],
+      listProcesses: async () => []
+    })
+    try {
+      const reply = await fetch(own!.url, { method: 'POST', body: START })
+
+      expect(reply.status).toBe(503)
+      expect(journal.list().map((entry) => entry.text)).toEqual([
+        '[turn-signal] turn signal failure: identity-unavailable, detail in the Deck log file'
+      ])
+      expect(readFileSync(main.file, 'utf-8')).toContain(detail)
+    } finally {
+      onDeckError(() => {})
+      own!.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   test('a claude.exe created after the connection was accepted cannot be the one that opened it', async () => {

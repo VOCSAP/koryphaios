@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, expect, test } from 'bun:test'
@@ -7,6 +7,8 @@ import { resolveApprovedServeConfig, type ApprovedServeAction, type ServeAction 
 import { LOGIN_ENV_CAPTURE_TIMEOUT_MS, type LoginEnvRequest } from '../desktop/src/main/serve-login-env.ts'
 import { SYSTEM_COMMAND_TIMEOUT_MS } from '../desktop/src/main/serve-lifecycle.ts'
 import { measureWindowsProcessStamp } from '../desktop/src/main/process-stamp.ts'
+import { Journal } from '../desktop/src/main/journal.ts'
+import { initDeckLog, onDeckError, reportError } from '../desktop/src/main/log.ts'
 import {
   ServeService,
   runSystemCommand,
@@ -137,6 +139,8 @@ interface HarnessInit {
   etcShells?: string
   homeDir?: string
   loginEnv?: ServeServiceDeps['captureLoginEnv'] | 'real'
+  spawnError?: Error
+  reportError?: ServeServiceDeps['reportError']
 }
 
 const DECK_ENV = { HOME: '/home/op', USER: 'op', SHELL: '/bin/zsh', LANG: 'fr_FR.UTF-8', PATH: '/deck/bin', DECK_ONLY: 'deck' }
@@ -187,6 +191,7 @@ function harness(init: HarnessInit = {}) {
     clearTimer: clock.clearTimer,
     spawn: (file, args, options) => {
       spawns.push({ file, args, options })
+      if (init.spawnError) throw init.spawnError
       const child = new FakeChild()
       children.push(child)
       return child
@@ -213,10 +218,10 @@ function harness(init: HarnessInit = {}) {
         error: (text) => log.error.push(text)
       }
     },
-    reportError: (_scope, message) => {
+    reportError: init.reportError ?? ((_scope, message) => {
       errors.push(message)
       init.onReport?.(message)
-    }
+    })
   }
   const service = new ServeService(deps)
   return {
@@ -467,7 +472,7 @@ test('fails readiness after its timeout and stops the owned process', async () =
     error: 'health check http://127.0.0.1:4317/health timed out after HTTP 500'
   })
   expect(h.signals).toEqual(ESCALATION)
-  expect(h.errors).toEqual(['health check http://127.0.0.1:4317/health timed out after HTTP 500'])
+  expect(h.errors).toEqual(['the serve health check timed out, detail in the Deck log file'])
 })
 
 test('stops the POSIX process group when the session log cannot open after spawn', async () => {
@@ -548,7 +553,7 @@ test('reports a signal when the ready process exits unexpectedly', async () => {
   await settle()
 
   expect(h.service.state()).toMatchObject({ status: 'failed', error: 'serve process exited with signal SIGTERM' })
-  expect(h.errors).toEqual(['serve process exited with signal SIGTERM'])
+  expect(h.errors).toEqual(['serve process exited, detail in the Deck log file'])
 })
 
 test('reports an error when the session serve log cannot be written', async () => {
@@ -573,7 +578,62 @@ test('stops the process group after an unexpected child error', async () => {
 
   expect(h.signals).toEqual([{ pid: -PID, signal: 'SIGINT' }])
   expect(h.service.state()).toMatchObject({ status: 'failed', error: 'serve process error: serve socket closed' })
-  expect(h.errors).toEqual(['serve process error: serve socket closed'])
+  expect(h.errors).toEqual(['serve process error, detail in the Deck log file'])
+})
+
+type Arrange = (failure: Error, init: HarnessInit) => Promise<unknown>
+
+async function started(init: HarnessInit): Promise<void> {
+  await harness(init).service.start(await action())
+}
+
+test.each<[string, string, Arrange]>([
+  ['preparation', 'the dev server launch could not be prepared', (failure, init) => started({ ...init, loginEnv: async () => { throw failure } })],
+  ['spawn', 'the dev server could not be spawned', (failure, init) => started({ ...init, spawnError: failure })],
+  ['serve log', 'could not open the serve log', (failure, init) => started({ ...init, sessionDir: () => { throw failure } })],
+  [
+    'health probe',
+    'the serve health check timed out',
+    async (failure, init) => {
+      const h = harness({ ...init, fetch: async () => { throw failure } })
+      await h.service.start(await action())
+      await settle()
+      h.clock.advance(1000)
+    }
+  ],
+  [
+    'group signal',
+    'could not signal the serve process group',
+    async (failure, init) => {
+      const h = await readyHarness({ ...init, onSignal: (_pid, signal) => { if (signal === 'SIGINT') throw failure } })
+      void h.service.stop()
+    }
+  ],
+  [
+    'taskkill',
+    'taskkill failed for the serve process',
+    async (failure, init) => {
+      const h = await readyHarness({ ...init, platform: 'win32', run: async () => { throw failure } })
+      void h.service.stop()
+    }
+  ]
+])('a %s failure journals its fixed sentence, and main.log holds the detail', async (_name, sentence, arrange) => {
+  // Removed with the file's own directory: the log module keeps writing here after the test.
+  const main = initDeckLog(mkdtempSync(join(approvals, 'deck-log-')))
+  const journal = new Journal()
+  onDeckError((scope, text) => void journal.add('error', `[${scope}] ${text}`))
+  try {
+    const failure = new Error('stderr naming /home/op/project')
+    await arrange(failure, { reportError })
+    await settle()
+    const lines = journal.list().map((entry) => entry.text)
+
+    expect(lines[0]).toBe(`[serve] ${sentence}, detail in the Deck log file`)
+    expect(lines.join('\n')).not.toContain(failure.message)
+    expect(readFileSync(main.file, 'utf-8')).toContain(failure.message)
+  } finally {
+    onDeckError(() => {})
+  }
 })
 
 test('creates a fresh session logger after an unexpected child exit', async () => {
@@ -776,7 +836,7 @@ test('quit kills the group at its deadline and settles', async () => {
   await completeWithin(quitting, 'quit deadline')
 
   expect(h.signals).toEqual(ESCALATION)
-  expect(h.errors).toEqual(['serve process did not stop before the quit deadline'])
+  expect(h.errors).toEqual(['serve process did not stop before the quit deadline, detail in the Deck log file'])
   expect(h.clock.pending()).toEqual([])
   expect(h.service.state()).toMatchObject({ status: 'failed', error: 'serve process did not stop before the quit deadline' })
 })

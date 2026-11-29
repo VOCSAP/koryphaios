@@ -290,7 +290,7 @@ export async function readServeConfig(projectDir: string): Promise<ServeConfigRe
     return { config: await validateServeConfig(raw, projectDir), path }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    reportError('serve-config', `rejected serve.json: ${message}`, error)
+    reportError('serve-config', 'rejected serve.json', error)
     return { error: message }
   }
 }

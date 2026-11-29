@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { homedir, platform as hostPlatform } from 'node:os'
 import { EventEmitter } from 'node:events'
 import { win32 } from 'node:path'
-import { createRollingLogger, reportError } from './log'
+import { createRollingLogger, logWarn, reportError } from './log'
 import { isMintedServeAction, type ApprovedServeAction, type ServeAction } from './serve-config'
 import {
   SERVE_QUIT_DEADLINE_MS,
@@ -16,6 +16,7 @@ import {
   type ServeLifecycleEvent,
   type ServeLifecycleState,
   type ServeReply,
+  type ServeReportCode,
   type ServePosixSignal
 } from './serve-lifecycle'
 import {
@@ -393,10 +394,43 @@ export class ServeService extends EventEmitter {
         return
       }
       case 'report':
-        this.reportError('serve', effect.message)
+        this.reportFailure(effect.code, effect.error)
         return
       default:
         effect satisfies never
+    }
+  }
+
+  // A failure can quote the dev server's output: the log file alone keeps it.
+  private reportFailure(code: ServeReportCode, error: unknown): void {
+    logWarn('serve', `serve failure: ${code}`, error)
+    switch (code) {
+      case 'prepare':
+        return this.reportError('serve', 'the dev server launch could not be prepared, detail in the Deck log file')
+      case 'spawn':
+        return this.reportError('serve', 'the dev server could not be spawned, detail in the Deck log file')
+      case 'log':
+        return this.reportError('serve', 'could not open the serve log, detail in the Deck log file')
+      case 'healthTimeout':
+        return this.reportError('serve', 'the serve health check timed out, detail in the Deck log file')
+      case 'childError':
+        return this.reportError('serve', 'serve process error, detail in the Deck log file')
+      case 'exited':
+        return this.reportError('serve', 'serve process exited, detail in the Deck log file')
+      case 'signal':
+        return this.reportError('serve', 'could not signal the serve process group, detail in the Deck log file')
+      case 'groupUnreachable':
+        return this.reportError('serve', 'the serve process group is unreachable after SIGKILL, detail in the Deck log file')
+      case 'taskkill':
+        return this.reportError('serve', 'taskkill failed for the serve process, detail in the Deck log file')
+      case 'leaderStuck':
+        return this.reportError('serve', 'serve leader did not exit after taskkill failed, detail in the Deck log file')
+      case 'leaderOrphans':
+        return this.reportError('serve', 'serve leader exited after taskkill failed; its descendants may survive, detail in the Deck log file')
+      case 'quitDeadline':
+        return this.reportError('serve', 'serve process did not stop before the quit deadline, detail in the Deck log file')
+      default:
+        code satisfies never
     }
   }
 
@@ -442,7 +476,7 @@ export class ServeService extends EventEmitter {
         readyTimeoutMs: action.readyTimeoutSec * 1000
       }
     } catch (error) {
-      this.dispatch({ kind: 'PrepareFailed', op, message: errorMessage(error) })
+      this.dispatch({ kind: 'PrepareFailed', op, error })
       return
     }
     this.dispatch({ kind: 'Prepared', op, launch })
@@ -460,11 +494,11 @@ export class ServeService extends EventEmitter {
         windowsHide: true
       })
     } catch (error) {
-      this.dispatch({ kind: 'SpawnFailed', op, message: errorMessage(error) })
+      this.dispatch({ kind: 'SpawnFailed', op, error })
       return
     }
     child.once('exit', (code, signal) => this.dispatch({ kind: 'ChildExited', op, code, signal }))
-    child.once('error', (error) => this.dispatch({ kind: 'ChildError', op, message: error.message }))
+    child.once('error', (error) => this.dispatch({ kind: 'ChildError', op, error }))
     child.stdout?.on('data', (chunk) => {
       if (this.log?.op === op) this.log.log.info(String(chunk))
     })
@@ -472,7 +506,7 @@ export class ServeService extends EventEmitter {
       if (this.log?.op === op) this.log.log.error(String(chunk))
     })
     if (child.pid === undefined) {
-      this.dispatch({ kind: 'SpawnFailed', op, message: 'serve process did not expose a pid' })
+      this.dispatch({ kind: 'SpawnFailed', op, error: new Error('serve process did not expose a pid') })
       return
     }
     this.child = { op, child }
@@ -486,7 +520,7 @@ export class ServeService extends EventEmitter {
       })
       this.log = { op, log }
     } catch (error) {
-      this.dispatch({ kind: 'LogFailed', op, message: errorMessage(error) })
+      this.dispatch({ kind: 'LogFailed', op, error })
     }
   }
 
@@ -506,7 +540,7 @@ export class ServeService extends EventEmitter {
           }
           this.dispatch({ kind: 'ProbeAnswered', op, status: response.status })
         },
-        (error) => this.dispatch({ kind: 'ProbeFailed', op, message: errorMessage(error) })
+        (error) => this.dispatch({ kind: 'ProbeFailed', op, error })
       )
   }
 
@@ -516,7 +550,7 @@ export class ServeService extends EventEmitter {
     } catch (error) {
       const code = errorCode(error)
       if (code === 'ESRCH') this.dispatch({ kind: 'SignalResult', op, signal, outcome: 'absent' })
-      else this.dispatch({ kind: 'SignalResult', op, signal, outcome: 'failed', code, message: errorMessage(error) })
+      else this.dispatch({ kind: 'SignalResult', op, signal, outcome: 'failed', code, error })
       return
     }
     this.dispatch({ kind: 'SignalResult', op, signal, outcome: 'sent' })
@@ -528,7 +562,7 @@ export class ServeService extends EventEmitter {
     } catch (error) {
       const code = errorCode(error)
       if (code === 'ESRCH') this.dispatch({ kind: 'GroupProbed', op, probeId, outcome: 'absent' })
-      else this.dispatch({ kind: 'GroupProbed', op, probeId, outcome: 'failed', code, message: errorMessage(error) })
+      else this.dispatch({ kind: 'GroupProbed', op, probeId, outcome: 'failed', code, error })
       return
     }
     this.dispatch({ kind: 'GroupProbed', op, probeId, outcome: 'present' })

@@ -5,7 +5,7 @@
 // node tsconfig (no bun-types) cannot resolve, breaking npm run typecheck.
 
 import { execFileSync } from 'node:child_process'
-import { reportError } from './log'
+import { BrokerAnswerError, reportError } from './log'
 import { normalizeRemoteUrl, resolveProjectKey } from '../../../shared/project-key'
 import { INBOX_GATES } from '../../../shared/approval'
 import type { BrokerEndpoint, WindowSigner } from './broker-client'
@@ -168,15 +168,15 @@ async function signedAsOperator(body: Record<string, unknown>): Promise<Record<s
  * gap. A transport failure is not this error -- fetch rejects with its own,
  * which is exactly the distinction the caller needs.
  */
-export class RoadmapRequestError extends Error {
+export class RoadmapRequestError extends BrokerAnswerError {
   constructor(
     message: string,
-    readonly status: number,
+    status: number,
     readonly path: string,
     /** The refusal's parsed answer; undefined when it carried no JSON. */
     readonly body?: unknown
   ) {
-    super(message)
+    super(message, status)
     this.name = 'RoadmapRequestError'
   }
 }

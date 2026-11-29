@@ -200,10 +200,7 @@ export class ApprovalRuntime {
     try {
       return this.opts.projectKey?.() ?? ''
     } catch (e) {
-      reportError(
-        'approvals',
-        `project_key resolution failed, leaving it empty — ${e instanceof Error ? e.message : String(e)}`
-      )
+      reportError('approvals', 'project_key resolution failed, leaving it empty', e)
       return ''
     }
   }

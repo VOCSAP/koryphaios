@@ -239,7 +239,7 @@ async function startAvatar(): Promise<void> {
             readFile: (path) => (existsSync(path) ? readFileSync(path, 'utf8') : null),
             exists: (path) => existsSync(path),
             homeDir: homedir(),
-            warn: (message) => reportError('avatar-broker', message)
+            warn: (message, error) => reportError('avatar-broker', message, error)
           }),
         spawn: (command, script, entryEnv) =>
           spawnDetachedBroker(command, script, entryEnv, {

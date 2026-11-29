@@ -314,7 +314,7 @@ export function deleteTemplate(
     rmSync(path, { force: true })
     return true
   } catch (error) {
-    reportError('template', `delete ${String(JSON.stringify(path)).slice(0, 300)} failed: ${error instanceof Error ? error.message : String(error)}`)
+    reportError('template', `delete ${String(JSON.stringify(path)).slice(0, 300)} failed`, error)
     return false
   }
 }

@@ -27,18 +27,18 @@ import {
   type BrokerEndpoint
 } from './broker-client'
 import { commandHash } from './launch-approval'
-import { reportError } from './log'
+import { BrokerAnswerError, reportError } from './log'
 
 /** The two channels whose verdicts the Deck signs with the operator key. */
 export type OperatorSettlingVia = Extract<ApprovalVia, 'deck' | 'avatar'>
 
-export class BrokerHttpError extends Error {
+export class BrokerHttpError extends BrokerAnswerError {
   constructor(
     readonly path: string,
-    readonly status: number,
+    status: number,
     readonly detail: string
   ) {
-    super(detail ? `${path} failed: ${detail.slice(0, 300)}: ${status}` : `${path} failed: ${status}`)
+    super(detail ? `${path} failed: ${detail.slice(0, 300)}: ${status}` : `${path} failed: ${status}`, status)
   }
 }
 

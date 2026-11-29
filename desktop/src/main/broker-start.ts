@@ -13,19 +13,28 @@ export interface BrokerStartDeps {
   report(scope: string, message: string, error?: unknown): void
 }
 
-function failureOf(outcome: EnsureOutcome): string | null {
+/** `what` is the Deck's own sentence; `cause` reaches the log sink as an error, never inside that sentence. */
+interface StartFailure {
+  what?: string
+  cause?: unknown
+}
+
+function failureOf(outcome: EnsureOutcome): StartFailure | null {
   switch (outcome.action) {
     case 'started':
     case 'already-running':
       return null
     case 'skipped':
-      return outcome.reason === 'remote-mode'
-        ? 'the Deck uses a remote broker, there is no local broker to start'
-        : 'the broker was stopped again while it was being started'
+      return {
+        what:
+          outcome.reason === 'remote-mode'
+            ? 'the Deck uses a remote broker, there is no local broker to start'
+            : 'the broker was stopped again while it was being started'
+      }
     case 'not-found':
-      return 'no broker.ts to start: add the claude-peers MCP entry to ~/.claude.json or run the Deck from its repository'
+      return { what: 'no broker.ts to start: add the claude-peers MCP entry to ~/.claude.json or run the Deck from its repository' }
     case 'failed':
-      return `the broker did not start from ${outcome.script}: ${outcome.reason}`
+      return { what: `the broker did not start from ${outcome.script}`, cause: outcome.error ?? outcome.reason }
   }
 }
 
@@ -39,23 +48,24 @@ function failureOf(outcome: EnsureOutcome): string | null {
 export function createBrokerStart(deps: BrokerStartDeps): () => Promise<BrokerStartResult> {
   let inFlight: Promise<BrokerStartResult> | null = null
 
-  const fail = (message: string, error?: unknown): BrokerStartResult => {
-    deps.report('broker', `broker start failed: ${message}`, error)
-    return { ok: false, error: message }
+  const fail = ({ what, cause }: StartFailure): BrokerStartResult => {
+    deps.report('broker', what === undefined ? 'broker start failed' : `broker start failed: ${what}`, cause)
+    const detail = cause instanceof Error ? cause.message : cause === undefined ? undefined : String(cause)
+    return { ok: false, error: [what, detail].filter((part) => part !== undefined).join(': ') }
   }
 
   const run = async (): Promise<BrokerStartResult> => {
     try {
       deps.clearMarker()
     } catch (e) {
-      return fail(`the stop marker could not be removed: ${e instanceof Error ? e.message : String(e)}`, e)
+      return fail({ what: 'the stop marker could not be removed', cause: e })
     }
     try {
       if (await deps.isAlive()) return { ok: true }
       const failure = failureOf(await deps.ensure())
       return failure === null ? { ok: true } : fail(failure)
     } catch (e) {
-      return fail(e instanceof Error ? e.message : String(e), e)
+      return fail({ cause: e })
     }
   }
 
