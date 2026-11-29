@@ -1,4 +1,6 @@
 import { test, expect, beforeAll, afterAll } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { startBroker, stopBroker, post, get, livePid, type TestBroker, openBrokerDb } from "./_helper.ts";
 
 let broker: TestBroker;
@@ -203,3 +205,57 @@ test("purge run au boot du broker (initial call)", async () => {
 
   await stopBroker(b1);
 });
+
+const warningsAbout = (b: TestBroker, variable: string) =>
+  readFileSync(join(b.tmpDir, "logs", "broker.log"), "utf-8").split("\n").filter((line) => line.includes(variable));
+
+const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+
+test("a message retention that is no number falls back to seven days, and says so", async () => {
+  const b = await startBroker({ CLAUDE_PEERS_MESSAGE_TTL_DAYS: "abc" });
+  try {
+    const db = openBrokerDb(b.dbPath);
+    try {
+      db.run("PRAGMA foreign_keys = OFF");
+      for (const [text, days] of [["past", 8], ["inside", 6]] as const) {
+        db.run(
+          "INSERT INTO messages (from_token, to_token, group_id, text, sent_at, delivered) VALUES ('a', 'b', 'default', ?, ?, 0)",
+          [text, daysAgo(days)]
+        );
+      }
+    } finally {
+      db.close();
+    }
+
+    const purge = await get<{ purged: number; cutoff_days: number }>(`${b.url}/admin/purge-messages`);
+
+    expect([purge.body.cutoff_days, purge.body.purged]).toEqual([7, 1]);
+    expect(warningsAbout(b, "CLAUDE_PEERS_MESSAGE_TTL_DAYS")).toHaveLength(1);
+  } finally {
+    await stopBroker(b);
+  }
+}, 30_000);
+
+test("a graph draft retention that is no number falls back to thirty days, and says so", async () => {
+  const b = await startBroker({ CLAUDE_PEERS_GRAPH_DRAFT_TTL_DAYS: "abc" });
+  try {
+    const db = openBrokerDb(b.dbPath);
+    try {
+      for (const [id, days] of [["past", 31], ["inside", 29]] as const) {
+        db.run(
+          "INSERT INTO graph_drafts (id, project_key, title, prompt, status, created_at, opened_at) VALUES (?, 'p', 't', 'p', 'opened', ?, ?)",
+          [id, daysAgo(days), daysAgo(days)]
+        );
+      }
+    } finally {
+      db.close();
+    }
+
+    const purge = await get<{ purged_drafts: number; draft_cutoff_days: number }>(`${b.url}/admin/purge-messages`);
+
+    expect([purge.body.draft_cutoff_days, purge.body.purged_drafts]).toEqual([30, 1]);
+    expect(warningsAbout(b, "CLAUDE_PEERS_GRAPH_DRAFT_TTL_DAYS")).toHaveLength(1);
+  } finally {
+    await stopBroker(b);
+  }
+}, 30_000);

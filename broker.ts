@@ -520,10 +520,12 @@ const FLUSH_MAX_AGE_HOURS = Math.max(
   1,
   parseInt(process.env.CLAUDE_PEERS_FLUSH_MAX_AGE_HOURS ?? "24", 10)
 );
-const MESSAGE_TTL_DAYS = Math.max(
-  1,
-  parseInt(process.env.CLAUDE_PEERS_MESSAGE_TTL_DAYS ?? "7", 10)
-);
+const MESSAGE_TTL_DAYS = envDuration("CLAUDE_PEERS_MESSAGE_TTL_DAYS", {
+  min: 1,
+  max: 3650,
+  fallback: 7,
+  belowMin: "fallback",
+});
 // A dead-session cutoff for operator_inbox_sessions GC (Courrier lot 1C, card
 // 1e81ee7b). 5 minutes (30 missed polls at the Deck's INBOX_POLL_MS = 10_000,
 // desktop/src/main/index.ts) turned out too short: a SLEEPING (not dead)
@@ -3497,10 +3499,12 @@ function deskSessionHash(deskSession: unknown): string {
 // Opened graph drafts are kept for reference then swept; retention is
 // operator-tunable (CLAUDE_PEERS_GRAPH_DRAFT_TTL_DAYS, default 30). Pending
 // drafts are NEVER purged: they wait for the operator, however long.
-const GRAPH_DRAFT_TTL_DAYS = Math.max(
-  1,
-  parseInt(process.env.CLAUDE_PEERS_GRAPH_DRAFT_TTL_DAYS ?? "30", 10)
-);
+const GRAPH_DRAFT_TTL_DAYS = envDuration("CLAUDE_PEERS_GRAPH_DRAFT_TTL_DAYS", {
+  min: 1,
+  max: 3650,
+  fallback: 30,
+  belowMin: "fallback",
+});
 const purgeOpenedDraftsStmt = db.prepare(
   `DELETE FROM graph_drafts
    WHERE status = 'opened'
@@ -14435,10 +14439,12 @@ const APPROVAL_NOTIF_TTL_HOURS = Math.max(
 );
 // Retention of SETTLED rows. Pending ones are never purged (they wait for a
 // human, however long) — same rule as pending graph drafts.
-const APPROVAL_TTL_DAYS = Math.max(
-  1,
-  parseInt(process.env.CLAUDE_PEERS_APPROVAL_TTL_DAYS ?? "30", 10)
-);
+const APPROVAL_TTL_DAYS = envDuration("CLAUDE_PEERS_APPROVAL_TTL_DAYS", {
+  min: 1,
+  max: 3650,
+  fallback: 30,
+  belowMin: "fallback",
+});
 // Anti-flood bound. A compromised sandboxed agent holding a session token can
 // only spam its own operator (PLAN §6.8); this caps even that nuisance, and
 // bounds unbounded DB growth from any producer.

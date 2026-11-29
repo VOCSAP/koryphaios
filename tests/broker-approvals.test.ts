@@ -3335,8 +3335,8 @@ describe("Attested channel questions", () => {
     const ticket = (token: string, over: Record<string, unknown> = {}) =>
       asking(token, { kind: "question", merge: "never", title: "Which way?", question: "Left or right?", ...over });
 
-    async function world(group: string) {
-      const b = await boot();
+    async function world(group: string, env: Record<string, string> = {}) {
+      const b = await boot(env);
       const op = newOperator();
       const run = await mintRun(b, op, group);
       const bound = await bindInstance(b, op, run, `h-${group}`, `/${group}`);
@@ -3658,6 +3658,32 @@ describe("Attested channel questions", () => {
       expect(storedRow(w.b, closedId), "a closed row past the window").toBeFalsy();
       expect(storedRow(w.b, answered.body.approval.id), "an answered row one minute past the cutoff, the same day").toBeFalsy();
       expect(storedRow(w.b, recent.body.approval.id), "a closed row one minute inside the window").toMatchObject({ status: "closed" });
+    });
+
+    test("a retention that is no number falls back to thirty days, and says so", async () => {
+      const w = await world("cq-sweep-unusable", { CLAUDE_PEERS_APPROVAL_TTL_DAYS: "abc" });
+      const lead = await mandateFor(w, "lead", "lead-unusable");
+      await closeQuestion(w, lead);
+      const recent = await ask(w.b, w.op, w.run, ticket(w.bound.instance_token, { title: "inside the window" }));
+      await closeQuestion(w, lead, { entryId: recent.body.approval.id });
+      const db = openBrokerDb(w.b.dbPath);
+      try {
+        for (const [id, days] of [[w.id, 31], [recent.body.approval.id, 29]] as const) {
+          db.run("UPDATE pending_approvals SET created_at = ? WHERE id = ?", [new Date(Date.now() - days * 86_400_000).toISOString(), id]);
+        }
+      } finally {
+        db.close();
+      }
+
+      const purge = await get<{ approval_cutoff_days: number }>(`${w.b.url}/admin/purge-messages`);
+
+      expect(purge.body.approval_cutoff_days).toBe(30);
+      expect(storedRow(w.b, w.id), "a closed row past thirty days").toBeFalsy();
+      expect(storedRow(w.b, recent.body.approval.id), "a closed row inside thirty days").toMatchObject({ status: "closed" });
+      const warnings = readFileSync(join(w.b.tmpDir, "logs", "broker.log"), "utf-8")
+        .split("\n")
+        .filter((line) => line.includes("CLAUDE_PEERS_APPROVAL_TTL_DAYS"));
+      expect(warnings).toHaveLength(1);
     });
 
     describe("an information (informational question)", () => {
