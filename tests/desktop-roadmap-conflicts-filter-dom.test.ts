@@ -133,11 +133,33 @@ function installApi(): void {
       reorders.push({ ids, waves });
       return Promise.resolve({});
     },
+    roadmapLotList: () => Promise.resolve({ ok: true, lots: lotFake.lots, writable: lotFake.writable }),
+    roadmapLotState: (lotId: string) =>
+      lotFake.statePending
+        ? new Promise(() => {})
+        : Promise.resolve({
+            ok: true,
+            state: { lot_id: lotId, closed_epoch: 0, execution: null, open_sends: [], queue: lotFake.queue, queue_rev: 4 }
+          }),
+    roadmapLotOrder: (lotId: string, waves: string[][], rev: number) => {
+      lotOrders.push({ lotId, waves, rev });
+      return Promise.resolve({ ok: true, queueRev: 5, items: [] });
+    },
     reportError: () => undefined
   };
 }
 
+let lotFake: {
+  lots: { id: string; project_key: string; name: string; created_by: string; created_at: string; closed_at: string | null; color: number | null }[];
+  writable: boolean;
+  queue: { card_id: string; queue: number; content_rev: number; dispatch_state_tag: string }[];
+  statePending?: boolean;
+};
+let lotOrders: Array<{ lotId: string; waves: string[][]; rev: number }>;
+
 beforeEach(() => {
+  lotFake = { lots: [], writable: true, queue: [] };
+  lotOrders = [];
   upserts = [];
   reorders = [];
   calls = [];
@@ -590,3 +612,249 @@ test("stacking a card queues the unqueued dependencies it adopts, as solo waves 
   expect(upserts).toEqual([{ id: "c", depends_on: ["t"] }]);
   expect(reorders).toEqual([{ ids: ["t", "a", "c", "b"], waves: [["t"], ["a", "c"], ["b"]] }]);
 });
+
+function boardCardOf(id: string): HTMLElement {
+  const title = [...container.querySelectorAll<HTMLElement>(".rm-card .rm-title")].find((el) => el.textContent === id);
+  return title!.closest<HTMLElement>(".rm-card")!;
+}
+
+// Mutation: dropping the closed-lot check of `lotColorOf` paints the cards of a closed lot.
+test("a card of an open lot wears its stripe and name, a closed lot keeps the name alone, the default queue neither", () => {
+  const noop = (): void => undefined;
+  const lots = [
+    { id: "L1", project_key: "k", name: "Sprint A", created_by: "op", created_at: "2026-11-27T10:00:00Z", closed_at: null, color: 3 },
+    { id: "L2", project_key: "k", name: "Old lot", created_by: "op", created_at: "2026-11-01T10:00:00Z", closed_at: "2026-11-20T10:00:00Z", color: null }
+  ];
+  act(() => {
+    root.render(
+      React.createElement(RoadmapBoard, {
+        items: [card("in-open", { lot_id: "L1" }), card("in-closed", { lot_id: "L2" }), card("plain", { lot_id: "default" })],
+        lots,
+        showArchived: false,
+        hasActiveFilters: false,
+        onClearFilters: noop,
+        loaded: true,
+        error: null,
+        dragId: null,
+        dropCol: null,
+        onDragStartItem: noop,
+        onDragEndItem: noop,
+        onDragOverCol: noop,
+        onDragLeaveCol: noop,
+        onDropCol: noop,
+        onOpen: noop,
+        onMenu: noop,
+        onPrio: noop,
+        onArchiveAll: noop,
+        archiveAllBusy: false,
+        t
+      })
+    );
+  });
+  const open = boardCardOf("in-open");
+  expect(open.classList.contains("rm-card-lot")).toBe(true);
+  expect(open.style.getPropertyValue("--lot-color")).toBe("var(--lot-3)");
+  expect(open.querySelector(".rm-badge-lot")?.textContent).toBe("Sprint A");
+  const closed = boardCardOf("in-closed");
+  expect(closed.classList.contains("rm-card-lot")).toBe(false);
+  expect(closed.querySelector(".rm-badge-lot")?.textContent).toBe("Old lot");
+  const plain = boardCardOf("plain");
+  expect(plain.classList.contains("rm-card-lot")).toBe(false);
+  expect(plain.querySelector(".rm-badge-lot")).toBeNull();
+});
+
+const TAG = "a".repeat(64);
+const LOT_L1 = { id: "L1", project_key: "k", name: "Lot one", created_by: "op", created_at: "2026-11-27T10:00:00Z", closed_at: null, color: 1 };
+
+async function selectLot(name: string): Promise<void> {
+  await act(async () => {
+    container.querySelector<HTMLElement>(".wf-lot-trigger")!.click();
+  });
+  const entry = [...document.querySelectorAll<HTMLElement>(".context-menu-item")].find(
+    (b) => b.querySelector(".wf-lot-name")?.textContent === name
+  );
+  await act(async () => {
+    entry!.click();
+  });
+  await settle();
+}
+
+async function openBoardMenu(id: string): Promise<HTMLButtonElement[]> {
+  await act(async () => {
+    boardCardOf(id).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+  });
+  return [...document.querySelectorAll<HTMLButtonElement>('.context-menu [role="menuitem"]')];
+}
+
+const menuEntry = (entries: HTMLButtonElement[], key: string): HTMLButtonElement | undefined =>
+  entries.find((b) => (b.textContent ?? "").includes(key));
+
+// Mutation: `lot.appendToQueue(item)` back to the view's `queueItem(item)` sends a named lot's card
+// to the default queue, which the broker refuses.
+test("adding a named lot's card to the queue from the board menu orders its own lot, never the default queue", async () => {
+  lotFake = { lots: [LOT_L1], writable: true, queue: [] };
+  cards = [card("x", { lot_id: "L1" })];
+  await mountRoadmap();
+  await selectLot("Lot one");
+  const entries = await openBoardMenu("x");
+  await act(async () => {
+    menuEntry(entries, "roadmap.menuQueue")!.click();
+  });
+  await settle();
+  expect(lotOrders).toEqual([{ lotId: "L1", waves: [["x"]], rev: 4 }]);
+  expect(reorders).toEqual([]);
+});
+
+// Mutation: the menu choosing on `item.queue` alone offers Add for a card its lot already queues,
+// since the card list serves a named lot's rank as null.
+test("a named lot's card queued in the lot shown below reads Remove in its board menu, though the list serves no rank", async () => {
+  lotFake = { lots: [LOT_L1], writable: true, queue: [{ card_id: "x", queue: 1, content_rev: 1, dispatch_state_tag: TAG }] };
+  cards = [card("x", { lot_id: "L1" })];
+  await mountRoadmap();
+  await selectLot("Lot one");
+  const entries = await openBoardMenu("x");
+  expect(menuEntry(entries, "roadmap.queueRemove")).toBeDefined();
+  expect(menuEntry(entries, "roadmap.menuQueue")).toBeUndefined();
+});
+
+// Mutation: dropping `lot.readOnlyFor(item)` leaves the queue entry live on a read-only replica.
+test("on a read-only replica the queue entry of a named lot's card is disabled, a default card's is not", async () => {
+  lotFake = { lots: [LOT_L1], writable: false, queue: [] };
+  cards = [card("x", { lot_id: "L1" }), card("d", {})];
+  await mountRoadmap();
+  expect(menuEntry(await openBoardMenu("x"), "roadmap.menuQueue")?.disabled).toBe(true);
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  });
+  expect(menuEntry(await openBoardMenu("d"), "roadmap.menuQueue")?.disabled).toBe(false);
+});
+
+// Mutation: `buildStackIntoQueue(lot.source, ...)` back to the default `queue` builds the order
+// from ranks the card list hides, and drops the lot's own head from the waves.
+test("a stack in a named lot's lane orders that lot from its own ranks", async () => {
+  lotFake = {
+    lots: [LOT_L1],
+    writable: true,
+    queue: [
+      { card_id: "a", queue: 1, content_rev: 1, dispatch_state_tag: TAG },
+      { card_id: "b", queue: 2, content_rev: 1, dispatch_state_tag: TAG },
+      { card_id: "c", queue: 3, content_rev: 1, dispatch_state_tag: TAG }
+    ]
+  };
+  cards = [
+    card("p", { lot_id: "L1" }),
+    card("a", { lot_id: "L1", depends_on: ["p"] }),
+    card("b", { lot_id: "L1" }),
+    card("c", { lot_id: "L1" })
+  ];
+  await mountRoadmap();
+  await selectLot("Lot one");
+  await stackBelow("c", "a");
+  expect(upserts).toEqual([{ id: "c", depends_on: ["p"] }]);
+  expect(reorders).toEqual([]);
+  expect(lotOrders).toEqual([{ lotId: "L1", waves: [["p"], ["a", "c"], ["b"]], rev: 4 }]);
+});
+
+async function rightClickCanvas(scope: ParentNode): Promise<string[]> {
+  await act(async () => {
+    scope
+      .querySelector(".wf-canvas")!
+      .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 40 }));
+  });
+  const labels = [...document.querySelectorAll(".context-menu-item")].map((b) => b.textContent ?? "");
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  });
+  return labels;
+}
+
+// Mutation: `canCreate={lot.canCreate}` dropped from either lane (inline or fullscreen) offers
+// a creation that lands in the default queue from a named lot.
+test("neither the inline nor the fullscreen lane of a named lot offers a creation, while the default lane does", async () => {
+  lotFake = { lots: [LOT_L1], writable: true, queue: [] };
+  cards = [card("x", { lot_id: "L1" })];
+  await mountRoadmap();
+  expect(await rightClickCanvas(container)).toEqual(["roadmap.wf.createHere"]);
+  await selectLot("Lot one");
+  expect(await rightClickCanvas(container)).toEqual([]);
+  await act(async () => {
+    container.querySelector<HTMLElement>('.wf-head .icon-btn[title="roadmap.wf.fullscreen"]')!.click();
+  });
+  const full = document.querySelector(".wf-modal")!;
+  expect(full).not.toBeNull();
+  expect(await rightClickCanvas(full)).toEqual([]);
+});
+
+// Mutation: dropping `lot.readOnlyFor(item)` from Remove leaves it live on a read-only replica.
+test("on a read-only replica Remove of a queued named lot's card is disabled too", async () => {
+  lotFake = { lots: [LOT_L1], writable: false, queue: [{ card_id: "x", queue: 1, content_rev: 1, dispatch_state_tag: TAG }] };
+  cards = [card("x", { lot_id: "L1" })];
+  await mountRoadmap();
+  await selectLot("Lot one");
+  expect(menuEntry(await openBoardMenu("x"), "roadmap.queueRemove")?.disabled).toBe(true);
+});
+
+// Mutation: the detail modal given the card as listed (rank null) offers Add for a card its lot queues.
+test("the detail of a card queued in the lot shown below reads Remove", async () => {
+  lotFake = { lots: [LOT_L1], writable: true, queue: [{ card_id: "x", queue: 1, content_rev: 1, dispatch_state_tag: TAG }] };
+  cards = [card("x", { lot_id: "L1" })];
+  await mountRoadmap();
+  await selectLot("Lot one");
+  await act(async () => {
+    boardCardOf("x").click();
+  });
+  const actions = [...document.querySelectorAll(".rm-detail-actions button")].map((b) => b.textContent ?? "");
+  expect(actions.some((a) => a.includes("roadmap.queueRemove"))).toBe(true);
+  expect(actions.some((a) => a.includes("roadmap.queueAdd"))).toBe(false);
+});
+
+// Mutation: without `queueHintFor`, a card of a lot other than the one shown offers Add although
+// its rank is unknown here, so it may be queued already.
+test("a card of another named lot offers its queue entry disabled, with a hint to show its lot, in menu and detail", async () => {
+  lotFake = { lots: [LOT_L1], writable: true, queue: [] };
+  cards = [card("x", { lot_id: "L1" })];
+  await mountRoadmap();
+  const entry = menuEntry(await openBoardMenu("x"), "roadmap.menuQueue");
+  expect(entry?.disabled).toBe(true);
+  expect(entry?.querySelector(".context-menu-hint")?.textContent).toBe("roadmap.lot.showLotHint");
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  });
+  await act(async () => {
+    boardCardOf("x").click();
+  });
+  const add = [...document.querySelectorAll<HTMLButtonElement>(".rm-detail-actions button")].find((b) =>
+    (b.textContent ?? "").includes("roadmap.queueAdd")
+  );
+  expect(add?.disabled).toBe(true);
+  expect(document.querySelector(".rm-detail-queue-hint")?.textContent).toBe("roadmap.lot.showLotHint");
+});
+
+// Mutation: the stack guard moved after the dependency write lets a stack rewrite depends_on
+// while the lot cannot be ordered yet.
+test("a stack in a named lot whose state is still loading writes nothing, not even the dependencies", async () => {
+  lotFake = { lots: [LOT_L1], writable: true, queue: [], statePending: true };
+  cards = [
+    // The target has a dependency to share, so the drop is a stack that adopts it (siblingDeps).
+    card("h", { lot_id: "L1", status: "in_progress", locked: true, locked_by: "peer-1", locked_at: "2026-11-29T10:00:00Z", depends_on: ["p"] }),
+    card("c", { lot_id: "L1" }),
+    card("p", { lot_id: "L1" })
+  ];
+  await mountRoadmap();
+  await selectLot("Lot one");
+  const head = [...container.querySelectorAll<HTMLElement>(".wf-node")].find((n) => n.textContent?.includes("h"))!;
+  const transform = container.querySelector<HTMLElement>(".wf-world")!.style.transform;
+  const [, tx, ty, z] = /translate\(([-\d.]+)px, ([-\d.]+)px\) scale\(([\d.]+)\)/.exec(transform)!.map(Number);
+  const wx = parseFloat(head.style.left) + sharedWorkflow.WF_NODE_W / 2;
+  const wy = parseFloat(head.style.top) + sharedWorkflow.WF_NODE_H * 1.5;
+  const drop = new MouseEvent("drop", { bubbles: true, cancelable: true, clientX: wx * z! + tx!, clientY: wy * z! + ty! });
+  Object.defineProperty(drop, "dataTransfer", { value: { getData: () => "c", dropEffect: "" } });
+  await act(async () => {
+    container.querySelector(".wf-canvas")!.dispatchEvent(drop);
+  });
+  await settle();
+  expect(upserts).toEqual([]);
+  expect(lotOrders).toEqual([]);
+});
+

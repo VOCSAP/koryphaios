@@ -35,11 +35,10 @@ import {
   DEFAULT_ROADMAP_LOT_ID,
   isNamedRoadmapLot,
   type RoadmapLotExecutionStateResponse,
-  type RoadmapLotOpenSend,
-  type RoadmapLotQueuedCard
+  type RoadmapLotOpenSend
 } from '../../../shared/roadmap-lot'
 import { randomUUID } from 'node:crypto'
-import { queuedItems, resolveDependency, wavesOf } from '../shared/workflow'
+import { overlayLotQueue, queuedItems, resolveDependency, wavesOf } from '../shared/workflow'
 import {
   composeAssignText,
   composeDispatchText,
@@ -234,10 +233,14 @@ export interface AtomicPortHost {
   run: { runRef: string; groupId: string } | null
 }
 
+/** A run published for another group would bind a lot to a window that does not lead this one. */
+export function windowRunRef(run: AtomicPortHost['run'], groupId: string): string | null {
+  return run && run.groupId === groupId ? run.runRef : null
+}
+
 export function brokerAtomicPort(host: AtomicPortHost): AtomicPort {
   const { endpoint, capability, projectKey, groupId, groupSecretHash, run } = host
-  // A run published for another group would bind the lot to a window that does not lead this one.
-  const runRef = run && run.groupId === groupId ? run.runRef : null
+  const runRef = windowRunRef(run, groupId)
   return {
     capability,
     projectKey,
@@ -306,6 +309,8 @@ async function attemptAtomic(
 export interface PendingDispatch {
   intent: AtomicDispatchIntent
   members: DispatchedWaveMember[]
+  /** Heads the journal lines that settle it; set for a named lot. */
+  label?: string
 }
 
 export interface AtomicWaveDeps {
@@ -471,14 +476,14 @@ export function createUnconfirmedGate(journal: DispatcherDeps['journal']): Uncon
       pending = null
       if (settled.state === 'sent') {
         track(settled.members)
-        journal(`unconfirmed wave delivery settled: ${settled.members.length} item(s) were sent`)
+        journal(`${current.label ?? ''}unconfirmed wave delivery settled: ${settled.members.length} item(s) were sent`)
         return { sent: true, delivery: 'sent', ...sentPayload(settled.members), dispatched: settled.members }
       }
-      journal(
+      const outcome =
         settled.state === 'abandoned'
           ? 'unconfirmed wave delivery given up by the operator: it may have reached the lead'
           : 'unconfirmed wave delivery settled: it was not sent'
-      )
+      journal(`${current.label ?? ''}${outcome}`)
       return null
     }
   }
@@ -962,19 +967,35 @@ export interface AssignDeps {
   journal: (line: string) => void
   warn: (line: string) => void
   reportError: (message: string, error: unknown) => void
+  /** The log file alone, for a lot error: it may quote the broker, and a paired phone reads the journal. */
+  traceError: (message: string, error: unknown) => void
   /** Set when the broker serves the atomic route; announce and write are then not used. */
   atomic?: AtomicPort | null
   /** Settles an assignment left unknown before another one of the same card may start. */
   gate?: AssignGate
   /** Read for a card of a named lot alone. */
   lotState?: DispatchRun['state']
+  /** Read for a card of a named lot alone: its journal lines carry the lot's name. */
+  lotName?: DispatchRun['lotName']
+  /** True for the operator at the machine alone, who may send a card of a named lot; absent reads as remote. */
+  local?: boolean
 }
 
 export interface AssignGate {
   remember: (cardId: string, pending: PendingDispatch) => void
-  /** The result to return instead of a new assignment of this card to `target` while an earlier one is unconfirmed, or null. */
-  beforeAssign: (cardId: string, port: AtomicPort | null, target: string) => Promise<AssignResult | null>
+  /**
+   * The result to return instead of a new assignment of this card to `target` while an earlier one is unconfirmed, or null.
+   * `local` as in AssignDeps: without it an unconfirmed send of a named lot is not settled.
+   */
+  beforeAssign: (cardId: string, port: AtomicPort | null, target: string, local?: boolean) => Promise<AssignResult | null>
 }
+
+/** A broker value must not start a journal line of its own, nor drive a terminal that prints it. */
+export const oneLine = (text: string): string => text.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ')
+
+// A line settling a lot send names a card and a peer, which must stay on that line.
+const settledLine = (pending: PendingDispatch, text: string): string =>
+  pending.label ? oneLine(pending.label + text) : text
 
 // Per card: an unknown order about one card says nothing about another.
 export function createAssignGate(journal: AssignDeps['journal']): AssignGate {
@@ -983,25 +1004,30 @@ export function createAssignGate(journal: AssignDeps['journal']): AssignGate {
     remember: (cardId, next) => {
       pending.set(cardId, next)
     },
-    beforeAssign: async (cardId, port, target) => {
+    beforeAssign: async (cardId, port, target, local) => {
       const current = pending.get(cardId)
       if (!current) return null
       const title = current.members[0]?.title ?? cardId
+      // Judged on the send itself: the card may have left the lot it was sent under.
+      if (local !== true && isNamedRoadmapLot(current.intent.lot?.lot_id)) {
+        journal(settledLine(current, `item "${title}" not assigned: a card of a lot is assigned at the machine only`))
+        return { sent: false, delivery: 'not-sent', reason: 'lot_remote' }
+      }
       // A new assignment is the operator's own gesture, so it may give up like a manual dispatch.
       const settled = await settleUnconfirmed(current, port, true)
       if (settled.state === 'unknown') return { sent: false, delivery: 'unknown', reason: 'unconfirmed' }
       pending.delete(cardId)
       if (settled.state === 'sent') {
         const earlierTo = current.intent.to_peer_id
-        journal(`unconfirmed assignment of "${title}" to "${earlierTo}" settled: it was sent`)
+        journal(settledLine(current, `unconfirmed assignment of "${title}" to "${earlierTo}" settled: it was sent`))
         if (earlierTo === target) return { sent: true, delivery: 'sent' }
         return { sent: false, delivery: 'not-sent', reason: 'earlier-assignment-sent', earlierTo }
       }
-      journal(
+      const outcome =
         settled.state === 'abandoned'
           ? `unconfirmed assignment of "${title}" given up by the operator: it may have reached the peer`
           : `unconfirmed assignment of "${title}" settled: it was not sent`
-      )
+      journal(settledLine(current, outcome))
       return null
     }
   }
@@ -1012,7 +1038,8 @@ async function assignAtomic(
   target: string,
   port: AtomicPort,
   deps: AssignDeps,
-  lot?: AtomicDispatchLot
+  lot?: AtomicDispatchLot,
+  label?: string
 ): Promise<AssignResult> {
   let current = item
   for (let attempt = 0; ; attempt++) {
@@ -1023,7 +1050,7 @@ async function assignAtomic(
     }
     if (delivery.delivery === 'unknown') {
       deps.warn(`assignment of "${current.title}" to "${target}" is unconfirmed after resolve (${delivery.reason}): not resent`)
-      deps.gate?.remember(current.id, { intent, members: [toMember(current)] })
+      deps.gate?.remember(current.id, { intent, members: [toMember(current)], ...(label ? { label } : {}) })
       return { sent: false, delivery: 'unknown', reason: 'unconfirmed' }
     }
     if (attempt === 0 && delivery.reason === 'card-changed') {
@@ -1045,6 +1072,34 @@ async function openLotSend(lotId: string, deps: AssignDeps): Promise<AtomicDispa
   return execution ? { lot_id: lotId, epoch: execution.epoch } : null
 }
 
+const idTag = (lotId: string): string => `lot "${oneLine(lotId)}"`
+
+/**
+ * How the journal names a lot: its name and id prefix, since two lots may share
+ * a name; the id alone when the name cannot be read.
+ */
+async function lotTag(
+  lotId: string,
+  readName: DispatchRun['lotName'] | undefined,
+  sinks: Pick<DispatcherDeps, 'reportError' | 'traceError'>
+): Promise<string> {
+  try {
+    const name = (await readName?.(lotId)) ?? null
+    if (name !== null) return `lot "${oneLine(name)}" (${oneLine(lotId.slice(0, 8))})`
+  } catch (e) {
+    const what = `the name of ${idTag(lotId)} could not be read`
+    sinks.traceError(what, e)
+    sinks.reportError(`${what}, detail in the Deck log file`, undefined)
+  }
+  return idTag(lotId)
+}
+
+async function refuseRemoteLotCard(item: RoadmapItem, lotId: string, deps: AssignDeps): Promise<AssignResult> {
+  const tag = await lotTag(lotId, deps.lotName, deps)
+  deps.journal(oneLine(`${tag}: item "${item.title}" not assigned: a card of a lot is assigned at the machine only`))
+  return { sent: false, delivery: 'not-sent', reason: 'lot_remote' }
+}
+
 /**
  * Without the atomic route the peer hears the order before the card moves, so a
  * skipped write leaves a peer holding an order for a changed card: sent stays
@@ -1054,22 +1109,37 @@ export async function runAssign(id: string, peerId: string, deps: AssignDeps): P
   const target = peerId.trim()
   if (!target) return { sent: false }
   try {
+    // Before the gate: settling an unconfirmed send of a lot card is a gesture on its lot too.
+    if (deps.local !== true) {
+      const card = await deps.read(id)
+      if (card?.lot_id && isNamedRoadmapLot(card.lot_id)) return await refuseRemoteLotCard(card, card.lot_id, deps)
+    }
     if (deps.gate) {
-      const early = await deps.gate.beforeAssign(id, deps.atomic ?? null, target)
+      const early = await deps.gate.beforeAssign(id, deps.atomic ?? null, target, deps.local)
       if (early) return early
     }
     const item = await deps.read(id)
     if (!item) return { sent: false }
     let lot: AtomicDispatchLot | undefined
+    let said = deps
+    let label: string | undefined
     if (item.lot_id && isNamedRoadmapLot(item.lot_id)) {
+      if (deps.local !== true) return await refuseRemoteLotCard(item, item.lot_id, deps)
+      const tag = await lotTag(item.lot_id, deps.lotName, deps)
+      label = `${tag}: `
+      said = {
+        ...deps,
+        journal: (line) => deps.journal(oneLine(`${tag}: ${line}`)),
+        warn: (line) => deps.warn(oneLine(`${tag}: ${line}`))
+      }
       const open = await openLotSend(item.lot_id, deps)
       if (!open) {
-        deps.journal(`item "${item.title}" not assigned: this window has no open execution of its lot to send it under`)
+        said.journal(`item "${item.title}" not assigned: this window has no open execution of its lot to send it under`)
         return { sent: false, delivery: 'not-sent', reason: 'lot_execution_not_started' }
       }
       lot = open
     }
-    if (deps.atomic) return await assignAtomic(item, target, deps.atomic, deps, lot)
+    if (deps.atomic) return await assignAtomic(item, target, deps.atomic, said, lot, label)
     if ((await deps.announce(item, target)) === 0) return { sent: false }
     if (!(await deps.write(item)).written) {
       deps.warn(
@@ -1080,7 +1150,8 @@ export async function runAssign(id: string, peerId: string, deps: AssignDeps): P
     deps.journal(`item "${item.title}" assigned to "${target}"`)
     return { sent: true }
   } catch (e) {
-    deps.reportError('assign failed', e)
+    deps.traceError('assign failed', e)
+    deps.reportError('assign failed, detail in the Deck log file', undefined)
     return { sent: false }
   }
 }
@@ -1147,17 +1218,6 @@ function headNormalMembers(items: RoadmapItem[]): RoadmapItem[] {
   return splitWave(ids.map((id) => byId.get(id)).filter((i): i is RoadmapItem => i !== undefined)).normal
 }
 
-/** The cards as one named lot's queue reads them: ranks and tokens come from the lot state, every other card is unqueued. */
-export function overlayLotQueue(items: RoadmapItem[], queue: RoadmapLotQueuedCard[]): RoadmapItem[] {
-  const ranked = new Map(queue.map((q) => [q.card_id, q]))
-  return items.map((item) => {
-    const entry = ranked.get(item.id)
-    if (!entry) return { ...item, queue: null }
-    const { queue: rank, content_rev, dispatch_state_tag } = entry
-    return { ...item, queue: rank, content_rev, dispatch_state_tag }
-  })
-}
-
 /** What one dispatch run uses: all derived from a single endpoint and project key, resolved once. */
 export interface DispatchRun {
   /** The broker's atomic capability as a port; null on a broker that certainly has none. */
@@ -1165,6 +1225,8 @@ export interface DispatchRun {
   list: () => Promise<RoadmapItem[]>
   /** Read for a named lot alone. */
   state: (lotId: string) => Promise<RoadmapLotExecutionStateResponse>
+  /** Read for a named lot alone; null when the project has no such lot. */
+  lotName: (lotId: string) => Promise<string | null>
   directives: DirectiveWaveDeps
   legacy: DispatchWaveDeps
 }
@@ -1179,12 +1241,16 @@ export interface DispatcherDeps {
   warn: (line: string) => void
   trace: (line: string) => void
   reportError: (message: string, error: unknown) => void
+  /** The log file alone, for a lot error: it may quote the broker, and a paired phone reads the journal. */
+  traceError: (message: string, error: unknown) => void
 }
 
 export interface Dispatcher {
   /**
    * `manual` is the operator's own button: the only caller that may give up on an
-   * unconfirmed delivery, and the only one that starts a named lot.
+   * unconfirmed delivery, and the only one that starts a named lot. A manual call
+   * made during an automatic run takes its result, or runs once after it when
+   * that run ended with nothing sent, executed or in doubt.
    */
   dispatch: (manual: boolean, lotId?: string) => Promise<DispatchResult>
   inFlight: (lotId?: string) => boolean
@@ -1193,7 +1259,7 @@ export interface Dispatcher {
 /**
  * The whole sequence of one dispatch with only its effects injected: capability
  * first, the unconfirmed delivery before any read or send, directives, then the
- * wave. Overlapping calls for one lot share one run, since two runs could
+ * wave. Calls for one lot never run side by side, since two runs could
  * double-inject a directive. Each lot has its own run and unconfirmed delivery.
  */
 export function createDispatcher(deps: DispatcherDeps): Dispatcher {
@@ -1203,11 +1269,16 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
     gates.set(lotId, gate)
     return gate
   }
-  const running = new Map<string, Promise<DispatchResult>>()
+  const running = new Map<string, { manual: boolean; result: Promise<DispatchResult> }>()
 
   const onceNamed = async (lotId: string, manual: boolean): Promise<DispatchResult> => {
-    const refuse = (reason: AtomicDispatchRefusal, why: string, notSent?: DispatchedWaveMember[]): DispatchResult => {
-      deps.journal(`lot "${lotId}" not sent: ${why}`)
+    let tag = idTag(lotId)
+    const refuse = (
+      reason: AtomicDispatchRefusal | 'lot_directive',
+      why: string,
+      notSent?: DispatchedWaveMember[]
+    ): DispatchResult => {
+      deps.journal(oneLine(`${tag} not sent: ${why}`))
       return { sent: false, delivery: 'not-sent', reason, ...(notSent ? { notSent } : {}) }
     }
     try {
@@ -1217,6 +1288,7 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
       // A named send is never tracked: the watcher's barrier waits on the default queue alone.
       const early = await gate.beforeDispatch(port, manual, () => {})
       if (early) return early
+      tag = await lotTag(lotId, run.lotName, deps)
       if (port?.capability.lots !== 1) return refuse('lot_execution_not_started', 'this broker takes no lot send')
       if (port.runRef === null) return refuse('lot_execution_unproven', 'this window has no live run for its group')
       const state = await run.state(lotId)
@@ -1231,20 +1303,25 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
       const { directives, normal } = splitWave(wave)
       if (directives.length > 0) {
         const named = directives.map((d) => `"${d.title}"`).join(', ')
-        return refuse('ineligible', `its head wave holds a directive card (${named}), which a lot send does not carry`, wave.map(toMember))
+        return refuse(
+          'lot_directive',
+          `its head wave holds a directive card (${named}), which a lot send does not carry`,
+          wave.map(toMember)
+        )
       }
       const { result, pending } = await dispatchWaveAtomic(normal, {
         port,
         lot,
         target: deps.target,
         reread: async () => headNormalMembers(overlayLotQueue(await run.list(), (await run.state(lotId)).queue)),
-        journal: deps.journal,
-        warn: deps.warn
+        journal: (line) => deps.journal(oneLine(`${tag}: ${line}`)),
+        warn: (line) => deps.warn(oneLine(`${tag}: ${line}`))
       })
-      gate.remember(pending)
+      gate.remember(pending && { ...pending, label: `${tag}: ` })
       return result
     } catch (e) {
-      deps.reportError(`dispatch of lot "${lotId}" failed`, e)
+      deps.traceError(`dispatch of ${tag} failed`, e)
+      deps.reportError(`dispatch of ${tag} failed, detail in the Deck log file`, undefined)
       return { sent: false, reason: 'error' }
     }
   }
@@ -1305,15 +1382,30 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
     }
   }
 
+  const start = (manual: boolean, lotId: string): Promise<DispatchResult> =>
+    isNamedRoadmapLot(lotId) ? onceNamed(lotId, manual) : once(manual)
+
+  const hold = (lotId: string, manual: boolean, work: Promise<DispatchResult>): Promise<DispatchResult> => {
+    const entry = {
+      manual,
+      result: work.finally(() => {
+        if (running.get(lotId) === entry) running.delete(lotId)
+      })
+    }
+    running.set(lotId, entry)
+    return entry.result
+  }
+
+  // An 'error' may follow an announce that reached the lead, so it is never replayed.
+  const didNothing = (r: DispatchResult): boolean =>
+    !r.sent && r.delivery !== 'unknown' && r.reason !== 'error' && !r.directives?.length
+
   return {
     dispatch: (manual, lotId = DEFAULT_ROADMAP_LOT_ID) => {
       const current = running.get(lotId)
-      if (current) return current
-      const started = (isNamedRoadmapLot(lotId) ? onceNamed(lotId, manual) : once(manual)).finally(() => {
-        running.delete(lotId)
-      })
-      running.set(lotId, started)
-      return started
+      if (!current) return hold(lotId, manual, start(manual, lotId))
+      if (!manual || current.manual) return current.result
+      return hold(lotId, true, current.result.then((r) => (didNothing(r) ? start(true, lotId) : r)))
     },
     inFlight: (lotId = DEFAULT_ROADMAP_LOT_ID) => running.has(lotId)
   }
@@ -1326,6 +1418,7 @@ export interface AssignRun {
   announce: AssignDeps['announce']
   write: AssignDeps['write']
   state: DispatchRun['state']
+  lotName: DispatchRun['lotName']
 }
 
 export interface AssignerDeps {
@@ -1334,18 +1427,32 @@ export interface AssignerDeps {
   journal: AssignDeps['journal']
   warn: AssignDeps['warn']
   reportError: AssignDeps['reportError']
+  traceError: AssignDeps['traceError']
   trace: (line: string) => void
 }
 
+/** `local`: the call came from the Deck window itself, not from a paired companion. */
+export type Assigner = (id: string, peerId: string, local: boolean) => Promise<AssignResult>
+
+export function registerAssignChannel(
+  regHandle: (channel: string, fn: (event: unknown, id: string, peerId: string) => unknown) => void,
+  isLocal: (event: unknown) => boolean,
+  assign: Assigner
+): void {
+  regHandle('roadmap:assign', (event, id, peerId) => assign(id, peerId, isLocal(event)))
+}
+
 /** Capability first: a broker whose capability cannot be read gets no assignment in either order. */
-export function createAssigner(deps: AssignerDeps): (id: string, peerId: string) => Promise<AssignResult> {
+export function createAssigner(deps: AssignerDeps): Assigner {
   const gate = createAssignGate(deps.journal)
-  return async (id, peerId) => {
+  return async (id, peerId, local) => {
     let run: AssignRun
     try {
       run = await deps.openRun()
     } catch (e) {
-      deps.reportError('assign: the broker capability could not be read, nothing was sent', e)
+      const what = 'assign: the broker capability could not be read, nothing was sent'
+      deps.traceError(what, e)
+      deps.reportError(`${what}, detail in the Deck log file`, undefined)
       return { sent: false, reason: 'error' }
     }
     if (!run.port) deps.trace('broker serves no atomic dispatch: the assignment is announced before its card is written (previous order)')
@@ -1354,11 +1461,14 @@ export function createAssigner(deps: AssignerDeps): (id: string, peerId: string)
       announce: run.announce,
       write: run.write,
       lotState: run.state,
+      lotName: run.lotName,
+      local,
       atomic: run.port,
       gate,
       journal: deps.journal,
       warn: deps.warn,
-      reportError: deps.reportError
+      reportError: deps.reportError,
+      traceError: deps.traceError
     })
   }
 }

@@ -10,6 +10,7 @@ import { MobileSheet } from './MobileSheet'
 import { KIND_ICONS, RoadmapItemModal } from './RoadmapItemModal'
 import { DEFAULT_HOLD_GESTURE, HoldGesture } from '@shared/hold-gesture'
 import { buildAppendToQueue, isRoadmapLocked } from '@shared/workflow'
+import { namedLotOf } from '../lot-lane'
 
 // One column at a time, full-width cards, moves through an action sheet, plus a
 // floating basket: long-press seizes a card into a thumbnail tray docked above
@@ -274,7 +275,9 @@ export function RoadmapList(): React.JSX.Element {
       await window.api.roadmapReorder(payload.ids, payload.waves)
       await refresh()
     } catch (e) {
-      setMutationError(e instanceof Error ? e.message : String(e))
+      const detail = e instanceof Error ? e.message : String(e)
+      window.api.reportError('roadmap', `queue add failed: ${detail}`)
+      setMutationError(detail)
     }
   }
 
@@ -443,7 +446,12 @@ export function RoadmapList(): React.JSX.Element {
                   <span className="msheet-icon">{GLYPH_ACTIONS.edit}</span> {t('roadmap.menuEdit')}
                 </button>
               )}
-              {!closed && (
+              {!closed && namedLotOf(sheetItem) !== null && (
+                <p className="msheet-hint">
+                  <span className="msheet-icon">{GLYPH_BADGES.clepsydra}</span> {t('roadmap.lot.mobileHint')}
+                </p>
+              )}
+              {!closed && namedLotOf(sheetItem) === null && (
                 <button
                   className="msheet-item"
                   disabled={isRoadmapLocked(sheetItem) || sheetItem.queue !== null}
@@ -456,9 +464,6 @@ export function RoadmapList(): React.JSX.Element {
                   {t('roadmap.menuQueue')}
                 </button>
               )}
-              {/* Card 99d3a9eb: previously conditioned on nothing but live-agent
-                  count -- the exact divergence from desktop's `locked || closed`
-                  discipline the card measured. Matched here. */}
               {!closed && (
                 <button
                   className="msheet-item"
@@ -603,6 +608,7 @@ export function RoadmapList(): React.JSX.Element {
       {detail && (
         <RoadmapItemModal
           item={items.find((i) => i.id === detail.id) ?? detail}
+          queueHint={namedLotOf(detail) === null ? null : t('roadmap.lot.mobileHint')}
           items={items}
           onClose={() => setDetail(null)}
           onEdit={() => {

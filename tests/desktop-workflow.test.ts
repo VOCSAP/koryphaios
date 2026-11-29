@@ -33,8 +33,13 @@ import {
   WF_NODE_H,
   WF_NODE_W,
   WF_PITCH_X,
-  WF_PITCH_Y
+  WF_PITCH_Y,
+  WF_DEFAULT_LOT_ID,
+  buildAppendToQueue,
+  lotQueueSource,
+  overlayLotQueue
 } from '../desktop/src/shared/workflow'
+import { DEFAULT_ROADMAP_LOT_ID } from '../shared/roadmap-lot'
 
 function item(id: string, over: Partial<RoadmapItem> = {}): RoadmapItem {
   return {
@@ -780,4 +785,75 @@ test('initialLaneHeight: restore/seed path clamps a persisted value against the 
 test('initialLaneHeight: absent or corrupt config value falls back to the default, then clamps', () => {
   expect(initialLaneHeight(undefined, 1080)).toBe(WF_LANE_H_DEFAULT)
   expect(initialLaneHeight(NaN, 1080)).toBe(WF_LANE_H_MIN)
+})
+
+const TAG_B = 'b'.repeat(64)
+const rank = (card_id: string, queue: number) => ({ card_id, queue, content_rev: 9, dispatch_state_tag: TAG_B })
+const held = (id: string, lot_id: string | null) =>
+  item(id, { lot_id, status: 'in_progress', locked: true, locked_at: '2026-01-01' })
+
+test('the Deck names the default lane as the core does', () => {
+  expect(WF_DEFAULT_LOT_ID).toBe(DEFAULT_ROADMAP_LOT_ID)
+})
+
+test('overlayLotQueue takes ranks and tokens from the lot state and unqueues every other card', () => {
+  const listed = [item('a', { queue: 1 }), item('n1', { lot_id: 'L' }), item('n2', { lot_id: 'L', content_rev: 3 })]
+  const overlaid = overlayLotQueue(listed, [rank('n2', 4)])
+  expect(overlaid.map((i) => [i.id, i.queue, i.content_rev, i.dispatch_state_tag])).toEqual([
+    ['a', null, undefined, undefined],
+    ['n1', null, undefined, undefined],
+    ['n2', 4, 9, TAG_B]
+  ])
+})
+
+test('the default lane shows its own heads and queue, never a locked card of a named lot', () => {
+  const cards = [
+    held('free', null),
+    held('own', 'default'),
+    held('foreign', 'L'),
+    item('q', { queue: 1 }),
+    item('ranked', { lot_id: 'L', queue: 2 })
+  ]
+  expect(laneItems(cards).map((i) => i.id)).toEqual(['free', 'own', 'q'])
+})
+
+test('a named lane shows its own heads and ranked members alone', () => {
+  const cards = overlayLotQueue(
+    [held('free', null), held('mine', 'L'), held('other', 'M'), item('q', { queue: 1 }), item('n', { lot_id: 'L' })],
+    [rank('n', 1)]
+  )
+  expect(laneItems(cards, 'L').map((i) => i.id)).toEqual(['mine', 'n'])
+})
+
+test.each<[string, string, string[]]>([
+  ['the default lane', 'default', ['loose', 'unnamed']],
+  ['a named lane', 'L', ['mine']]
+])('the closure of %s takes its own cards alone, walking through the others', (_name, lotId, expected) => {
+  const cards = [
+    item('loose'),
+    item('unnamed', { lot_id: 'default', depends_on: ['mine'] }),
+    item('mine', { lot_id: 'L', depends_on: ['other'] }),
+    item('other', { lot_id: 'M', depends_on: ['loose'] }),
+    item('top', { depends_on: ['unnamed'] })
+  ]
+  expect(enqueueClosure(cards, 'top', lotId)).toEqual(expected)
+})
+
+test('queuing in the default queue never pulls a dependency out of a named lot', () => {
+  const cards = [item('q', { queue: 1 }), item('named', { lot_id: 'L' }), item('top', { depends_on: ['named'] })]
+  expect(buildAppendToQueue(queueSourceOf(cards), 'top').ids).toEqual(['q', 'top'])
+  expect(buildStackIntoQueue(queueSourceOf(cards), 'top', 'q').ids).toEqual(['q', 'top'])
+})
+
+test("a named lot's source orders the lot's queue alone and pulls only its members", () => {
+  const cards = [
+    item('q', { queue: 1 }),
+    item('n1', { lot_id: 'L' }),
+    item('dep', { lot_id: 'L' }),
+    item('loose'),
+    item('n2', { lot_id: 'L', depends_on: ['dep', 'loose'] })
+  ]
+  const src = lotQueueSource(queueSourceOf(cards), 'L', [rank('n1', 1)])
+  expect(buildAppendToQueue(src, 'n2')).toEqual({ ids: ['n1', 'dep', 'n2'], waves: [['n1'], ['dep'], ['n2']] })
+  expect(buildStackIntoQueue(src, 'n2', 'n1')).toEqual({ ids: ['dep', 'n1', 'n2'], waves: [['dep'], ['n1', 'n2']] })
 })

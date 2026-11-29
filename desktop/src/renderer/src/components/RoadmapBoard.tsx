@@ -1,5 +1,6 @@
-import type { RoadmapItem, RoadmapPriority, RoadmapStatus } from '@shared/types'
+import type { RoadmapItem, RoadmapLot, RoadmapPriority, RoadmapStatus } from '@shared/types'
 import { isRoadmapLocked } from '@shared/workflow'
+import { lotColorOf, namedLotOf } from '../lot-lane'
 import { AgentStopControls } from './AgentStopControls'
 import { GLYPH_BADGES } from './icons'
 import { KIND_ICONS, RoadmapItemId } from './RoadmapItemModal'
@@ -18,6 +19,7 @@ const PRIORITY_RANK: Record<RoadmapPriority, number> = { must: 0, should: 1, cou
 
 function BoardCard({
   item,
+  lots,
   onOpen,
   onMenu,
   onPrio,
@@ -26,6 +28,7 @@ function BoardCard({
   t
 }: {
   item: RoadmapItem
+  lots: readonly RoadmapLot[]
   onOpen: () => void
   onMenu: (x: number, y: number) => void
   onPrio: (x: number, y: number) => void
@@ -55,9 +58,13 @@ function BoardCard({
         : locked
           ? t('roadmap.lockedHint')
           : undefined
+  const lotId = namedLotOf(item)
+  const lot = lotId === null ? undefined : lots.find((l) => l.id === lotId)
+  const lotColor = lotColorOf(item, lots)
   return (
     <button
-      className={`rm-card${locked ? ' rm-card-locked' : ''}${item.status === 'archived' ? ' rm-card-archived' : ''}${conflicted ? ' rm-card-conflict' : ''}${contested ? ' rm-card-contested' : ''}`}
+      className={`rm-card${lotColor !== null ? ' rm-card-lot' : ''}${locked ? ' rm-card-locked' : ''}${item.status === 'archived' ? ' rm-card-archived' : ''}${conflicted ? ' rm-card-conflict' : ''}${contested ? ' rm-card-contested' : ''}`}
+      style={lotColor !== null ? ({ '--lot-color': `var(--lot-${lotColor})` } as React.CSSProperties) : undefined}
       draggable={draggable}
       onDragStart={draggable ? onDragStart : undefined}
       onDragEnd={onDragEnd}
@@ -103,6 +110,11 @@ function BoardCard({
             board but agents address cards by id, so the link has to be on the
             miniature, not only in the detail modal. */}
         <RoadmapItemId item={item} t={t} />
+        {lot && (
+          <span className="rm-badge rm-badge-lot" title={t('roadmap.lot.badgeTitle', { name: lot.name })}>
+            {lot.name}
+          </span>
+        )}
         <span className={`rm-badge rm-badge-value-${item.value}`}>
           {t('roadmap.value')}: {t(`roadmap.level.${item.value}`)}
         </span>
@@ -202,13 +214,18 @@ export interface RoadmapBoardProps {
    * it is rendering the 'done' column's header.
    */
   onArchiveAll: (items: RoadmapItem[]) => void
-  /** Card f95ccfa6, ajout 1: true for the whole loop, not just the confirm -- a second click before the batch finishes would re-fire the same N requests. */
+  /** True for the whole loop, not just the confirm: a second click before the batch finishes would re-fire the same N requests. */
   archiveAllBusy: boolean
+  /** Every lot of the project, closed ones included: a card of a closed lot keeps its name, not its colour. */
+  lots?: readonly RoadmapLot[]
   t: TFn
 }
 
+const NO_LOTS: readonly RoadmapLot[] = []
+
 export function RoadmapBoard({
   items,
+  lots = NO_LOTS,
   showArchived,
   hasActiveFilters,
   onClearFilters,
@@ -303,6 +320,7 @@ export function RoadmapBoard({
                   <BoardCard
                     key={item.id}
                     item={item}
+                    lots={lots}
                     onOpen={() => onOpen(item)}
                     onMenu={(x, y) => onMenu(item, x, y)}
                     onPrio={(x, y) => onPrio(item, x, y)}

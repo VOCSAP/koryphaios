@@ -340,6 +340,17 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
   on a card opens a context menu (edit / queue-or-unqueue / process-now /
   delete-as-archive); "Process now" targets one live agent with a CODE-CONSTANT
   announce (`composeAssignText`, IPC `roadmap:assign`) or spawns a fresh one.
+  **Named lots** are driven through IPC `roadmapLot:*` (`main/lot-gestures.ts`):
+  each handler re-validates its renderer arguments, takes project, group, run
+  and lead from main, and resolves `{ok:true, ...}` or `{ok:false, code}`, so
+  no broker body or message crosses IPC. All but list and state are tier 3,
+  refused to a paired companion. `roadmap:assign` stays open to a companion,
+  but refuses it a card of a named lot (`lot_remote`).
+  `roadmapLot:dispatch` sends a lot's head wave;
+  a manual click during an automatic run waits for it and runs once after it
+  when it ended with nothing sent. Each queue holds its own lot's cards
+  (`laneItems`, `enqueueClosure`, `lotQueueSource`), and a directive card in a
+  lot's head wave is refused as `lot_directive`.
   Below the board, the **Workflow lane** (`WorkflowLane.tsx`) draws the
   dispatch queue as a left-to-right chain of cards, GraphView-style (manual
   camera, SVG edges, no library): every position is DERIVED

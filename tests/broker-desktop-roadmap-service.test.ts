@@ -49,6 +49,12 @@ import {
   computeDeckProjectKey,
   configureRoadmapSigner,
   closeLotExecution,
+  createRoadmapLot,
+  deleteRoadmapLot,
+  listRoadmapLots,
+  moveRoadmapLot,
+  orderRoadmapLot,
+  renameRoadmapLot,
   removeLotSend,
   resumeLotExecution,
   setRoadmapRequestTimeout,
@@ -62,6 +68,7 @@ import {
   reorderRoadmap,
   RoadmapRequestError
 } from "../desktop/src/main/roadmap-service.ts";
+import { createLotGestures } from "../desktop/src/main/lot-gestures.ts";
 import { idleSweepRequest, operatorStopRequest } from "../desktop/src/main/roadmap-release-request.ts";
 import {
   assignInProgress,
@@ -824,6 +831,7 @@ async function atomicScenario() {
     warn: (): void => {}
   };
   const assignDeps = (port: AtomicPort): AssignDeps => ({
+    local: true,
     atomic: port,
     read: async (id) => (await listRoadmap(endpoint, project, {})).find((i) => i.id === id) ?? null,
     announce: async () => {
@@ -834,6 +842,7 @@ async function atomicScenario() {
     },
     journal: () => {},
     warn: () => {},
+    traceError: () => {},
     reportError: () => {}
   });
   return { endpoint, project, lead, worker, posted, portWith, queued, messagesTo, waveDeps, legacyMustNotRun, assignDeps };
@@ -1073,6 +1082,7 @@ test.each(stalled)("a dispatch whose post gets %s ends unknown at the deadline a
       },
       list: async () => [{ id: "a", title: "A", kind: "feature", status: "planned", queue: 1, content_rev: 1, dispatch_state_tag: "a".repeat(64) } as RoadmapItem],
       state: undefined as never,
+      lotName: undefined as never,
       directives: undefined as never,
       legacy: undefined as never
     }),
@@ -1081,6 +1091,7 @@ test.each(stalled)("a dispatch whose post gets %s ends unknown at the deadline a
     journal: () => {},
     warn: () => {},
     trace: () => {},
+    traceError: () => {},
     reportError: () => {}
   });
   try {
@@ -1220,6 +1231,11 @@ test("fetchLotExecutionState signs the read as the operator and returns a readab
   expect(typeof sent.auth).toBe("object");
 });
 
+test("fetchLotExecutionState keeps the queue revision an order signs", async () => {
+  const { answer } = await readRegisterFrom({ ...REGISTER_ANSWER, queue_rev: 0 });
+  expect(answer as unknown).toEqual({ ...REGISTER_ANSWER, queue_rev: 0 });
+});
+
 const sendsWith = (bad: unknown) => ({ ...REGISTER_ANSWER, open_sends: [REGISTER_SEND, bad] });
 
 test.each<[string, unknown]>([
@@ -1236,6 +1252,7 @@ test.each<[string, unknown]>([
   ["no execution field", { ...REGISTER_ANSWER, execution: undefined }],
   ["an unknown execution state", { ...REGISTER_ANSWER, execution: { ...REGISTER_ANSWER.execution, state: "closed" } }],
   ["a rank of zero", { ...REGISTER_ANSWER, queue: [{ ...REGISTER_ANSWER.queue[0], queue: 0 }] }],
+  ["a textual queue revision", { ...REGISTER_ANSWER, queue_rev: "3" }],
   ["a malformed state tag", { ...REGISTER_ANSWER, queue: [{ ...REGISTER_ANSWER.queue[0], dispatch_state_tag: "x" }] }]
 ])("fetchLotExecutionState rejects an answer with %s as a whole", async (_name, body) => {
   const { answer } = await readRegisterFrom(body);
@@ -1371,6 +1388,7 @@ test("a dispatch whose roadmap read hangs ends at the default deadline and frees
       port: null,
       list: () => listRoadmap({ url: `http://127.0.0.1:${stub.port}`, token: null }, "p", {}),
       state: undefined as never,
+      lotName: undefined as never,
       directives: undefined as never,
       legacy: undefined as never
     }),
@@ -1379,6 +1397,7 @@ test("a dispatch whose roadmap read hangs ends at the default deadline and frees
     journal: () => {},
     warn: () => {},
     trace: () => {},
+    traceError: () => {},
     reportError: () => {}
   });
   try {
@@ -1458,7 +1477,14 @@ async function deckOnALot() {
     const list = () => listRoadmap(endpoint, project, {});
     const state = (lotId: string) => fetchLotExecutionState(endpoint, project, lotId);
     const dispatcher = createDispatcher({
-      openRun: async () => ({ port: port(), list, state, directives: undefined as never, legacy: undefined as never }),
+      openRun: async () => ({
+        port: port(),
+        list,
+        state,
+        lotName: async (lotId) => (await listRoadmapLots(endpoint, project)).lots.find((l) => l.id === lotId)?.name ?? null,
+        directives: undefined as never,
+        legacy: undefined as never
+      }),
       target: () => ({ peerId: lead.peer_id, kind: "lead" }),
       track: () => {
         throw new Error("a named send is never tracked");
@@ -1466,6 +1492,7 @@ async function deckOnALot() {
       journal: () => {},
       warn: () => {},
       trace: () => {},
+      traceError: () => {},
       reportError: (message, error) => {
         throw new Error(`${message}: ${(error as Error).message}`);
       }
@@ -1478,10 +1505,12 @@ async function deckOnALot() {
         write: async () => {
           throw new Error("legacy write must not run");
         },
-        state
+        state,
+        lotName: async () => null
       }),
       journal: () => {},
       warn: () => {},
+      traceError: () => {},
       reportError: () => {},
       trace: () => {}
     });
@@ -1511,7 +1540,7 @@ test("the Deck starts, continues, assigns, resumes, empties and closes a named l
 
     expect(await one.dispatcher.dispatch(true, lot.lotId)).toMatchObject({ sent: true, dispatched: [{ id: first }] });
     expect(await one.dispatcher.dispatch(false, lot.lotId)).toMatchObject({ sent: true, dispatched: [{ id: second }] });
-    expect(await one.assign(third, one.lead.peer_id)).toEqual({ sent: true, delivery: "sent" });
+    expect(await one.assign(third, one.lead.peer_id, true)).toEqual({ sent: true, delivery: "sent" });
     const running = await s.state(lot.lotId);
     expect(running.execution).toMatchObject({ epoch: 1, state: "running", controller_peer_id: one.lead.peer_id, own: true });
     expect(running.open_sends.map((x) => [x.card_id, x.epoch, x.mode]).sort()).toEqual(
@@ -1599,4 +1628,143 @@ test.each<[string, Record<string, unknown>]>([
     (e) => closeLotExecution(e, { projectKey: "p", lotId: "lot-1", expectedEpoch: 1 })
   );
   expect(answer).toBeInstanceOf(RoadmapRequestError);
+});
+
+test("the Deck's gestures compose, order, rename and delete a named lot on a real broker, and name each refusal", async () => {
+  signAs(FIXTURE_OPERATOR);
+  try {
+    const s = await deckOnALot();
+    const traced: string[] = [];
+    const journalled: string[] = [];
+    const gestures = createLotGestures({
+      open: () => ({ endpoint: s.endpoint, projectKey: s.project, groupId: s.group.id, groupSecretHash: s.group.hash, run: null }),
+      lead: () => null,
+      dispatch: async () => ({ sent: false }),
+      trace: (message) => traced.push(message),
+      reportError: (message) => journalled.push(message)
+    });
+    const card = async (title: string, over: Record<string, unknown> = {}) =>
+      (await upsertRoadmap(s.endpoint, s.project, { title, ...over })).id;
+    const [a, b, c] = [await card("a"), await card("b"), await card("c")];
+    const directive = await card("d", { kind: "directive", directive: "clear", target_peer_ids: ["x"] });
+
+    const made = await gestures.create("release");
+    const twin = await gestures.create("release");
+    if (!made.ok || !twin.ok) throw new Error(JSON.stringify([made, twin]));
+    expect(made.lot.id).not.toBe(twin.lot.id);
+    const lotId = made.lot.id;
+
+    expect(await gestures.move([a, directive], null, lotId)).toEqual({ ok: false, code: "lot_directive" });
+    expect(await gestures.move([a, b, c], null, lotId)).toMatchObject({ ok: true, items: [{ id: a }, { id: b }, { id: c }] });
+    const before = await gestures.state(lotId);
+    if (!before.ok) throw new Error(before.code);
+    const rev = before.state.queue_rev!;
+    const ordered = await gestures.order(lotId, [[a], [b, c]], rev);
+    if (!ordered.ok) throw new Error(ordered.code);
+    expect(ordered.items.map((i) => i.queue)).toEqual([1, 2, 2]);
+    expect(await gestures.order(lotId, [[a]], rev)).toEqual({ ok: false, code: "lot_queue_stale" });
+    expect(await gestures.order(lotId, [[a]], ordered.queueRev)).toEqual({ ok: false, code: "lot_queue_incomplete" });
+    expect(await gestures.resume(lotId, 1)).toEqual({ ok: false, code: "lot_execution_unproven" });
+    expect(await gestures.closeExecution(lotId, 1, undefined)).toEqual({ ok: false, code: "lot_execution_not_started" });
+    expect(await gestures.removeSend(lotId, 1, a)).toMatchObject({ ok: false });
+
+    expect(await gestures.rename(lotId, "next")).toMatchObject({ ok: true, lot: { id: lotId, name: "next" } });
+    const removed = await gestures.remove(lotId);
+    if (!removed.ok) throw new Error(removed.code);
+    expect([...removed.released].sort()).toEqual([a, b, c].sort());
+    expect(await gestures.rename(lotId, "late")).toEqual({ ok: false, code: "lot_closed" });
+
+    const listed = await gestures.list();
+    if (!listed.ok) throw new Error(listed.code);
+    expect(listed.writable).toBe(true);
+    expect(listed.lots.map((l) => [l.id, l.name, l.color === null, l.closed_at === null])).toEqual([
+      [lotId, "next", true, false],
+      [twin.lot.id, "release", false, true]
+    ]);
+    expect([traced.length, journalled]).toEqual([7, []]);
+  } finally {
+    signAs(deckOperator);
+  }
+});
+
+const LOT_ROW = {
+  id: "lot-1",
+  project_key: "p",
+  name: "release",
+  created_by: "deck",
+  created_at: "2026-11-27T09:00:00.000Z",
+  closed_at: null,
+  color: 7
+};
+const listFrom = (body: unknown) =>
+  against(() => Response.json(body), (e) => listRoadmapLots(e, "p"));
+
+test("listRoadmapLots reads a broker that says nothing of writing as not writable", async () => {
+  expect(await listFrom({ lots: [LOT_ROW] })).toEqual({ lots: [LOT_ROW], writable: false });
+  expect(await listFrom({ lots: [LOT_ROW], writable: true })).toEqual({ lots: [LOT_ROW], writable: true });
+});
+
+test.each<[string, unknown]>([
+  ["a lot of another project", { ...LOT_ROW, project_key: "other" }],
+  ["a colour past the palette", { ...LOT_ROW, color: 8 }],
+  ["a textual colour", { ...LOT_ROW, color: "1" }],
+  ["a lot without an id", { ...LOT_ROW, id: "" }],
+  ["a lot without a closing field", { ...LOT_ROW, closed_at: undefined }]
+])("listRoadmapLots rejects a list holding %s as a whole", async (_name, bad) => {
+  const answer = await listFrom({ lots: [LOT_ROW, bad], writable: true });
+  expect((answer as Error).message).toContain("is not readable");
+});
+
+const CARD_ROW = { id: "card-1", project_key: "p", title: "t" };
+const lotWrites: [string, (endpoint: { url: string; token: null }) => Promise<unknown>, Record<string, unknown>, Record<string, unknown>[]][] = [
+  ["create", (e) => createRoadmapLot(e, "p", "release"), { lot: LOT_ROW }, [{ lot: { ...LOT_ROW, project_key: "other" } }, {}]],
+  [
+    "rename",
+    (e) => renameRoadmapLot(e, { projectKey: "p", lotId: "lot-1", name: "release" }),
+    { lot: LOT_ROW },
+    [{ lot: { ...LOT_ROW, id: "lot-2" } }, { lot: null }]
+  ],
+  [
+    "delete",
+    (e) => deleteRoadmapLot(e, { projectKey: "p", lotId: "lot-1" }),
+    { lot: LOT_ROW, released: [] },
+    [{ lot: LOT_ROW }, { lot: { ...LOT_ROW, id: "lot-2" }, released: [] }, { lot: LOT_ROW, released: [1] }]
+  ],
+  [
+    "order",
+    (e) => orderRoadmapLot(e, { projectKey: "p", lotId: "lot-1", waves: [], expectedQueueRev: 0 }),
+    { lot_id: "lot-1", queue_rev: 1, items: [CARD_ROW] },
+    [
+      { lot_id: "lot-2", queue_rev: 1, items: [] },
+      { lot_id: "lot-1", items: [] },
+      { lot_id: "lot-1", queue_rev: 1, items: [CARD_ROW, { id: "x" }] }
+    ]
+  ],
+  [
+    "move",
+    (e) => moveRoadmapLot(e, { projectKey: "p", ids: ["card-1"], from: null, to: "lot-1" }),
+    { items: [CARD_ROW] },
+    [{}, { items: [CARD_ROW, null] }]
+  ]
+];
+
+test.each(lotWrites)("the lot %s write is operator-signed and rejects an answer it cannot vouch for", async (_name, run, good, bad) => {
+  let sent: Record<string, unknown> = {};
+  const stub = Bun.serve({
+    port: 0,
+    fetch: async (req) => {
+      sent = (await req.json()) as Record<string, unknown>;
+      return Response.json(good);
+    }
+  });
+  try {
+    await run({ url: `http://127.0.0.1:${stub.port}`, token: null });
+  } finally {
+    stub.stop(true);
+  }
+  expect([sent.by, typeof sent.auth, sent.project_key]).toEqual(["deck", "object", "p"]);
+  for (const body of bad) {
+    const answer = await against(() => Response.json(body), run);
+    expect([body, (answer as Error).message]).toEqual([body, expect.stringContaining("is not readable")]);
+  }
 });

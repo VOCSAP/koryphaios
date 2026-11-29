@@ -111,6 +111,17 @@
      which already marks the row's identity. 4.23:1 and 5.01:1 on --selected. */
   --count-subagent: #e08a3c;
   --count-shell: #3ec46d;
+  /* Lot identity (the app assigns slot 0-7): categorical, they carry no state.
+     No red nor amber-orange, the conflict and contested rings own them, and no
+     accent blue nor directive violet. */
+  --lot-0: #2fb5a5;
+  --lot-1: #3eb4e0;
+  --lot-2: #8c98ff;
+  --lot-3: #d97ad0;
+  --lot-4: #9cc84f;
+  --lot-5: #5ac48a;
+  --lot-6: #8ea4bb;
+  --lot-7: #aba194;
   /* Drop-down chevron drawn by us: the native <select> arrow cannot be themed,
      so `appearance: none` hides it and this data URI takes over (--fg-dim). */
   --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%239a9a9a' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
@@ -139,6 +150,14 @@
   /* 4.40:1 and 4.25:1 on --selected. */
   --count-subagent: #a84f17;
   --count-shell: #1f7a45;
+  --lot-0: #0f7f72;
+  --lot-1: #0f7aa3;
+  --lot-2: #4a58d6;
+  --lot-3: #a83e9e;
+  --lot-4: #5d7f17;
+  --lot-5: #237a4b;
+  --lot-6: #52677d;
+  --lot-7: #736a5c;
   --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%236a6a6a' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
 
@@ -2417,6 +2436,19 @@ small.field-error {
   margin: 0 0 8px;
 }
 
+.confirm-details {
+  max-height: 160px;
+  overflow-y: auto;
+  margin: 0 0 12px;
+  padding: 6px 8px 6px 24px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--fg);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 /* Pick-context dialog (PickContextDialog.tsx, `pickContextPrompt` flag): a
    flex column supplies the vertical rhythm between the summary, the reused
    .annotate-comment/-select-row/-selects (self-contained for size, but their
@@ -3736,6 +3768,21 @@ svg.glyph {
   border-color: color-mix(in srgb, var(--locked) 50%, transparent);
 }
 
+/* A card of a named lot: a 3px stripe in the lot's colour, drawn as an inset
+   shadow and not a border, so hover and selection (which repaint the border)
+   leave it alone, while the conflict and contested rings below, which set
+   their own box-shadow later in this file, replace it: a state ring wins. */
+.rm-card-lot {
+  box-shadow: inset 3px 0 0 var(--lot-color);
+}
+
+.rm-badge-lot {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Offline replica: a card that diverged from the upstream. Red ring, the
    destructive/attention tone -- one of the two versions is about to be
    dropped. The ring is on the CARD, not only on a badge, so a column can be
@@ -4619,6 +4666,14 @@ body:has(.rm-modal) .rm-conflict-modal {
 .rm-detail-actions {
   display: flex;
   gap: 8px;
+}
+
+/* Why the queue button above is disabled: the hint register, not an alarm. */
+.rm-detail-queue-hint {
+  margin: 8px 0 0;
+  color: var(--fg-dim);
+  font-size: 11.5px;
+  line-height: 1.4;
 }
 
 .rm-detail-actions .danger {
@@ -6399,10 +6454,205 @@ body:has(.rm-modal) .rm-conflict-modal {
 
 .wf-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border);
+}
+
+.wf-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+/* Every control after the title, as one right-aligned block: when the head is
+   too narrow the block wraps inside itself, so the fold button never lands
+   alone on a second line. */
+.wf-head-actions {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+/* Lot picker: the compact secondary box, plus the lot's stripe on its left
+   edge, the same 3px inset as the board card, so the trigger reads as "this
+   lane shows that lot". It opens a ContextMenu: a <select> cannot draw the
+   colour of each lot. */
+.wf-lot-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  padding: 3px 8px;
+  background: var(--bg-3);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: normal;
+  cursor: pointer;
+}
+
+.wf-lot-trigger.has-lot {
+  padding-left: 11px;
+  box-shadow: inset 3px 0 0 var(--lot-color, var(--border));
+}
+
+.wf-lot-trigger:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+
+.wf-lot-trigger:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.wf-lot-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wf-lot-suffix {
+  flex: 0 0 auto;
+  color: var(--fg-dim);
+  font-size: 11px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.wf-lot-chevron {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--fg-dim);
+}
+
+.wf-lot-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 320px;
+}
+
+/* Fixed slot, so the names of the menu line up whichever entry is current. */
+.wf-lot-check {
+  display: inline-flex;
+  width: 13px;
+  flex: 0 0 auto;
+  color: var(--accent);
+}
+
+.wf-lot-check.is-action {
+  color: inherit;
+}
+
+.wf-lot-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--lot-color, var(--border));
+}
+
+/* The default queue has no colour: an empty ring, never a grey disc that
+   would read as a ninth lot. */
+.wf-lot-dot.is-empty {
+  background: transparent;
+  border: 1px solid var(--fg-dim);
+}
+
+.wf-lot-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  text-transform: none;
+  letter-spacing: normal;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.wf-lot-state.is-here {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+}
+
+/* Interrupted: held, no agent advances it until the operator resumes or
+   closes it, which is the --locked meaning. Border and glyph only, the label
+   keeps --fg. */
+.wf-lot-state.is-interrupted {
+  color: var(--fg);
+  border-color: color-mix(in srgb, var(--locked) 70%, transparent);
+}
+
+.wf-lot-state.is-interrupted svg {
+  color: var(--locked);
+}
+
+/* Open sends: same band register as .wf-manual-hint (4% ceiling, 52px clear
+   of the help-fab), one line per send with its own Remove. */
+.wf-sends {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 52px 6px 10px;
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+}
+
+.wf-sends-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-dim);
+}
+
+.wf-sends-glyph {
+  display: inline-flex;
+  color: var(--accent);
+}
+
+.wf-sends-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.wf-send {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wf-send-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg);
+}
+
+.wf-send-meta {
+  flex: 1 0 auto;
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  white-space: nowrap;
 }
 
 .wf-lane.is-collapsed .wf-head {
@@ -8683,6 +8933,15 @@ body:has(.rm-modal) .rm-conflict-modal {
   padding: 0 4px 10px;
   border-bottom: 1px solid var(--border);
   margin-bottom: 6px;
+}
+/* Same box as .msheet-item, in the hint register: says why an action is
+   absent instead of offering one the phone may not make. */
+.msheet-hint {
+  margin: 0;
+  padding: 14px 8px;
+  color: var(--fg-dim);
+  font-size: 13px;
+  line-height: 1.4;
 }
 .msheet-item {
   display: block;

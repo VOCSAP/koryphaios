@@ -20,6 +20,7 @@ import { RoadmapBoard } from './RoadmapBoard'
 import { RoadmapFilterPanel } from './RoadmapFilterPanel'
 import { RoadmapFilterChips } from './RoadmapFilterChips'
 import { WorkflowLane } from './WorkflowLane'
+import { useLotLane } from './WorkflowLot'
 import { hasActiveCriteria, useRoadmapData } from '../roadmap-data'
 import { assignFeedback, dispatchFeedback, stopFeedback } from '../dispatch-feedback'
 import {
@@ -244,8 +245,10 @@ export function RoadmapView(): React.JSX.Element {
   const showToast = useDeck((s) => s.showToast)
   const setView = useDeck((s) => s.setView)
   const sessions = useDeck((s) => s.sessions)
-  // Dispatch needs a live team-lead (PLAN C15); the button greys out otherwise.
-  const hasLead = sessions.some((s) => s.lead && !s.supervisor && s.status !== 'exited')
+  // Dispatch needs a live team-lead; the button greys out otherwise.
+  const liveLeads = sessions.filter((s) => s.lead && !s.supervisor && s.status !== 'exited')
+  const hasLead = liveLeads.length > 0
+  const leadPeerIds = liveLeads.flatMap((s) => (s.peerId ? [s.peerId] : []))
 
   const {
     board,
@@ -613,6 +616,8 @@ export function RoadmapView(): React.JSX.Element {
     targetId: string,
     dependsOn: string[]
   ): Promise<void> => {
+    // The dependency write and the order are one gesture: neither starts while the lot cannot be ordered.
+    if (lot.orderRefusedNow()) return
     try {
       const item = queue.all.find((i) => i.id === dragId)
       const sameDeps =
@@ -621,9 +626,11 @@ export function RoadmapView(): React.JSX.Element {
         dependsOn.every((d) => item.depends_on.includes(d))
       if (!sameDeps) await window.api.roadmapUpsert({ id: dragId, depends_on: dependsOn })
       if (item) {
-        const payload = buildStackIntoQueue(queue, dragId, targetId, dependsOn)
-        if (!sameWaveMembership(payload.waves, wavesOf(queuedItems(queue.all)))) {
-          await window.api.roadmapReorder(payload.ids, payload.waves)
+        const payload = buildStackIntoQueue(lot.source, dragId, targetId, dependsOn)
+        if (!sameWaveMembership(payload.waves, wavesOf(queuedItems(lot.source.all)))) {
+          // The reorder refreshes the board itself.
+          await lot.reorder(payload.ids, payload.waves)
+          return
         }
       }
       await refresh()
@@ -684,6 +691,17 @@ export function RoadmapView(): React.JSX.Element {
     showToast(f.key, f.level, { params: f.params })
     await refresh()
   }
+
+  const lot = useLotLane({
+    queue,
+    refresh,
+    hasLead,
+    leadPeerIds,
+    defaultReorder: reorderQueue,
+    defaultDispatch: dispatch,
+    defaultAppend: queueItem,
+    defaultRemove: (item) => setQueue(item, null)
+  })
 
   // ----- kanban moves (K1) -----
 
@@ -786,7 +804,7 @@ export function RoadmapView(): React.JSX.Element {
 
   // ----- card context menu (K6) -----
 
-  const menuItems = (item: RoadmapItem): ContextMenuItem[] => {
+  const menuItems = (item: RoadmapItem, x: number, y: number): ContextMenuItem[] => {
     const locked = isRoadmapLocked(item)
     const closed = item.status === 'done' || item.status === 'archived'
     const archived = item.status === 'archived'
@@ -841,11 +859,22 @@ export function RoadmapView(): React.JSX.Element {
         disabled: locked,
         onSelect: () => setDraft(toDraft(item))
       },
-      item.queue !== null
+      lot.queueHintFor(item) !== null
+        ? {
+            label: (
+              <>
+                {GLYPH_BADGES.clepsydra} {t('roadmap.menuQueue')}
+              </>
+            ),
+            disabled: true,
+            hint: lot.queueHintFor(item),
+            onSelect: () => undefined
+          }
+        : lot.withLotRank(item).queue !== null
         ? {
             label: t('roadmap.queueRemove'),
-            disabled: locked,
-            onSelect: () => void setQueue(item, null)
+            disabled: locked || lot.readOnlyFor(item),
+            onSelect: () => void lot.removeFromQueue(item)
           }
         : {
             label: (
@@ -853,9 +882,13 @@ export function RoadmapView(): React.JSX.Element {
                 {GLYPH_BADGES.clepsydra} {t('roadmap.menuQueue')}
               </>
             ),
-            disabled: locked,
-            onSelect: () => void queueItem(item)
+            disabled: locked || lot.readOnlyFor(item),
+            onSelect: () => void lot.appendToQueue(item)
           },
+      ...(() => {
+        const move = lot.moveEntry(item, x, y, locked)
+        return move ? [move] : []
+      })(),
       {
         label: (
           <>
@@ -976,6 +1009,7 @@ export function RoadmapView(): React.JSX.Element {
             onPrio={(item, x, y) => setPrioMenu({ x, y, item })}
             onArchiveAll={(items) => items.length > 0 && setConfirmArchiveAll(items)}
             archiveAllBusy={archivingAll}
+            lots={lot.lots}
             t={t}
           />
 
@@ -983,13 +1017,21 @@ export function RoadmapView(): React.JSX.Element {
               cards top, execution order below, per the operator's mental model. */}
           {!wfFull && (
             <WorkflowLane
-              source={queue}
+              source={lot.source}
               hasLead={hasLead}
+              headStart={lot.headStart}
+              headActions={lot.headActions}
+              band={lot.band}
+              canOrder={lot.canOrder}
+              canDispatch={lot.canDispatch}
+              emptyText={lot.emptyText}
+              manualHint={lot.manualHint}
+              canCreate={lot.canCreate}
               onToggleFull={() => setWfFull(true)}
-              onDispatch={() => void dispatch()}
+              onDispatch={() => void lot.dispatch()}
               onOpen={(id) => setSelectedId(id)}
               onMenu={(item, x, y) => setMenu({ x, y, item })}
-              onReorder={(ids, waves) => void reorderQueue(ids, waves)}
+              onReorder={(ids, waves) => void lot.reorder(ids, waves)}
               onCreateAt={createAt}
               onAddDep={(childId, parentId) => void addDep(childId, parentId)}
               onRemoveDep={(childId, parentId) => void removeDep(childId, parentId)}
@@ -1003,14 +1045,22 @@ export function RoadmapView(): React.JSX.Element {
         <div className="modal-backdrop" onMouseDown={() => setWfFull(false)}>
           <div className="wf-modal" onMouseDown={(e) => e.stopPropagation()}>
             <WorkflowLane
-              source={queue}
+              source={lot.source}
               hasLead={hasLead}
               fullscreen
+              headStart={lot.headStart}
+              headActions={lot.headActions}
+              band={lot.band}
+              canOrder={lot.canOrder}
+              canDispatch={lot.canDispatch}
+              emptyText={lot.emptyText}
+              manualHint={lot.manualHint}
+              canCreate={lot.canCreate}
               onToggleFull={() => setWfFull(false)}
-              onDispatch={() => void dispatch()}
+              onDispatch={() => void lot.dispatch()}
               onOpen={(id) => setSelectedId(id)}
               onMenu={(item, x, y) => setMenu({ x, y, item })}
-              onReorder={(ids, waves) => void reorderQueue(ids, waves)}
+              onReorder={(ids, waves) => void lot.reorder(ids, waves)}
               onCreateAt={createAt}
               onAddDep={(childId, parentId) => void addDep(childId, parentId)}
               onRemoveDep={(childId, parentId) => void removeDep(childId, parentId)}
@@ -1020,16 +1070,19 @@ export function RoadmapView(): React.JSX.Element {
         </div>
       )}
 
+      {lot.overlays}
+
       {selected && !draft && (
         <RoadmapItemModal
-          item={selected}
+          item={lot.withLotRank(selected)}
+          queueHint={lot.queueHintFor(selected)}
           items={queue.all}
           onClose={() => setSelectedId(null)}
           onEdit={() => setDraft(toDraft(selected))}
           onLaunch={() => setLaunchItem(selected)}
           onStop={() => setConfirmStop(selected)}
-          onQueue={() => void queueItem(selected)}
-          onUnqueue={() => void setQueue(selected, null)}
+          onQueue={() => void lot.appendToQueue(selected)}
+          onUnqueue={() => void lot.removeFromQueue(selected)}
           onArchive={() => setConfirmArchive(selected)}
           onRestore={() => void restore(selected)}
           onAddDep={(parentId) => void addDep(selected.id, parentId)}
@@ -1374,7 +1427,7 @@ export function RoadmapView(): React.JSX.Element {
         <ContextMenu
           x={menu.x}
           y={menu.y}
-          items={menuItems(menu.item)}
+          items={menuItems(menu.item, menu.x, menu.y)}
           onClose={() => setMenu(null)}
         />
       )}

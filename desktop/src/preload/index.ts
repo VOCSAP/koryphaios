@@ -181,6 +181,22 @@ const api: DeckApi = {
   roadmapReorder: (ids: string[], waves?: string[][]) =>
     ipcRenderer.invoke('roadmap:reorder', ids, waves),
   roadmapDispatch: () => ipcRenderer.invoke('roadmap:dispatch'),
+  roadmapLotList: () => ipcRenderer.invoke('roadmapLot:list'),
+  roadmapLotState: (lotId: string) => ipcRenderer.invoke('roadmapLot:state', lotId),
+  roadmapLotCreate: (name: string) => ipcRenderer.invoke('roadmapLot:create', name),
+  roadmapLotRename: (lotId: string, name: string) => ipcRenderer.invoke('roadmapLot:rename', lotId, name),
+  roadmapLotDelete: (lotId: string) => ipcRenderer.invoke('roadmapLot:delete', lotId),
+  roadmapLotMove: (ids: string[], from: string | null, to: string | null) =>
+    ipcRenderer.invoke('roadmapLot:move', ids, from, to),
+  roadmapLotOrder: (lotId: string, waves: string[][], expectedQueueRev: number) =>
+    ipcRenderer.invoke('roadmapLot:order', lotId, waves, expectedQueueRev),
+  roadmapLotResume: (lotId: string, expectedEpoch: number) =>
+    ipcRenderer.invoke('roadmapLot:resume', lotId, expectedEpoch),
+  roadmapLotCloseExecution: (lotId: string, expectedEpoch: number, confirmCardIds?: string[]) =>
+    ipcRenderer.invoke('roadmapLot:close-execution', lotId, expectedEpoch, confirmCardIds),
+  roadmapLotRemoveSend: (lotId: string, expectedEpoch: number, cardId: string) =>
+    ipcRenderer.invoke('roadmapLot:remove-send', lotId, expectedEpoch, cardId),
+  roadmapLotDispatch: (lotId: string) => ipcRenderer.invoke('roadmapLot:dispatch', lotId),
   roadmapWand: (draft) => ipcRenderer.invoke('roadmap:wand', draft),
   roadmapStop: (id: string) => ipcRenderer.invoke('roadmap:stop', id),
   roadmapAssign: (id: string, peerId: string) => ipcRenderer.invoke('roadmap:assign', id, peerId),

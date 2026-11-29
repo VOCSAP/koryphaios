@@ -11,7 +11,7 @@ export interface ToastFeedback {
 const CHANGED_REASONS = new Set(['card-changed', 'queue-changed', 'ineligible'])
 
 // The broker refused before writing anything; a manual dispatch leaves no journal line for these.
-const REFUSED_REASONS = new Set(['write-failed', 'cancelled-before-execution'])
+const REFUSED_REASONS = new Set(['write-failed', 'cancelled-before-execution', 'lot_remote'])
 
 const isRefused = (reason: string): boolean => REFUSED_REASONS.has(reason) || reason.startsWith('lot_execution_')
 
@@ -31,6 +31,7 @@ export function dispatchFeedback(r: DispatchResult): ToastFeedback {
     return { key: 'toast.dispatched', level: 'success' }
   }
   if (r.reason === 'no-lead') return { key: 'toast.dispatchNoLead', level: 'info' }
+  if (r.reason === 'lot_directive') return { key: 'toast.lotDirective', level: 'info' }
   if (r.reason && CHANGED_REASONS.has(r.reason)) return { key: 'toast.orderCardChanged', level: 'info' }
   if (r.reason && isRefused(r.reason)) return { key: 'toast.orderNotSent', level: 'info' }
   return { key: 'toast.dispatchFailed', level: 'info' }

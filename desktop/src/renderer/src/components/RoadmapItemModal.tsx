@@ -221,10 +221,13 @@ export function RoadmapItemModal({
   onArchive,
   onRestore,
   onAddDep,
-  onRemoveDep
+  onRemoveDep,
+  queueHint
 }: {
   item: RoadmapItem
   items: RoadmapItem[]
+  /** Set when the queue of this card cannot be changed from here: the queue button is disabled and this says why. */
+  queueHint?: string | null
   onClose: () => void
   onEdit: () => void
   onLaunch: () => void
@@ -404,11 +407,11 @@ export function RoadmapItemModal({
           {item.status !== 'archived' &&
             item.status !== 'done' &&
             (item.queue === null ? (
-              <button className="btn" onClick={onQueue}>
+              <button className="btn" onClick={onQueue} disabled={!!queueHint}>
                 {GLYPH_BADGES.clepsydra} {t('roadmap.queueAdd')}
               </button>
             ) : (
-              <button className="btn" onClick={onUnqueue}>
+              <button className="btn" onClick={onUnqueue} disabled={!!queueHint}>
                 {t('roadmap.queueRemove')}
               </button>
             ))}
@@ -430,6 +433,9 @@ export function RoadmapItemModal({
             </button>
           )}
         </div>
+        {queueHint && item.status !== 'archived' && item.status !== 'done' && (
+          <p className="rm-detail-queue-hint">{queueHint}</p>
+        )}
       </div>
 
       {depMenu && (

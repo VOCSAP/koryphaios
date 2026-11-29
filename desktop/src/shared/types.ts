@@ -1476,6 +1476,105 @@ export interface RoadmapReorderResponse {
   items: RoadmapItem[]
 }
 
+export interface RoadmapLot {
+  /** Unique within its project; two lots may share a name. */
+  id: string
+  project_key: string
+  name: string
+  created_by: string
+  /** ISO 8601 UTC. */
+  created_at: string
+  /** ISO 8601 UTC; null while the lot is open. */
+  closed_at: string | null
+  /** Palette slot, 0 to 7; null once the lot is closed. */
+  color: number | null
+}
+
+export interface RoadmapLotExecutionView {
+  epoch: number
+  state: 'running' | 'interrupted'
+  group_id: string
+  controller_peer_id: string
+  started_at: string
+  interrupted_at: string | null
+  interrupted_reason: string | null
+  /** This operator holds it, from this window or another. */
+  own: boolean
+}
+
+export interface RoadmapLotOpenSend {
+  card_id: string
+  /** 0 on the default queue. */
+  epoch: number
+  mode: 'wave' | 'assign'
+  target_peer_id: string
+  sent_at: string
+  claimed_at: string | null
+  /** This operator sent it. */
+  own: boolean
+}
+
+export interface RoadmapLotQueuedCard {
+  card_id: string
+  queue: number
+  content_rev: number
+  dispatch_state_tag: string
+}
+
+export interface RoadmapLotState {
+  lot_id: string
+  closed_epoch: number
+  execution: RoadmapLotExecutionView | null
+  open_sends: RoadmapLotOpenSend[]
+  queue: RoadmapLotQueuedCard[]
+  /** What an order of the lot signs; absent from a broker without the order route. */
+  queue_rev?: number
+}
+
+/**
+ * Why a lot gesture did not happen. The `lot_*` codes are the broker's;
+ * 'no_lead' (no session to hand the lot to) and 'unsupported' (the broker has
+ * no such route) are the Deck's; 'failed' covers everything else, a lost answer
+ * included, after which the write may or may not be committed.
+ */
+export type LotGestureCode =
+  | 'lot_invalid_request'
+  | 'lot_unauthorized'
+  | 'lot_replica_read_only'
+  | 'lot_unknown'
+  | 'lot_unknown_card'
+  | 'lot_unknown_send'
+  | 'lot_closed'
+  | 'lot_mismatch'
+  | 'lot_directive'
+  | 'lot_card_locked'
+  | 'lot_card_terminal'
+  | 'lot_card_inactive'
+  | 'lot_queue_incomplete'
+  | 'lot_queue_stale'
+  | 'lot_open_send'
+  | 'lot_execution_open_sends'
+  | 'lot_execution_held'
+  | 'lot_execution_interrupted'
+  | 'lot_execution_not_started'
+  | 'lot_execution_unproven'
+  | 'lot_execution_grantee'
+  | 'lot_execution_controller'
+  | 'lot_execution_stale'
+  | 'lot_execution_replica'
+  | 'no_lead'
+  | 'unsupported'
+  | 'failed'
+
+export interface LotGestureRefusal {
+  ok: false
+  code: LotGestureCode
+  /** The cards whose send is open, when the broker named them. */
+  openCardIds?: string[]
+}
+
+export type LotGestureResult<T extends object = object> = ({ ok: true } & T) | LotGestureRefusal
+
 /** Navigation rail views: Home (C5), Agents, Browser (D1), Files (GX6), Git (GX3), Roadmap (C3), Graph (C26), Worktrees (C6), Sandbox (SBX4), Journal (C14). */
 export type DeckView =
   | 'home'
@@ -2593,6 +2692,38 @@ export interface DeckApi {
   roadmapReorder(ids: string[], waves?: string[][]): Promise<RoadmapItem[]>
   /** Send the first queued item to the team-lead (PLAN C15). */
   roadmapDispatch(): Promise<DispatchResult>
+  // Named lots. Every one but list and state is refused to a paired companion.
+  /** Every lot of the project, closed ones included; `writable` is false on a replica. */
+  roadmapLotList(): Promise<LotGestureResult<{ lots: RoadmapLot[]; writable: boolean }>>
+  /** A lot's execution, open sends and queue; the default queue's id is accepted. */
+  roadmapLotState(lotId: string): Promise<LotGestureResult<{ state: RoadmapLotState }>>
+  roadmapLotCreate(name: string): Promise<LotGestureResult<{ lot: RoadmapLot }>>
+  roadmapLotRename(lotId: string, name: string): Promise<LotGestureResult<{ lot: RoadmapLot }>>
+  /** Closes the lot for good; `released` are the unfinished cards that left it. */
+  roadmapLotDelete(lotId: string): Promise<LotGestureResult<{ lot: RoadmapLot; released: string[] }>>
+  /** All or nothing; `from` and `to` are lot ids, null standing for no lot. */
+  roadmapLotMove(ids: string[], from: string | null, to: string | null): Promise<LotGestureResult<{ items: RoadmapItem[] }>>
+  /** Replaces a named lot's queue (empty clears it) under the `queue_rev` read in its state. */
+  roadmapLotOrder(
+    lotId: string,
+    waves: string[][],
+    expectedQueueRev: number
+  ): Promise<LotGestureResult<{ queueRev: number; items: RoadmapItem[] }>>
+  /** Hands an interrupted execution to this window's lead. Sends nothing. */
+  roadmapLotResume(lotId: string, expectedEpoch: number): Promise<LotGestureResult<{ epoch: number }>>
+  /**
+   * Ends the execution, not the lot. With open sends it answers
+   * 'lot_execution_open_sends' and their cards; passing exactly those settles them.
+   */
+  roadmapLotCloseExecution(
+    lotId: string,
+    expectedEpoch: number,
+    confirmCardIds?: string[]
+  ): Promise<LotGestureResult<{ settled: string[] }>>
+  /** Sets one card's open send aside; epoch 0 on the default queue. */
+  roadmapLotRemoveSend(lotId: string, expectedEpoch: number, cardId: string): Promise<LotGestureResult<{ settled: number }>>
+  /** Sends the lot's head wave to the lead, starting its execution when none is open. */
+  roadmapLotDispatch(lotId: string): Promise<DispatchResult>
   /** Context wand (PLAN C21): read-only haiku pass drafting the context field. */
   roadmapWand(draft: RoadmapWandDraft): Promise<string>
   /** Operator stop on an in_progress item (PLAN K3): notify agents + unlock. */

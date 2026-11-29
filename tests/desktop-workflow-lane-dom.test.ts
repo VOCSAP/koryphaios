@@ -93,13 +93,21 @@ afterEach(() => {
 
 async function mountLane(
   items: RoadmapItem[],
-  handlers: { onReorder?: (ids: string[], waves: string[][]) => void; onStack?: (...a: unknown[]) => void } = {},
+  handlers: {
+    onReorder?: (ids: string[], waves: string[][]) => void;
+    onStack?: (...a: unknown[]) => void;
+    onCreateAt?: (...a: unknown[]) => void;
+    source?: workflow.QueueSource;
+    canOrder?: boolean;
+    canCreate?: boolean;
+    canDispatch?: boolean;
+    hasLead?: boolean;
+  } = {},
 ): Promise<void> {
   const noop = (): void => {};
   await act(async () => {
     root.render(
       React.createElement(WorkflowLane, {
-        source: queueSourceOf(items),
         hasLead: false,
         onToggleFull: noop,
         onDispatch: noop,
@@ -111,6 +119,7 @@ async function mountLane(
         onRemoveDep: noop,
         onStack: noop,
         ...handlers,
+        source: handlers.source ?? queueSourceOf(items),
       }),
     );
   });
@@ -327,4 +336,156 @@ test("a singleton card dragged into another gap commits its new order as solo wa
   await mountLane([card("a", { queue: 1 }), card("b", { queue: 2 }), card("c", { queue: 3 })], rec);
   await dragSideways("a", gapAfter(1) - columnCentre(0));
   expect(rec.reorders).toEqual([[["b", "a", "c"], [["b"], ["a"], ["c"]]]]);
+});
+
+function ranked(...ids: string[][]): { card_id: string; queue: number; content_rev: number; dispatch_state_tag: string }[] {
+  return ids.flatMap((wave, i) => wave.map((card_id) => ({ card_id, queue: i + 1, content_rev: 1, dispatch_state_tag: "t" })));
+}
+
+function shownTitles(): string[] {
+  return [...container.querySelectorAll<HTMLElement>(".wf-node-title")].map((el) => el.textContent ?? "");
+}
+
+// Mutation: `laneItems(items, source.lotId)` back to `laneItems(items)` empties a named lot's lane.
+test("a named lot's lane shows its own queue and no card of the default queue", async () => {
+  const items = [card("d", { queue: 1 }), card("x", { lot_id: "L1" }), card("y", { lot_id: "L1" })];
+  await mountLane(items, { source: workflow.lotQueueSource(queueSourceOf(items), "L1", ranked(["x"], ["y"])) });
+  expect(shownTitles()).toEqual(["x", "y"]);
+});
+
+test("the default lane hides a card of a named lot", async () => {
+  await mountLane([card("d", { queue: 1 }), card("x", { lot_id: "L1" })]);
+  expect(shownTitles()).toEqual(["d"]);
+});
+
+test("a card stacked in a named lot pulls its unqueued dependency of the same lot, never one of another lot", async () => {
+  const rec = recorder();
+  const items = [
+    card("a", { lot_id: "L1" }),
+    card("b", { lot_id: "L1" }),
+    card("c", { lot_id: "L1", depends_on: ["q", "z"] }),
+    card("q", { lot_id: "L1" }),
+    card("z", { lot_id: "L2" }),
+  ];
+  await mountLane(items, {
+    ...rec,
+    source: workflow.lotQueueSource(queueSourceOf(items), "L1", ranked(["a"], ["b"], ["c"])),
+  });
+  await stackBelow("c", "a");
+  expect(rec.reorders).toEqual([[["q", "a", "c", "b"], [["q"], ["a", "c"], ["b"]]]]);
+});
+
+// Mutation: `enqueueClosure(items, id, source.lotId)` back to two arguments leaves the lot's own
+// unqueued dependency behind, while the other lot's dependency must stay out either way.
+test("a card moved to a gap of a named lot pulls its unqueued dependency of the same lot, never one of another lot", async () => {
+  const rec = recorder();
+  const items = [
+    card("a", { lot_id: "L1" }),
+    card("b", { lot_id: "L1" }),
+    card("c", { lot_id: "L1", depends_on: ["q", "z"] }),
+    card("q", { lot_id: "L1" }),
+    card("z", { lot_id: "L2" }),
+  ];
+  await mountLane(items, {
+    ...rec,
+    source: workflow.lotQueueSource(queueSourceOf(items), "L1", ranked(["a"], ["b"], ["c"])),
+  });
+  await dragSideways("c", gapAfter(0) - columnCentre(2));
+  expect(rec.reorders).toEqual([[["a", "q", "c", "b"], [["a"], ["q"], ["c"], ["b"]]]]);
+});
+
+async function dropFromBoard(id: string): Promise<void> {
+  const canvas = container.querySelector<HTMLElement>(".wf-canvas")!;
+  const ev = new MouseEvent("drop", { bubbles: true, cancelable: true, clientX: 5000, clientY: 1000 });
+  Object.defineProperty(ev, "dataTransfer", { value: { getData: () => id, dropEffect: "" } });
+  await act(async () => {
+    canvas.dispatchEvent(ev);
+  });
+}
+
+test("a board card dropped on a lane that takes it joins the queue", async () => {
+  const rec = recorder();
+  await mountLane([card("a", { queue: 1 }), card("c")], rec);
+  await dropFromBoard("c");
+  expect(rec.reorders.length).toBe(1);
+});
+
+// Mutation: dropping the lot check of `droppable` lets a drop move a card across lots.
+test("a board card of another lot dropped on a named lane is refused and points to the move entry", async () => {
+  const rec = recorder();
+  const toasts: string[] = [];
+  fakeUseDeck.setState({ showToast: ((key: string) => void toasts.push(key)) as () => void });
+  const items = [card("a", { lot_id: "L1" }), card("c")];
+  await mountLane(items, { ...rec, source: workflow.lotQueueSource(queueSourceOf(items), "L1", ranked(["a"])) });
+  await dropFromBoard("c");
+  expect(rec.reorders).toEqual([]);
+  expect(toasts).toEqual(["roadmap.lot.dropOtherLot"]);
+});
+
+// Mutation: dropping `!canOrder ||` from `droppable` lets a read-only lane take a board card.
+test("a lane that may not be ordered from here takes no board card", async () => {
+  const rec = recorder();
+  await mountLane([card("a", { queue: 1 }), card("c")], { ...rec, canOrder: false });
+  await dropFromBoard("c");
+  expect(rec.reorders).toEqual([]);
+});
+
+test("a lane that may not be ordered from here commits no drag and keeps Clear disabled", async () => {
+  const rec = recorder();
+  await mountLane([card("a", { queue: 1 }), card("b", { queue: 2 }), card("c", { queue: 3 })], { ...rec, canOrder: false });
+  await dragSideways("a", gapAfter(1) - columnCentre(0));
+  expect(rec.reorders).toEqual([]);
+  const clear = [...container.querySelectorAll<HTMLButtonElement>(".wf-head .btn")].find((b) =>
+    (b.textContent ?? "").includes("roadmap.wf.clearQueue"),
+  );
+  expect(clear?.disabled).toBe(true);
+});
+
+async function releaseLinkInTheVoid(fromId: string): Promise<void> {
+  const port = nodeOf(fromId).querySelector<HTMLElement>(".wf-port")!;
+  const canvas = container.querySelector<HTMLElement>(".wf-canvas")!;
+  const at = (type: string, x: number, y: number): MouseEvent =>
+    new MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: y });
+  await act(async () => {
+    port.dispatchEvent(at("mousedown", 1000, 1000));
+  });
+  await act(async () => {
+    canvas.dispatchEvent(at("mousemove", 1600, 1400));
+  });
+  await act(async () => {
+    canvas.dispatchEvent(at("mouseup", 1600, 1400));
+  });
+}
+
+test("a lane that creates offers its right-click entry and turns a link released in the void into a draft", async () => {
+  const created: unknown[][] = [];
+  await mountLane([card("a", { queue: 1 })], { onCreateAt: (...a) => void created.push(a) });
+  await releaseLinkInTheVoid("a");
+  expect(created.length).toBe(1);
+  await act(async () => {
+    container.querySelector(".wf-canvas")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 50, clientY: 50 }));
+  });
+  expect(document.querySelectorAll(".context-menu-item").length).toBe(1);
+});
+
+// Mutations: `canCreate` dropped from the right-click handler or from the link release lets a
+// creation land in the default queue from a named lot's lane.
+test("a lane that may not create offers no right-click entry and creates nothing from a link released in the void", async () => {
+  const created: unknown[][] = [];
+  await mountLane([card("a", { queue: 1 })], { canCreate: false, onCreateAt: (...a) => void created.push(a) });
+  await releaseLinkInTheVoid("a");
+  await act(async () => {
+    container.querySelector(".wf-canvas")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 50, clientY: 50 }));
+  });
+  expect(created).toEqual([]);
+  expect(document.querySelectorAll(".context-menu-item").length).toBe(0);
+});
+
+// Mutation: dropping `!canDispatch ||` from the send button leaves it live while the lot is held elsewhere.
+test("the send button follows canDispatch even with a lead and a queued card", async () => {
+  const send = (): HTMLButtonElement => container.querySelector<HTMLButtonElement>(".rm-dispatch-btn")!;
+  await mountLane([card("a", { queue: 1 })], { hasLead: true });
+  expect(send().disabled).toBe(false);
+  await mountLane([card("a", { queue: 1 })], { hasLead: true, canDispatch: false });
+  expect(send().disabled).toBe(true);
 });

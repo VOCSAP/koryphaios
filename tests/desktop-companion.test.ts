@@ -131,6 +131,15 @@ test('regHandle and invoke manifest domains are reciprocal, discovered from main
   expect(unhandled, 'an invoke channel declared in the manifest has no regHandle: the renderer call rejects with no handler').toEqual([])
 })
 
+test('a paired phone reads the lots and reaches no gesture on one', () => {
+  const lotChannels = Object.values(COMPANION_MANIFEST)
+    .map((s) => s.channel)
+    .filter((ch) => ch.startsWith('roadmapLot:'))
+  const reads = ['roadmapLot:list', 'roadmapLot:state']
+  expect(lotChannels).toEqual(expect.arrayContaining([...reads, 'roadmapLot:dispatch', 'roadmapLot:delete']))
+  expect(lotChannels.filter((ch) => !REMOTE_BLOCKED_CHANNELS.has(ch)).sort()).toEqual(reads)
+})
+
 test('the Deck window sound-ready signal is a manifest send channel a paired phone cannot use', () => {
   expect(COMPANION_MANIFEST.notificationSoundReady).toEqual({ kind: 'send', channel: 'notify:sound-ready' })
   expect(REMOTE_BLOCKED_CHANNELS.has('notify:sound-ready'), 'a phone must not flush a sound toward a Deck window that has not subscribed').toBe(true)

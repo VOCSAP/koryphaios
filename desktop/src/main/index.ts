@@ -150,6 +150,7 @@ import {
   invalidateRoadmapSigner,
   listRoadmap,
   fetchLotExecutionState,
+  listRoadmapLots,
   RoadmapRequestError,
   upsertRoadmap
 } from './roadmap-service'
@@ -168,6 +169,7 @@ import {
   unresolvedDirectiveNote,
   type AtomicPort
 } from './dispatch'
+import { createLotGestures } from './lot-gestures'
 import { createDirectiveBindings, runClearReloadInTurn, type ClearReloadHost, type DirectiveRunDeps } from './directive-run'
 import { decidePeerAnnounce } from './peer-rotation'
 import { ownsIdleLock } from './idle-lock'
@@ -2384,6 +2386,9 @@ const resolveAtomicPort = async (endpoint: BrokerEndpoint, key: string): Promise
   })
 }
 
+const readLotName = async (endpoint: BrokerEndpoint, key: string, lotId: string): Promise<string | null> =>
+  (await listRoadmapLots(endpoint, key)).lots.find((lot) => lot.id === lotId)?.name ?? null
+
 const dispatcher = createDispatcher({
   openRun: async () => {
     const endpoint = resolveBrokerEndpoint()
@@ -2393,6 +2398,7 @@ const dispatcher = createDispatcher({
       port: await resolveAtomicPort(endpoint, key),
       list: () => listRoadmap(endpoint, key, {}),
       state: (lotId) => fetchLotExecutionState(endpoint, key, lotId),
+      lotName: (lotId) => readLotName(endpoint, key, lotId),
       directives: {
         markDone: async (item) => ((await markDirectiveDone(item, io)).written ? undefined : 'skipped'),
         execute: executeDirective,
@@ -2414,7 +2420,8 @@ const dispatcher = createDispatcher({
   journal: (line) => journal.add('dispatch', line),
   warn: warnDispatch,
   trace: (line) => logInfo('dispatch', line),
-  reportError: (message, error) => reportError('dispatch', message, error)
+  reportError: (message, error) => reportError('dispatch', message, error),
+  traceError: (message, error) => logWarn('dispatch', message, error)
 })
 
 
@@ -2474,12 +2481,14 @@ const assignRoadmapItem = createAssigner({
           )
         ).sent,
       write: (item) => assignInProgress(item, guardedWriteIo(endpoint, key)),
-      state: (lotId) => fetchLotExecutionState(endpoint, key, lotId)
+      state: (lotId) => fetchLotExecutionState(endpoint, key, lotId),
+      lotName: (lotId) => readLotName(endpoint, key, lotId)
     }
   },
   journal: (line) => journal.add('dispatch', line),
   warn: warnDispatch,
   reportError: (message, error) => reportError('dispatch', message, error),
+  traceError: (message, error) => logWarn('dispatch', message, error),
   trace: (line) => logInfo('dispatch', line)
 })
 
@@ -3699,6 +3708,19 @@ app.whenReady().then(async () => {
     sessionStateDir: sessionDir,
     journal,
     dispatchNext: () => dispatcher.dispatch(true),
+    lotGestures: createLotGestures({
+      open: () => ({
+        endpoint: resolveBrokerEndpoint(),
+        projectKey: computeDeckProjectKey(config.projectDir),
+        groupId: activeScope.groupId,
+        groupSecretHash: computeGroupSecretHash(activeScope.secret),
+        run: approvals.inboxRun()
+      }),
+      lead: () => resolveLeadTarget()?.peerId ?? null,
+      dispatch: (lotId) => dispatcher.dispatch(true, lotId),
+      trace: (message, error) => logWarn('roadmap', message, error),
+      reportError: (message) => reportError('roadmap', message)
+    }),
     stopRoadmapItem,
     assignRoadmapItem,
     checkpoint: checkpointBeforeSpawn,

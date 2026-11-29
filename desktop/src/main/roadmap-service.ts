@@ -14,13 +14,17 @@ import type {
   AtomicDispatchOutcome,
   AtomicDispatchRefusal
 } from '../../../shared/types'
-import type {
-  RoadmapLotExecutionStateResponse,
-  RoadmapLotExecutionView,
-  RoadmapLotOpenSend,
-  RoadmapLotQueuedCard,
-  RoadmapLotRemoveSendResponse,
-  RoadmapLotResumeResponse
+import {
+  ROADMAP_LOT_COLOR_COUNT,
+  type RoadmapLot,
+  type RoadmapLotExecutionStateResponse,
+  type RoadmapLotExecutionView,
+  type RoadmapLotListResponse,
+  type RoadmapLotOpenSend,
+  type RoadmapLotQueuedCard,
+  type RoadmapLotRemoveSendResponse,
+  type RoadmapLotResumeResponse,
+  type RoadmapLotShutResponse
 } from '../../../shared/roadmap-lot'
 import type {
   RoadmapArchiveResponse,
@@ -804,17 +808,157 @@ export async function fetchLotExecutionState(
   const execution = res && res.execution !== null ? lotExecutionView(res.execution) : null
   const openSends = res ? wholeList(res.open_sends, lotOpenSend) : null
   const queue = res ? wholeList(res.queue, lotQueuedCard) : null
+  const queueRev = res?.queue_rev
   if (
     !res ||
     res.lot_id !== lotId ||
     !isCount(res.closed_epoch, 0) ||
     (res.execution !== null && !execution) ||
     !openSends ||
-    !queue
+    !queue ||
+    (queueRev !== undefined && !isCount(queueRev, 0))
   ) {
     throw new Error(`${path}: the answer for lot "${lotId}" is not readable`)
   }
-  return { lot_id: lotId, closed_epoch: res.closed_epoch, execution, open_sends: openSends, queue }
+  return {
+    lot_id: lotId,
+    closed_epoch: res.closed_epoch,
+    execution,
+    open_sends: openSends,
+    queue,
+    ...(queueRev === undefined ? {} : { queue_rev: queueRev })
+  }
+}
+
+function lotRecord(l: Record<string, unknown>): RoadmapLot | null {
+  const color = l.color
+  if (
+    !isText(l.id) ||
+    !isText(l.project_key) ||
+    typeof l.name !== 'string' ||
+    typeof l.created_by !== 'string' ||
+    !isText(l.created_at) ||
+    !isTextOrNull(l.closed_at) ||
+    !(color === null || (isCount(color, 0) && color < ROADMAP_LOT_COLOR_COUNT))
+  ) {
+    return null
+  }
+  return {
+    id: l.id,
+    project_key: l.project_key,
+    name: l.name,
+    created_by: l.created_by,
+    created_at: l.created_at,
+    closed_at: l.closed_at,
+    color
+  }
+}
+
+/** One operator-signed write on the lots; an answer `read` cannot vouch for throws. */
+async function lotWrite<T>(
+  endpoint: BrokerEndpoint,
+  path: string,
+  fields: Record<string, unknown>,
+  read: (answer: Record<string, unknown>) => T | null
+): Promise<T> {
+  const res = recordOf(await roadmapPost<unknown>(endpoint, path, await signedAsOperator({ by: DECK_AUTHOR, ...fields })))
+  const clean = res ? read(res) : null
+  if (clean === null) throw new Error(`${path}: the answer is not readable`)
+  return clean
+}
+
+/** The lot of this project the answer carries, and the one asked about when an id is given. */
+function answeredLot(answer: Record<string, unknown>, projectKey: string, lotId?: string): RoadmapLot | null {
+  const raw = recordOf(answer.lot)
+  const lot = raw ? lotRecord(raw) : null
+  return lot && lot.project_key === projectKey && (lotId === undefined || lot.id === lotId) ? lot : null
+}
+
+const answeredCards = (raw: unknown): RoadmapItem[] | null => wholeList(raw, sanitizeRoadmapItem)
+
+/** Every lot of the project, closed ones included. A broker that says nothing of writing takes no write. */
+export async function listRoadmapLots(
+  endpoint: BrokerEndpoint,
+  projectKey: string
+): Promise<RoadmapLotListResponse> {
+  const path = '/roadmap/lot/list'
+  const res = recordOf(await roadmapPost<unknown>(endpoint, path, { project_key: projectKey }))
+  const lots = res ? wholeList(res.lots, lotRecord) : null
+  if (!res || !lots || lots.some((lot) => lot.project_key !== projectKey)) {
+    throw new Error(`${path}: the answer is not readable`)
+  }
+  return { lots, writable: res.writable === true }
+}
+
+export async function createRoadmapLot(endpoint: BrokerEndpoint, projectKey: string, name: string): Promise<RoadmapLot> {
+  return lotWrite(endpoint, '/roadmap/lot/create', { project_key: projectKey, name }, (res) =>
+    answeredLot(res, projectKey)
+  )
+}
+
+export async function renameRoadmapLot(
+  endpoint: BrokerEndpoint,
+  request: { projectKey: string; lotId: string; name: string }
+): Promise<RoadmapLot> {
+  return lotWrite(
+    endpoint,
+    '/roadmap/lot/rename',
+    { project_key: request.projectKey, lot_id: request.lotId, name: request.name },
+    (res) => answeredLot(res, request.projectKey, request.lotId)
+  )
+}
+
+/** Closes the lot itself, for good; its unfinished cards leave it. */
+export async function deleteRoadmapLot(
+  endpoint: BrokerEndpoint,
+  request: { projectKey: string; lotId: string }
+): Promise<RoadmapLotShutResponse> {
+  return lotWrite(
+    endpoint,
+    '/roadmap/lot/close',
+    { project_key: request.projectKey, lot_id: request.lotId },
+    (res) => {
+      const lot = answeredLot(res, request.projectKey, request.lotId)
+      const released = cardIds(res.released)
+      return lot && released ? { lot, released } : null
+    }
+  )
+}
+
+/** `waves` replaces the lot's whole queue, under the queue revision the operator read. */
+export async function orderRoadmapLot(
+  endpoint: BrokerEndpoint,
+  request: { projectKey: string; lotId: string; waves: string[][]; expectedQueueRev: number }
+): Promise<{ lot_id: string; queue_rev: number; items: RoadmapItem[] }> {
+  return lotWrite(
+    endpoint,
+    '/roadmap/lot/order',
+    {
+      project_key: request.projectKey,
+      lot_id: request.lotId,
+      waves: request.waves,
+      expected_queue_rev: request.expectedQueueRev
+    },
+    (res) => {
+      const items = answeredCards(res.items)
+      return res.lot_id === request.lotId && isCount(res.queue_rev, 0) && items
+        ? { lot_id: request.lotId, queue_rev: res.queue_rev, items }
+        : null
+    }
+  )
+}
+
+/** `from` and `to` are lot ids, null standing for no lot. All the cards move or none does. */
+export async function moveRoadmapLot(
+  endpoint: BrokerEndpoint,
+  request: { projectKey: string; ids: string[]; from: string | null; to: string | null }
+): Promise<RoadmapItem[]> {
+  return lotWrite(
+    endpoint,
+    '/roadmap/lot/move',
+    { project_key: request.projectKey, ids: request.ids, from: request.from, to: request.to },
+    (res) => answeredCards(res.items)
+  )
 }
 
 /** One operator-signed gesture on a lot's execution; an answer about another lot throws. */

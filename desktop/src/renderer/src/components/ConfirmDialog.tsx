@@ -5,12 +5,15 @@ export function ConfirmDialog({
   message,
   confirmLabel,
   tone = 'danger',
+  details,
   onConfirm,
   onCancel
 }: {
   title: string
   message: string
   confirmLabel?: string
+  /** The objects the confirmation acts on, listed under the message. */
+  details?: string[]
   // 'danger' (default) keeps every existing call site's red destructive
   // confirm button unchanged. 'neutral' is for confirmations that are
   // reversible / delete nothing (e.g. clearing a queue) -- it reuses the
@@ -26,6 +29,13 @@ export function ConfirmDialog({
       <div className="modal modal-confirm" onMouseDown={(e) => e.stopPropagation()}>
         <h2>{title}</h2>
         <p className="confirm-msg">{message}</p>
+        {details && details.length > 0 && (
+          <ul className="confirm-details">
+            {details.map((d, i) => (
+              <li key={i}>{d}</li>
+            ))}
+          </ul>
+        )}
         <div className="modal-actions">
           <button onClick={onCancel} autoFocus>
             {t('common.cancel')}

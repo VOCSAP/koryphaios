@@ -4,7 +4,7 @@
 // persisted, so the lane can never drift from the shared roadmap. No
 // electron/node imports: the renderer draws with it and bun tests it.
 
-import type { RoadmapItem } from './types'
+import type { RoadmapItem, RoadmapLotQueuedCard } from './types'
 
 export const WF_NODE_W = 200
 export const WF_NODE_H = 84
@@ -108,18 +108,41 @@ export function wavesOf(ordered: RoadmapItem[]): string[][] {
   return waves
 }
 
+/** The id of the unnamed queue; the root core names it DEFAULT_ROADMAP_LOT_ID. */
+export const WF_DEFAULT_LOT_ID = 'default'
+
+/** The lane a card is shown and queued in: its lot's, and the default one for a card in no lot. */
+export function laneLotOf(i: RoadmapItem): string {
+  return i.lot_id ?? WF_DEFAULT_LOT_ID
+}
+
 /**
- * Items the lane displays: the dispatch queue plus the locked in_progress
- * heads (what the team is actively working on). Order = execution order:
- * locked heads first (oldest lock first), then the queue by position.
+ * The cards as one named lot's queue reads them: the broker serves its ranks and
+ * tokens with the lot's state alone, so every other card is unqueued.
  */
-export function laneItems(items: RoadmapItem[]): RoadmapItem[] {
-  const heads = items.filter(isHead).sort((a, b) => {
+export function overlayLotQueue(items: RoadmapItem[], queue: readonly RoadmapLotQueuedCard[]): RoadmapItem[] {
+  const ranked = new Map(queue.map((q) => [q.card_id, q]))
+  return items.map((item) => {
+    const entry = ranked.get(item.id)
+    if (!entry) return { ...item, queue: null }
+    const { queue: rank, content_rev, dispatch_state_tag } = entry
+    return { ...item, queue: rank, content_rev, dispatch_state_tag }
+  })
+}
+
+/**
+ * Items one lot's lane displays: its queue plus its locked in_progress heads
+ * (what the team is actively working on). Order = execution order: locked heads
+ * first (oldest lock first), then the queue by position.
+ */
+export function laneItems(items: RoadmapItem[], lotId: string = WF_DEFAULT_LOT_ID): RoadmapItem[] {
+  const members = items.filter((i) => laneLotOf(i) === lotId)
+  const heads = members.filter(isHead).sort((a, b) => {
     const la = a.locked_at ?? ''
     const lb = b.locked_at ?? ''
     return la !== lb ? (la < lb ? -1 : 1) : compareById(a, b)
   })
-  return [...heads, ...queuedItems(items)]
+  return [...heads, ...queuedItems(members)]
 }
 
 export interface LanePos {
@@ -305,11 +328,12 @@ export function dependsRelated(items: RoadmapItem[], aId: string, bId: string): 
  * depends_on graph and returns, in dependency-first (topological) order, the
  * ids that must join the queue with it. Filters out items already settled
  * (done/archived), already queued, locked in_progress heads (active work
- * outside the queue -- see isHead), and dangling ids (referenced in
- * depends_on but absent from `items`). `id` itself is never included: the
- * caller splices this result immediately before `id`'s own slot.
+ * outside the queue -- see isHead), another lot's cards (walked through, never
+ * taken), and dangling ids (referenced in depends_on but absent from `items`).
+ * `id` itself is never included: the caller splices this result immediately
+ * before `id`'s own slot.
  */
-export function enqueueClosure(items: RoadmapItem[], id: string): string[] {
+export function enqueueClosure(items: RoadmapItem[], id: string, lotId: string = WF_DEFAULT_LOT_ID): string[] {
   const byId = new Map(items.map((i) => [i.id, i]))
   const visited = new Set<string>()
   const order: string[] = []
@@ -332,6 +356,7 @@ export function enqueueClosure(items: RoadmapItem[], id: string): string[] {
     if (cur.status === 'done' || cur.status === 'archived') return
     if (cur.queue !== null) return // already queued: nothing to do
     if (isHead(cur)) return // locked in_progress head: active work, not queueable
+    if (laneLotOf(cur) !== lotId) return
     order.push(curId)
   }
 
@@ -538,9 +563,13 @@ export function insertSoloWaves(waves: string[][], at: number, ids: string[]): s
 // sweep instead.
 class QueueSourceImpl {
   private readonly brand = true
-  private constructor(readonly all: RoadmapItem[]) {}
-  static mint(unfiltered: RoadmapItem[]): QueueSourceImpl {
-    return new QueueSourceImpl(unfiltered)
+  private constructor(
+    readonly all: RoadmapItem[],
+    /** The lot whose queue `all` carries the ranks of. */
+    readonly lotId: string
+  ) {}
+  static mint(unfiltered: RoadmapItem[], lotId: string): QueueSourceImpl {
+    return new QueueSourceImpl(unfiltered, lotId)
   }
   /** Runtime companion to the compile-time brand: actually reads `brand`, so
    * TS's noUnusedLocals does not flag a private field that exists only for
@@ -556,7 +585,12 @@ export type QueueSource = QueueSourceImpl
 
 /** The one place a QueueSource may be minted: call with the UNFILTERED list. */
 export function queueSourceOf(unfiltered: RoadmapItem[]): QueueSource {
-  return QueueSourceImpl.mint(unfiltered)
+  return QueueSourceImpl.mint(unfiltered, WF_DEFAULT_LOT_ID)
+}
+
+/** The same unfiltered cards read as a named lot's queue, `ranked` being its state's queue. */
+export function lotQueueSource(src: QueueSource, lotId: string, ranked: readonly RoadmapLotQueuedCard[]): QueueSource {
+  return QueueSourceImpl.mint(overlayLotQueue(src.all, ranked), lotId)
 }
 
 export interface ReorderPayload {
@@ -573,7 +607,7 @@ export interface ReorderPayload {
 export function buildAppendToQueue(src: QueueSource, id: string): ReorderPayload {
   const queued = queuedItems(src.all).filter((i) => i.id !== id)
   const queuedIds = queued.map((i) => i.id)
-  const closure = enqueueClosure(src.all, id)
+  const closure = enqueueClosure(src.all, id, src.lotId)
   const ids = [...queuedIds, ...closure, id]
   const waves = insertSoloWaves(wavesOf(queued), queuedIds.length, [...closure, id])
   return { ids, waves }
@@ -622,7 +656,7 @@ export function buildStackIntoQueue(
   const targetWave = baseWaves.findIndex((w) => w.includes(targetId))
   const isDirective = (id: string): boolean => src.all.find((i) => i.id === id)?.kind === 'directive'
   const items = dependsOn ? src.all.map((i) => (i.id === dragId ? { ...i, depends_on: dependsOn } : i)) : src.all
-  const closure = enqueueClosure(items, dragId).map((id) => [id])
+  const closure = enqueueClosure(items, dragId, src.lotId).map((id) => [id])
   const joins = targetWave >= 0 && !isDirective(dragId) && !isDirective(targetId)
   const waves = joins
     ? [

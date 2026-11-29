@@ -10,7 +10,6 @@ import { projectAttentionEvent } from './attention'
 import type {
   AckableInboxEntry,
   AppConfig,
-  AssignResult,
   CreateSessionInput,
   ChoregosMod,
   ThalposStatus,
@@ -80,6 +79,8 @@ import {
   withoutChangeOrigin
 } from './roadmap-service'
 import { validateReorderWaves } from './roadmap-reorder-validate'
+import { registerLotChannels, type LotGestures } from './lot-gestures'
+import { registerAssignChannel, type Assigner } from './dispatch'
 import {
   createSessionWithWorktree,
   gateSandboxForCwds,
@@ -194,10 +195,11 @@ interface IpcDeps {
   journal: Journal
   /** Dispatch the first queued roadmap item to the team-lead (PLAN C15). */
   dispatchNext: () => Promise<DispatchResult>
+  lotGestures: LotGestures
   /** Operator stop on an in_progress item (PLAN K3): notify + unlock. */
   stopRoadmapItem: (id: string) => Promise<StopResult>
   /** Direct assignment to one live peer via targeted announce (PLAN K6). */
-  assignRoadmapItem: (id: string, peerId: string) => Promise<AssignResult>
+  assignRoadmapItem: Assigner
   /** Git checkpoint of a dirty tree before an agent spawns there (PLAN C16). */
   checkpoint: (dir: string) => Promise<void>
   /** Operator-approved worktree-init hook for this project (B5), or undefined. */
@@ -301,6 +303,7 @@ export function registerIpc({
   ensureSupervisor,
   journal,
   dispatchNext,
+  lotGestures,
   stopRoadmapItem,
   assignRoadmapItem,
   checkpoint,
@@ -805,12 +808,11 @@ export function registerIpc({
   // Queue dispatch (PLAN C15): first queued item -> targeted announce to the
   // team-lead. The renderer greys the button when no lead is designated.
   regHandle('roadmap:dispatch', () => dispatchNext())
+  registerLotChannels(regHandle, lotGestures)
   // Operator stop (PLAN K3): notify the agents, release the lock.
   regHandle('roadmap:stop', (_e, id: string) => stopRoadmapItem(id))
   // Direct assignment (PLAN K6): "process now" on one chosen live peer.
-  regHandle('roadmap:assign', (_e, id: string, peerId: string) =>
-    assignRoadmapItem(id, peerId)
-  )
+  registerAssignChannel(regHandle, isLocalIpcEvent, assignRoadmapItem)
   // Utility-inference deps (lot A): the help/wand/digest flows share one
   // routing (utility-inference.ts) over the configured targets. Local-provider
   // keys are decrypted in memory here only, like graph:infer.

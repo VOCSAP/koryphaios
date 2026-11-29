@@ -78,6 +78,17 @@ export const COMPANION_MANIFEST = {
   roadmapArchive: { kind: 'invoke', channel: 'roadmap:archive' },
   roadmapReorder: { kind: 'invoke', channel: 'roadmap:reorder' },
   roadmapDispatch: { kind: 'invoke', channel: 'roadmap:dispatch' },
+  roadmapLotList: { kind: 'invoke', channel: 'roadmapLot:list' },
+  roadmapLotState: { kind: 'invoke', channel: 'roadmapLot:state' },
+  roadmapLotCreate: { kind: 'invoke', channel: 'roadmapLot:create' },
+  roadmapLotRename: { kind: 'invoke', channel: 'roadmapLot:rename' },
+  roadmapLotDelete: { kind: 'invoke', channel: 'roadmapLot:delete' },
+  roadmapLotMove: { kind: 'invoke', channel: 'roadmapLot:move' },
+  roadmapLotOrder: { kind: 'invoke', channel: 'roadmapLot:order' },
+  roadmapLotResume: { kind: 'invoke', channel: 'roadmapLot:resume' },
+  roadmapLotCloseExecution: { kind: 'invoke', channel: 'roadmapLot:close-execution' },
+  roadmapLotRemoveSend: { kind: 'invoke', channel: 'roadmapLot:remove-send' },
+  roadmapLotDispatch: { kind: 'invoke', channel: 'roadmapLot:dispatch' },
   roadmapWand: { kind: 'invoke', channel: 'roadmap:wand' },
   roadmapStop: { kind: 'invoke', channel: 'roadmap:stop' },
   roadmapAssign: { kind: 'invoke', channel: 'roadmap:assign' },
@@ -396,6 +407,8 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   'launch:get': 0,
   'roadmap:list': 0,
   'roadmap:search': 0,
+  'roadmapLot:list': 0,
+  'roadmapLot:state': 0,
   // Reading whether any tile is currently paused is a read, same tier as
   // sessions:list -- a Stream Deck key needs this to render its own state.
   'agents:stop-state': 0,
@@ -543,6 +556,18 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   'shell:preview-image': 0,
   'sandbox:build-stop': 2,
   'sandbox:reset-copy': 2,
+
+  // Every gesture on a named lot is the operator's, at the machine: a paired
+  // phone reads the lots and changes none.
+  'roadmapLot:create': 3,
+  'roadmapLot:rename': 3,
+  'roadmapLot:delete': 3,
+  'roadmapLot:move': 3,
+  'roadmapLot:order': 3,
+  'roadmapLot:resume': 3,
+  'roadmapLot:close-execution': 3,
+  'roadmapLot:remove-send': 3,
+  'roadmapLot:dispatch': 3,
 
   'config:set': 3,
   'skills:set': 3,

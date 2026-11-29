@@ -1,12 +1,13 @@
 // PLAN C15: queue → team-lead dispatch helpers (desktop/src/main/dispatch).
 
 import { test, expect, spyOn } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { initDeckLog, logWarn, onDeckError, reportError } from "../desktop/src/main/log.ts";
 import {
   atomicOperationId,
   brokerAtomicPort,
-  overlayLotQueue,
   autoDispatchHold,
   canAutoDispatchNext,
   composeAssignText,
@@ -14,6 +15,7 @@ import {
   composeDispatchText,
   composeMultiDispatchText,
   composeStopText,
+  createAssignGate,
   createAssigner,
   createDispatcher,
   createDispatchWatcher,
@@ -1630,8 +1632,15 @@ test("runDirectiveWave: a skipped directive does not stop its siblings", async (
 });
 
 function assignHarness(pool: ReturnType<typeof wavePool>, over: Partial<AssignDeps> = {}) {
-  const log = { announced: [] as string[], journaled: [] as string[], warned: [] as string[], errors: [] as unknown[] };
+  const log = {
+    announced: [] as string[],
+    journaled: [] as string[],
+    warned: [] as string[],
+    errors: [] as unknown[],
+    traced: [] as [string, unknown][]
+  };
   const deps: AssignDeps = {
+    local: true,
     read: async (id) => (pool.live.has(id) ? pool.snapshot(id) : null),
     announce: async (_item, target) => {
       log.announced.push(target);
@@ -1640,6 +1649,7 @@ function assignHarness(pool: ReturnType<typeof wavePool>, over: Partial<AssignDe
     write: (it) => assignInProgress(it, pool.io),
     journal: (line) => log.journaled.push(line),
     warn: (line) => log.warned.push(line),
+    traceError: (message, error) => log.traced.push([message, error]),
     reportError: (_message, error) => log.errors.push(error),
     ...over
   };
@@ -1693,7 +1703,7 @@ test("runAssign: a blank peer or an unknown card announces nothing; a throwing w
     }
   });
   expect(await runAssign("a", "peer-1", failing.deps)).toEqual({ sent: false });
-  expect(failing.log.errors).toEqual([boom]);
+  expect([failing.log.errors, failing.log.traced]).toEqual([[undefined], [["assign failed", boom]]]);
 });
 
 function stopHarness(pool: ReturnType<typeof wavePool>, over: Partial<StopDeps> = {}) {
@@ -2115,6 +2125,7 @@ function assignDeps(port: AtomicPort | null, reads: (RoadmapItem | null)[]): Ass
   const calls: string[] = [];
   let read = 0;
   return {
+    local: true,
     atomic: port,
     read: async () => reads[Math.min(read++, reads.length - 1)] ?? null,
     announce: async () => {
@@ -2127,6 +2138,7 @@ function assignDeps(port: AtomicPort | null, reads: (RoadmapItem | null)[]): Ass
     },
     journal: (l) => calls.push(`journal: ${l}`),
     warn: (l) => calls.push(`warn: ${l}`),
+    traceError: () => {},
     reportError: (m) => calls.push(`error: ${m}`),
     calls
   };
@@ -2336,6 +2348,7 @@ function harness(over: HarnessOver = {}, queue: RoadmapItem[] = [A, B]) {
             return queue;
           },
           state: noLotState,
+          lotName: noLotState,
           directives: {
             markDone: async () => {
               calls.push("markDone");
@@ -2367,6 +2380,7 @@ function harness(over: HarnessOver = {}, queue: RoadmapItem[] = [A, B]) {
     warn: () => {},
     trace: () => calls.push("trace"),
     reportError: (m) => errors.push(m),
+    traceError: () => {},
     ...rest
   };
   return { dispatcher: createDispatcher(deps), calls, tracked, errors, journal };
@@ -2480,6 +2494,7 @@ function assignerHarness(readPort: () => Promise<AtomicPort | null>) {
     openRun: async () => ({
       port: await readPort(),
       state: noLotState,
+      lotName: noLotState,
       read: async (id) => [A, B].find((i) => i.id === id) ?? null,
       announce: async () => {
         calls.push("announce");
@@ -2497,6 +2512,7 @@ function assignerHarness(readPort: () => Promise<AtomicPort | null>) {
       order.push(`journal: ${l}`);
     },
     warn: () => {},
+    traceError: () => {},
     reportError: (m) => errors.push(m),
     trace: () => calls.push("trace")
   });
@@ -2507,14 +2523,14 @@ test("assign: a capability that cannot be read sends nothing in either order", a
   const h = assignerHarness(async () => {
     throw new Error("health down");
   });
-  expect(await h.assign(A.id, "worker-9")).toEqual({ sent: false, reason: "error" });
+  expect(await h.assign(A.id, "worker-9", true)).toEqual({ sent: false, reason: "error" });
   expect(h.calls).toEqual([]);
   expect(h.errors).toHaveLength(1);
 });
 
 test("assign: no capability keeps the previous order, after a trace", async () => {
   const h = assignerHarness(async () => null);
-  expect(await h.assign(A.id, "worker-9")).toEqual({ sent: true });
+  expect(await h.assign(A.id, "worker-9", true)).toEqual({ sent: true });
   expect(h.calls).toEqual(["trace", "announce", "write"]);
 });
 
@@ -2524,13 +2540,13 @@ test("assign: an assignment left unknown is resolved under the same operation id
   const settled = scriptedPort([(_a, i) => sentOf(i)]);
   const fresh = scriptedPort([(_a, i) => sentOf(i)]);
   const h = assignerHarness(portQueue(first.port, again.port, settled.port, fresh.port));
-  expect(await h.assign(A.id, "worker-9")).toEqual({ sent: false, delivery: "unknown", reason: "unconfirmed" });
-  expect(await h.assign(A.id, "worker-9")).toEqual({ sent: false, delivery: "unknown", reason: "unconfirmed" });
+  expect(await h.assign(A.id, "worker-9", true)).toEqual({ sent: false, delivery: "unknown", reason: "unconfirmed" });
+  expect(await h.assign(A.id, "worker-9", true)).toEqual({ sent: false, delivery: "unknown", reason: "unconfirmed" });
   expect(again.posted.map((p) => p.action)).toEqual(["resolve"]);
   expect(again.posted[0]!.intent.operation_id).toBe(first.posted[0]!.intent.operation_id);
-  expect(await h.assign(A.id, "worker-9")).toEqual({ sent: true, delivery: "sent" });
+  expect(await h.assign(A.id, "worker-9", true)).toEqual({ sent: true, delivery: "sent" });
   expect(settled.posted.map((p) => p.action)).toEqual(["resolve"]);
-  expect(await h.assign(A.id, "worker-9")).toEqual({ sent: true, delivery: "sent" });
+  expect(await h.assign(A.id, "worker-9", true)).toEqual({ sent: true, delivery: "sent" });
   expect(fresh.posted.map((p) => p.action)).toEqual(["execute"]);
   expect(fresh.posted[0]!.intent.operation_id).not.toBe(first.posted[0]!.intent.operation_id);
 });
@@ -2539,8 +2555,8 @@ test("assign: a click for another peer that only settles an earlier assignment a
   const first = scriptedPort([(_a, i) => unknownOf(i), (_a, i) => unknownOf(i)]);
   const settled = scriptedPort([(_a, i) => sentOf(i)]);
   const h = assignerHarness(portQueue(first.port, settled.port));
-  await h.assign(A.id, "worker-9");
-  expect(await h.assign(A.id, " worker-7 ")).toEqual({
+  await h.assign(A.id, "worker-9", true);
+  expect(await h.assign(A.id, " worker-7 ", true)).toEqual({
     sent: false,
     delivery: "not-sent",
     reason: "earlier-assignment-sent",
@@ -2554,16 +2570,16 @@ test("assign: a click for the same peer written with surrounding spaces is the s
   const first = scriptedPort([(_a, i) => unknownOf(i), (_a, i) => unknownOf(i)]);
   const settled = scriptedPort([(_a, i) => sentOf(i)]);
   const h = assignerHarness(portQueue(first.port, settled.port));
-  await h.assign(A.id, "worker-9");
-  expect(await h.assign(A.id, " worker-9 ")).toEqual({ sent: true, delivery: "sent" });
+  await h.assign(A.id, "worker-9", true);
+  expect(await h.assign(A.id, " worker-9 ", true)).toEqual({ sent: true, delivery: "sent" });
 });
 
 test("assign: an unknown assignment of one card does not hold another card", async () => {
   const first = scriptedPort([(_a, i) => unknownOf(i), (_a, i) => unknownOf(i)]);
   const other = scriptedPort([(_a, i) => sentOf(i)]);
   const h = assignerHarness(portQueue(first.port, other.port));
-  await h.assign(A.id, "worker-9");
-  expect(await h.assign(B.id, "worker-9")).toEqual({ sent: true, delivery: "sent" });
+  await h.assign(A.id, "worker-9", true);
+  expect(await h.assign(B.id, "worker-9", true)).toEqual({ sent: true, delivery: "sent" });
   expect(other.posted.map((p) => p.action)).toEqual(["execute"]);
 });
 
@@ -2571,8 +2587,8 @@ test("assign: the operator's next click gives up on an answer that cannot come b
   const first = scriptedPort([(_a, i) => unknownOf(i), (_a, i) => unknownOf(i)]);
   const next = scriptedPort([(_a, i) => unknownOf(i, "expired"), (_a, i) => sentOf(i)]);
   const h = assignerHarness(portQueue(first.port, next.port));
-  await h.assign(A.id, "worker-9");
-  expect(await h.assign(A.id, "worker-9")).toEqual({ sent: true, delivery: "sent" });
+  await h.assign(A.id, "worker-9", true);
+  expect(await h.assign(A.id, "worker-9", true)).toEqual({ sent: true, delivery: "sent" });
   expect(next.posted.map((p) => p.action)).toEqual(["resolve", "execute"]);
   expect(h.journal.join("\n")).toContain('unconfirmed assignment of "Card A" given up by the operator');
 });
@@ -2594,8 +2610,8 @@ test("the dispatch request poll reports a failure once, again only after a good 
 test("assign: an assignment left unknown is given up in the journal, before any announce, when the capability is gone at the next click", async () => {
   const first = scriptedPort([(_a, i) => unknownOf(i), (_a, i) => unknownOf(i)]);
   const h = assignerHarness(portQueue(first.port));
-  expect(await h.assign(A.id, "worker-9")).toEqual({ sent: false, delivery: "unknown", reason: "unconfirmed" });
-  expect(await h.assign(A.id, "worker-9")).toEqual({ sent: true });
+  expect(await h.assign(A.id, "worker-9", true)).toEqual({ sent: false, delivery: "unknown", reason: "unconfirmed" });
+  expect(await h.assign(A.id, "worker-9", true)).toEqual({ sent: true });
   const gaveUp = h.order.findIndex((l) => l.includes('unconfirmed assignment of "Card A" given up by the operator'));
   expect(gaveUp).toBeGreaterThanOrEqual(0);
   expect(gaveUp).toBeLessThan(h.order.indexOf("announce"));
@@ -2613,16 +2629,18 @@ test("assign: while an assignment is unconfirmed the card is not read again befo
       },
       announce: async () => 1,
       write: async () => ({ written: true, item: A }),
-      state: noLotState
+      state: noLotState,
+      lotName: noLotState
     }),
     journal: () => {},
     warn: () => {},
+    traceError: () => {},
     reportError: () => {},
     trace: () => {}
   });
-  await assign(A.id, "worker-9");
+  await assign(A.id, "worker-9", true);
   expect(reads).toEqual([A.id]);
-  expect(await assign(A.id, "worker-9")).toMatchObject({ delivery: "unknown" });
+  expect(await assign(A.id, "worker-9", true)).toMatchObject({ delivery: "unknown" });
   expect(reads).toEqual([A.id]);
 });
 
@@ -2642,6 +2660,7 @@ test("dispatch: one run opens one context, and the first list, the reread and th
           return [A, B, directive];
         },
         state: noLotState,
+        lotName: noLotState,
         directives: {
           markDone: async () => {
             used.push(`${run}:markDone`);
@@ -2672,6 +2691,7 @@ test("dispatch: the previous-order effects of a run come from the run that read 
         port: null,
         list: async () => [A, B],
         state: noLotState,
+        lotName: noLotState,
         directives: { markDone: async () => undefined, execute: async (d) => ({ id: d.id, title: d.title, directive: "clear", injected: [], unreached: [] }), journal: () => {}, reportError: () => {}, noteUnresolved: async () => {} },
         legacy: {
           announce: async () => {
@@ -2713,15 +2733,17 @@ test("assign: one assignment opens one context, and the read, the retry read, th
           used.push(`${run}:write`);
           return { written: true, item: A };
         },
-        state: noLotState
+        state: noLotState,
+        lotName: noLotState
       };
     },
     journal: () => {},
     warn: () => {},
+    traceError: () => {},
     reportError: () => {},
     trace: () => {}
   });
-  expect(await assign(A.id, "worker-9")).toEqual({ sent: true, delivery: "sent" });
+  expect(await assign(A.id, "worker-9", true)).toEqual({ sent: true, delivery: "sent" });
   expect(opens).toBe(1);
   expect(used).toEqual(["run-1:read", "run-1:read"]);
   const previous = createAssigner({
@@ -2742,15 +2764,17 @@ test("assign: one assignment opens one context, and the read, the retry read, th
           used.push(`${run}:write`);
           return { written: true, item: A };
         },
-        state: noLotState
+        state: noLotState,
+        lotName: noLotState
       };
     },
     journal: () => {},
     warn: () => {},
+    traceError: () => {},
     reportError: () => {},
     trace: () => {}
   });
-  await previous(B.id, "worker-9");
+  await previous(B.id, "worker-9", true);
   expect(used.slice(2)).toEqual(["run-2:read", "run-2:announce", "run-2:write"]);
 });
 
@@ -2807,8 +2831,17 @@ const NAMED_FIRST = tokened({ id: "dddddddd-0000-0000-0000-00000000000d", title:
 const NAMED_SECOND = tokened({ id: "eeeeeeee-0000-0000-0000-00000000000e", title: "Named second", queue: null, lot_id: LOT });
 const NAMED_DIRECTIVE = tokened({ id: DIRECTIVE_ID, title: "Named directive", queue: null, lot_id: LOT, kind: "directive", directive: "clear" });
 
-function lotDispatch(port: AtomicPort | null | (() => AtomicPort | null), state = lotState(), cards = [A, NAMED_FIRST, NAMED_SECOND]) {
-  const h = { tracked: [] as string[], journal: [] as string[], calls: [] as string[], states: [] as string[] };
+/** As the Deck journal renders a reported error: its message follows when one is handed over. */
+const journalledError = (message: string, error: unknown): string =>
+  `error: ${message}${error === undefined ? "" : `: ${(error as Error).message}`}`;
+
+function lotDispatch(
+  port: AtomicPort | null | (() => AtomicPort | null),
+  state = lotState(),
+  cards = [A, NAMED_FIRST, NAMED_SECOND],
+  lotName: (lotId: string) => Promise<string | null> = async () => null
+) {
+  const h = { tracked: [] as string[], journal: [] as string[], calls: [] as string[], states: [] as string[], traced: [] as string[] };
   const dispatcher = createDispatcher({
     openRun: async () => ({
       port: typeof port === "function" ? port() : port,
@@ -2817,6 +2850,7 @@ function lotDispatch(port: AtomicPort | null | (() => AtomicPort | null), state 
         h.states.push(lotId);
         return state;
       },
+      lotName,
       directives: {
         markDone: async () => void h.calls.push("markDone"),
         execute: async (d) => {
@@ -2839,22 +2873,13 @@ function lotDispatch(port: AtomicPort | null | (() => AtomicPort | null), state 
     target: () => ({ peerId: "lead-1", kind: "lead" }),
     track: (members) => h.tracked.push(...members.map((m) => m.id)),
     journal: (l) => h.journal.push(l),
-    warn: () => {},
+    warn: (l) => h.journal.push(`warn: ${l}`),
     trace: () => {},
-    reportError: (m) => h.journal.push(`error: ${m}`)
+    reportError: (m, e) => h.journal.push(journalledError(m, e)),
+    traceError: (m, e) => h.traced.push(journalledError(m, e))
   });
   return { dispatcher, ...h };
 }
-
-test("overlayLotQueue takes ranks and tokens from the lot state and unqueues every other card", () => {
-  const listed = [tokened({ id: A.id, queue: 1 }), NAMED_FIRST, NAMED_SECOND];
-  const overlaid = overlayLotQueue(listed, [rankOf(NAMED_SECOND, 4, 11)]);
-  expect(overlaid.map((i) => [i.id, i.queue, i.content_rev, i.dispatch_state_tag])).toEqual([
-    [A.id, null, A.content_rev, A.dispatch_state_tag],
-    [NAMED_FIRST.id, null, NAMED_FIRST.content_rev, NAMED_FIRST.dispatch_state_tag],
-    [NAMED_SECOND.id, 4, 11, "b".repeat(64)]
-  ]);
-});
 
 test.each<[string, { runRef: string; groupId: string } | null, string | null]>([
   ["the run published for this group", { runRef: RUN, groupId: "group-1" }, RUN],
@@ -2914,7 +2939,7 @@ test("a lot head wave holding a directive is neither sent nor executed, and the 
     [NAMED_FIRST, NAMED_DIRECTIVE]
   );
   const result = await h.dispatcher.dispatch(true, LOT);
-  expect(result).toMatchObject({ sent: false, delivery: "not-sent", reason: "ineligible" });
+  expect(result).toMatchObject({ sent: false, delivery: "not-sent", reason: "lot_directive" });
   expect(result.notSent?.map((m) => m.id).sort()).toEqual([DIRECTIVE_ID, NAMED_FIRST.id].sort());
   expect([posted, h.calls]).toEqual([[], []]);
   expect(h.journal.join("\n")).toContain('"Named directive"');
@@ -2975,8 +3000,227 @@ test("each lot has its own run: a lot in flight neither answers nor blocks the d
   expect(h.tracked).toEqual([A.id]);
 });
 
-function lotAssign(port: AtomicPort | null, card: RoadmapItem, state = lotState({ execution: openExecution(5) })) {
-  const h = { calls: [] as string[], journal: [] as string[], states: [] as string[] };
+const named = async (): Promise<string> => "Release";
+const LOT_TAG = `lot "Release" (${LOT.slice(0, 8)})`;
+
+test("every journal and warning line of a lot dispatch names the lot and its id prefix, the settlement included", async () => {
+  const first = lotPort([(_a, i) => sentOf(i)]);
+  const lost = lotPort([(_a, i) => unknownOf(i), (_a, i) => unknownOf(i)]);
+  const settle = lotPort([(_a, i) => sentOf(i)]);
+  const ports = [first.port, lost.port, settle.port];
+  const h = lotDispatch(() => ports.shift() ?? null, lotState({ execution: openExecution(2) }), [A, NAMED_FIRST, NAMED_SECOND], named);
+  await h.dispatcher.dispatch(true, LOT);
+  await h.dispatcher.dispatch(true, LOT);
+  await h.dispatcher.dispatch(true, LOT);
+  expect(h.journal).toEqual([
+    `${LOT_TAG}: wave of 1 item(s) sent to the lead "lead-1"`,
+    expect.stringContaining(`warn: ${LOT_TAG}: wave delivery to "lead-1" is unconfirmed`),
+    `${LOT_TAG}: unconfirmed wave delivery settled: 1 item(s) were sent`
+  ]);
+});
+
+test("a refused lot dispatch names the lot in its journal line", async () => {
+  const h = lotDispatch(lotPort([]).port, lotState(), [NAMED_FIRST], named);
+  await h.dispatcher.dispatch(false, LOT);
+  expect(h.journal).toEqual([`${LOT_TAG} not sent: only the operator starts a lot`]);
+});
+
+test("a lot whose name cannot be read is journalled by its id, and the failure is reported", async () => {
+  const h = lotDispatch(lotPort([]).port, lotState(), [NAMED_FIRST], async () => {
+    throw new Error("list down");
+  });
+  await h.dispatcher.dispatch(false, LOT);
+  expect(h.journal).toEqual([
+    `error: the name of lot "${LOT}" could not be read, detail in the Deck log file`,
+    `lot "${LOT}" not sent: only the operator starts a lot`
+  ]);
+  expect(h.traced).toEqual([`error: the name of lot "${LOT}" could not be read: list down`]);
+});
+
+const BROKER_TEXT = "broker refusal text";
+
+test("a failed lot dispatch journals a constant line, and the broker's text goes to the file sink alone", async () => {
+  const { port } = lotPort([]);
+  const h = lotDispatch(port, lotState(), [NAMED_FIRST], named);
+  port.post = async () => {
+    throw new Error(BROKER_TEXT);
+  };
+  expect(await h.dispatcher.dispatch(true, LOT)).toEqual({ sent: false, reason: "error" });
+  expect(h.journal).toEqual([`error: dispatch of ${LOT_TAG} failed, detail in the Deck log file`]);
+  expect(h.traced).toEqual([`error: dispatch of ${LOT_TAG} failed: ${BROKER_TEXT}`]);
+});
+
+const BREAKS = String.fromCharCode(13, 10, 27, 0x2028);
+const HOSTILE_NAME = `Re${BREAKS}lease`;
+const hostile = async (): Promise<string> => HOSTILE_NAME;
+const CONTROL = /[\p{Cc}\p{Zl}\p{Zp}]/u;
+
+test("no lot journal line holds a control character from the lot's name: refusal, wave, warning and settlement", async () => {
+  const refused = lotDispatch(lotPort([]).port, lotState(), [NAMED_FIRST], hostile);
+  await refused.dispatcher.dispatch(false, LOT);
+  const sent = lotPort([(_a, i) => sentOf(i)]);
+  const lost = lotPort([(_a, i) => unknownOf(i), (_a, i) => unknownOf(i)]);
+  const settle = lotPort([(_a, i) => sentOf(i)]);
+  const ports = [sent.port, lost.port, settle.port];
+  const h = lotDispatch(() => ports.shift() ?? null, lotState({ execution: openExecution(2) }), [NAMED_FIRST, NAMED_SECOND], hostile);
+  for (let i = 0; i < 3; i++) await h.dispatcher.dispatch(true, LOT);
+  const lines = [...refused.journal, ...h.journal];
+  expect(lines).toHaveLength(4);
+  expect(lines.filter((l) => CONTROL.test(l))).toEqual([]);
+  expect(lines.filter((l) => l.includes(`lot "Re lease" (${LOT.slice(0, 8)})`))).toHaveLength(4);
+});
+
+test.each<[string, boolean]>([
+  ["at the machine", true],
+  ["from a companion", false]
+])("an assignment %s journals a hostile lot name on one line", async (_name, local) => {
+  const h = lotAssign(lotPort([(_a, i) => sentOf(i)]).port, NAMED_FIRST, lotState({ execution: openExecution(5) }), hostile);
+  await h.assign(NAMED_FIRST.id, "lead-1", local);
+  expect(h.journal).toHaveLength(1);
+  expect(h.journal.filter((l) => CONTROL.test(l))).toEqual([]);
+  expect(h.journal[0]).toContain('lot "Re lease"');
+});
+
+test("a lot id holding a line break stays on one line, whether or not its name is read", async () => {
+  const lotId = `lot${BREAKS}forged`;
+  const card = tokened({ id: NAMED_FIRST.id, title: "Named first", lot_id: lotId });
+  const unnamed = lotAssign(lotPort([]).port, card, lotState());
+  await unnamed.assign(card.id, "lead-1", true);
+  const failing = lotAssign(lotPort([]).port, card, lotState(), async () => {
+    throw new Error("list down");
+  });
+  await failing.assign(card.id, "lead-1", true);
+  const early = lotDispatch(() => {
+    throw new Error("health down");
+  });
+  await early.dispatcher.dispatch(true, lotId);
+  const long = lotAssign(lotPort([]).port, card, lotState(), named);
+  await long.assign(card.id, "lead-1", true);
+  const lines = [...unnamed.journal, ...failing.journal, ...early.journal, ...long.journal];
+  expect(lines).toHaveLength(5);
+  expect(lines.filter((l) => CONTROL.test(l))).toEqual([]);
+});
+
+test("the default queue's journal carries no lot", async () => {
+  const h = lotDispatch(lotPort([(_a, i) => sentOf(i)]).port, lotState(), [A], named);
+  await h.dispatcher.dispatch(true);
+  expect(h.journal).toEqual(['wave of 1 item(s) sent to the lead "lead-1"']);
+});
+
+/** A port whose every post waits until released, counting the posts that overlap. */
+function heldPort(answers: Answer[]) {
+  const scripted = lotPort(answers);
+  const gates: (() => void)[] = [];
+  const seen = { open: 0, most: 0 };
+  const post = scripted.port.post;
+  scripted.port.post = async (action, intent) => {
+    seen.most = Math.max(seen.most, ++seen.open);
+    await new Promise<void>((resolve) => gates.push(resolve));
+    seen.open--;
+    return post(action, intent);
+  };
+  const releaseNext = async (): Promise<void> => {
+    while (gates.length === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+    gates.shift()!();
+  };
+  return { ...scripted, seen, releaseNext };
+}
+
+test("a manual click during an automatic run that sent nothing runs once after it, never beside it, and shares that run", async () => {
+  const held = heldPort([(_a, i) => notSentOf(i, "ineligible", []), (_a, i) => sentOf(i)]);
+  const h = lotDispatch(held.port, lotState({ execution: openExecution(2) }));
+  const auto = h.dispatcher.dispatch(false, LOT);
+  const click = h.dispatcher.dispatch(true, LOT);
+  const second = h.dispatcher.dispatch(true, LOT);
+  await held.releaseNext();
+  expect(await reachedWithin(auto, "the automatic run")).toMatchObject({ sent: false, reason: "ineligible" });
+  const tick = h.dispatcher.dispatch(false, LOT);
+  expect(h.dispatcher.inFlight(LOT)).toBe(true);
+  await held.releaseNext();
+  const result = await reachedWithin(click, "the replay");
+  expect(result).toMatchObject({ sent: true });
+  expect(await second).toBe(result);
+  expect(await tick).toBe(result);
+  expect([held.posted.length, held.seen.most]).toEqual([2, 1]);
+  expect(h.dispatcher.inFlight(LOT)).toBe(false);
+});
+
+test("a manual click during an automatic run that may not start the lot starts it", async () => {
+  const { port, posted } = lotPort([(_a, i) => sentOf(i)]);
+  const h = lotDispatch(port);
+  const auto = h.dispatcher.dispatch(false, LOT);
+  const click = h.dispatcher.dispatch(true, LOT);
+  expect(await auto).toMatchObject({ reason: "lot_execution_not_started" });
+  expect(await click).toMatchObject({ sent: true });
+  expect(posted).toHaveLength(1);
+});
+
+test("a manual click during an automatic run left unconfirmed takes that result and gives nothing up", async () => {
+  const { port, posted } = lotPort([(_a, i) => unknownOf(i), (_a, i) => unknownOf(i)]);
+  const h = lotDispatch(port, lotState({ execution: openExecution(2) }));
+  const auto = h.dispatcher.dispatch(false, LOT);
+  const click = h.dispatcher.dispatch(true, LOT);
+  expect(await click).toBe(await auto);
+  expect(posted.map((p) => p.action)).toEqual(["execute", "resolve"]);
+});
+
+test("a manual click during an automatic run that only executed directives takes that result", async () => {
+  const directive = tokened({ id: DIRECTIVE_ID, title: "Dir", kind: "directive", directive: "clear", queue: 1 });
+  let lists = 0;
+  const h = harness({
+    openRun: async () => ({
+      port: null,
+      list: async () => (lists++ === 0 ? [directive] : []),
+      state: noLotState,
+      lotName: async () => null,
+      directives: {
+        markDone: async () => undefined,
+        execute: async (d) => ({ id: d.id, title: d.title, directive: "clear", injected: [], unreached: [] }),
+        journal: () => {},
+        reportError: () => {},
+        noteUnresolved: async () => {}
+      },
+      legacy: { announce: async () => 1, upsert: async () => undefined, warn: () => {} }
+    })
+  });
+  const auto = h.dispatcher.dispatch(false);
+  const click = h.dispatcher.dispatch(true);
+  const result = await auto;
+  expect(result).toMatchObject({ sent: false, reason: "empty-queue" });
+  expect(await click).toBe(result);
+  expect(lists).toBe(2);
+});
+
+test("a manual click during an automatic run that failed takes that result: an order may already have gone", async () => {
+  let runs = 0;
+  const h = harness({
+    openRun: async () => {
+      runs++;
+      throw new Error("broker down");
+    }
+  });
+  const auto = h.dispatcher.dispatch(false);
+  const click = h.dispatcher.dispatch(true);
+  expect(await click).toBe(await auto);
+  expect(runs).toBe(1);
+});
+
+test.each([true, false])("a call (manual: %p) joining a manual run that sent nothing takes its result", async (manual) => {
+  const { port, posted } = lotPort([(_a, i) => notSentOf(i, "ineligible", [])]);
+  const h = lotDispatch(port, lotState({ execution: openExecution(2) }));
+  const first = h.dispatcher.dispatch(true, LOT);
+  const joined = h.dispatcher.dispatch(manual, LOT);
+  expect(await joined).toBe(await first);
+  expect(posted).toHaveLength(1);
+});
+
+function lotAssign(
+  port: AtomicPort | null,
+  card: RoadmapItem,
+  state = lotState({ execution: openExecution(5) }),
+  lotName: (lotId: string) => Promise<string | null> = async () => null
+) {
+  const h = { calls: [] as string[], journal: [] as string[], states: [] as string[], traced: [] as string[] };
   const assign = createAssigner({
     openRun: async () => ({
       port,
@@ -2992,20 +3236,236 @@ function lotAssign(port: AtomicPort | null, card: RoadmapItem, state = lotState(
       state: async (lotId) => {
         h.states.push(lotId);
         return state;
-      }
+      },
+      lotName
     }),
     journal: (l) => h.journal.push(l),
-    warn: () => {},
-    reportError: (m) => h.journal.push(`error: ${m}`),
+    warn: (l) => h.journal.push(`warn: ${l}`),
+    reportError: (m, e) => h.journal.push(journalledError(m, e)),
+    traceError: (m, e) => h.traced.push(journalledError(m, e)),
     trace: () => {}
   });
   return { assign, ...h };
 }
 
+test.each<[string, "open" | "send"]>([
+  ["the broker capability cannot be read", "open"],
+  ["the lot state cannot be read", "send"]
+])("through the Deck's own sinks, an assignment failing because %s keeps the broker's text out of the journal", async (_name, step) => {
+  const dir = mkdtempSync(join(tmpdir(), "assign-log-"));
+  const journal: string[] = [];
+  initDeckLog(dir);
+  onDeckError((scope, text) => journal.push(`[${scope}] ${text}`));
+  try {
+    const fail = async (): Promise<never> => {
+      throw new Error(BROKER_TEXT);
+    };
+    const assign = createAssigner({
+      openRun:
+        step === "open"
+          ? fail
+          : async () => ({
+              port: lotPort([]).port,
+              read: async () => NAMED_FIRST,
+              announce: async () => 0,
+              write: fail,
+              state: fail,
+              lotName: named
+            }),
+      journal: () => {},
+      warn: () => {},
+      trace: () => {},
+      reportError: (message, error) => reportError("dispatch", message, error),
+      traceError: (message, error) => logWarn("dispatch", message, error)
+    });
+    expect(await assign(NAMED_FIRST.id, "lead-1", true)).toMatchObject({ sent: false });
+    expect(journal).toHaveLength(1);
+    expect(journal[0]).toEndWith("detail in the Deck log file");
+    expect(journal[0]).not.toContain(BROKER_TEXT);
+    expect(readFileSync(join(dir, "main.log"), "utf-8")).toContain(BROKER_TEXT);
+  } finally {
+    onDeckError(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const SEP = String.fromCharCode(0x2028);
+const forged = (word: string): string => `${word}${SEP}forged`;
+
+test("every line of a lot assignment keeps a hostile title and peer on its line, remote refusals included", async () => {
+  const card = { ...NAMED_FIRST, title: forged("Named") };
+  const first = forged("lead");
+  const answers: Answer[] = [
+    (_a, i) => unknownOf(i),
+    (_a, i) => unknownOf(i),
+    (_a, i) => sentOf(i),
+    (_a, i) => unknownOf(i),
+    (_a, i) => unknownOf(i),
+    (_a, i) => notSentOf(i, "ineligible", []),
+    (_a, i) => sentOf(i)
+  ];
+  const h = lotAssign(lotPort(answers).port, card, lotState({ execution: openExecution(5) }), named);
+  await h.assign(card.id, first, true);
+  await h.assign(card.id, first, false);
+  await h.assign(card.id, "other", true);
+  await h.assign(card.id, first, true);
+  await h.assign(card.id, first, true);
+  const closed = lotAssign(lotPort([]).port, card, lotState(), named);
+  await closed.assign(card.id, first, true);
+  const gate = createAssignGate((line) => h.journal.push(line));
+  gate.remember(card.id, {
+    intent: { lot: { lot_id: LOT, epoch: 5 } } as AtomicDispatchIntent,
+    members: [{ id: card.id, title: card.title, kind: "feature" }],
+    label: `${LOT_TAG}: `
+  });
+  await gate.beforeAssign(card.id, null, first, false);
+  const lines = [...h.journal, ...closed.journal];
+  expect(lines.filter((l) => CONTROL.test(l))).toEqual([]);
+  expect(lines.map((l) => l.replace(/^warn: /, "").startsWith(LOT_TAG))).toEqual(Array(lines.length).fill(true));
+  expect(lines.join("\n")).toContain('to "lead forged" settled: it was sent');
+  expect(lines).toHaveLength(8);
+});
+
+test("every line of a lot dispatch keeps a hostile title and peer on its line", async () => {
+  const directive = { ...NAMED_DIRECTIVE, title: forged("Directive") };
+  const refused = lotDispatch(lotPort([]).port, lotState({ queue: [rankOf(directive, 1)] }), [directive], named);
+  await refused.dispatcher.dispatch(true, LOT);
+  const card = { ...NAMED_FIRST, title: forged("Named") };
+  const changed = lotPort([(_a, i) => notSentOf(i, "card-changed", [card.id]), (_a, i) => unknownOf(i), (_a, i) => unknownOf(i)]);
+  let reads = 0;
+  const journal: string[] = [];
+  const dispatcher = createDispatcher({
+    openRun: async () => ({
+      port: changed.port,
+      list: async () => (reads++ === 0 ? [card, { ...NAMED_SECOND, title: forged("Second") }] : [card]),
+      state: async () => lotState({ execution: openExecution(2), queue: [rankOf(card, 1), rankOf(NAMED_SECOND, 1)] }),
+      lotName: named,
+      directives: undefined as never,
+      legacy: undefined as never
+    }),
+    target: () => ({ peerId: forged("lead"), kind: "lead" }),
+    track: () => {},
+    journal: (l) => journal.push(l),
+    warn: (l) => journal.push(l),
+    trace: () => {},
+    reportError: () => {},
+    traceError: () => {}
+  });
+  await dispatcher.dispatch(true, LOT);
+  const sent = lotPort([(_a, i) => sentOf(i)]);
+  const delivered = createDispatcher({
+    openRun: async () => ({
+      port: sent.port,
+      list: async () => [card],
+      state: async () => lotState({ execution: openExecution(2), queue: [rankOf(card, 1)] }),
+      lotName: named,
+      directives: undefined as never,
+      legacy: undefined as never
+    }),
+    target: () => ({ peerId: forged("lead"), kind: "lead" }),
+    track: () => {},
+    journal: (l) => journal.push(l),
+    warn: () => {},
+    trace: () => {},
+    reportError: () => {},
+    traceError: () => {}
+  });
+  await delivered.dispatch(true, LOT);
+  const lines = [...refused.journal, ...journal];
+  expect(lines).toHaveLength(4);
+  expect(lines.filter((l) => CONTROL.test(l))).toEqual([]);
+});
+
+test("every line of a lot assignment names the lot: refused, unconfirmed, settled and sent", async () => {
+  const refused = lotAssign(lotPort([]).port, NAMED_FIRST, lotState(), named);
+  await refused.assign(NAMED_FIRST.id, "lead-1", true);
+  const { port } = lotPort([(_a, i) => unknownOf(i), (_a, i) => unknownOf(i), (_a, i) => notSentOf(i, "ineligible", []), (_a, i) => sentOf(i)]);
+  const h = lotAssign(port, NAMED_FIRST, lotState({ execution: openExecution(5) }), named);
+  await h.assign(NAMED_FIRST.id, "lead-1", true);
+  await h.assign(NAMED_FIRST.id, "lead-1", true);
+  const lines = [...refused.journal, ...h.journal];
+  expect(lines).toHaveLength(4);
+  expect(lines.map((l) => l.replace("warn: ", "").startsWith(`${LOT_TAG}: `))).toEqual([true, true, true, true]);
+  expect(lines[2]).toContain("settled: it was not sent");
+  expect(lines[3]).toContain('assigned to "lead-1"');
+});
+
+const REMOTE_REFUSAL = { sent: false, delivery: "not-sent", reason: "lot_remote" } as const;
+
+test.each<[string, boolean | undefined]>([
+  ["a paired companion", false],
+  ["a caller that says nothing", undefined]
+])("%s assigning a card of a named lot sends nothing and says why", async (_name, local) => {
+  const { port, posted } = lotPort([]);
+  const h = lotAssign(port, NAMED_FIRST, lotState({ execution: openExecution(5) }), named);
+  expect(await h.assign(NAMED_FIRST.id, "lead-1", local as boolean)).toEqual(REMOTE_REFUSAL);
+  expect([posted, h.calls, h.states]).toEqual([[], [], []]);
+  expect(h.journal).toEqual([`${LOT_TAG}: item "Named first" not assigned: a card of a lot is assigned at the machine only`]);
+});
+
+test.each<[string, boolean | undefined]>([
+  ["a paired companion", false],
+  ["a caller that says nothing", undefined]
+])("%s settles no unconfirmed send of a lot card", async (_name, local) => {
+  const { port, posted } = lotPort([(_a, i) => unknownOf(i), (_a, i) => unknownOf(i)]);
+  const h = lotAssign(port, NAMED_FIRST);
+  await h.assign(NAMED_FIRST.id, "lead-1", true);
+  expect(await h.assign(NAMED_FIRST.id, "lead-1", local as boolean)).toEqual(REMOTE_REFUSAL);
+  expect(posted.map((p) => p.action)).toEqual(["execute", "resolve"]);
+});
+
+test.each<[string, boolean | undefined]>([
+  ["a paired companion", false],
+  ["a caller that says nothing", undefined]
+])("%s settles no unconfirmed lot send of a card that has since left the lot", async (_name, local) => {
+  const card = { ...NAMED_FIRST };
+  const { port, posted } = lotPort([(_a, i) => unknownOf(i), (_a, i) => unknownOf(i), (_a, i) => sentOf(i)]);
+  const h = lotAssign(port, card);
+  await h.assign(card.id, "lead-1", true);
+  card.lot_id = null;
+  expect(await h.assign(card.id, "lead-1", local as boolean)).toEqual(REMOTE_REFUSAL);
+  expect(posted.map((p) => p.action)).toEqual(["execute", "resolve"]);
+  expect(h.journal.at(-1)).toBe(`lot "${LOT}": item "Named first" not assigned: a card of a lot is assigned at the machine only`);
+  expect(await h.assign(card.id, "lead-1", true)).toEqual({ sent: true, delivery: "sent" });
+  expect(posted.map((p) => p.action)).toEqual(["execute", "resolve", "resolve"]);
+});
+
+test("a paired companion settles nothing for a card that has since joined a lot", async () => {
+  const card = tokened({ id: A.id, title: "Card A", lot_id: null });
+  const { port, posted } = lotPort([(_a, i) => unknownOf(i), (_a, i) => unknownOf(i), (_a, i) => sentOf(i)]);
+  const h = lotAssign(port, card);
+  await h.assign(card.id, "worker-9", true);
+  card.lot_id = LOT;
+  expect(await h.assign(card.id, "worker-9", false)).toEqual(REMOTE_REFUSAL);
+  expect(posted.map((p) => p.action)).toEqual(["execute", "resolve"]);
+});
+
+test("a paired companion settles an unconfirmed send that carried no lot", async () => {
+  const { port, posted } = lotPort([(_a, i) => unknownOf(i), (_a, i) => unknownOf(i), (_a, i) => sentOf(i)]);
+  const h = lotAssign(port, tokened({ id: A.id, title: "Card A", lot_id: "default" }));
+  await h.assign(A.id, "worker-9", false);
+  expect(await h.assign(A.id, "worker-9", false)).toEqual({ sent: true, delivery: "sent" });
+  expect(posted.map((p) => p.action)).toEqual(["execute", "resolve", "resolve"]);
+});
+
+test("a paired companion is refused a card that joins a lot between the two reads", async () => {
+  const { port, posted } = lotPort([]);
+  const deps = assignDeps(port, [A, NAMED_FIRST]);
+  expect(await runAssign(A.id, "lead-1", { ...deps, local: false, lotState: async () => lotState({ execution: openExecution(5) }) })).toEqual(REMOTE_REFUSAL);
+  expect(posted).toEqual([]);
+});
+
+test.each([null, "default"])("a paired companion still assigns a card of lot %p", async (lot_id) => {
+  const { port, posted } = lotPort([(_a, i) => sentOf(i)]);
+  const h = lotAssign(port, tokened({ id: A.id, title: "Card A", lot_id }));
+  expect(await h.assign(A.id, "worker-9", false)).toMatchObject({ sent: true });
+  expect(posted).toHaveLength(1);
+});
+
 test("assigning a card of a named lot sends it under the lot's open epoch", async () => {
   const { port, posted } = lotPort([(_a, i) => sentOf(i)]);
   const h = lotAssign(port, NAMED_FIRST);
-  expect(await h.assign(NAMED_FIRST.id, "lead-1")).toEqual({ sent: true, delivery: "sent" });
+  expect(await h.assign(NAMED_FIRST.id, "lead-1", true)).toEqual({ sent: true, delivery: "sent" });
   expect(posted.map((p) => [p.intent.mode, p.intent.lot])).toEqual([["assign", { lot_id: LOT, epoch: 5 }]]);
   expect(h.states).toEqual([LOT]);
 });
@@ -3017,7 +3477,7 @@ test.each<[string, () => AtomicPort | null, RoadmapLotExecutionStateResponse]>([
   ["no open execution", () => lotPort([]).port, lotState()]
 ])("assigning a card of a named lot with %s sends nothing", async (_name, port, state) => {
   const h = lotAssign(port(), NAMED_FIRST, state);
-  expect(await h.assign(NAMED_FIRST.id, "lead-1")).toEqual({ sent: false, delivery: "not-sent", reason: "lot_execution_not_started" });
+  expect(await h.assign(NAMED_FIRST.id, "lead-1", true)).toEqual({ sent: false, delivery: "not-sent", reason: "lot_execution_not_started" });
   expect(h.calls).toEqual([]);
   expect(h.journal).toHaveLength(1);
 });
@@ -3025,7 +3485,7 @@ test.each<[string, () => AtomicPort | null, RoadmapLotExecutionStateResponse]>([
 test.each([null, "default"])("assigning a card of lot %p carries no lot and reads no lot state", async (lot_id) => {
   const { port, posted } = lotPort([(_a, i) => sentOf(i)], { runRef: null });
   const h = lotAssign(port, tokened({ id: A.id, title: "Card A", lot_id }));
-  expect(await h.assign(A.id, "worker-9")).toMatchObject({ sent: true });
+  expect(await h.assign(A.id, "worker-9", true)).toMatchObject({ sent: true });
   expect(posted[0]!.intent.lot).toBeUndefined();
   expect(h.states).toEqual([]);
 });

@@ -15,6 +15,7 @@ import {
   joinAnchorAt,
   laneEdges,
   laneItems,
+  laneLotOf,
   layoutLane,
   queuedItems,
   sameWaveMembership,
@@ -79,6 +80,22 @@ interface WorkflowLaneProps {
   onRemoveDep: (childId: string, parentId: string) => void
   /** Stack gesture: `dragId` becomes a parallel sibling of `targetId`. */
   onStack: (dragId: string, targetId: string, dependsOn: string[]) => void
+  /** Rendered before the title: the lot picker. */
+  headStart?: React.ReactNode
+  /** Rendered after the title spacer, before Clear: the lot's state and gestures. */
+  headActions?: React.ReactNode
+  /** A row under the head, outside the canvas so a collapsed lane keeps it. */
+  band?: React.ReactNode
+  /** False when this lane's queue may not be reordered from here (replica, another operator). */
+  canOrder?: boolean
+  /** ANDed with the lead and non-empty-queue conditions of the send button. */
+  canDispatch?: boolean
+  /** Replaces the canvas hint of an empty lane. */
+  emptyText?: string
+  /** Replaces the queued-cards hint: a named lot is not advanced by the Deck. */
+  manualHint?: string
+  /** False: no card is created from the lane (right-click entry, link released in the void). */
+  canCreate?: boolean
 }
 
 export function WorkflowLane({
@@ -93,10 +110,16 @@ export function WorkflowLane({
   onCreateAt,
   onAddDep,
   onRemoveDep,
-  onStack
+  onStack,
+  headStart,
+  headActions,
+  band,
+  canOrder = true,
+  canDispatch = true,
+  emptyText,
+  manualHint,
+  canCreate = true
 }: WorkflowLaneProps): React.JSX.Element {
-  // Unwrapped once at the top -- every internal reorder computation below is
-  // unchanged, only the prop that feeds it is now type-guaranteed unfiltered.
   const items = source.all
   const t = useT()
   const showToast = useDeck((s) => s.showToast)
@@ -151,7 +174,7 @@ export function WorkflowLane({
   const scrollDrag = useRef<{ startX: number; camX: number; ratio: number } | null>(null)
   const resizeDrag = useRef<{ startY: number; startH: number } | null>(null)
 
-  const lane = laneItems(items)
+  const lane = laneItems(items, source.lotId)
   const laneIds = lane.map((i) => i.id)
   const pos = layoutLane(lane)
   const edges = laneEdges(lane)
@@ -261,9 +284,15 @@ export function WorkflowLane({
   }
 
   const droppable = (id: string): RoadmapItem | null => {
+    if (!canOrder) return null
     const item = byId.get(id)
     if (!item || isRoadmapLocked(item)) return null
     if (item.status === 'done' || item.status === 'archived') return null
+    // A card changes lot only through its menu's move entry, never by a drop.
+    if (laneLotOf(item) !== source.lotId) {
+      showToast('roadmap.lot.dropOtherLot', 'info')
+      return null
+    }
     return item
   }
 
@@ -273,7 +302,7 @@ export function WorkflowLane({
     const next = queueAfterDrop(id, slot)
     // Enqueues id's unmet, unqueued dependencies alongside it in the same
     // reorder commit, spliced dependency-first right before id's own slot.
-    const closure = enqueueClosure(items, id)
+    const closure = enqueueClosure(items, id, source.lotId)
     const idx = next.indexOf(id)
     const withClosure =
       closure.length === 0
@@ -285,13 +314,10 @@ export function WorkflowLane({
     // Wave grouping: start from the existing ties among the items that are
     // NOT moving (everything but id and its closure -- their relative order
     // is unaffected by this drop), then splice id (+closure) in. A closure
-    // splice always lands as singleton waves even when join was requested --
-    // joining an existing wave while also inserting brand-new prerequisite
-    // cards immediately before id would either break that wave's required
-    // contiguity (validateReorderWaves) or silently drop the join; v1 keeps
-    // the two mutually exclusive (card 42edc88b phase 2, dev2 design note,
-    // mirrors the team-lead's conservative call on the non-lane insertion
-    // paths in shared/workflow.ts's insertSoloWaves).
+    // splice always lands as singleton waves even when join was requested:
+    // joining an existing wave while also inserting new prerequisite cards
+    // right before id would either break that wave's required contiguity
+    // (validateReorderWaves) or silently drop the join.
     const rest = queuedItems(items).filter((i) => i.id !== id && !closure.includes(i.id))
     const baseWaves = wavesOf(rest)
     const at = withClosure.findIndex((x) => x === id || closure.includes(x))
@@ -346,7 +372,7 @@ export function WorkflowLane({
     if (e.button !== 0) return
     e.stopPropagation()
     setEdgeInfo(null)
-    if (isRoadmapLocked(item)) return // work-locked: not movable (K2)
+    if (isRoadmapLocked(item) || !canOrder) return
     const p = pos.get(item.id)!
     drag.current = {
       kind: 'node',
@@ -435,7 +461,7 @@ export function WorkflowLane({
         const { index, join } = insertSlotAt(lane, pos, cx)
         commitDrop(d.id, index, join ? joinAnchorAt(lane, pos, cx) : null)
       }
-    } else if (d.kind === 'link' && d.id) {
+    } else if (d.kind === 'link' && d.id && canCreate) {
       // Released over empty canvas: create a new item depending on the source,
       // inserted where the cursor points. Cancelling the form creates nothing.
       const w = toWorld(e.clientX, e.clientY)
@@ -588,41 +614,46 @@ export function WorkflowLane({
       )}
 
       <h3 className="rm-section-head wf-head">
-        {GLYPH_BADGES.clepsydra} {t('roadmap.wf.title')}
+        {headStart}
+        <span className="wf-head-title">
+          {GLYPH_BADGES.clepsydra} {t('roadmap.wf.title')}
+        </span>
         <span className="rm-count">{lane.length}</span>
-        <span className="roadmap-spacer" />
-        <button
-          className="btn btn-sm"
-          disabled={queuedIds.length === 0}
-          title={t('roadmap.wf.clearQueue')}
-          onClick={() => setConfirmClear(true)}
-        >
-          {GLYPH_ACTIONS.erase} {t('roadmap.wf.clearQueue')}
-        </button>
-        <button
-          className="primary rm-dispatch-btn"
-          disabled={!hasLead || queuedIds.length === 0}
-          title={hasLead ? undefined : t('roadmap.dispatchNoLeadHint')}
-          onClick={onDispatch}
-        >
-          {GLYPH_ACTIONS.forward} {t('roadmap.dispatchFirst')}
-        </button>
-        <button
-          className="icon-btn"
-          title={fullscreen ? t('roadmap.wf.exitFullscreen') : t('roadmap.wf.fullscreen')}
-          onClick={onToggleFull}
-        >
-          {fullscreen ? GLYPH_ACTIONS.close : GLYPH_ACTIONS.expand}
-        </button>
-        {!fullscreen && (
+        <span className="wf-head-actions">
+          {headActions}
+          <button
+            className="btn btn-sm"
+            disabled={!canOrder || queuedIds.length === 0}
+            title={t('roadmap.wf.clearQueue')}
+            onClick={() => setConfirmClear(true)}
+          >
+            {GLYPH_ACTIONS.erase} {t('roadmap.wf.clearQueue')}
+          </button>
+          <button
+            className="primary rm-dispatch-btn"
+            disabled={!hasLead || !canDispatch || queuedIds.length === 0}
+            title={hasLead ? undefined : t('roadmap.dispatchNoLeadHint')}
+            onClick={onDispatch}
+          >
+            {GLYPH_ACTIONS.forward} {t('roadmap.dispatchFirst')}
+          </button>
           <button
             className="icon-btn"
-            title={collapsed ? t('roadmap.wf.expand') : t('roadmap.wf.collapse')}
-            onClick={() => setCollapsed((v) => !v)}
+            title={fullscreen ? t('roadmap.wf.exitFullscreen') : t('roadmap.wf.fullscreen')}
+            onClick={onToggleFull}
           >
-            {collapsed ? GLYPH_ACTIONS.plus : GLYPH_ACTIONS.minus}
+            {fullscreen ? GLYPH_ACTIONS.close : GLYPH_ACTIONS.expand}
           </button>
-        )}
+          {!fullscreen && (
+            <button
+              className="icon-btn"
+              title={collapsed ? t('roadmap.wf.expand') : t('roadmap.wf.collapse')}
+              onClick={() => setCollapsed((v) => !v)}
+            >
+              {collapsed ? GLYPH_ACTIONS.plus : GLYPH_ACTIONS.minus}
+            </button>
+          )}
+        </span>
       </h3>
 
       {/* Says a queued card moves only as part of a sent wave, naming the dispatch
@@ -634,11 +665,13 @@ export function WorkflowLane({
       {queuedIds.length > 0 && (
         <p className="wf-manual-hint">
           <span className="wf-manual-hint-glyph">{GLYPH_ACTIONS.forward}</span>
-          {hasLead
-            ? t('roadmap.wf.manualHint', { action: t('roadmap.dispatchFirst') })
-            : t('roadmap.wf.manualHintNoLead', { action: t('roadmap.dispatchFirst') })}
+          {!hasLead
+            ? t('roadmap.wf.manualHintNoLead', { action: t('roadmap.dispatchFirst') })
+            : (manualHint ?? t('roadmap.wf.manualHint', { action: t('roadmap.dispatchFirst') }))}
         </p>
       )}
+
+      {band}
 
       {showCanvas && (
         <div
@@ -662,6 +695,7 @@ export function WorkflowLane({
           onDrop={onDrop}
           onContextMenu={(e) => {
             e.preventDefault()
+            if (!canCreate) return
             const w = toWorld(e.clientX, e.clientY)
             const slot = Math.max(headCount, insertSlotAt(lane, pos, w.x).index)
             setCanvasMenu({ x: e.clientX, y: e.clientY, slot: slot - headCount })
@@ -835,7 +869,7 @@ export function WorkflowLane({
             })}
           </div>
 
-          {lane.length === 0 && <p className="wf-empty">{t('roadmap.wf.hint')}</p>}
+          {lane.length === 0 && <p className="wf-empty">{emptyText ?? t('roadmap.wf.hint')}</p>}
           {link && <div className="wf-link-hint">{t('roadmap.wf.linkHint')}</div>}
 
           <div

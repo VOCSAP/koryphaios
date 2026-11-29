@@ -119,6 +119,21 @@ colours, the first 8 entries of the session palette (`REVIEW_MARK_COLORS`),
 shared by the mark over the page and the panel card. They carry no meaning and
 are never reused as a semantic colour.
 
+**Lot colours** (`--lot-0` .. `--lot-7`, one value per theme). The app gives
+each open named lot a slot; the colour is identity, never state. It shows as a
+3px stripe on the left of a board card (`.rm-card-lot`), on the lot picker
+(`.wf-lot-trigger.has-lot`) and as an 8px dot in the picker menu
+(`.wf-lot-dot`). The lot NAME is a `--fg-dim` pill (`.rm-badge-lot`): the
+colour stays on the stripe, so no hue has to carry text. The stripe is an
+inset `box-shadow`, not a border, for two reasons: hover and selection repaint
+`border-color` and would erase it, while the conflict and contested rings set
+their own `box-shadow` later in the stylesheet and replace it, so a state ring
+always wins on a card that carries both. A closed lot loses its colour and
+keeps its pill; the default queue has neither, and the picker draws it as an
+empty ring, never a grey disc that would read as a ninth lot. The palette
+excludes red and amber-orange (conflict, contested, lock), the accent blue and
+the directive violet `#a071e8`.
+
 **Tile-head action tones.** The four actions that repeat in every terminal head
 (agent AND supervisor) are colour-coded at rest, because four identical grey
 glyphs in a row are unreadable at a glance: yellow `var(--action-prompt)`
@@ -401,6 +416,17 @@ failure shape as a className matching no selector at all, different cause.
   the control never asks the operator to remember a hidden state. The modes
   must differ by SHAPE (square stop vs shears), not by colour alone, or the
   control stops being readable in monochrome and for a colour-blind operator.
+- **Picker of a coloured choice** (`.wf-lot-trigger`, the lot picker before
+  the WORKFLOW title, first instance). When each option carries a colour, a
+  `<select>` cannot draw it: the trigger is a compact secondary box naming the
+  current choice (stripe, name, `GLYPH_ACTIONS.down` chevron) and opens a
+  `ContextMenu` whose entries are a fixed-width check slot, a dot and the
+  name. Creation and rename are entries of that same menu, after a separator,
+  not buttons beside it. Two choices with the same name take a `--fg-dim`
+  suffix (creation day, then time). The lane's own state chips
+  (`.wf-lot-state`) and the open-sends band (`.wf-sends`, the
+  `.wf-manual-hint` register: 4% tint, 52px clear of the help-fab) sit in the
+  same head and under it.
 - **Headers of full views** (`.worktrees-head`, `.roadmap-head`,
   `.settings-head`…): flex row, `h2` 15px, actions right-aligned after a
   flex spacer, bottom border.

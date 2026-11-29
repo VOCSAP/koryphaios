@@ -96,6 +96,8 @@ describe("selection", () => {
     ["error", { sent: false, reason: "error" }, "toast.dispatchFailed", "info"],
     ["empty-queue", { sent: false, reason: "empty-queue" }, "toast.dispatchFailed", "info"],
     ["no-lead", { sent: false, reason: "no-lead" }, "toast.dispatchNoLead", "info"],
+    ["a directive in a lot wave", { sent: false, delivery: "not-sent", reason: "lot_directive" }, "toast.lotDirective", "info"],
+    ["a lot card from a paired companion", { sent: false, delivery: "not-sent", reason: "lot_remote" }, "toast.orderNotSent", "info"],
   ];
   for (const [name, result, key, level, params] of dispatchCases) {
     test(`dispatch, ${name} -> ${key} (${level})`, () => {
@@ -424,6 +426,26 @@ describe("RoadmapList", () => {
     await click(buttonByText(document, "roadmap.launchAgent", ".rm-detail-actions button"));
     await click(buttonByText(document, "peer-worker", ".msheet-item"));
     expect(toasts).toEqual([{ key: "toast.orderCardChanged", level: "info", params: undefined }]);
+  });
+
+  // Mutation: the mobile detail without its queueHint offers Add for a card of a named lot,
+  // a lot gesture the phone may not make.
+  test("the mobile detail of a named lot's card disables Add and says the lot gestures live on the Deck", async () => {
+    cards = [card("lot-card", { lot_id: "L1" }), card("plain-card", {})];
+    await mount(RoadmapList);
+    await openCard(".mrm-card", "lot-card");
+    const add = buttonByText(document, "roadmap.queueAdd", ".rm-detail-actions button") as HTMLButtonElement;
+    expect(add.disabled).toBe(true);
+    expect(document.querySelector(".rm-detail-queue-hint")?.textContent).toBe("roadmap.lot.mobileHint");
+  });
+
+  test("the mobile detail of a default card keeps Add live and shows no lot hint", async () => {
+    cards = [card("plain-card", {})];
+    await mount(RoadmapList);
+    await openCard(".mrm-card", "plain-card");
+    const add = buttonByText(document, "roadmap.queueAdd", ".rm-detail-actions button") as HTMLButtonElement;
+    expect(add.disabled).toBe(false);
+    expect(document.querySelector(".rm-detail-queue-hint")).toBeNull();
   });
 
   test("an assignment that only confirmed an earlier one to another peer names that peer", async () => {

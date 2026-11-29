@@ -24,7 +24,11 @@ const RUNTIME_TOKENS: Record<string, string[]> = {
     "desktop/src/renderer/src/components/BrowserView.tsx"
   ],
   "--mark-color": ["desktop/src/renderer/src/components/BrowserView.tsx"],
-  "--chip-color": ["desktop/src/renderer/src/components/MobileAgents.tsx"]
+  "--chip-color": ["desktop/src/renderer/src/components/MobileAgents.tsx"],
+  "--lot-color": [
+    "desktop/src/renderer/src/components/RoadmapBoard.tsx",
+    "desktop/src/renderer/src/components/WorkflowLot.tsx"
+  ]
 };
 
 /** True when `file` actually INJECTS `token`, by either mechanism. */
