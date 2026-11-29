@@ -781,6 +781,34 @@ describe("dispatching a named lot", () => {
     expect(claim.status, JSON.stringify(claim.body)).toBe(200);
   });
 
+  test("a lot composed and ordered through its routes alone takes a start", async () => {
+    const s = await lotScenario();
+    const operator = async <T>(path: string, body: Record<string, unknown>): Promise<T> => {
+      const res = await post<T>(`${broker.url}${path}`, deckAuthored({ project_key: s.project, ...body }));
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      return res.body;
+    };
+    const { lot } = await operator<{ lot: { id: string } }>("/roadmap/lot/create", { name: "composed" });
+    const ids = [(await card(s)).id, (await card(s)).id];
+    await operator("/roadmap/lot/move", { ids, from: null, to: lot.id });
+    const { queue_rev } = await operator<{ queue_rev: number }>("/roadmap/lot/execution/state", { lot_id: lot.id });
+    await operator("/roadmap/lot/order", {
+      lot_id: lot.id,
+      waves: ids.map((id) => [id]),
+      expected_queue_rev: queue_rev,
+    });
+    const composed: LotScenario = { ...s, lot: { projectKey: s.project, lotId: lot.id, ids } };
+
+    const res = await send(composed, 0, null);
+
+    expect(res.body.delivery, JSON.stringify(res.body)).toBe("sent");
+    expect(messagesTo(s.lead.instance_token)).toHaveLength(1);
+    expect(cardsOf(composed)).toMatchObject([
+      { queue: null, lot_id: lot.id },
+      { queue: 2, lot_id: lot.id },
+    ]);
+  });
+
   test("a start with no provable controller, no signed run or no open epoch writes nothing", async () => {
     const s = await lotScenario();
     const bare = await register(broker, "lot-bare", `/atomic/lot-bare${seq}`, s.group);
@@ -991,7 +1019,7 @@ describe("dispatching a named lot", () => {
         const res = await post<RouteReply>(`${broker.url}/roadmap/lot/execution/${name}`, {
           ...resumeBody(s, s.lead, s.run, 1),
           card_id: s.lot.ids[0],
-          confirm_open_sends: true,
+          confirm_card_ids: [s.lot.ids[0]],
           by: s.lead.peer_id,
           instance_token: s.lead.instance_token,
         });
@@ -1077,35 +1105,110 @@ describe("dispatching a named lot", () => {
     test("close is refused while a send is open, and settles every one once confirmed", async () => {
       const s = await started();
 
+      const seen = { confirm_card_ids: [s.lot.ids[0]] };
+
       const refused = await close(s, 1);
-      expect([refused.status, refused.body.error?.split(":")[0], refused.body.open_card_ids]).toEqual([
+      expect([refused.status, refused.body.code, refused.body.open_card_ids]).toEqual([
         409,
         "lot_execution_open_sends",
         [s.lot.ids[0]],
       ]);
       expect([executions(s)[0], settlements(s)]).toMatchObject([{ state: "running" }, [null]]);
-      for (const [extra, epoch, status] of [
-        [{ confirm_open_sends: "yes" }, 1, 400],
-        [{ confirm_open_sends: true }, 2, 409],
+      for (const [extra, epoch, status, code] of [
+        [{ confirm_card_ids: "yes" }, 1, 400, "lot_invalid_request"],
+        [{ confirm_card_ids: [1] }, 1, 400, "lot_invalid_request"],
+        [{ confirm_card_ids: [] }, 1, 409, "lot_execution_open_sends"],
+        [{ confirm_card_ids: [s.lot.ids[1]] }, 1, 409, "lot_execution_open_sends"],
+        [{ confirm_card_ids: s.lot.ids }, 1, 409, "lot_execution_open_sends"],
+        [seen, 2, 409, "lot_execution_stale"],
       ] as const) {
-        expect((await close(s, epoch, extra)).status).toBe(status);
+        const res = await close(s, epoch, extra);
+        expect([extra, res.status, res.body.code]).toEqual([extra, status, code]);
       }
       const theirs = await post<RouteReply>(
         `${broker.url}/roadmap/lot/execution/close`,
-        signedBy(otherOperator, { ...named(s), expected_epoch: 1, confirm_open_sends: true })
+        signedBy(otherOperator, { ...named(s), expected_epoch: 1, ...seen })
       );
-      expect([theirs.status, theirs.body.error?.split(":")[0]]).toEqual([409, "lot_execution_held"]);
+      expect([theirs.status, theirs.body.code]).toEqual([409, "lot_execution_held"]);
       expect([executions(s)[0], settlements(s)]).toMatchObject([{ state: "running" }, [null]]);
 
-      const closed = await close(s, 1, { confirm_open_sends: true });
+      const closed = await close(s, 1, seen);
 
       expect([closed.status, closed.body]).toEqual([200, { lot_id: s.lot.lotId, epoch: 1, settled: [s.lot.ids[0]] }]);
       expect(executions(s)).toMatchObject([{ epoch: 1, state: "closed" }]);
       expect(settlements(s)).toEqual(["closed"]);
       const view = await stateOf(s);
       expect([view.execution, view.closed_epoch, view.open_sends]).toEqual([null, 1, []]);
-      const replayed = await close(s, 1, { confirm_open_sends: true });
-      expect([replayed.status, replayed.body.error?.split(":")[0]]).toEqual([409, "lot_execution_not_started"]);
+      const replayed = await close(s, 1, seen);
+      expect([replayed.status, replayed.body.code]).toEqual([409, "lot_execution_not_started"]);
+    });
+
+    test("a confirmation settles no send that appeared after the operator read the open ones", async () => {
+      const s = await started();
+      const refused = await close(s, 1);
+      expect((await send(s, 1, 1)).body.delivery).toBe("sent");
+
+      const late = await close(s, 1, { confirm_card_ids: refused.body.open_card_ids });
+
+      expect([late.status, late.body.code, [...(late.body.open_card_ids as string[])].sort()]).toEqual([
+        409,
+        "lot_execution_open_sends",
+        [...s.lot.ids].sort(),
+      ]);
+      expect([executions(s)[0], settlements(s)]).toMatchObject([{ state: "running" }, [null, null]]);
+      await ok(close(s, 1, { confirm_card_ids: late.body.open_card_ids }));
+      expect(settlements(s)).toEqual(["closed", "closed"]);
+    });
+
+    test("a confirmation naming a send settled since it was read is refused, though none is open", async () => {
+      const s = await started();
+      const refused = await close(s, 1);
+      await ok(asPeer(s.lead, s.lot.ids[0]!, { status: "done" }));
+
+      const late = await close(s, 1, { confirm_card_ids: refused.body.open_card_ids });
+
+      expect([late.status, late.body.code, late.body.open_card_ids]).toEqual([409, "lot_execution_open_sends", []]);
+      expect(executions(s)).toMatchObject([{ state: "running" }]);
+      await ok(close(s, 1, { confirm_card_ids: [] }));
+    });
+
+    test("a lot being processed, or still waiting on a send, is neither ordered nor closed", async () => {
+      const s = await started();
+      const lotRoute = (name: "order" | "close") =>
+        post<RouteReply>(
+          `${broker.url}/roadmap/lot/${name}`,
+          deckAuthored({ ...named(s), waves: [[s.lot.ids[1]]], expected_queue_rev: 0 })
+        );
+      const refusals = async () => {
+        const out: [number, unknown][] = [];
+        for (const name of ["order", "close"] as const) {
+          const res = await lotRoute(name);
+          out.push([res.status, res.body.code]);
+        }
+        return out;
+      };
+      const before = traces(s);
+
+      expect(await refusals()).toEqual([
+        [409, "lot_execution_held"],
+        [409, "lot_execution_held"],
+      ]);
+      endRun(s.run);
+      expect(await refusals()).toEqual([
+        [409, "lot_execution_interrupted"],
+        [409, "lot_execution_interrupted"],
+      ]);
+      expect({ ...traces(s), executions: null }).toEqual({ ...before, executions: null });
+
+      writeDb(`UPDATE roadmap_lot_executions SET state = 'closed' WHERE project_key = '${s.project}'`);
+      const waiting = await lotRoute("close");
+      expect([waiting.status, waiting.body.code, waiting.body.open_card_ids]).toEqual([
+        409,
+        "lot_open_send",
+        [s.lot.ids[0]],
+      ]);
+      expect(readDb("SELECT closed_at FROM roadmap_lots WHERE project_key = ?", s.project)).toEqual([{ closed_at: null }]);
+      expect(cardsOf(s)).toEqual(before.cards);
     });
 
     test("close needs no confirmation once every sent card is closed", async () => {
@@ -1121,7 +1224,7 @@ describe("dispatching a named lot", () => {
       const items = await reread(s, [s.lot.ids[1]!]);
       const signedEarlier = intentFor(s, items, { lot: { lot_id: s.lot.lotId, epoch: null, closed_epoch: 0 } });
       expect((await send(s, 0, null)).body.delivery).toBe("sent");
-      await ok(close(s, 1, { confirm_open_sends: true }));
+      await ok(close(s, 1, { confirm_card_ids: [s.lot.ids[0]] }));
       const before = traces(s);
 
       const res = await post<Reply>(

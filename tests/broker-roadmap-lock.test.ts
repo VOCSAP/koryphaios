@@ -1781,7 +1781,9 @@ const ROUTES_WITHOUT_CARD: Record<string, string> = {
   "/roadmap/import": "returns the imported count and the skipped ids",
   "/roadmap/lock-park": "returns peer ids",
   "/roadmap/lock-release": "returns peer ids",
+  "/roadmap/lot/close": "returns the lot record and card ids, no card",
   "/roadmap/lot/create": "returns the lot record, no card",
+  "/roadmap/lot/rename": "returns the lot record, no card",
   "/roadmap/lot/execution/grant": "returns the lot id, the epoch and a peer id, no card",
   "/roadmap/lot/execution/resume": "returns the lot id and an epoch, no card",
   "/roadmap/lot/execution/close": "returns the lot id, an epoch and card ids, no card",
@@ -1836,6 +1838,21 @@ test("a lock holder's instance_token value appears in no roadmap response, and e
   await call("/roadmap/lot/move", { project_key: LEAK_PK, ...proof(teammate), ids: [queued.item.id], from: "default", to: null }, queued.item.id);
   await call("/roadmap/archive", { id: queued.item.id, ...proof(stranger) }, queued.item.id);
   await call("/roadmap/archive", { id: spare.item.id, ...proof(holder) }, spare.item.id);
+  const ordered = await createNamedLot(broker, LEAK_PK, "token leak", [{ title: "token leak: ordered while locked" }]);
+  const orderedId = ordered.ids[0]!;
+  const lockDb = openBrokerDb(broker.dbPath);
+  lockDb.run("UPDATE roadmap_items SET locked = 1, locked_by = ?, locked_by_token = ? WHERE id = ?", [
+    holder.peer_id,
+    holder.instance_token,
+    orderedId,
+  ]);
+  lockDb.close();
+  const rev = (await call("/roadmap/lot/execution/state", deckAuthored({ project_key: LEAK_PK, lot_id: ordered.lotId }), null)) as unknown as { queue_rev: number };
+  await call(
+    "/roadmap/lot/order",
+    deckAuthored({ project_key: LEAK_PK, lot_id: ordered.lotId, waves: [[orderedId]], expected_queue_rev: rev.queue_rev }),
+    orderedId
+  );
 
   const exported = await get(`${broker.url}/roadmap/export?project_key=${encodeURIComponent(LEAK_PK)}`);
   const exportedText = JSON.stringify(exported.body);
@@ -1989,7 +2006,13 @@ describe("a card of a named lot under execution", () => {
 
   test("a directive's command, targets and dependencies move only for a holder", async () => {
     const card = { kind: "directive", directive: "clear", target_peer_ids: ["peer-a"] };
-    const lot = await createNamedLot(broker, PK, "execution fields", [{ title: "steered", ...card }]);
+    const lot = await createNamedLot(broker, PK, "execution fields", [{ title: "steered" }]);
+    const db = openBrokerDb(broker.dbPath);
+    db.run("UPDATE roadmap_items SET kind = 'directive', directive = 'clear', target_peer_ids = ? WHERE id = ?", [
+      JSON.stringify(card.target_peer_ids),
+      lot.ids[0]!,
+    ]);
+    db.close();
     seedLotExecution(broker, lot, { run, controller });
     const dependency = await add({ title: "a dependency" });
     const id = lot.ids[0]!;

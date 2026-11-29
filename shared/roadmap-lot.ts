@@ -60,6 +60,66 @@ export interface RoadmapLotListRequest {
 
 export interface RoadmapLotListResponse {
   lots: RoadmapLot[];
+  /** False on a replica broker, which takes no lot write. */
+  writable: boolean;
+}
+
+/** Why a lot route refused, besides the `lot_execution_*` codes of the execution guard. */
+export type RoadmapLotRefusalCode =
+  | "lot_invalid_request"
+  | "lot_unauthorized"
+  | "lot_replica_read_only"
+  | "lot_unknown"
+  | "lot_unknown_card"
+  | "lot_unknown_send"
+  | "lot_closed"
+  | "lot_mismatch"
+  | "lot_directive"
+  | "lot_card_locked"
+  | "lot_card_terminal"
+  | "lot_card_inactive"
+  | "lot_queue_incomplete"
+  | "lot_queue_stale"
+  | "lot_open_send"
+  | "lot_execution_open_sends";
+
+/** Rename and close take an operator-signed body naming a lot other than the default one. */
+export interface RoadmapLotRenameRequest extends RoadmapLotAuthorFields {
+  project_key: string;
+  lot_id: string;
+  name: string;
+}
+
+export interface RoadmapLotRenameResponse {
+  lot: RoadmapLot;
+}
+
+/** Ends the lot itself, for good; closing its execution is another route. */
+export interface RoadmapLotShutRequest extends RoadmapLotAuthorFields {
+  project_key: string;
+  lot_id: string;
+}
+
+export interface RoadmapLotShutResponse {
+  lot: RoadmapLot;
+  /** Cards neither done nor archived, now in no lot. The others stay as the lot's trace. */
+  released: string[];
+}
+
+/** Operator-signed. The waves replace the whole queue of a named lot; empty clears it. */
+export interface RoadmapLotOrderRequest extends RoadmapLotAuthorFields {
+  project_key: string;
+  lot_id: string;
+  waves: string[][];
+  /** The lot's queue revision the operator read. */
+  expected_queue_rev: number;
+}
+
+export interface RoadmapLotOrderResponse {
+  lot_id: string;
+  queue_rev: number;
+  /** The lot's queued cards in queue order, ranks included. */
+  items: RoadmapItem[];
 }
 
 /** The controller of a lot's execution mandates one session of its own Kory run. */
@@ -122,6 +182,8 @@ export interface RoadmapLotExecutionStateResponse {
   execution: RoadmapLotExecutionView | null;
   open_sends: RoadmapLotOpenSend[];
   queue: RoadmapLotQueuedCard[];
+  /** What an order of the lot signs; absent from a broker without the order route. */
+  queue_rev?: number;
 }
 
 export interface RoadmapLotResumeRequest extends RoadmapLotAuthorFields {
@@ -145,8 +207,8 @@ export interface RoadmapLotCloseRequest extends RoadmapLotAuthorFields {
   project_key: string;
   lot_id: string;
   expected_epoch: number;
-  /** Closes although sends are still open, and settles them. */
-  confirm_open_sends?: boolean;
+  /** The cards with an open send the operator saw: closes and settles them, refused if the open set differs. */
+  confirm_card_ids?: string[];
 }
 
 export interface RoadmapLotCloseResponse {

@@ -1544,7 +1544,7 @@ test("the Deck starts, continues, assigns, resumes, empties and closes a named l
     expect(refused.closed).toBe(false);
     expect(refused.closed === false && [...refused.openCardIds].sort()).toEqual([first, second, third].sort());
     expect(await removeLotSend(s.endpoint, { ...target, cardId: first })).toEqual({ lot_id: lot.lotId, card_id: first, settled: 1 });
-    const closed = await closeLotExecution(s.endpoint, { ...target, confirmOpenSends: true });
+    const closed = await closeLotExecution(s.endpoint, { ...target, confirmCardIds: [second, third] });
     expect(closed.closed && [...closed.settled].sort()).toEqual([second, third].sort());
     expect((await s.state(lot.lotId)).execution).toBeNull();
 

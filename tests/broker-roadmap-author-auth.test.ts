@@ -922,6 +922,27 @@ describe("lot execution identity", () => {
     seedLotExecution(broker, lot, { run, controller });
   });
 
+  test("a proven agent renames, orders and closes no lot, its own run's controller included", async () => {
+    const theirs = await createNamedLot(broker, PK, "operator only", [{ title: "operator only card" }]);
+    for (const route of ["rename", "order", "close"]) {
+      const res = await post<{ code?: string }>(`${broker.url}/roadmap/lot/${route}`, {
+        project_key: PK,
+        lot_id: theirs.lotId,
+        name: "taken over",
+        waves: [],
+        expected_queue_rev: 0,
+        by: controller.peer_id,
+        instance_token: controller.instance_token,
+      });
+      expect([route, res.status, res.body.code]).toEqual([route, 403, "lot_unauthorized"]);
+    }
+    const listed = await post<{ lots: { id: string; name: string; closed_at: string | null }[] }>(
+      `${broker.url}/roadmap/lot/list`,
+      { project_key: PK }
+    );
+    expect(listed.body.lots.find((l) => l.id === theirs.lotId)).toMatchObject({ name: "operator only", closed_at: null });
+  });
+
   test("two windows under one group stay distinct: only the holding run claims", async () => {
     const refused = await claim(otherWindow, lot.ids[0]!);
     expect(refused.status, JSON.stringify(refused.body)).toBe(409);

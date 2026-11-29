@@ -5358,6 +5358,38 @@ test("lot writes are refused on a replica", async () => {
   expect([created.status, moved.status]).toEqual([403, 403]);
   expect(created.body.error).toContain("replica");
   expect((await itemOn(replica, card.id))?.lot_id).toBe("default");
+
+  sqlOn(
+    replica,
+    "INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at, color) VALUES (?, 'lot-read-only', 'read only', 'deck', '2026-01-01T00:00:00.000Z', NULL, 0)",
+    PK
+  );
+  try {
+    for (const route of ["create", "move", "rename", "close", "order"]) {
+      const res = await post<{ code?: string }>(
+        `${replica.url}/roadmap/lot/${route}`,
+        deckAuthored({ project_key: PK, lot_id: "lot-read-only", name: "renamed", waves: [], expected_queue_rev: 0 })
+      );
+      expect([route, res.status, res.body.code]).toEqual([route, 403, "lot_replica_read_only"]);
+    }
+    for (const route of ["rename", "close", "order"]) {
+      const body = { project_key: PK, lot_id: "lot-read-only", name: "renamed", waves: [], expected_queue_rev: 0 };
+      const unsigned = await post<{ code?: string }>(`${replica.url}/roadmap/lot/${route}`, { ...body, by: "deck" });
+      expect([route, unsigned.status, unsigned.body.code]).toEqual([route, 401, "lot_unauthorized"]);
+      const elsewhere = await post<{ code?: string }>(
+        `${replica.url}/roadmap/lot/${route}`,
+        deckAuthored({ ...body, project_key: "github.com/vocsap/replica-lot-elsewhere" })
+      );
+      expect([route, elsewhere.status, elsewhere.body.code]).toEqual([route, 404, "lot_unknown"]);
+    }
+    const writable = [];
+    for (const on of [replica, upstream]) {
+      writable.push((await post<{ writable: boolean }>(`${on.url}/roadmap/lot/list`, { project_key: PK })).body.writable);
+    }
+    expect(writable).toEqual([false, true]);
+  } finally {
+    sqlOn(replica, "DELETE FROM roadmap_lots WHERE id = 'lot-read-only'");
+  }
 }, 30_000);
 
 test("a named lot's ranks stay out of the replica's queue journal and of its directive check", async () => {

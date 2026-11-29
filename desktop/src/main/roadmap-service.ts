@@ -869,7 +869,7 @@ const cardIds = (v: unknown): string[] | null => (Array.isArray(v) && v.every(is
 
 export async function closeLotExecution(
   endpoint: BrokerEndpoint,
-  request: { projectKey: string; lotId: string; expectedEpoch: number; confirmOpenSends?: boolean }
+  request: { projectKey: string; lotId: string; expectedEpoch: number; confirmCardIds?: string[] }
 ): Promise<LotCloseOutcome> {
   try {
     return await lotGesture<LotCloseOutcome>(
@@ -879,7 +879,7 @@ export async function closeLotExecution(
       {
         project_key: request.projectKey,
         expected_epoch: request.expectedEpoch,
-        ...(request.confirmOpenSends === undefined ? {} : { confirm_open_sends: request.confirmOpenSends })
+        ...(request.confirmCardIds === undefined ? {} : { confirm_card_ids: request.confirmCardIds })
       },
       (res) => {
         const settled = cardIds(res.settled)

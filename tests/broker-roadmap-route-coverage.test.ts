@@ -148,6 +148,9 @@ const OPERATOR_GUARDED_PROBES: Record<string, (ctx: ProbeCtx) => Record<string, 
   "/roadmap/lot/execution/resume": (c) => ({ project_key: PK, by: c.victimPeerId, lot_id: "x" }),
   "/roadmap/lot/execution/close": (c) => ({ project_key: PK, by: c.victimPeerId, lot_id: "x" }),
   "/roadmap/lot/execution/remove-send": (c) => ({ project_key: PK, by: c.victimPeerId, lot_id: "default" }),
+  "/roadmap/lot/rename": (c) => ({ project_key: PK, by: c.victimPeerId, lot_id: "x", name: "x" }),
+  "/roadmap/lot/close": (c) => ({ project_key: PK, by: c.victimPeerId, lot_id: "x" }),
+  "/roadmap/lot/order": (c) => ({ project_key: PK, by: c.victimPeerId, lot_id: "x", waves: [], expected_queue_rev: 0 }),
 };
 
 interface ProbeCtx {
@@ -187,6 +190,7 @@ const EXPECTED_ROUTES = [
   "/roadmap/list",
   "/roadmap/lock-park",
   "/roadmap/lock-release",
+  "/roadmap/lot/close",
   "/roadmap/lot/create",
   "/roadmap/lot/execution/close",
   "/roadmap/lot/execution/grant",
@@ -195,6 +199,8 @@ const EXPECTED_ROUTES = [
   "/roadmap/lot/execution/state",
   "/roadmap/lot/list",
   "/roadmap/lot/move",
+  "/roadmap/lot/order",
+  "/roadmap/lot/rename",
   "/roadmap/reorder",
   "/roadmap/sync/conflicts",
   "/roadmap/sync/lock",
@@ -486,7 +492,11 @@ const EXEMPT_INACTIVE_HANDLERS = new Set([
 ]);
 
 /** Card writers shown by a request in this file to claim nothing. */
-const PROVEN_NON_CLAIMING_HANDLERS = new Set(["handleRoadmapLotMove"]);
+const PROVEN_NON_CLAIMING_HANDLERS = new Set([
+  "handleRoadmapLotClose",
+  "handleRoadmapLotMove",
+  "handleRoadmapLotOrder",
+]);
 
 const DELEGATING_INACTIVE_HANDLERS: Record<string, string> = {
   handleRoadmapDispatchAtomic: "atomicDispatchDeps",
@@ -517,6 +527,8 @@ const READ_ONLY_INACTIVE_HANDLERS = new Set([
   "handleRoadmapLotExecutionResume",
   "handleRoadmapLotExecutionState",
   "handleRoadmapLotList",
+  // Rename writes the lot table, never a card.
+  "handleRoadmapLotRename",
   "handleRoadmapSyncPull",
   "handleRoadmapSyncStatus",
   "handleRoadmapSyncConflicts",
@@ -548,6 +560,7 @@ const EXPECTED_INACTIVE_HANDLERS = [
   "handleRoadmapList",
   "handleRoadmapLockPark",
   "handleRoadmapLockRelease",
+  "handleRoadmapLotClose",
   "handleRoadmapLotCreate",
   "handleRoadmapLotExecutionClose",
   "handleRoadmapLotExecutionRemoveSend",
@@ -556,6 +569,8 @@ const EXPECTED_INACTIVE_HANDLERS = [
   "handleRoadmapLotGrant",
   "handleRoadmapLotList",
   "handleRoadmapLotMove",
+  "handleRoadmapLotOrder",
+  "handleRoadmapLotRename",
   "handleRoadmapQueueDelta",
   "handleRoadmapReorder",
   "handleRoadmapSyncConflicts",
@@ -648,7 +663,7 @@ test("every DELEGATING handler writes no card itself and reaches handleRoadmapUp
   }
 });
 
-test("a lot move leaves an inactive card unclaimed: status, lock and flag unchanged", async () => {
+test("a lot move, order and close leave an inactive card unclaimed: status, lock and flag unchanged", async () => {
   const create = await post<{ item: RoadmapItem }>(
     `${broker.url}/roadmap/upsert`,
     deckAuthored({ project_key: PK, title: "inactive card moved to a lot", status: "planned", inactive: true })
@@ -679,6 +694,22 @@ test("a lot move leaves an inactive card unclaimed: status, lock and flag unchan
   expect(moved.status, JSON.stringify(moved.body)).toBe(200);
   expect(claimColumns()).toEqual(before);
   expect(before).toMatchObject({ status: "planned", locked: 0, inactive: 1 });
+
+  const lotRoute = (name: "order" | "close", fields: Record<string, unknown>) =>
+    post<{ released?: string[] }>(
+      `${broker.url}/roadmap/lot/${name}`,
+      deckAuthored({ project_key: PK, lot_id: lot.body.lot.id, ...fields })
+    );
+  const state = await post<{ queue_rev: number }>(
+    `${broker.url}/roadmap/lot/execution/state`,
+    deckAuthored({ project_key: PK, lot_id: lot.body.lot.id })
+  );
+  const ordered = await lotRoute("order", { waves: [[id]], expected_queue_rev: state.body.queue_rev });
+  expect(ordered.status, "an order refuses the inactive card").toBe(403);
+  expect(claimColumns()).toEqual(before);
+  const closed = await lotRoute("close", {});
+  expect([closed.status, closed.body.released]).toEqual([200, [id]]);
+  expect(claimColumns()).toEqual(before);
 });
 
 test("every READ-ONLY handler's body writes neither UPDATE nor INSERT on roadmap_items", () => {
@@ -725,6 +756,9 @@ const LOT_GUARDED_HANDLERS: Record<string, string> = {
   handleRoadmapLockRelease: "lotRefusesLockedCards(",
   handleRoadmapImport: "beginOrContinueExecution(",
   handleRoadmapLotMove: "beginOrContinueExecution(",
+  // A whole lot, not one card: judged on the lot itself.
+  handleRoadmapLotClose: "judgeNamedLot(",
+  handleRoadmapLotOrder: "judgeNamedLot(",
   handleRoadmapQueueDelta: "applyLotQueueMutation(",
   handleRoadmapSyncPush: "beginOrContinueExecution(",
   handleRoadmapSyncLock: "beginOrContinueExecution(",
@@ -781,7 +815,7 @@ const RANK_STATEMENTS_WITHOUT_LOT: Record<string, string> = {
 };
 
 // A dropped extraction would hide a statement from the rule below.
-const EXPECTED_RANK_STATEMENTS = 33;
+const EXPECTED_RANK_STATEMENTS = 38;
 
 test("the rank statement extractor bites: it finds both quote styles and skips other tables", () => {
   const fixture = `

@@ -326,11 +326,14 @@ test("a card of a named lot is not judged against the default-lot wave of the sa
   const lot = await createLot(KEY, "solo wave lot");
   const held = await create("lot held");
   expect((await moveLot(KEY, [held.id], null, lot.id)).status).toBe(200);
-  sqlOnBroker("UPDATE roadmap_items SET queue = 1 WHERE id = ?", held.id);
+  sqlOnBroker("UPDATE roadmap_items SET kind = 'directive', directive = 'clear', queue = 1 WHERE id = ?", held.id);
   await create("default lot at the same rank", { queue: 1 });
+  await create("default lot sharing that rank", { queue: 1 });
 
-  const res = await upsert({ id: held.id, ...DIRECTIVE });
+  const res = await upsert({ id: held.id, title: "lot directive retitled", ...DIRECTIVE, queue: 1 });
+
   expect(res.status, JSON.stringify(res.body)).toBe(200);
+  expect(storedPlace(held.id)).toEqual([lot.id, 1]);
 });
 
 test("an empty waves array alongside an empty ids array clears the queue", async () => {
@@ -852,4 +855,317 @@ test("a context append and a context deportation answer a named lot's card witho
   expect([appended.status, deported.status], JSON.stringify([appended.body, deported.body])).toEqual([200, 200]);
   expect([appended.body.item.queue, deported.body.item.queue]).toEqual([null, null]);
   expect(storedPlace(card.id)[1]).toBe(1);
+});
+
+interface LotReply {
+  error?: string;
+  code?: string;
+  queue_rev?: number;
+  lot?: RoadmapLot;
+  released?: string[];
+  items?: RoadmapItem[];
+}
+
+const orderLot = (project: string, lotId: string, waves: unknown, expected: unknown) =>
+  lotPost<LotReply>("/roadmap/lot/order", { project_key: project, lot_id: lotId, waves, expected_queue_rev: expected });
+const renameLot = (project: string, lotId: string, name: string) =>
+  lotPost<LotReply>("/roadmap/lot/rename", { project_key: project, lot_id: lotId, name });
+const closeLot = (project: string, lotId: string) =>
+  lotPost<LotReply>("/roadmap/lot/close", { project_key: project, lot_id: lotId });
+
+async function queueRevOf(project: string, lotId: string): Promise<number> {
+  const res = await lotPost<{ queue_rev: number }>("/roadmap/lot/execution/state", { project_key: project, lot_id: lotId });
+  expect(res.status, JSON.stringify(res.body)).toBe(200);
+  return res.body.queue_rev;
+}
+
+/** A named lot of its own holding one planned card per title, none ranked. */
+async function lotOf(titles: string[]): Promise<{ lot: RoadmapLot; ids: string[] }> {
+  const lot = await createLot(KEY);
+  const ids: string[] = [];
+  for (const title of titles) ids.push((await create(title)).id);
+  expect((await moveLot(KEY, ids, null, lot.id)).status).toBe(200);
+  return { lot, ids };
+}
+
+test("an order writes the waves under the revision it names, and a stale revision writes nothing", async () => {
+  const { lot, ids } = await lotOf(["order a", "order b", "order c"]);
+  const [a, b, c] = ids as [string, string, string];
+  const read = await queueRevOf(KEY, lot.id);
+
+  const ordered = await orderLot(KEY, lot.id, [[` ${c} `], [a, b]], read);
+
+  expect(ordered.status, JSON.stringify(ordered.body)).toBe(200);
+  expect(ordered.body.items!.map((i) => [i.id, i.queue])).toEqual([[c, 1], ...[a, b].sort().map((id) => [id, 2])]);
+  const written = await queueRevOf(KEY, lot.id);
+  expect(ordered.body.queue_rev).toBe(written);
+  expect(written).toBeGreaterThan(read);
+
+  const stale = await orderLot(KEY, lot.id, [[a], [b], [c]], read);
+
+  expect([stale.status, stale.body.code, stale.body.queue_rev]).toEqual([409, "lot_queue_stale", written]);
+  for (const expected of [undefined, "1", -1, 1.5]) {
+    const res = await orderLot(KEY, lot.id, [[a], [b], [c]], expected);
+    expect([expected, res.status, res.body.code]).toEqual([expected, 400, "lot_invalid_request"]);
+  }
+  expect([storedPlace(a), storedPlace(c)]).toEqual([
+    [lot.id, 2],
+    [lot.id, 1],
+  ]);
+});
+
+test("an order the lot cannot take writes nothing and says which refusal it is", async () => {
+  const { lot, ids } = await lotOf(["refused ranked", "refused spare", "refused done", "refused inactive"]);
+  const [ranked, spare, done, inactive] = ids as [string, string, string, string];
+  const elsewhere = await lotOf(["refused foreign"]);
+  const plain = await create("refused default", { queue: 1 });
+  expect((await upsert({ id: done, status: "done" })).status).toBe(200);
+  expect((await upsert({ id: inactive, inactive: true })).status).toBe(200);
+  expect((await orderLot(KEY, lot.id, [[ranked]], await queueRevOf(KEY, lot.id))).status).toBe(200);
+  const rev = await queueRevOf(KEY, lot.id);
+
+  const attempts: [string, unknown, number, string][] = [
+    ["a card of another lot", [[ranked], [elsewhere.ids[0]]], 409, "lot_mismatch"],
+    ["a card of the default lot", [[ranked], [plain.id]], 409, "lot_mismatch"],
+    ["an unknown card", [[ranked], ["no-such-card"]], 404, "lot_unknown_card"],
+    ["a done card", [[ranked], [done]], 400, "lot_card_terminal"],
+    ["an inactive card", [[ranked], [inactive]], 403, "lot_card_inactive"],
+    ["a queued card left out", [[spare]], 400, "lot_queue_incomplete"],
+    ["a card named twice", [[ranked], [ranked]], 400, "lot_invalid_request"],
+    ["an empty wave", [[ranked], []], 400, "lot_invalid_request"],
+    ["a flat list", [ranked], 400, "lot_invalid_request"],
+    ["no waves", undefined, 400, "lot_invalid_request"],
+  ];
+  for (const [name, waves, status, code] of attempts) {
+    const res = await orderLot(KEY, lot.id, waves, rev);
+    expect([name, res.status, res.body.code], res.body.error).toEqual([name, status, code]);
+  }
+
+  expect([storedPlace(ranked), storedPlace(spare), storedPlace(plain.id)]).toEqual([
+    [lot.id, 1],
+    [lot.id, null],
+    ["default", 1],
+  ]);
+  expect(await queueRevOf(KEY, lot.id)).toBe(rev);
+});
+
+test("an empty order clears the queue of its lot alone", async () => {
+  const { lot, ids } = await lotOf(["cleared one"]);
+  const kept = await lotOf(["kept ranked"]);
+  const plain = await create("cleared default", { queue: 1 });
+  for (const [target, id] of [[lot.id, ids[0]!], [kept.lot.id, kept.ids[0]!]] as const) {
+    expect((await orderLot(KEY, target, [[id]], await queueRevOf(KEY, target))).status).toBe(200);
+  }
+
+  const cleared = await orderLot(KEY, lot.id, [], await queueRevOf(KEY, lot.id));
+
+  expect([cleared.status, cleared.body.items]).toEqual([200, []]);
+  expect([storedPlace(ids[0]!), storedPlace(kept.ids[0]!), storedPlace(plain.id)]).toEqual([
+    [lot.id, null],
+    [kept.lot.id, 1],
+    ["default", 1],
+  ]);
+});
+
+test("a named lot takes no directive: a move brings none in, and a lot holding one takes no order", async () => {
+  const { lot, ids } = await lotOf(["beside a directive"]);
+  const directive = await create("lot directive", DIRECTIVE);
+  const companion = await create("moved with a directive");
+
+  const moved = await moveLot(KEY, [companion.id, directive.id], null, lot.id);
+
+  expect([moved.status, (moved.body as LotReply).code]).toEqual([400, "lot_directive"]);
+  expect([storedPlace(directive.id), storedPlace(companion.id)]).toEqual([
+    [null, null],
+    [null, null],
+  ]);
+  expect((await moveLot(KEY, [directive.id], null, "default")).status).toBe(200);
+
+  sqlOnBroker("UPDATE roadmap_items SET lot_id = ? WHERE id = ?", lot.id, directive.id);
+  for (const waves of [[[ids[0]!]], [[directive.id]], []]) {
+    const res = await orderLot(KEY, lot.id, waves, await queueRevOf(KEY, lot.id));
+    expect([res.status, res.body.code]).toEqual([400, "lot_directive"]);
+  }
+  expect(storedPlace(ids[0]!)).toEqual([lot.id, null]);
+  expect((await moveLot(KEY, [directive.id], lot.id, "default")).status, "a directive may still leave").toBe(200);
+  expect((await orderLot(KEY, lot.id, [[ids[0]!]], await queueRevOf(KEY, lot.id))).status).toBe(200);
+});
+
+test("an upsert turns no card of a named lot into a directive, and edits one already there", async () => {
+  const { lot, ids } = await lotOf(["turned into a directive"]);
+  const [id] = ids as [string];
+  const stored = () => {
+    const db = openBrokerDb(broker.dbPath);
+    try {
+      return db.query("SELECT kind, title, lot_id FROM roadmap_items WHERE id = ?").get(id);
+    } finally {
+      db.close();
+    }
+  };
+  const before = stored();
+
+  const turned = await upsert({ id, title: "renamed along the way", ...DIRECTIVE });
+
+  expect([turned.status, (turned.body as LotReply).code]).toEqual([400, "lot_directive"]);
+  expect(stored()).toEqual(before);
+
+  sqlOnBroker("UPDATE roadmap_items SET kind = 'directive', directive = 'clear' WHERE id = ?", id);
+  expect((await upsert({ id, title: "already a directive", ...DIRECTIVE })).status).toBe(200);
+  expect(stored()).toEqual({ kind: "directive", title: "already a directive", lot_id: lot.id });
+});
+
+test("closing a lot releases its live cards, keeps the finished ones and frees its colour", async () => {
+  const project = "github.com/test/lot-close";
+  const lot = await createLot(project, "ending");
+  const ids: string[] = [];
+  for (const title of ["ranked", "unranked", "finished", "dropped"]) {
+    ids.push((await create(title, { project_key: project })).id);
+  }
+  const [ranked, unranked, finished, dropped] = ids as [string, string, string, string];
+  expect((await moveLot(project, ids, null, lot.id)).status).toBe(200);
+  expect((await orderLot(project, lot.id, [[ranked]], await queueRevOf(project, lot.id))).status).toBe(200);
+  expect((await upsert({ id: finished, status: "done" })).status).toBe(200);
+  expect((await upsert({ id: dropped, status: "archived" })).status).toBe(200);
+
+  const closed = await closeLot(project, lot.id);
+
+  expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+  expect([...closed.body.released!].sort()).toEqual([ranked, unranked].sort());
+  expect(closed.body.lot).toMatchObject({ id: lot.id, name: "ending", color: null });
+  expect(closed.body.lot!.closed_at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  expect(ids.map(storedPlace)).toEqual([
+    [null, null],
+    [null, null],
+    [lot.id, null],
+    [lot.id, null],
+  ]);
+  const listed = await post<{ lots: RoadmapLot[]; writable: boolean }>(`${broker.url}/roadmap/lot/list`, {
+    project_key: project,
+  });
+  expect([listed.body.lots, listed.body.writable]).toEqual([[closed.body.lot!], true]);
+  expect((await createLot(project)).color).toBe(lot.color);
+
+  for (const [name, again] of [
+    ["close", () => closeLot(project, lot.id)],
+    ["rename", () => renameLot(project, lot.id, "revived")],
+    ["order", () => orderLot(project, lot.id, [], 0)],
+  ] as const) {
+    const res = await again();
+    expect([name, res.status, res.body.code]).toEqual([name, 409, "lot_closed"]);
+  }
+});
+
+/** Runs `act` while the database refuses the statement `when` describes. */
+async function withFailingWrite<T>(when: string, act: () => Promise<T>): Promise<T> {
+  sqlOnBroker(`CREATE TRIGGER inject_lot_fault BEFORE ${when} BEGIN SELECT RAISE(ABORT, 'injected'); END`);
+  try {
+    return await act();
+  } finally {
+    sqlOnBroker("DROP TRIGGER inject_lot_fault");
+  }
+}
+
+/** A lot ordered one card per rank, and a reader of everything a lot route may write. */
+async function orderedLot(titles: string[]) {
+  const { lot, ids } = await lotOf(titles);
+  const waves = ids.map((id) => [id]);
+  expect((await orderLot(KEY, lot.id, waves, await queueRevOf(KEY, lot.id))).status).toBe(200);
+  const state = async () => {
+    const listed = await post<{ lots: RoadmapLot[] }>(`${broker.url}/roadmap/lot/list`, { project_key: KEY });
+    return {
+      lot: listed.body.lots.find((l) => l.id === lot.id),
+      places: ids.map(storedPlace),
+      queue_rev: await queueRevOf(KEY, lot.id),
+    };
+  };
+  return { lot, ids, state };
+}
+
+test("a close that fails after releasing the cards writes nothing", async () => {
+  const { lot, state } = await orderedLot(["atomic close a", "atomic close b"]);
+  const before = await state();
+
+  const res = await withFailingWrite(`UPDATE ON roadmap_lots WHEN NEW.id = '${lot.id}'`, () => closeLot(KEY, lot.id));
+
+  expect(res.status).toBe(500);
+  expect(await state()).toEqual(before);
+});
+
+test("an order that fails between two ranks writes nothing", async () => {
+  const { lot, ids, state } = await orderedLot(["atomic order a", "atomic order b"]);
+  const [a, b] = ids as [string, string];
+  const before = await state();
+
+  const res = await withFailingWrite(
+    `UPDATE OF queue ON roadmap_items WHEN NEW.id = '${a}' AND NEW.queue IS NOT NULL`,
+    () => orderLot(KEY, lot.id, [[b], [a]], before.queue_rev)
+  );
+
+  expect(res.status).toBe(500);
+  expect(await state()).toEqual(before);
+});
+
+test("an order writes no card of another project, even one holding the same lot id", async () => {
+  const { lot, ids } = await lotOf(["own card"]);
+  const foreign = await create("foreign card", { project_key: "github.com/test/lot-order-foreign" });
+  sqlOnBroker("UPDATE roadmap_items SET lot_id = ? WHERE id = ?", lot.id, foreign.id);
+  const row = () => {
+    const db = openBrokerDb(broker.dbPath);
+    try {
+      return db.query("SELECT * FROM roadmap_items WHERE id = ?").get(foreign.id);
+    } finally {
+      db.close();
+    }
+  };
+  const before = row();
+
+  const res = await orderLot(KEY, lot.id, [[ids[0]!], [foreign.id]], await queueRevOf(KEY, lot.id));
+
+  expect([res.status, res.body.code]).toEqual([404, "lot_unknown_card"]);
+  expect(row()).toEqual(before);
+});
+
+test("a rename changes the name of an open named lot and nothing else", async () => {
+  const lot = await createLot(KEY, "before");
+
+  const renamed = await renameLot(KEY, lot.id, "  after  ");
+
+  expect([renamed.status, renamed.body.lot]).toEqual([200, { ...lot, name: "after" }]);
+  for (const [name, id, to, status, code] of [
+    ["an empty name", lot.id, " ", 400, "lot_invalid_request"],
+    ["a long name", lot.id, "x".repeat(121), 400, "lot_invalid_request"],
+    ["an unknown lot", "no-such-lot", "other", 404, "lot_unknown"],
+    ["the default lot", "default", "other", 400, "lot_invalid_request"],
+  ] as const) {
+    const res = await renameLot(KEY, id, to);
+    expect([name, res.status, res.body.code]).toEqual([name, status, code]);
+  }
+  expect((await renameLot("github.com/test/lot-foreign-rename", lot.id, "stolen")).body.code).toBe("lot_unknown");
+  const listed = await post<{ lots: RoadmapLot[] }>(`${broker.url}/roadmap/lot/list`, { project_key: KEY });
+  expect(listed.body.lots.find((l) => l.id === lot.id)?.name).toBe("after");
+});
+
+test("every lot route answers a refusal with a stable code", async () => {
+  const lot = await createLot(KEY);
+  const base = { project_key: KEY, lot_id: lot.id };
+  const refusals: [string, Record<string, unknown>, number, string][] = [
+    ["create", { project_key: KEY, name: "" }, 400, "lot_invalid_request"],
+    ["list", {}, 400, "lot_invalid_request"],
+    ["move", { project_key: KEY, ids: ["x"], from: null, to: "no-such-lot" }, 404, "lot_unknown"],
+    ["rename", { ...base, lot_id: "no-such-lot", name: "x" }, 404, "lot_unknown"],
+    ["close", { ...base, lot_id: "default" }, 400, "lot_invalid_request"],
+    ["order", { ...base, waves: [] }, 400, "lot_invalid_request"],
+    ["execution/grant", { ...base, to_peer_id: "nobody" }, 409, "lot_execution_not_started"],
+    ["execution/state", { ...base, lot_id: "no-such-lot" }, 404, "lot_unknown"],
+    ["execution/resume", { ...base, expected_epoch: 0 }, 400, "lot_invalid_request"],
+    ["execution/close", { ...base, expected_epoch: 1 }, 409, "lot_execution_not_started"],
+    ["execution/remove-send", { ...base, lot_id: "default", expected_epoch: 0, card_id: "x" }, 404, "lot_unknown_send"],
+  ];
+  const source = readFileSync(join(import.meta.dir, "..", "broker.ts"), "utf8");
+  const routes = [...source.matchAll(/case "\/roadmap\/lot\/([a-z/-]+)"/g)].map((m) => m[1]!);
+  expect(refusals.map(([route]) => route).sort(), "a lot route has no refusal probed here").toEqual(routes.sort());
+  for (const [route, body, status, code] of refusals) {
+    const res = await lotPost<LotReply>(`/roadmap/lot/${route}`, body);
+    expect([route, res.status, res.body.code], res.body.error).toEqual([route, status, code]);
+  }
 });

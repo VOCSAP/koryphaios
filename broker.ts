@@ -164,6 +164,13 @@ import {
   type RoadmapLotRemoveSendResponse,
   type RoadmapLotResumeRequest,
   type RoadmapLotResumeResponse,
+  type RoadmapLotOrderRequest,
+  type RoadmapLotOrderResponse,
+  type RoadmapLotRefusalCode,
+  type RoadmapLotRenameRequest,
+  type RoadmapLotRenameResponse,
+  type RoadmapLotShutRequest,
+  type RoadmapLotShutResponse,
 } from "./shared/roadmap-lot.ts";
 import {
   formatLotExecutionRefusal,
@@ -2998,7 +3005,7 @@ function beginOrContinueExecution(
   subject: LotExecutionSubject,
   act: "claim" | "change" | "restructure",
   route: string
-): { error: string; status: number } | null {
+): { error: string; status: number; code: LotExecutionRefusal } | null {
   const lotId = card.lot_id;
   if (typeof lotId !== "string" || !isNamedRoadmapLot(lotId)) return null;
   const judged = judgeNamedLot(card.project_key, lotId, subject, { kind: act }, route, `card ${card.id}`);
@@ -6797,7 +6804,7 @@ function handleRoadmapUpsert(
   body: RoadmapUpsertRequest,
   provenAuthor?: RoadmapAuthor,
   dispatching = false
-): RoadmapUpsertResponse | { error: string; status: number } {
+): RoadmapUpsertResponse | { error: string; status: number; code?: LotRouteRefusal["code"] } {
   const author = provenAuthor ?? resolveRoadmapAuthor(body, "/roadmap/upsert");
   if ("error" in author) return author;
   const by = author.by;
@@ -7125,6 +7132,13 @@ function handleRoadmapUpsert(
     if (isNamedRoadmapLot(existing.lot_id) && next.queue !== null && next.queue !== existing.queue) {
       return { error: namedLotRankRefusal(body.id), status: 400 };
     }
+    if (isNamedRoadmapLot(existing.lot_id) && next.kind === "directive" && existing.kind !== "directive") {
+      return {
+        error: `item '${body.id}' belongs to a named lot -- it cannot become a directive`,
+        status: 400,
+        code: "lot_directive",
+      };
+    }
     const nextLotId = lotForRank(existing.lot_id, next.queue);
     if (refusesTriageContradiction(next.triage, next.priority)) {
       return {
@@ -7239,10 +7253,9 @@ function handleRoadmapUpsert(
     }
     const entersWave =
       next.queue !== existing.queue || (next.kind === "directive" && existing.kind !== "directive");
-    const waveRefusal =
-      entersWave && !isNamedRoadmapLot(existing.lot_id)
-        ? directiveWaveRefusal(existing.project_key, body.id!, next.kind, next.queue)
-        : null;
+    const waveRefusal = entersWave
+      ? directiveWaveRefusal(existing.project_key, body.id!, next.kind, next.queue)
+      : null;
     if (waveRefusal !== null) return { error: waveRefusal, status: 400 };
     const write = db.transaction(() => {
       const queueBefore = movesRank ? queueRowsOf(existing.project_key) : [];
@@ -7818,6 +7831,32 @@ function handleRoadmapContextDocumentDeport(
 // submit (same spirit as the flush caps -- an unbounded ids array is NF-E).
 const ROADMAP_REORDER_MAX = 500;
 
+function readQueueWaves(raw: unknown): string[][] | { error: string; status: number } {
+  if (raw === undefined) {
+    return { error: "waves is required", status: 400 };
+  }
+  if (!Array.isArray(raw) || !raw.every((w) => Array.isArray(w))) {
+    return { error: "waves must be an array of arrays of ids", status: 400 };
+  }
+  if (raw.some((w) => w.length === 0)) {
+    return { error: "waves cannot contain an empty wave", status: 400 };
+  }
+  // Trimmed as `ids` are, so a client padding both is not refused over spaces.
+  // A malformed entry is refused: dropping it would change membership unnoticed.
+  const trimmedWaves: string[][] = [];
+  for (const wave of raw) {
+    const trimmed: string[] = [];
+    for (const item of wave as unknown[]) {
+      if (typeof item !== "string" || item.trim() === "") {
+        return { error: "waves must contain only non-empty string ids", status: 400 };
+      }
+      trimmed.push(item.trim());
+    }
+    trimmedWaves.push(trimmed);
+  }
+  return trimmedWaves;
+}
+
 /**
  * The submitted list replaces the whole dispatch queue in order; every other
  * queued item of the project is unqueued in the same transaction, so an
@@ -7926,34 +7965,8 @@ function handleRoadmapReorder(
   // must flatten back to it exactly, so a mismatched or stale `waves`
   // payload can never desync the queue it groups. Required: it is the only
   // way to express a tie, and a flat order cannot express one.
-  if (body.waves === undefined) {
-    return { error: "waves is required", status: 400 };
-  }
-  if (!Array.isArray(body.waves) || !body.waves.every((w) => Array.isArray(w))) {
-    return { error: "waves must be an array of arrays of ids", status: 400 };
-  }
-  if (body.waves.some((w) => w.length === 0)) {
-    return { error: "waves cannot contain an empty wave", status: 400 };
-  }
-  // Trim discipline: at both boundaries (here, and desktop's
-  // roadmap-reorder-validate.ts), `ids` and `waves` are trimmed before any
-  // comparison between them. A shared broker also serves clients other
-  // than this Deck (a different Deck version, a script, MCP), and one that
-  // pads ids and waves identically must not be rejected because only one
-  // side got trimmed here. Reject rather than silently drop a malformed
-  // entry, since the wave shape is otherwise structurally validated and a
-  // silent drop would change membership under the caller without a trace.
-  const trimmedWaves: string[][] = [];
-  for (const wave of body.waves) {
-    const trimmed: string[] = [];
-    for (const item of wave) {
-      if (typeof item !== "string" || item.trim() === "") {
-        return { error: "waves must contain only non-empty string ids", status: 400 };
-      }
-      trimmed.push(item.trim());
-    }
-    trimmedWaves.push(trimmed);
-  }
+  const trimmedWaves = readQueueWaves(body.waves);
+  if (!Array.isArray(trimmedWaves)) return trimmedWaves;
   const flat = trimmedWaves.flat();
   if (flat.length !== ids.length || flat.some((id, i) => id !== ids[i])) {
     return { error: "waves must flatten to exactly ids, in the same order", status: 400 };
@@ -8023,12 +8036,52 @@ function handleRoadmapReorder(
   return { items: rows.map(rowToRoadmapItem) };
 }
 
-/** No route writes a rank into a named lot yet: the queue every client reads is the default lot's. */
+/** The default lot's write paths take no named lot's rank: a named lot is ordered by its own route. */
 function namedLotRankRefusal(id: string): string {
   return `item '${id}' belongs to a named lot -- a rank cannot be written there`;
 }
 
 const ROADMAP_LOT_NAME_MAX = 120;
+
+/** A lot route's refusal: the whole object but `status` is the answer's body. */
+interface LotRouteRefusal {
+  error: string;
+  status: number;
+  code: RoadmapLotRefusalCode | LotExecutionRefusal;
+  open_card_ids?: string[];
+  queue_rev?: number;
+}
+
+const invalidLotRequest = (error: string): LotRouteRefusal => ({ error, status: 400, code: "lot_invalid_request" });
+
+const refusedLotAuthor = (refusal: { error: string; status: number }): LotRouteRefusal => ({
+  ...refusal,
+  code: refusal.status === 400 ? "lot_invalid_request" : "lot_unauthorized",
+});
+
+const refusedOnReplica = (route: string): LotRouteRefusal => ({
+  error: `${route} is refused on a replica broker`,
+  status: 403,
+  code: "lot_replica_read_only",
+});
+
+function readLotProjectKey(raw: unknown): string | LotRouteRefusal {
+  const projectKey = typeof raw === "string" ? raw : "";
+  if (!projectKey) return invalidLotRequest("project_key is required");
+  const check = validateProjectKey(projectKey);
+  if (!check.ok) return invalidLotRequest(`project_key is invalid (${check.reason})`);
+  const caseRefusal = projectKeyCaseRefusal(projectKey);
+  if (caseRefusal) return invalidLotRequest(caseRefusal);
+  return projectKey;
+}
+
+function readLotName(raw: unknown): { name: string } | LotRouteRefusal {
+  const name = typeof raw === "string" ? raw.trim() : "";
+  if (!name || name.length > ROADMAP_LOT_NAME_MAX) {
+    return invalidLotRequest(`name must be 1 to ${ROADMAP_LOT_NAME_MAX} characters`);
+  }
+  return { name };
+}
 
 function listRoadmapLots(projectKey: string): RoadmapLot[] {
   return db
@@ -8039,31 +8092,24 @@ function listRoadmapLots(projectKey: string): RoadmapLot[] {
 function resolveLotWrite(
   body: { by?: unknown; instance_token?: unknown; project_key?: unknown },
   route: string
-): { by: string; groupId: string | null; projectKey: string } | { error: string; status: number } {
+): { by: string; groupId: string | null; projectKey: string } | LotRouteRefusal {
   const author = resolveRoadmapAuthor(body, route);
-  if ("error" in author) return author;
-  // Lots do not replicate yet: one written here would exist on this broker only.
-  if (BROKER_MODE === "replica") {
-    return { error: `${route} is refused on a replica broker`, status: 403 };
-  }
-  const projectKey = typeof body.project_key === "string" ? body.project_key : "";
-  if (!projectKey) return { error: "project_key is required", status: 400 };
-  const check = validateProjectKey(projectKey);
-  if (!check.ok) return { error: `project_key is invalid (${check.reason})`, status: 400 };
-  const caseRefusal = projectKeyCaseRefusal(projectKey);
-  if (caseRefusal) return { error: caseRefusal, status: 400 };
+  if ("error" in author) return refusedLotAuthor(author);
+  // A lot written on a replica would exist on this broker only.
+  if (BROKER_MODE === "replica") return refusedOnReplica(route);
+  const projectKey = readLotProjectKey(body.project_key);
+  if (typeof projectKey !== "string") return projectKey;
   return { by: author.by, groupId: author.group_id ?? null, projectKey };
 }
 
 function handleRoadmapLotCreate(
   body: RoadmapLotCreateRequest
-): RoadmapLotCreateResponse | { error: string; status: number } {
+): RoadmapLotCreateResponse | LotRouteRefusal {
   const write = resolveLotWrite(body, "/roadmap/lot/create");
   if ("error" in write) return write;
-  const name = typeof body.name === "string" ? body.name.trim() : "";
-  if (!name || name.length > ROADMAP_LOT_NAME_MAX) {
-    return { error: `name must be 1 to ${ROADMAP_LOT_NAME_MAX} characters`, status: 400 };
-  }
+  const named = readLotName(body.name);
+  if ("error" in named) return named;
+  const { name } = named;
   // The colour is picked from every open lot, read in the transaction that
   // inserts: a list from the caller or a stale one gives two lots one colour.
   const create = db.transaction((): RoadmapLot => {
@@ -8090,10 +8136,10 @@ function handleRoadmapLotCreate(
 
 function handleRoadmapLotList(
   body: RoadmapLotListRequest
-): RoadmapLotListResponse | { error: string; status: number } {
+): RoadmapLotListResponse | LotRouteRefusal {
   const projectKey = typeof body.project_key === "string" ? body.project_key : "";
-  if (!projectKey) return { error: "project_key is required", status: 400 };
-  return { lots: listRoadmapLots(projectKey) };
+  if (!projectKey) return invalidLotRequest("project_key is required");
+  return { lots: listRoadmapLots(projectKey), writable: BROKER_MODE !== "replica" };
 }
 
 /**
@@ -8103,22 +8149,18 @@ function handleRoadmapLotList(
  */
 function handleRoadmapLotGrant(
   body: RoadmapLotGrantRequest
-): RoadmapLotGrantResponse | { error: string; status: number } {
+): RoadmapLotGrantResponse | LotRouteRefusal {
   const route = "/roadmap/lot/execution/grant";
   const author = resolveRoadmapAuthor(body, "/roadmap/lot/execution/grant");
-  if ("error" in author) return author;
-  const projectKey = typeof body.project_key === "string" ? body.project_key : "";
-  if (!projectKey) return { error: "project_key is required", status: 400 };
-  const check = validateProjectKey(projectKey);
-  if (!check.ok) return { error: `project_key is invalid (${check.reason})`, status: 400 };
-  const caseRefusal = projectKeyCaseRefusal(projectKey);
-  if (caseRefusal) return { error: caseRefusal, status: 400 };
+  if ("error" in author) return refusedLotAuthor(author);
+  const projectKey = readLotProjectKey(body.project_key);
+  if (typeof projectKey !== "string") return projectKey;
   const { lot_id: lotId, to_peer_id: toPeerId } = body;
   if (typeof lotId !== "string" || !isNamedRoadmapLot(lotId) || !lotId) {
-    return { error: "lot_id must name a lot other than the default one", status: 400 };
+    return invalidLotRequest("lot_id must name a lot other than the default one");
   }
-  if (typeof toPeerId !== "string" || !toPeerId) return { error: "to_peer_id is required", status: 400 };
-  const grant = db.transaction((): RoadmapLotGrantResponse | { error: string; status: number } => {
+  if (typeof toPeerId !== "string" || !toPeerId) return invalidLotRequest("to_peer_id is required");
+  const grant = db.transaction((): RoadmapLotGrantResponse | LotRouteRefusal => {
     const holding = db
       .query(
         "SELECT group_id FROM roadmap_lot_executions WHERE project_key = ? AND lot_id = ? AND state <> 'closed'"
@@ -8157,27 +8199,197 @@ function handleRoadmapLotGrant(
 function resolveExecutionRequest(
   body: { by?: unknown; instance_token?: unknown; project_key?: unknown; lot_id?: unknown },
   route: string
-): { operatorId: string; author: RoadmapAuthor; projectKey: string; lotId: string } | { error: string; status: number } {
+): { operatorId: string; author: RoadmapAuthor; projectKey: string; lotId: string } | LotRouteRefusal {
   const author = resolveRoadmapAuthor(body, route);
-  if ("error" in author) return author;
+  if ("error" in author) return refusedLotAuthor(author);
   if (author.operator_id === undefined) {
-    return { error: `${route} must be signed with the operator credential`, status: 403 };
+    return { error: `${route} must be signed with the operator credential`, status: 403, code: "lot_unauthorized" };
   }
-  const projectKey = typeof body.project_key === "string" ? body.project_key : "";
-  if (!projectKey) return { error: "project_key is required", status: 400 };
-  const check = validateProjectKey(projectKey);
-  if (!check.ok) return { error: `project_key is invalid (${check.reason})`, status: 400 };
-  const caseRefusal = projectKeyCaseRefusal(projectKey);
-  if (caseRefusal) return { error: caseRefusal, status: 400 };
+  const projectKey = readLotProjectKey(body.project_key);
+  if (typeof projectKey !== "string") return projectKey;
   const lotId = typeof body.lot_id === "string" ? body.lot_id : "";
-  if (!lotId) return { error: "lot_id is required", status: 400 };
+  if (!lotId) return invalidLotRequest("lot_id is required");
   if (
     isNamedRoadmapLot(lotId) &&
     !db.query("SELECT 1 FROM roadmap_lots WHERE project_key = ? AND id = ?").get(projectKey, lotId)
   ) {
-    return { error: `unknown lot '${lotId}' in this project`, status: 404 };
+    return { error: `unknown lot '${lotId}' in this project`, status: 404, code: "lot_unknown" };
   }
   return { operatorId: author.operator_id, author, projectKey, lotId };
+}
+
+/** The head of an operator write on a named lot itself, which no replica takes. */
+function resolveNamedLotWrite(
+  body: { by?: unknown; instance_token?: unknown; project_key?: unknown; lot_id?: unknown },
+  route: string
+): ReturnType<typeof resolveExecutionRequest> {
+  const request = resolveExecutionRequest(body, route);
+  if ("error" in request) return request;
+  if (BROKER_MODE === "replica") return refusedOnReplica(route);
+  if (!isNamedRoadmapLot(request.lotId)) return invalidLotRequest("lot_id must name a lot other than the default one");
+  return request;
+}
+
+/** Read in the caller's transaction: a closed lot takes no further write. */
+function openRoadmapLot(projectKey: string, lotId: string): RoadmapLot | LotRouteRefusal {
+  const lot = db
+    .query("SELECT * FROM roadmap_lots WHERE project_key = ? AND id = ?")
+    .get(projectKey, lotId) as RoadmapLot;
+  return lot.closed_at === null ? lot : { error: `lot '${lotId}' is closed`, status: 409, code: "lot_closed" };
+}
+
+function handleRoadmapLotRename(body: RoadmapLotRenameRequest): RoadmapLotRenameResponse | LotRouteRefusal {
+  const request = resolveNamedLotWrite(body, "/roadmap/lot/rename");
+  if ("error" in request) return request;
+  const { projectKey, lotId } = request;
+  const named = readLotName(body.name);
+  if ("error" in named) return named;
+  const rename = db.transaction((): RoadmapLotRenameResponse | LotRouteRefusal => {
+    const lot = openRoadmapLot(projectKey, lotId);
+    if ("error" in lot) return lot;
+    db.run("UPDATE roadmap_lots SET name = ? WHERE project_key = ? AND id = ?", [named.name, projectKey, lotId]);
+    return { lot: { ...lot, name: named.name } };
+  });
+  return rename();
+}
+
+/**
+ * Closes the lot itself. A lot being processed, or still waiting on a send,
+ * refuses: leaving the lot is what the execution guard protects.
+ */
+function handleRoadmapLotClose(body: RoadmapLotShutRequest): RoadmapLotShutResponse | LotRouteRefusal {
+  const route = "/roadmap/lot/close";
+  const request = resolveNamedLotWrite(body, route);
+  if ("error" in request) return request;
+  const { author, projectKey, lotId } = request;
+  const close = db.transaction((): RoadmapLotShutResponse | LotRouteRefusal => {
+    const lot = openRoadmapLot(projectKey, lotId);
+    if ("error" in lot) return lot;
+    const judged = judgeNamedLot(projectKey, lotId, lotExecutionSubject(author), { kind: "restructure" }, route, "the lot");
+    if ("error" in judged) return judged;
+    const open = openLotSends(projectKey, lotId);
+    if (open.length > 0) {
+      return {
+        error: `lot_open_send: ${open.length} send(s) of this lot are still open: close the cards or remove the sends first`,
+        status: 409,
+        code: "lot_open_send",
+        open_card_ids: open.map((send) => send.card_id),
+      };
+    }
+    const released = db
+      .query(
+        `SELECT id FROM roadmap_items WHERE project_key = ? AND lot_id = ? AND status NOT IN ('done', 'archived')
+          ORDER BY created_at, id`
+      )
+      .all(projectKey, lotId) as { id: string }[];
+    db.run(
+      `UPDATE roadmap_items SET lot_id = NULL, queue = NULL, updated_by = ?, updated_at = datetime('now')
+        WHERE project_key = ? AND lot_id = ? AND status NOT IN ('done', 'archived')`,
+      [author.by, projectKey, lotId]
+    );
+    const closedAt = new Date().toISOString();
+    db.run("UPDATE roadmap_lots SET closed_at = ?, color = NULL WHERE project_key = ? AND id = ?", [
+      closedAt,
+      projectKey,
+      lotId,
+    ]);
+    return { lot: { ...lot, closed_at: closedAt, color: null }, released: released.map((card) => card.id) };
+  });
+  return close();
+}
+
+/**
+ * Rewrites a named lot's whole queue under the revision the operator read. The
+ * answer carries the ranks: every other card projection serves them as null.
+ */
+function handleRoadmapLotOrder(body: RoadmapLotOrderRequest): RoadmapLotOrderResponse | LotRouteRefusal {
+  const route = "/roadmap/lot/order";
+  const request = resolveNamedLotWrite(body, route);
+  if ("error" in request) return request;
+  const { author, projectKey, lotId } = request;
+  const expected = body.expected_queue_rev;
+  if (!isExpectedEpoch(expected, 0)) return invalidLotRequest("expected_queue_rev must be a non-negative safe integer");
+  const waves = readQueueWaves(body.waves);
+  if (!Array.isArray(waves)) return invalidLotRequest(waves.error);
+  const ids = waves.flat();
+  if (ids.length > ROADMAP_REORDER_MAX) return invalidLotRequest(`waves exceed the ${ROADMAP_REORDER_MAX}-item cap`);
+  if (new Set(ids).size !== ids.length) return invalidLotRequest("waves contain duplicates");
+  const order = db.transaction((): RoadmapLotOrderResponse | LotRouteRefusal => {
+    const lot = openRoadmapLot(projectKey, lotId);
+    if ("error" in lot) return lot;
+    const judged = judgeNamedLot(projectKey, lotId, lotExecutionSubject(author), { kind: "restructure" }, route, "the queue");
+    if ("error" in judged) return judged;
+    const current = lotQueueRev(projectKey, lotId);
+    if (current !== expected) {
+      return {
+        error: `the lot's queue moved: revision ${current}, not ${expected}`,
+        status: 409,
+        code: "lot_queue_stale",
+        queue_rev: current,
+      };
+    }
+    for (const id of ids) {
+      const row = getRoadmapRow(id);
+      if (!row || row.project_key !== projectKey) {
+        return { error: `unknown roadmap item '${id}' in this project`, status: 404, code: "lot_unknown_card" };
+      }
+      if (row.lot_id !== lotId) return { error: `item '${id}' is not in this lot`, status: 409, code: "lot_mismatch" };
+      if (row.status === "done" || row.status === "archived") {
+        return { error: `item '${id}' is ${row.status} and cannot be queued`, status: 400, code: "lot_card_terminal" };
+      }
+      if (row.inactive === 1) {
+        return {
+          error: `item '${id}' is inactive -- clear inactive before queuing it`,
+          status: 403,
+          code: "lot_card_inactive",
+        };
+      }
+    }
+    const live = db
+      .query(
+        `SELECT id, kind, queue FROM roadmap_items
+          WHERE project_key = ? AND lot_id = ? AND status NOT IN ('done', 'archived')`
+      )
+      .all(projectKey, lotId) as { id: string; kind: string; queue: number | null }[];
+    const directive = live.find((card) => card.kind === "directive");
+    if (directive) {
+      return {
+        error: `directive item '${directive.id}' cannot be ordered in a named lot: move it out of the lot`,
+        status: 400,
+        code: "lot_directive",
+      };
+    }
+    // A non-empty order names every ranked card, so that none leaves the queue unsaid; an empty one clears it.
+    const provided = new Set(ids);
+    const missing = live.filter((card) => card.queue !== null && !provided.has(card.id)).map((card) => card.id);
+    if (ids.length > 0 && missing.length > 0) {
+      return {
+        error: `waves are missing ${missing.length} currently queued item(s): ${missing.join(", ")}`,
+        status: 400,
+        code: "lot_queue_incomplete",
+      };
+    }
+    db.run(
+      `UPDATE roadmap_items SET queue = NULL, updated_by = ?, updated_at = datetime('now')
+        WHERE project_key = ? AND lot_id = ? AND queue IS NOT NULL`,
+      [author.by, projectKey, lotId]
+    );
+    waves.forEach((wave, i) => {
+      for (const id of wave) {
+        db.run(
+          "UPDATE roadmap_items SET queue = ?, updated_by = ?, updated_at = datetime('now') WHERE id = ? AND lot_id = ?",
+          [i + 1, author.by, id, lotId]
+        );
+      }
+    });
+    const rows = db
+      .query(
+        "SELECT * FROM roadmap_items WHERE project_key = ? AND lot_id = ? AND queue IS NOT NULL ORDER BY queue, id"
+      )
+      .all(projectKey, lotId) as RoadmapRow[];
+    return { lot_id: lotId, queue_rev: lotQueueRev(projectKey, lotId), items: rows.map(rowToRoadmapItem) };
+  });
+  return order();
 }
 
 const isExpectedEpoch = (value: unknown, min: number): value is number =>
@@ -8185,7 +8397,7 @@ const isExpectedEpoch = (value: unknown, min: number): value is number =>
 
 function handleRoadmapLotExecutionState(
   body: RoadmapLotExecutionStateRequest
-): RoadmapLotExecutionStateResponse | { error: string; status: number } {
+): RoadmapLotExecutionStateResponse | LotRouteRefusal {
   const request = resolveExecutionRequest(body, "/roadmap/lot/execution/state");
   if ("error" in request) return request;
   const { operatorId, projectKey, lotId } = request;
@@ -8229,6 +8441,7 @@ function handleRoadmapLotExecutionState(
         content_rev: row.content_rev,
         dispatch_state_tag: dispatchStateTag(row, BROKER_ID),
       })),
+      queue_rev: lotQueueRev(projectKey, lotId),
     };
   });
   return read();
@@ -8237,22 +8450,22 @@ function handleRoadmapLotExecutionState(
 /** Hands an interrupted execution to a session of the signing run, under the next epoch. It sends nothing. */
 function handleRoadmapLotExecutionResume(
   body: RoadmapLotResumeRequest
-): RoadmapLotResumeResponse | { error: string; status: number } {
+): RoadmapLotResumeResponse | LotRouteRefusal {
   const route = "/roadmap/lot/execution/resume";
   const request = resolveExecutionRequest(body, route);
   if ("error" in request) return request;
   const { author, projectKey, lotId } = request;
-  if (!isNamedRoadmapLot(lotId)) return { error: "lot_id must name a lot other than the default one", status: 400 };
+  if (!isNamedRoadmapLot(lotId)) return invalidLotRequest("lot_id must name a lot other than the default one");
   const { expected_epoch: epoch, to_peer_id: toPeerId, group_id: groupId } = body;
-  if (!isExpectedEpoch(epoch, 1)) return { error: "expected_epoch must be a positive safe integer", status: 400 };
-  if (typeof toPeerId !== "string" || !toPeerId) return { error: "to_peer_id is required", status: 400 };
-  if (typeof groupId !== "string" || !groupId) return { error: "group_id is required", status: 400 };
+  if (!isExpectedEpoch(epoch, 1)) return invalidLotRequest("expected_epoch must be a positive safe integer");
+  if (typeof toPeerId !== "string" || !toPeerId) return invalidLotRequest("to_peer_id is required");
+  if (typeof groupId !== "string" || !groupId) return invalidLotRequest("group_id is required");
   const secretError = checkGroupSecret(
     groupId,
     typeof body.group_secret_hash === "string" ? body.group_secret_hash : null
   );
-  if (secretError) return secretError;
-  const resume = db.transaction((): RoadmapLotResumeResponse | { error: string; status: number } => {
+  if (secretError) return refusedLotAuthor(secretError);
+  const resume = db.transaction((): RoadmapLotResumeResponse | LotRouteRefusal => {
     const peer = db
       .query("SELECT instance_token FROM peers WHERE group_id = ? AND peer_id = ? AND status = 'active' AND via IS NULL")
       .get(groupId, toPeerId) as { instance_token: string } | null;
@@ -8265,7 +8478,7 @@ function handleRoadmapLotExecutionResume(
       route,
       `a resume to '${toPeerId}'`
     );
-    if ("error" in judged) return { error: judged.error, status: judged.status };
+    if ("error" in judged) return judged;
     db.run("UPDATE roadmap_lot_executions SET state = 'closed' WHERE project_key = ? AND lot_id = ? AND epoch = ?", [
       projectKey,
       lotId,
@@ -8276,21 +8489,28 @@ function handleRoadmapLotExecutionResume(
   return resume();
 }
 
-/** Ends an execution on the operator's gesture. Open sends refuse it unless confirmed, and are then settled. */
+/**
+ * Ends an execution on the operator's gesture. Open sends refuse it unless the
+ * request names exactly them, and are then settled.
+ */
 function handleRoadmapLotExecutionClose(
   body: RoadmapLotCloseRequest
-): RoadmapLotCloseResponse | { error: string; status: number; open_card_ids?: string[] } {
+): RoadmapLotCloseResponse | LotRouteRefusal {
   const route = "/roadmap/lot/execution/close";
   const request = resolveExecutionRequest(body, route);
   if ("error" in request) return request;
   const { author, projectKey, lotId } = request;
-  if (!isNamedRoadmapLot(lotId)) return { error: "lot_id must name a lot other than the default one", status: 400 };
-  const { expected_epoch: epoch, confirm_open_sends: confirmed } = body;
-  if (!isExpectedEpoch(epoch, 1)) return { error: "expected_epoch must be a positive safe integer", status: 400 };
-  if (confirmed !== undefined && typeof confirmed !== "boolean") {
-    return { error: "confirm_open_sends must be a boolean", status: 400 };
+  if (!isNamedRoadmapLot(lotId)) return invalidLotRequest("lot_id must name a lot other than the default one");
+  const { expected_epoch: epoch, confirm_card_ids: confirmed } = body;
+  if (!isExpectedEpoch(epoch, 1)) return invalidLotRequest("expected_epoch must be a positive safe integer");
+  if (
+    confirmed !== undefined &&
+    (!Array.isArray(confirmed) || !confirmed.every((id) => typeof id === "string" && id !== ""))
+  ) {
+    return invalidLotRequest("confirm_card_ids must be an array of card ids");
   }
-  const close = db.transaction((): RoadmapLotCloseResponse | { error: string; status: number; open_card_ids?: string[] } => {
+  const seen = confirmed === undefined ? null : new Set(confirmed);
+  const close = db.transaction((): RoadmapLotCloseResponse | LotRouteRefusal => {
     const judged = judgeNamedLot(
       projectKey,
       lotId,
@@ -8299,12 +8519,15 @@ function handleRoadmapLotExecutionClose(
       route,
       `epoch ${epoch}`
     );
-    if ("error" in judged) return { error: judged.error, status: judged.status };
+    if ("error" in judged) return judged;
     const open = openLotSends(projectKey, lotId).map((send) => send.card_id);
-    if (open.length > 0 && confirmed !== true) {
+    const confirmsOpen =
+      seen === null ? open.length === 0 : seen.size === open.length && open.every((id) => seen.has(id));
+    if (!confirmsOpen) {
       return {
-        error: `lot_execution_open_sends: ${open.length} send(s) of this lot are still open: confirm to close it`,
+        error: `lot_execution_open_sends: ${open.length} send(s) of this lot are open: confirm exactly those cards to close it`,
         status: 409,
+        code: "lot_execution_open_sends",
         open_card_ids: open,
       };
     }
@@ -8331,7 +8554,7 @@ function handleRoadmapLotExecutionClose(
  */
 function handleRoadmapLotExecutionRemoveSend(
   body: RoadmapLotRemoveSendRequest
-): RoadmapLotRemoveSendResponse | { error: string; status: number } {
+): RoadmapLotRemoveSendResponse | LotRouteRefusal {
   const route = "/roadmap/lot/execution/remove-send";
   const request = resolveExecutionRequest(body, route);
   if ("error" in request) return request;
@@ -8339,10 +8562,10 @@ function handleRoadmapLotExecutionRemoveSend(
   const named = isNamedRoadmapLot(lotId);
   const { expected_epoch: epoch, card_id: cardId } = body;
   if (!isExpectedEpoch(epoch, named ? 1 : 0) || (!named && epoch !== 0)) {
-    return { error: "expected_epoch must name the lot's open epoch, 0 on the default queue", status: 400 };
+    return invalidLotRequest("expected_epoch must name the lot's open epoch, 0 on the default queue");
   }
-  if (typeof cardId !== "string" || !cardId) return { error: "card_id is required", status: 400 };
-  const remove = db.transaction((): RoadmapLotRemoveSendResponse | { error: string; status: number } => {
+  if (typeof cardId !== "string" || !cardId) return invalidLotRequest("card_id is required");
+  const remove = db.transaction((): RoadmapLotRemoveSendResponse | LotRouteRefusal => {
     if (named) {
       const judged = judgeNamedLot(
         projectKey,
@@ -8352,12 +8575,14 @@ function handleRoadmapLotExecutionRemoveSend(
         route,
         `card ${cardId}`
       );
-      if ("error" in judged) return { error: judged.error, status: judged.status };
+      if ("error" in judged) return judged;
     }
     const waited = openLotSends(projectKey, lotId).filter(
       (send) => send.card_id === cardId && (named || send.operator_id === operatorId)
     );
-    if (waited.length === 0) return { error: `no open send of card '${cardId}' in this lot`, status: 404 };
+    if (waited.length === 0) {
+      return { error: `no open send of card '${cardId}' in this lot`, status: 404, code: "lot_unknown_send" };
+    }
     const at = new Date().toISOString();
     for (const send of waited) {
       db.run(
@@ -8373,44 +8598,49 @@ function handleRoadmapLotExecutionRemoveSend(
 
 function handleRoadmapLotMove(
   body: RoadmapLotMoveRequest
-): RoadmapLotMoveResponse | { error: string; status: number } {
+): RoadmapLotMoveResponse | LotRouteRefusal {
   const write = resolveLotWrite(body, "/roadmap/lot/move");
   if ("error" in write) return write;
   const ids = cleanList(body.ids);
-  if (ids === null || ids.length === 0) return { error: "ids must be a non-empty array of item ids", status: 400 };
+  if (ids === null || ids.length === 0) return invalidLotRequest("ids must be a non-empty array of item ids");
   if (ids.length > ROADMAP_REORDER_MAX) {
-    return { error: `ids exceeds the ${ROADMAP_REORDER_MAX}-item cap`, status: 400 };
+    return invalidLotRequest(`ids exceeds the ${ROADMAP_REORDER_MAX}-item cap`);
   }
   const { from, to } = body;
   for (const [field, value] of [["from", from], ["to", to]] as const) {
     if (value !== null && (typeof value !== "string" || !value)) {
-      return { error: `${field} must be a lot id or null`, status: 400 };
+      return invalidLotRequest(`${field} must be a lot id or null`);
     }
   }
-  const move = db.transaction((): RoadmapLotMoveResponse | { error: string; status: number } => {
+  const move = db.transaction((): RoadmapLotMoveResponse | LotRouteRefusal => {
     if (to !== null && to !== DEFAULT_ROADMAP_LOT_ID) {
       const lot = db
         .query("SELECT closed_at FROM roadmap_lots WHERE project_key = ? AND id = ?")
         .get(write.projectKey, to) as { closed_at: string | null } | null;
-      if (!lot) return { error: `unknown lot '${to}' in this project`, status: 404 };
-      if (lot.closed_at !== null) return { error: `lot '${to}' is closed`, status: 409 };
+      if (!lot) return { error: `unknown lot '${to}' in this project`, status: 404, code: "lot_unknown" };
+      if (lot.closed_at !== null) return { error: `lot '${to}' is closed`, status: 409, code: "lot_closed" };
     }
     const rows: RoadmapRow[] = [];
     for (const id of ids) {
       const row = getRoadmapRow(id);
       if (!row || row.project_key !== write.projectKey) {
-        return { error: `unknown roadmap item '${id}' in this project`, status: 404 };
+        return { error: `unknown roadmap item '${id}' in this project`, status: 404, code: "lot_unknown_card" };
       }
       // A move drops the card's rank, so it meets the reorder's guard on a card another group holds.
       if (write.by !== "deck" && refusesForeignGroupReorder(row.locked === 1, row.locked_group, write.groupId)) {
-        return { error: `item '${id}' is locked by group '${row.locked_group}'`, status: 409 };
+        return { error: `item '${id}' is locked by group '${row.locked_group}'`, status: 409, code: "lot_card_locked" };
       }
       rows.push(row);
     }
     const moved = moveLotMembers(rows, { ids, from, to });
     if (!moved.ok) {
-      if (moved.code === "same_lot") return { error: "from and to name the same lot", status: 400 };
-      return { error: `item '${moved.card_id}' is not in the source lot`, status: 409 };
+      if (moved.code === "same_lot") return invalidLotRequest("from and to name the same lot");
+      return { error: `item '${moved.card_id}' is not in the source lot`, status: 409, code: "lot_mismatch" };
+    }
+    // A directive is dispatched alone from the default queue: no move brings one into a named lot.
+    const directive = isNamedRoadmapLot(to) ? rows.find((row) => row.kind === "directive") : undefined;
+    if (directive) {
+      return { error: `directive item '${directive.id}' cannot join a named lot`, status: 400, code: "lot_directive" };
     }
     for (const row of rows) {
       const lotRefusal =
@@ -8423,6 +8653,7 @@ function handleRoadmapLotMove(
       return {
         error: `lot_open_send: item '${sent.id}' has a send still open: close the card or remove the send first`,
         status: 409,
+        code: "lot_open_send",
       };
     }
     for (const card of moved.cards) {
@@ -17131,7 +17362,8 @@ const server = Bun.serve<WsData>({
         case "/roadmap/upsert": {
           const result = handleRoadmapUpsert(body as RoadmapUpsertRequest);
           if ("error" in result) {
-            return Response.json({ error: result.error }, { status: result.status });
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
           }
           return Response.json(result);
         }
@@ -17217,42 +17449,72 @@ const server = Bun.serve<WsData>({
         case "/roadmap/lot/create": {
           const result = handleRoadmapLotCreate(body as RoadmapLotCreateRequest);
           if ("error" in result) {
-            return Response.json({ error: result.error }, { status: result.status });
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
           }
           return Response.json(result);
         }
         case "/roadmap/lot/list": {
           const result = handleRoadmapLotList(body as RoadmapLotListRequest);
           if ("error" in result) {
-            return Response.json({ error: result.error }, { status: result.status });
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
           }
           return Response.json(result);
         }
         case "/roadmap/lot/move": {
           const result = handleRoadmapLotMove(body as RoadmapLotMoveRequest);
           if ("error" in result) {
-            return Response.json({ error: result.error }, { status: result.status });
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
+          }
+          return Response.json(result);
+        }
+        case "/roadmap/lot/rename": {
+          const result = handleRoadmapLotRename(body as RoadmapLotRenameRequest);
+          if ("error" in result) {
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
+          }
+          return Response.json(result);
+        }
+        case "/roadmap/lot/close": {
+          const result = handleRoadmapLotClose(body as RoadmapLotShutRequest);
+          if ("error" in result) {
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
+          }
+          return Response.json(result);
+        }
+        case "/roadmap/lot/order": {
+          const result = handleRoadmapLotOrder(body as RoadmapLotOrderRequest);
+          if ("error" in result) {
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
           }
           return Response.json(result);
         }
         case "/roadmap/lot/execution/grant": {
           const result = handleRoadmapLotGrant(body as RoadmapLotGrantRequest);
           if ("error" in result) {
-            return Response.json({ error: result.error }, { status: result.status });
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
           }
           return Response.json(result);
         }
         case "/roadmap/lot/execution/state": {
           const result = handleRoadmapLotExecutionState(body as RoadmapLotExecutionStateRequest);
           if ("error" in result) {
-            return Response.json({ error: result.error }, { status: result.status });
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
           }
           return Response.json(result);
         }
         case "/roadmap/lot/execution/resume": {
           const result = handleRoadmapLotExecutionResume(body as RoadmapLotResumeRequest);
           if ("error" in result) {
-            return Response.json({ error: result.error }, { status: result.status });
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
           }
           return Response.json(result);
         }
@@ -17267,7 +17529,8 @@ const server = Bun.serve<WsData>({
         case "/roadmap/lot/execution/remove-send": {
           const result = handleRoadmapLotExecutionRemoveSend(body as RoadmapLotRemoveSendRequest);
           if ("error" in result) {
-            return Response.json({ error: result.error }, { status: result.status });
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
           }
           return Response.json(result);
         }
