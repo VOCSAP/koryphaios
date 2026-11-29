@@ -385,6 +385,11 @@ export function readRoadmapLotEntries(raw: unknown): { lots: RoadmapLotFileEntry
   return { lots };
 }
 
+/** Strictly older than the retention; an unreadable date keeps its lot, since NaN compares false. */
+export function closedLotExpired(closedAt: string | null, nowMs: number, ttlDays: number): boolean {
+  return closedAt !== null && nowMs - Date.parse(closedAt) > ttlDays * 86_400_000;
+}
+
 /** Throws on a stored colour outside the palette: it would silently skew every later allocation. */
 export function allocateLotColor(lots: readonly Pick<RoadmapLot, "color">[]): number {
   const uses = new Array<number>(ROADMAP_LOT_COLOR_COUNT).fill(0);

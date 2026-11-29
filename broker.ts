@@ -143,6 +143,7 @@ import {
 import {
   DEFAULT_ROADMAP_LOT_ID,
   allocateLotColor,
+  closedLotExpired,
   ROADMAP_FILE_FORMAT,
   ROADMAP_ID_REGEX,
   ROADMAP_LOT_COLOR_COUNT,
@@ -540,6 +541,12 @@ const PURGE_INTERVAL_SEC = envDuration("CLAUDE_PEERS_PURGE_INTERVAL_SEC", {
   max: DAY_SEC,
   fallback: 3600,
   belowMin: "min",
+});
+const CLOSED_LOT_TTL_DAYS = envDuration("CLAUDE_PEERS_CLOSED_LOT_TTL_DAYS", {
+  min: 1,
+  max: 3650,
+  fallback: 30,
+  belowMin: "fallback",
 });
 
 // Replication (DESIGN-OFFLINE-REPLICA). BROKER_MODE is read from the ONE
@@ -2931,6 +2938,58 @@ function sweepLotExecutions(): void {
 sweepLotExecutions();
 guardedInterval("sweepLotExecutions", sweepLotExecutions, LOCK_SWEEP_SEC * 1000);
 
+/** A lot nothing works on any more: closed, with no execution left open. */
+const IDLE_CLOSED_LOT = `closed_at IS NOT NULL AND NOT EXISTS (
+  SELECT 1 FROM roadmap_lot_executions e
+   WHERE e.project_key = roadmap_lots.project_key AND e.lot_id = roadmap_lots.id AND e.state <> 'closed')`;
+
+/**
+ * Drops each closed lot past its retention, cards first: a card naming a lot
+ * that is gone could be neither queued nor claimed. A replica drops none: a lot
+ * it dropped alone would come back with the next pull while the upstream keeps
+ * it. A lot that cannot be dropped is logged and kept.
+ */
+function sweepClosedLots(nowMs: number = Date.now()): { purged: number; failures: number } {
+  const swept = { purged: 0, failures: 0 };
+  if (BROKER_MODE === "replica") return swept;
+  const closed = db
+    .query(`SELECT project_key, id, closed_at FROM roadmap_lots WHERE ${IDLE_CLOSED_LOT}`)
+    .all() as Pick<RoadmapLot, "project_key" | "id" | "closed_at">[];
+  const expired = closed.filter((lot) => closedLotExpired(lot.closed_at, nowMs, CLOSED_LOT_TTL_DAYS));
+  const drop = db.transaction((projectKey: string, lotId: string): void => {
+    // updated_at stays: leaving an expired lot says nothing new about a card.
+    db.run("UPDATE roadmap_items SET lot_id = NULL, queue = NULL WHERE project_key = ? AND lot_id = ?", [
+      projectKey,
+      lotId,
+    ]);
+    const gone = db.run(`DELETE FROM roadmap_lots WHERE project_key = ? AND id = ? AND ${IDLE_CLOSED_LOT}`, [
+      projectKey,
+      lotId,
+    ]);
+    // Throwing rolls the cards back into a lot that is no longer to be dropped.
+    if (gone.changes === 0) throw new Error("the lot is no longer closed and idle");
+  });
+  for (const lot of expired) {
+    const named = { project_key: lot.project_key, lot_id: lot.id };
+    try {
+      drop(lot.project_key, lot.id);
+      swept.purged += 1;
+      log.info(`purged a closed lot (>${CLOSED_LOT_TTL_DAYS}d)`, named);
+    } catch (e) {
+      swept.failures += 1;
+      log.error("a closed lot could not be purged, it is kept", { ...named, error: String(e) });
+    }
+  }
+  return swept;
+}
+try {
+  sweepClosedLots();
+} catch (e) {
+  // Retention never stops the broker; the interval tries again.
+  log.error("the closed lot sweep failed at startup", { error: String(e) });
+}
+guardedInterval("sweepClosedLots", sweepClosedLots, PURGE_INTERVAL_SEC * 1000);
+
 /**
  * Who is writing, as a lot execution judges it. An agent is read from the
  * binding of its own proven token, never from the body. `claimed` is the run
@@ -2974,8 +3033,8 @@ type ProvenRunWindow = LotRunWindow & { operator_id: string; project_key: string
 /**
  * The window a run-credential proof over `body` speaks for, read from the stored
  * token: a run_ref or group_id the body declares decides nothing, and the project
- * it asks about must be the token's. Every tile of the window holds that
- * credential, so this names a window, not its Deck.
+ * it asks about must be the token's. It keeps windows apart against mistakes, not
+ * against a holder of the operator key, who can have another credential minted.
  */
 function proveRunWindow(
   body: { auth?: ApprovalAuthProof } & Record<string, unknown>,
@@ -17595,7 +17654,11 @@ const server = Bun.serve<WsData>({
         // Returns the number of rows deleted. Used by tests and for ad-hoc cleanup.
         const result = purgeOldMessages();
         const approvals = sweepApprovals();
+        const lots = sweepClosedLots();
         return Response.json({
+          purged_lots: lots.purged,
+          purge_failures: lots.failures,
+          lot_cutoff_days: CLOSED_LOT_TTL_DAYS,
           purged: result.messages,
           purged_federated: result.federated,
           purged_drafts: result.drafts,

@@ -9,6 +9,7 @@ import {
   moveLotMembers,
   type RoadmapLotCard,
   readRoadmapLotEntries,
+  closedLotExpired,
 } from "../shared/roadmap-lot.ts";
 
 function card(id: string, lot_id: string | null, queue: number | null = null): RoadmapLotCard {
@@ -174,5 +175,23 @@ describe("lot entries of an export file", () => {
     ["a lot listed twice", [entry(), entry({ name: "again" })]],
   ])("%s refuses the whole list", (_name, raw) => {
     expect(readRoadmapLotEntries(raw)).toEqual({ error: expect.any(String) });
+  });
+});
+
+describe("closed lot retention", () => {
+  const closedAt = "2026-01-01T00:00:00.000Z";
+  const after = (ms: number) => Date.parse(closedAt) + ms;
+  const THIRTY_DAYS = 30 * 86_400_000;
+
+  test.each([
+    ["one millisecond past the retention", closedAt, after(THIRTY_DAYS + 1), true],
+    ["exactly at the retention", closedAt, after(THIRTY_DAYS), false],
+    ["closed a day ago", closedAt, after(86_400_000), false],
+    ["closed in the future of the clock", closedAt, after(-1), false],
+    ["an open lot", null, after(THIRTY_DAYS * 100), false],
+    ["a date nobody can read", "soon", after(THIRTY_DAYS * 100), false],
+    ["an empty date", "", after(THIRTY_DAYS * 100), false],
+  ])("%s", (_name, closed, now, expired) => {
+    expect(closedLotExpired(closed, now, 30)).toBe(expired);
   });
 });

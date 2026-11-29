@@ -1169,3 +1169,250 @@ test("every lot route answers a refusal with a stable code", async () => {
     expect([route, res.status, res.body.code], res.body.error).toEqual([route, status, code]);
   }
 });
+
+const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+
+type Purge = { purged_lots: number; lot_cutoff_days: number };
+
+async function purge(url = broker.url): Promise<Purge> {
+  const res = await fetch(`${url}/admin/purge-messages`);
+  expect(res.status).toBe(200);
+  const { purged_lots, lot_cutoff_days } = (await res.json()) as Purge;
+  return { purged_lots, lot_cutoff_days };
+}
+
+function rowsOn(statement: string, params: string[], dbPath = broker.dbPath): unknown[] {
+  const db = openBrokerDb(dbPath);
+  try {
+    return db.query(statement).all(...params);
+  } finally {
+    db.close();
+  }
+}
+
+/** A closed lot row written directly, for a broker no route has to fill. */
+function seedClosedLot(dbPath: string, project: string, id: string, closedAt: string): void {
+  const db = openBrokerDb(dbPath);
+  try {
+    db.run(
+      "INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at, color) VALUES (?, ?, 'seeded', 'deck', ?, ?, NULL)",
+      [project, id, closedAt, closedAt]
+    );
+  } finally {
+    db.close();
+  }
+}
+
+/** A lot closed through its route around one finished card, its closing date moved back. */
+async function closedLot(project: string, ageDays: number): Promise<{ lot: string; card: string }> {
+  const lot = await createLot(project, `closed ${ageDays} days ago`);
+  const card = (await create("finished in a lot", { project_key: project })).id;
+  expect((await moveLot(project, [card], null, lot.id)).status).toBe(200);
+  expect((await upsert({ id: card, status: "done" })).status).toBe(200);
+  expect((await closeLot(project, lot.id)).status).toBe(200);
+  sqlOnBroker("UPDATE roadmap_lots SET closed_at = ? WHERE id = ?", daysAgo(ageDays), lot.id);
+  return { lot: lot.id, card };
+}
+
+const lotIdsOf = (project: string) =>
+  (rowsOn("SELECT id FROM roadmap_lots WHERE project_key = ?", [project]) as { id: string }[]).map((l) => l.id).sort();
+
+test("a closed lot past its retention leaves the list, its cards leave it, and nothing else goes", async () => {
+  const project = "github.com/test/lot-expiry";
+  const twin = "github.com/test/lot-expiry-twin";
+  // Lots earlier tests left with an old closing date, so that the count below is this test's own.
+  await purge();
+  const old = await closedLot(project, 31);
+  const recent = await closedLot(project, 29);
+  const open = (await createLot(project, "open")).id;
+  sqlOnBroker("UPDATE roadmap_lots SET created_at = ? WHERE id = ?", daysAgo(400), open);
+  seedClosedLot(broker.dbPath, twin, old.lot, daysAgo(1));
+  const namesake = (await create("same lot id elsewhere", { project_key: twin })).id;
+  sqlOnBroker("UPDATE roadmap_items SET lot_id = ? WHERE id = ?", old.lot, namesake);
+  sqlOnBroker(
+    `INSERT INTO roadmap_lot_executions (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id, started_at)
+     VALUES (?, ?, 1, 'closed', 'op', 'g', 'run', 'ref', 'peer', ?)`,
+    project, old.lot, daysAgo(40)
+  );
+  sqlOnBroker(
+    "INSERT INTO roadmap_lot_participants (project_key, lot_id, epoch, instance_ref, granted_at) VALUES (?, ?, 1, 'worker', ?)",
+    project, old.lot, daysAgo(40)
+  );
+  sqlOnBroker(
+    `INSERT INTO roadmap_lot_dispatched (project_key, lot_id, epoch, card_id, operator_id, operation_id, mode, target_peer_id, sent_at)
+     VALUES (?, ?, 1, ?, 'op', 'expiry-operation', 'wave', 'peer', ?)`,
+    project, old.lot, old.card, daysAgo(40)
+  );
+  sqlOnBroker("UPDATE roadmap_items SET updated_by = 'witness', updated_at = '2026-01-01 00:00:00' WHERE id = ?", old.card);
+  const registers = () =>
+    ["roadmap_lot_executions", "roadmap_lot_participants", "roadmap_lot_dispatched"].map((table) =>
+      rowsOn(`SELECT * FROM ${table} WHERE project_key = ?`, [project])
+    );
+  const kept = registers();
+
+  expect(await purge()).toEqual({ purged_lots: 1, lot_cutoff_days: 30 });
+
+  const listed = await post<{ lots: RoadmapLot[] }>(`${broker.url}/roadmap/lot/list`, { project_key: project });
+  expect(listed.body.lots.map((l) => l.id).sort()).toEqual([recent.lot, open].sort());
+  expect(rowsOn("SELECT lot_id, queue, updated_by, updated_at FROM roadmap_items WHERE id = ?", [old.card])).toEqual([
+    { lot_id: null, queue: null, updated_by: "witness", updated_at: "2026-01-01 00:00:00" },
+  ]);
+  expect(storedPlace(recent.card)).toEqual([recent.lot, null]);
+  expect([lotIdsOf(twin), storedPlace(namesake)]).toEqual([[old.lot], [old.lot, null]]);
+  expect(registers()).toEqual(kept);
+  expect(rowsOn("SELECT lot_id FROM roadmap_queue_state WHERE project_key = ? AND lot_id = ?", [project, old.lot])).toHaveLength(1);
+
+  const reopened = await upsert({ id: old.card, status: "planned", queue: 1 });
+  expect([reopened.status, storedPlace(old.card)]).toEqual([200, ["default", 1]]);
+  expect(await purge()).toEqual({ purged_lots: 0, lot_cutoff_days: 30 });
+});
+
+test.each(["running", "interrupted"])("a lot whose execution is still %s outlives its retention", async (state) => {
+  const project = `github.com/test/lot-expiry-${state}`;
+  const old = await closedLot(project, 31);
+  sqlOnBroker(
+    `INSERT INTO roadmap_lot_executions (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id, started_at)
+     VALUES (?, ?, 1, ?, 'op', 'g', 'run', 'ref', 'peer', ?)`,
+    project, old.lot, state, daysAgo(40)
+  );
+
+  expect((await purge()).purged_lots).toBe(0);
+  expect([lotIdsOf(project), storedPlace(old.card)]).toEqual([[old.lot], [old.lot, null]]);
+
+  sqlOnBroker("UPDATE roadmap_lot_executions SET state = 'closed' WHERE project_key = ?", project);
+  expect((await purge()).purged_lots).toBe(1);
+});
+
+const brokerLog = (b: TestBroker) => readFileSync(join(b.tmpDir, "logs", "broker.log"), "utf-8").split("\n");
+
+test("a lot the purge cannot delete keeps its cards and is traced, while the others go", async () => {
+  const project = "github.com/test/lot-expiry-atomic";
+  const stuck = await closedLot(project, 31);
+  const other = await closedLot(project, 31);
+
+  const res = await withFailingWrite(`DELETE ON roadmap_lots WHEN OLD.id = '${stuck.lot}'`, () =>
+    fetch(`${broker.url}/admin/purge-messages`)
+  );
+
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({ purged_lots: 1, purge_failures: 1 });
+  expect(lotIdsOf(project)).toEqual([stuck.lot]);
+  expect([storedPlace(stuck.card), storedPlace(other.card)]).toEqual([
+    [stuck.lot, null],
+    [null, null],
+  ]);
+  expect(brokerLog(broker).filter((line) => line.includes(stuck.lot) && line.includes("injected"))).toHaveLength(1);
+  expect(await (await fetch(`${broker.url}/admin/purge-messages`)).json()).toMatchObject({ purged_lots: 1, purge_failures: 0 });
+  expect(storedPlace(stuck.card)).toEqual([null, null]);
+});
+
+test.each([
+  ["is reopened", (lot: string) => `UPDATE roadmap_lots SET closed_at = NULL WHERE id = '${lot}'`],
+  [
+    "gains an execution",
+    (lot: string) =>
+      `INSERT INTO roadmap_lot_executions (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id, started_at)
+       SELECT project_key, id, 1, 'running', 'op', 'g', 'run', 'ref', 'peer', closed_at FROM roadmap_lots WHERE id = '${lot}'`,
+  ],
+])("a lot that %s while its cards leave it is kept whole", async (name, change) => {
+  const project = `github.com/test/lot-expiry-recheck-${name.replaceAll(" ", "-")}`;
+  await purge();
+  const old = await closedLot(project, 31);
+  const stored = () => [
+    rowsOn("SELECT closed_at FROM roadmap_lots WHERE id = ?", [old.lot]),
+    rowsOn("SELECT state FROM roadmap_lot_executions WHERE lot_id = ?", [old.lot]),
+    storedPlace(old.card),
+  ];
+  const before = stored();
+  sqlOnBroker(
+    `CREATE TRIGGER inject_lot_change AFTER UPDATE OF lot_id ON roadmap_items WHEN OLD.lot_id = '${old.lot}' BEGIN ${change(old.lot)}; END`
+  );
+  try {
+    expect(await (await fetch(`${broker.url}/admin/purge-messages`)).json()).toMatchObject({ purged_lots: 0, purge_failures: 1 });
+  } finally {
+    sqlOnBroker("DROP TRIGGER inject_lot_change");
+  }
+
+  expect(stored()).toEqual(before);
+  expect((await purge()).purged_lots).toBe(1);
+});
+
+test("a broker starts even when the closed lot sweep cannot read the lots", async () => {
+  const first = await startBroker();
+  let second: TestBroker | undefined;
+  try {
+    first.proc.kill();
+    await first.proc.exited;
+    const db = openBrokerDb(first.dbPath);
+    db.run("ALTER TABLE roadmap_lots RENAME COLUMN closed_at TO closed_at_unreadable");
+    db.close();
+
+    second = await startBroker({ CLAUDE_PEERS_DB: first.dbPath });
+
+    const traced = brokerLog(second).filter((line) => line.includes("closed lot sweep failed at startup"));
+    expect(traced).toHaveLength(1);
+    expect(traced[0]).toContain("closed_at");
+  } finally {
+    if (second) await stopBroker(second);
+    await stopBroker(first);
+  }
+}, 30_000);
+
+test("a broker starts over a lot it cannot purge, and purges the rest", async () => {
+  const first = await startBroker();
+  let second: TestBroker | undefined;
+  try {
+    seedClosedLot(first.dbPath, KEY, "stuck-lot", daysAgo(31));
+    seedClosedLot(first.dbPath, KEY, "other-lot", daysAgo(31));
+    const db = openBrokerDb(first.dbPath);
+    db.run(
+      "CREATE TRIGGER inject_lot_fault BEFORE DELETE ON roadmap_lots WHEN OLD.id = 'stuck-lot' BEGIN SELECT RAISE(ABORT, 'injected'); END"
+    );
+    db.close();
+    first.proc.kill();
+    await first.proc.exited;
+
+    second = await startBroker({ CLAUDE_PEERS_DB: first.dbPath });
+
+    expect(rowsOn("SELECT id FROM roadmap_lots", [], first.dbPath)).toEqual([{ id: "stuck-lot" }]);
+    expect(brokerLog(second).filter((line) => line.includes("stuck-lot") && line.includes("injected"))).toHaveLength(1);
+  } finally {
+    if (second) await stopBroker(second);
+    await stopBroker(first);
+  }
+}, 30_000);
+
+test("a restarted broker purges at startup, under the retention its own variable sets", async () => {
+  const first = await startBroker();
+  let second: TestBroker | undefined;
+  try {
+    seedClosedLot(first.dbPath, KEY, "two-days-closed", daysAgo(2));
+    first.proc.kill();
+    await first.proc.exited;
+
+    second = await startBroker({ CLAUDE_PEERS_DB: first.dbPath, CLAUDE_PEERS_CLOSED_LOT_TTL_DAYS: "1" });
+
+    expect(rowsOn("SELECT id FROM roadmap_lots", [], first.dbPath)).toEqual([]);
+    expect(await purge(second.url)).toEqual({ purged_lots: 0, lot_cutoff_days: 1 });
+  } finally {
+    if (second) await stopBroker(second);
+    await stopBroker(first);
+  }
+}, 30_000);
+
+test("an unusable lot retention falls back to thirty days, whatever the other retentions say", async () => {
+  const other = await startBroker({
+    CLAUDE_PEERS_CLOSED_LOT_TTL_DAYS: "0",
+    CLAUDE_PEERS_APPROVAL_TTL_DAYS: "1",
+    CLAUDE_PEERS_MESSAGE_TTL_DAYS: "1",
+    CLAUDE_PEERS_GRAPH_DRAFT_TTL_DAYS: "1",
+  });
+  try {
+    seedClosedLot(other.dbPath, KEY, "two-days-closed", daysAgo(2));
+
+    expect(await purge(other.url)).toEqual({ purged_lots: 0, lot_cutoff_days: 30 });
+    expect(rowsOn("SELECT id FROM roadmap_lots", [], other.dbPath)).toEqual([{ id: "two-days-closed" }]);
+  } finally {
+    await stopBroker(other);
+  }
+}, 30_000);

@@ -6464,3 +6464,19 @@ test("a terminal card is held back for a sent mutation of its lot only", async (
   }
   await waitForItem("the held card leaves once nothing waits", upstream, held.id, (item) => item.status === "done");
 }, 90_000);
+
+test("a replica purges no closed lot, however old", async () => {
+  sqlOn(
+    replica,
+    "INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at, color) VALUES (?, 'lot-long-closed', 'old', 'deck', '2020-01-01T00:00:00.000Z', '2020-01-02T00:00:00.000Z', NULL)",
+    PK
+  );
+  try {
+    const res = await fetch(`${replica.url}/admin/purge-messages`, { headers: { authorization: `Bearer ${TOKEN}` } });
+
+    expect([res.status, ((await res.json()) as { purged_lots?: number }).purged_lots]).toEqual([200, 0]);
+    expect(((await lotsOn(replica)) as { id: string }[]).map((lot) => lot.id)).toContain("lot-long-closed");
+  } finally {
+    sqlOn(replica, "DELETE FROM roadmap_lots WHERE id = 'lot-long-closed'");
+  }
+});

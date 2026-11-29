@@ -401,6 +401,13 @@ Pour garder ces lots, les porter sur l'amont:
 Un refus n'ecrit rien et nomme sa cause. Une carte verrouillee demande
 `--force`.
 
+Un lot clos depuis plus de `CLAUDE_PEERS_CLOSED_LOT_TTL_DAYS` jours (30 par
+defaut) que cet import restaure est purge au balayage suivant: au plus
+`CLAUDE_PEERS_PURGE_INTERVAL_SEC` plus tard, ou au redemarrage du broker. Ses
+cartes sortent alors du lot. `/admin/purge-messages` lance aussi ce balayage.
+Pour garder le lot, relever la variable ET redemarrer le broker avant l'import:
+elle n'est lue qu'au demarrage, et son plafond est de 3650 jours.
+
 ### Execution des lots
 
 Au demarrage, le broker cree `roadmap_lot_executions` et
