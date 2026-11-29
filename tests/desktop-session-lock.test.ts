@@ -21,16 +21,18 @@ for (const name of ["session-status", "palette", "role", "reorder", "workflow", 
 const ptyExitHandlers: Array<(e: { exitCode: number }) => void> = [];
 mock.module("node-pty", () => ({
   spawn() {
+    let onExit: ((e: { exitCode: number }) => void) | null = null;
     return {
       pid: 41000,
       onData: () => ({ dispose() {} }),
       onExit: (handler: (e: { exitCode: number }) => void) => {
+        onExit = handler;
         ptyExitHandlers.push(handler);
         return { dispose() {} };
       },
       write() {},
       resize() {},
-      kill() {}
+      kill: () => onExit?.({ exitCode: 0 })
     };
   }
 }));
@@ -87,6 +89,17 @@ const NON_BOOLEANS: Array<[string, unknown]> = [
   ["undefined", undefined],
   ["an object", {}]
 ];
+
+test("a stopped service leaves no PTY kill awaiting its acknowledgement", () => {
+  const { svc } = setup();
+  const { id } = svc.create({});
+  const { pty } = svc as unknown as { pty: { isAlive(id: string): boolean; retired: Map<unknown, unknown> } };
+  expect(pty.isAlive(id)).toBe(true);
+
+  svc.stop();
+
+  expect(pty.retired.size, "an unacknowledged kill reports into a later test file").toBe(0);
+});
 
 test("a fresh tile is unlocked", () => {
   const { svc } = setup();

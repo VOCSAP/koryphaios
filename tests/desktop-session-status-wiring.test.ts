@@ -54,7 +54,7 @@ mock.module("node-pty", () => ({
       },
       write() {},
       resize() {},
-      kill() {},
+      kill: () => onExit?.({ exitCode: 0 }),
     };
     spawned.push(proc);
     return proc;
@@ -155,6 +155,17 @@ function writeStatus(peersDir: string, id: string, model: string, at: number): v
 function poll(svc: unknown): void {
   (svc as { pollPeerIds(): void }).pollPeerIds();
 }
+
+test("a stopped service leaves no PTY kill awaiting its acknowledgement", () => {
+  const { svc } = setup();
+  const { id } = svc.create({});
+  const { pty } = svc as unknown as { pty: { isAlive(id: string): boolean; retired: Map<unknown, unknown> } };
+  expect(pty.isAlive(id)).toBe(true);
+
+  svc.stop();
+
+  expect(pty.retired.size, "an unacknowledged kill reports into a later test file").toBe(0);
+});
 
 test("a host Claude Code tile gets one settings file and marks the fallback writer", () => {
   const { svc } = setup();

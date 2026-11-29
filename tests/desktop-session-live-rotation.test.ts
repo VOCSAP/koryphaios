@@ -17,13 +17,17 @@ for (const name of ["session-status", "palette", "role", "reorder", "workflow", 
 }
 
 function fakePty() {
+  let onExit: ((e: { exitCode: number }) => void) | null = null;
   return {
     pid: 42000,
     onData: () => ({ dispose() {} }),
-    onExit: () => ({ dispose() {} }),
+    onExit: (listener: (e: { exitCode: number }) => void) => {
+      onExit = listener;
+      return { dispose() {} };
+    },
     write() {},
     resize() {},
-    kill() {},
+    kill: () => onExit?.({ exitCode: 0 }),
   };
 }
 mock.module("node-pty", () => ({
@@ -83,6 +87,16 @@ function spawnTile(
   };
   return { service: svc, id, writeAndRefresh };
 }
+
+test("a stopped service leaves no PTY kill awaiting its acknowledgement", () => {
+  const { service, id } = spawnTile();
+  const { pty } = service as unknown as { pty: { isAlive(id: string): boolean; retired: Map<unknown, unknown> } };
+  expect(pty.isAlive(id)).toBe(true);
+
+  service.stop();
+
+  expect(pty.retired.size, "an unacknowledged kill reports into a later test file").toBe(0);
+});
 
 test("removing a tile prevents a pending restart plan from starting a late PTY", async () => {
   const { service, id } = spawnTile();
