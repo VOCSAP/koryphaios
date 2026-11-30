@@ -13,11 +13,13 @@ import {
   stopBroker,
   livePid,
   deckAuthored,
+  FIXTURE_OPERATOR,
   FIXTURE_OPERATOR_ID,
   type TestBroker,
   openBrokerDb,
   seedLotExecution,
 } from "./_helper.ts";
+import { buildAuthProof, deriveOperatorId, generateCredential } from "../shared/approval.ts";
 import { COUNT_QUERIES_HEADER, QUERY_COUNT_HEADER } from "./_query-count.ts";
 import { buildRoadmapAppendHeader } from "../shared/roadmap-append.ts";
 import { ROADMAP_TITLE_MAX } from "../shared/roadmap-title.ts";
@@ -34,6 +36,7 @@ import type {
   RoadmapLotConflictDetail,
   RoadmapLotMutationResponse,
   RoadmapSyncConflictsResponse,
+  RoadmapSyncLotResolveResponse,
   RegisterResponse,
   RoadmapContextDocument,
   RoadmapContextDocumentSyncPullResponse,
@@ -65,6 +68,8 @@ const R2 = "replica-two";
  * the subject.
  */
 const TOKEN = "sync-routes-token";
+/** A second operator the offline upstream trusts beside the fixture one. */
+const SECOND_OPERATOR = generateCredential();
 
 function startBroker(env: Record<string, string> = {}): Promise<TestBroker> {
   return startPlainBroker({
@@ -195,7 +200,10 @@ beforeAll(async () => {
     }),
     startPlainBroker(
       { CLAUDE_PEERS_BROKER_TOKEN: TOKEN, CLAUDE_PEERS_SERVE_REPLICAS: "1", CLAUDE_PEERS_LOT_OFFLINE: "1" },
-      { command: ["bun", "--preload", "./tests/_query-count.ts", "broker.ts"] }
+      {
+        command: ["bun", "--preload", "./tests/_query-count.ts", "broker.ts"],
+        trustedOperators: [FIXTURE_OPERATOR.publicKey, SECOND_OPERATOR.publicKey],
+      }
     ),
     startPlainBroker({ CLAUDE_PEERS_SERVE_REPLICAS: "1", CLAUDE_PEERS_LOT_OFFLINE: "1" }),
   ]);
@@ -5432,11 +5440,11 @@ test("an envelope is read up to 2097152 raw bytes and no further", async () => {
  * Posts a queue delta whose body never ends, then, once answered, ends it and sends a second request on the
  * same socket. Settles when the broker closes the connection, on everything it wrote.
  */
-function openUpload(b: TestBroker, framing: string, sent: string, ending: string) {
+function openUpload(b: TestBroker, framing: string, sent: string, ending: string, route = "/roadmap/sync/queue-delta") {
   const { hostname, port } = new URL(b.url);
   const socket = connect(Number(port), hostname);
   const head = (headers: string) =>
-    `POST /roadmap/sync/queue-delta HTTP/1.1\r\nHost: ${hostname}:${port}\r\n` +
+    `POST ${route} HTTP/1.1\r\nHost: ${hostname}:${port}\r\n` +
     `Content-Type: application/json\r\nAuthorization: Bearer ${TOKEN}\r\n${headers}\r\n\r\n`;
   const closed = new Promise<string>((resolve) => {
     let received = "";
@@ -5877,3 +5885,502 @@ test("the closed lot sweep counts retention from the later of closure and keepin
     offlineRows(offline, "SELECT kept_at FROM roadmap_lot_sync_state WHERE project_key = ? AND lot_id = 'sweep-kept-long-ago'", project)
   ).toEqual([{ kept_at: null }]);
 }, 30_000);
+
+// ----- the operator's direct resolution of a lot conflict -----
+
+type ResolveBody = Partial<RoadmapSyncLotResolveResponse> & {
+  error?: string;
+  code?: string;
+  reasons?: string[];
+  revision?: number;
+  merged_into?: string;
+};
+
+const resolveRoute = () => `${offline.url}/roadmap/sync/resolve`;
+const resolve = (body: Record<string, unknown>) => post<ResolveBody>(resolveRoute(), deckAuthored(body));
+
+/** A body an operator signs under the author name given. */
+function signedAs(by: string, payload: Record<string, unknown>, operator = FIXTURE_OPERATOR) {
+  const body = { ...payload, by, public_key: operator.publicKey };
+  const credential = { kind: "operator" as const, operator_id: deriveOperatorId(operator.publicKey) };
+  return { ...body, auth: buildAuthProof(operator.privateKey, body, credential) };
+}
+const openConflictOf = (project: string) => conflictsOf(project).find((c) => c.merged_into === null)!.id;
+
+type Change = { restore?: unknown[]; meta?: unknown[]; ops?: unknown[] };
+
+/** The operator's decision on one conflict, over the revisions its detail shows now. */
+async function decision(project: string, change: Change = {}, conflict_id = openConflictOf(project)) {
+  const read = await readConflicts(offline, { project_key: project, lot_offline_protocol: 1, conflict_id });
+  const detail = read.body.lot_conflicts![0] as RoadmapLotConflictDetail;
+  const { restore, meta = [], ops = [] } = change;
+  const passes = (ops as { from?: unknown; to?: unknown }[]).some((op) => op.from === "default" || op.to === "default");
+  const lots = [
+    ...detail.current.map(({ lot_id, upstream_rev }) => ({ lot_id, expected_upstream_rev: upstream_rev })),
+    ...(passes ? [{ lot_id: "default", expected_upstream_rev: detail.default_queue_rev }] : []),
+  ];
+  return {
+    target: "lot_conflict",
+    route: "/roadmap/sync/resolve",
+    broker_id: read.body.broker_id!,
+    project_key: project,
+    conflict_id,
+    revision: detail.revision,
+    resolution_id: crypto.randomUUID(),
+    resolution: { lots, ...(restore ? { restore } : {}), meta, ops },
+  };
+}
+
+/** Everything a resolution may write, for one project. */
+const heldBy = (project: string) =>
+  [
+    "SELECT * FROM roadmap_lots WHERE project_key = ? ORDER BY id",
+    "SELECT lot_id, relayed_created_by, kept_at FROM roadmap_lot_sync_state WHERE project_key = ? ORDER BY lot_id",
+    "SELECT id, lot_id, queue, updated_by, locked FROM roadmap_items WHERE project_key = ? ORDER BY id",
+    "SELECT conflict_id, revision, resolution_id, merged_into FROM roadmap_sync_conflicts WHERE project_key = ? ORDER BY conflict_id",
+    "SELECT lot_id, conflict_id FROM roadmap_sync_conflict_lots WHERE project_key = ? ORDER BY lot_id, conflict_id",
+    "SELECT resolution_id FROM roadmap_lot_resolutions WHERE project_key = ?",
+  ].map((sql) => offlineRows(offline, sql, project));
+
+/** The refusal a resolution gets, after checking that it wrote nothing. */
+async function refusedWith(project: string, body: Record<string, unknown>) {
+  const before = heldBy(project);
+  const answer = await resolve(body);
+  expect(heldBy(project), "a refused resolution writes nothing").toEqual(before);
+  return [answer.status, answer.body.code, answer.body.reasons];
+}
+
+const blocked = (...reasons: string[]) => [409, "lot_resolution_blocked", reasons];
+
+/**
+ * A conflict over lots `a` and `b`: `a` renamed on both sides while the replica
+ * moved card `x` from `a` to `b`.
+ */
+async function disputed(name: string, cards: Array<[string, string, number | null]> = [["x", "a", 1], ["y", "b", 1]]) {
+  const world = await offlineProject(name, ["a", "b"], cards);
+  const { project, lot, card } = world;
+  const entries = [lotEntry(project, lot("a")), lotEntry(project, lot("b"))];
+  renameUpstream(project, lot("a"), "theirs");
+  const ops = [moveCards([card("x")], lot("a"), lot("b"))];
+  const sent = await mutate(envelope(project, entries, [renameLot(lot("a"), "mine")], ops));
+  expect(sent.body.outcome).toBe("conflict");
+  return { ...world, conflict: sent.body.conflict_id! };
+}
+
+const placedAt = (project: string) =>
+  offlineRows<{ id: string; lot_id: string | null; queue: number | null; updated_by: string | null }>(
+    offline,
+    "SELECT id, lot_id, queue, updated_by FROM roadmap_items WHERE project_key = ? ORDER BY id",
+    project
+  ).map((row) => [row.id, row.lot_id, row.queue, row.updated_by]);
+
+test("a resolution writes its lots and cards, closes the conflict, and answers its retry from the receipt", async () => {
+  const { project, lot, card, conflict } = await disputed("resolve-apply", [
+    ["x", "a", 1],
+    ["y", "b", 1],
+    ["d", "default", 1],
+  ]);
+  const body = await decision(project, {
+    meta: [renameLot(lot("a"), "chosen")],
+    ops: [moveCards([card("x")], lot("a"), "default"), moveCards([card("y")], lot("b"), lot("a"))],
+  });
+
+  const applied = await resolve(body);
+
+  expect([applied.status, applied.body.error]).toEqual([200, undefined]);
+  const { lots, items, default_queue_rev, ...answered } = applied.body as RoadmapSyncLotResolveResponse;
+  expect(answered).toEqual({ resolution_id: body.resolution_id, conflict_id: conflict, outcome: "resolved", replayed: false });
+  expect(lots.map((l) => [l.lot_id, l.snapshot!.name, l.snapshot!.members])).toEqual([
+    [lot("a"), "chosen", [card("y")]],
+    [lot("b"), "lot", []],
+  ]);
+  expect(items.map((row) => [row.id, row.lot_id]).sort()).toEqual([
+    [card("x"), "default"],
+    [card("y"), lot("a")],
+  ]);
+  expect(default_queue_rev).toBe(await queueRevOf(offline, project));
+  expect(placedAt(project)).toEqual([
+    [card("d"), "default", 1, expect.anything()],
+    [card("x"), "default", null, "deck"],
+    [card("y"), lot("a"), null, "deck"],
+  ]);
+  expect([lotNames(project).map(([, name]) => name), indexedLots(project)]).toEqual([["chosen", "lot"], []]);
+  expect(
+    offlineRows(offline, "SELECT conflict_id, resolved_by, length(digest) AS digest FROM roadmap_lot_resolutions WHERE project_key = ?", project)
+  ).toEqual([{ conflict_id: conflict, resolved_by: "deck", digest: 64 }]);
+
+  const written = heldBy(project);
+  const listed = body.resolution.lots;
+  const retried = await resolve({ ...body, resolution: { ...body.resolution, lots: [...listed].reverse() } });
+  expect([retried.status, retried.body]).toEqual([200, { ...applied.body, replayed: true }]);
+  const colleague = await post<ResolveBody>(resolveRoute(), signedAs("deck", body, SECOND_OPERATOR));
+  expect([colleague.status, colleague.body]).toEqual([200, { ...applied.body, replayed: true }]);
+  const other = { ...body, resolution: { ...body.resolution, meta: [renameLot(lot("a"), "other")] } };
+  expect(await refusedWith(project, other)).toEqual([409, "lot_resolution_reused", undefined]);
+  const again = await resolve({ ...body, resolution_id: crypto.randomUUID() });
+  expect([again.status, again.body.code, again.body.revision]).toEqual([409, "lot_conflict_stale", body.revision]);
+  expect(heldBy(project)).toEqual(written);
+  lotSql(offline, "UPDATE roadmap_lot_resolutions SET resolved_by = 'via:replica-:deck' WHERE project_key = ?", project);
+  expect(await refusedWith(project, body)).toEqual([409, "lot_resolution_reused", undefined]);
+
+  const next = await mutate(envelope(project, [lotEntry(project, lot("a"))], [renameLot(lot("a"), "later")], []));
+  expect(next.body.outcome).toBe("applied");
+}, 30_000);
+
+test("a resolution takes the operator's proof made for this door and this broker, on an upstream receiving offline lots", async () => {
+  const { project } = await disputed("resolve-gates");
+  const body = await decision(project);
+  const agent = await post<RegisterResponse>(`${offline.url}/register`, {
+    pid: livePid(),
+    cwd: "/work/resolve-agent",
+    git_root: null,
+    tty: null,
+    summary: "",
+    host: "sync-host",
+    client_pid: livePid(),
+    project_key: project,
+    group_id: "default",
+    group_secret_hash: null,
+  });
+  const before = heldBy(project);
+
+  const answers = await Promise.all(
+    [
+      { ...body, by: agent.body.peer_id, instance_token: agent.body.instance_token },
+      { ...body, by: "nobody-proven" },
+      { ...body, by: "deck" },
+      signedAs("operator", body),
+      signedAs("system", body),
+    ].map((sent) => post<ResolveBody>(resolveRoute(), sent))
+  );
+
+  expect(answers.map((a) => [a.status, a.body.code])).toEqual([
+    [403, "lot_resolution_unproven"],
+    [403, "lot_resolution_unproven"],
+    [401, undefined],
+    [403, "lot_resolution_unproven"],
+    [403, "lot_resolution_unproven"],
+  ]);
+  for (const [over, status, code] of [
+    [{ route: "/roadmap/sync/push" }, 403, "lot_resolution_misbound"],
+    [{ broker_id: "another-broker" }, 403, "lot_resolution_misbound"],
+    [{ project_key: project.toUpperCase() }, 400, "lot_resolution_invalid"],
+    [{ revision: 0 }, 400, "lot_resolution_invalid"],
+    [{ revision: "1" }, 400, "lot_resolution_invalid"],
+    [{ resolution_id: "short" }, 400, "lot_resolution_invalid"],
+    [{ conflict_id: "" }, 400, "lot_resolution_invalid"],
+    [{ resolution: { lots: [] } }, 400, "lot_resolution_invalid"],
+    [{ conflict_id: "no-such-conflict" }, 404, "lot_conflict_unknown"],
+    [{ project_key: `${project}-else` }, 404, "lot_conflict_unknown"],
+    [{ revision: body.revision + 1 }, 409, "lot_conflict_stale"],
+  ] as const) {
+    const answer = await resolve({ ...body, ...over });
+    expect([over, answer.status, answer.body.code]).toEqual([over, status, code]);
+  }
+  expect(heldBy(project)).toEqual(before);
+
+  const flagOff = await post<ResolveBody>(`${shared.url}/roadmap/sync/resolve`, deckAuthored(body));
+  expect([flagOff.status, Object.keys(flagOff.body), flagOff.body.error!.includes("replica broker only")]).toEqual([409, ["error"], true]);
+  const tokenless = await fetch(`${openOffline.url}/roadmap/sync/resolve`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(deckAuthored(body)),
+  });
+  const refusal = (await tokenless.json()) as ResolveBody;
+  expect([tokenless.status, refusal.error!.includes("broker_token")]).toEqual([403, true]);
+}, 30_000);
+
+test("a resolution body is measured before it is parsed, under the offline flag only", async () => {
+  const send = async (b: TestBroker, bytes: number) => {
+    const res = await fetch(`${b.url}/roadmap/sync/resolve`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
+      body: "x".repeat(bytes),
+    });
+    return [res.status, ((await res.json()) as ResolveBody).code];
+  };
+
+  expect(await openUpload(offline, "Content-Length: 2097153", "", "", "/roadmap/sync/resolve")).toMatchObject({
+    status: "413",
+    code: "lot_resolution_too_large",
+    closing: true,
+  });
+  expect(await send(offline, 2_097_152)).toEqual([400, undefined]);
+  expect(await send(shared, 2_097_153)).toEqual([400, undefined]);
+}, 30_000);
+
+test("a merged conflict names its last survivor, and one stored past 1000 lots is not resolved", async () => {
+  const project = queueProject("resolve-ends");
+  const seed = (conflict_id: string, merged_into: string | null, lots: number) =>
+    lotSql(
+      offline,
+      `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons, merged_into)
+       SELECT ?, ?, 1, json_group_array('ends-' || value), '[]', '[]', '[]', '[]', ? FROM json_each(?)`,
+      conflict_id,
+      project,
+      merged_into,
+      JSON.stringify(Array.from({ length: lots }, (_, i) => i))
+    );
+  seed("ends-first", "ends-second", 1);
+  seed("ends-second", "ends-last", 1);
+  seed("ends-last", null, 1);
+  seed("ends-wide", null, 1001);
+  const sent = async (conflict_id: string) => ({ ...(await decision(project, {}, "ends-last")), conflict_id });
+
+  const merged = await resolve(await sent("ends-first"));
+
+  expect([merged.status, merged.body.code, merged.body.merged_into]).toEqual([409, "lot_conflict_merged", "ends-last"]);
+  expect(await refusedWith(project, await sent("ends-wide"))).toEqual([409, "lot_conflict_too_wide", undefined]);
+}, 30_000);
+
+test("a resolution the current state refuses is answered with its own code, and writes nothing", async () => {
+  const { project, lot, card } = await disputed("resolve-state");
+  const body = await decision(project);
+  const [first, ...rest] = body.resolution.lots;
+  const listing = (lots: unknown[]) => ({ ...body, resolution: { ...body.resolution, lots } });
+
+  expect(await refusedWith(project, listing([{ ...first!, expected_upstream_rev: first!.expected_upstream_rev + 1 }, ...rest]))).toEqual([
+    409,
+    "lot_resolution_stale",
+    undefined,
+  ]);
+  expect(await refusedWith(project, listing(rest))).toEqual([400, "lot_resolution_invalid", undefined]);
+  expect(await refusedWith(project, await decision(project, { meta: [closeLot(lot("a"))] }))).toEqual(blocked("card_state"));
+  remakeClosedLot(project, lot("held"), "2026-03-01T00:00:00.000Z");
+  const create = { op: "create", lot_id: lot("held"), name: "new", color: null, created_by: "deck", created_at: "2026-01-05T00:00:00.000Z" };
+  const taking = await decision(project, { meta: [create], ops: [moveCards([card("x")], lot("a"), lot("held"))] });
+  expect(await refusedWith(project, taking)).toEqual([400, "lot_resolution_invalid", undefined]);
+  lotSql(offline, "UPDATE roadmap_items SET kind = 'directive' WHERE id = ?", card("x"));
+  const move = await decision(project, { ops: [moveCards([card("x")], lot("a"), lot("b"))] });
+  expect(await refusedWith(project, move)).toEqual([400, "lot_directive", undefined]);
+}, 30_000);
+
+const holdExecution = (project: string, lotId: string) =>
+  lotSql(
+    offline,
+    `INSERT INTO roadmap_lot_executions (project_key, lot_id, epoch, state, operator_id, group_id, run_ref,
+       controller_ref, controller_peer_id, started_at, interrupted_at, interrupted_reason)
+     VALUES (?, ?, 1, 'interrupted', 'op', 'group', 'run', 'ref', 'peer', datetime('now'), datetime('now'), 'gone')`,
+    project,
+    lotId
+  );
+
+test("a lot under execution takes no write, the conflict resolved without a change does", async () => {
+  const { project, lot, card } = await disputed("resolve-executing");
+  const made = lot("made");
+  const create = { op: "create", lot_id: made, name: "made", color: null, created_by: "deck", created_at: "2026-01-05T00:00:00.000Z" };
+  holdExecution(project, made);
+  const creating = await decision(project, { meta: [create], ops: [moveCards([card("x")], lot("a"), made)] });
+  expect(await refusedWith(project, creating)).toEqual(blocked("open_execution"));
+  holdExecution(project, lot("a"));
+  const moving = await decision(project, { ops: [moveCards([card("x")], lot("a"), lot("b"))] });
+  expect(await refusedWith(project, moving)).toEqual(blocked("open_execution"));
+
+  const kept = await resolve(await decision(project));
+
+  expect([kept.status, kept.body.outcome, kept.body.items]).toEqual([200, "resolved", []]);
+  expect(indexedLots(project)).toEqual([]);
+}, 30_000);
+
+test("a lot new to the conflict that another open conflict names is refused", async () => {
+  const { project, lot, card, conflict } = await disputed("resolve-taken");
+  const made = lot("made");
+  lotSql(
+    offline,
+    `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
+     VALUES ('resolve-taken-other', ?, 1, ?, '[]', '[]', '[]', '[]')`,
+    project,
+    JSON.stringify([made])
+  );
+  lotSql(offline, "INSERT INTO roadmap_sync_conflict_lots VALUES (?, ?, 'resolve-taken-other')", project, made);
+  const create = { op: "create", lot_id: made, name: "made", color: null, created_by: "someone", created_at: "2000-01-01T00:00:00.000Z" };
+  const change = { meta: [create], ops: [moveCards([card("x")], lot("a"), made)] };
+  expect(await refusedWith(project, await decision(project, change, conflict))).toEqual(blocked("identity"));
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET resolution_id = 'settled' WHERE conflict_id = 'resolve-taken-other'");
+  const since = new Date().toISOString();
+
+  const applied = await resolve(await decision(project, change, conflict));
+
+  expect([applied.status, applied.body.lots!.map((l) => l.lot_id)]).toEqual([200, [lot("a"), lot("b"), made]]);
+  const [row] = offlineRows<{ created_by: string; created_at: string; shown: string | null }>(
+    offline,
+    `SELECT l.created_by, l.created_at, s.relayed_created_by AS shown FROM roadmap_lots l
+       JOIN roadmap_lot_sync_state s ON s.project_key = l.project_key AND s.lot_id = l.id
+      WHERE l.project_key = ? AND l.id = ?`,
+    project,
+    made
+  );
+  expect([row!.created_by, row!.created_at >= since, row!.shown]).toEqual(["deck", true, null]);
+}, 30_000);
+
+const openCardSend = (project: string, lotId: string, cardId: string) =>
+  lotSql(
+    offline,
+    `INSERT INTO roadmap_lot_dispatched (project_key, lot_id, epoch, card_id, operator_id, operation_id, mode, target_peer_id, sent_at)
+     VALUES (?, ?, 1, ?, 'op', ?, 'lot', 'peer', datetime('now'))`,
+    project,
+    lotId,
+    cardId,
+    crypto.randomUUID()
+  );
+
+test("a resolution neither takes a card with an open send out of its lot nor closes a lot still waiting on one", async () => {
+  const stranding = await disputed("resolve-strand");
+  const { project, lot, card } = stranding;
+  openCardSend(project, "elsewhere", card("x"));
+  openCardSend(project, lot("b"), card("y"));
+  const move = await decision(project, { ops: [moveCards([card("x")], lot("a"), lot("b"))] });
+  expect(await refusedWith(project, move)).toEqual(blocked("open_send"));
+  const staying = await decision(project, { ops: [{ op: "place", lot_id: lot("b"), ids: [card("y")], at: "start" }] });
+  expect((await resolve(staying)).status).toBe(200);
+
+  const waiting = await disputed("resolve-waiting", [
+    ["x", "a", 1],
+    ["z", "default", null],
+  ]);
+  openCardSend(waiting.project, waiting.lot("b"), waiting.card("z"));
+  const close = await decision(waiting.project, { meta: [closeLot(waiting.lot("b"))] });
+  expect(await refusedWith(waiting.project, close)).toEqual(blocked("open_send"));
+  lotSql(offline, "UPDATE roadmap_lot_dispatched SET settled_at = datetime('now') WHERE project_key = ?", waiting.project);
+  expect((await resolve(close)).status).toBe(200);
+}, 30_000);
+
+test("a locked card is neither moved nor unqueued, and a renumbered one shows no token", async () => {
+  const { project, lot, card } = await disputed("resolve-locked", [
+    ["x", "a", 1],
+    ["y", "b", 1],
+    ["w", "b", 2],
+  ]);
+  const token = crypto.randomUUID();
+  const lock = (id: string) =>
+    lotSql(offline, "UPDATE roadmap_items SET locked = 1, locked_by = 'holder', locked_by_token = ? WHERE id = ?", token, id);
+  lock(card("y"));
+  const unqueue = await decision(project, { ops: [{ op: "clear", lot_id: lot("b") }] });
+  expect(await refusedWith(project, unqueue)).toEqual(blocked("locked"));
+  const moveLocked = await decision(project, { ops: [moveCards([card("y")], lot("b"), lot("a"))] });
+  expect(await refusedWith(project, moveLocked)).toEqual(blocked("locked"));
+
+  const renumbered = await resolve(
+    await decision(project, { ops: [{ op: "place", lot_id: lot("b"), ids: [card("w")], at: "start" }] })
+  );
+
+  expect([renumbered.status, renumbered.body.items!.map((row) => row.id).sort()]).toEqual([200, [card("w"), card("y")]]);
+  const text = JSON.stringify(renumbered.body);
+  for (const secret of [token, FIXTURE_OPERATOR_ID, "locked_by_token", "operator_id", "run_ref"]) {
+    expect([secret, text.includes(secret)]).toEqual([secret, false]);
+  }
+}, 30_000);
+
+test("a lot is not closed on an execution a provenance conflict leaves ambiguous", async () => {
+  const { project, lot } = await disputed("resolve-ambiguous", [["x", "a", 1]]);
+  const shape = openConflictOf(project);
+  await pushFacts(offline, twice(project, "resolve-ambiguous-start", lot("b")));
+  const close = await decision(project, { meta: [closeLot(lot("b"))] }, shape);
+
+  expect(await refusedWith(project, close)).toEqual(blocked("fact_provenance"));
+}, 30_000);
+
+test("a restored lot comes back closed and kept under the creator it showed, and is not judged purged again", async () => {
+  const { project, lot, card } = await offlineProject("resolve-restore", ["gone", "to"], [["x", "gone", null]]);
+  lotSql(offline, "UPDATE roadmap_items SET status = 'done' WHERE id = ?", card("x"));
+  const base = lotEntry(project, lot("gone"));
+  const closedAt = "2026-03-01T00:00:00.000Z";
+  lotSql(offline, "UPDATE roadmap_lot_sync_state SET relayed_created_by = 'via:abcd1234:deck' WHERE project_key = ? AND lot_id = ?", project, lot("gone"));
+  purgeLot(project, lot("gone"), closedAt);
+  expect((await mutate(envelope(project, [base], [renameLot(lot("gone"), "offline")], []))).body.reasons).toEqual(["purged"]);
+  await pushFacts(offline, twice(project, "resolve-restore-start", lot("gone")));
+  const shape = conflictsOf(project).find((c) => !c.id.startsWith("fact:"))!.id;
+  const since = new Date().toISOString();
+
+  const restored = await resolve(
+    await decision(project, { restore: [{ lot_id: lot("gone"), members: [card("x")] }] }, shape)
+  );
+
+  expect([restored.status, restored.body.error]).toEqual([200, undefined]);
+  expect(restored.body.lots![0]!.snapshot).toMatchObject({
+    name: "lot",
+    closed_at: closedAt,
+    created_by: "via:abcd1234:deck",
+    created_at: "2026-01-01T00:00:00.000Z",
+    members: [card("x")],
+  });
+  const [row] = offlineRows<{ created_by: string; closed_at: string; kept_at: string }>(
+    offline,
+    `SELECT l.created_by, l.closed_at, s.kept_at FROM roadmap_lots l
+       JOIN roadmap_lot_sync_state s ON s.project_key = l.project_key AND s.lot_id = l.id
+      WHERE l.project_key = ? AND l.id = ?`,
+    project,
+    lot("gone")
+  );
+  expect([row!.created_by, row!.closed_at, row!.kept_at >= since]).toEqual(["deck", closedAt, true]);
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET resolution_id = 'settled' WHERE conflict_id = 'fact:resolve-restore-start'");
+  const out = [moveCards([card("x")], lot("gone"), lot("to"))];
+  const after = await mutate(envelope(project, [lotEntry(project, lot("gone")), lotEntry(project, lot("to"))], [], out));
+  expect([after.body.outcome, after.body.reasons]).toEqual(["applied", undefined]);
+}, 30_000);
+
+test("a lot of the conflict made offline shows the creator relayed by the replica that made it", async () => {
+  const { project, lot, card } = await offlineProject("resolve-maker", ["a"], [["x", "a", 1]]);
+  const made = lot("made");
+  const stale = lotEntry(project, lot("a"));
+  renameUpstream(project, lot("a"), "theirs");
+  expect((await mutate(envelope(project, [stale], [renameLot(lot("a"), "mine")], []))).body.outcome).toBe("conflict");
+  const create = { op: "create", lot_id: made, name: "made", color: null, created_by: "deck", created_at: "2026-01-05T00:00:00.000Z" };
+  const entries = [lotEntry(project, lot("a")), lotEntry(project, made, { kind: "new" })];
+  const move = [moveCards([card("x")], lot("a"), made)];
+  await mutate({ ...envelope(project, entries, [create], move), replica_id: "second-replica" });
+
+  const applied = await resolve(await decision(project, { meta: [create], ops: move }));
+
+  expect([applied.status, applied.body.error]).toEqual([200, undefined]);
+  expect(
+    offlineRows(
+      offline,
+      `SELECT l.created_by, l.created_at, s.relayed_created_by AS shown FROM roadmap_lots l
+         JOIN roadmap_lot_sync_state s ON s.project_key = l.project_key AND s.lot_id = l.id
+        WHERE l.project_key = ? AND l.id = ?`,
+      project,
+      made
+    )
+  ).toEqual([{ created_by: "deck", created_at: "2026-01-05T00:00:00.000Z", shown: "via:second-r:deck" }]);
+}, 30_000);
+
+test("a resolved provenance conflict stops blocking closures until a new copy reopens it", async () => {
+  const { project, lot } = await offlineProject("resolve-fact", ["a"]);
+  const id = "resolve-fact-start";
+  const [held, copy] = twice(project, id, lot("a"));
+  await pushFacts(offline, [held, copy]);
+  const resolved = await resolve(await decision(project, {}, `fact:${id}`));
+  expect([resolved.status, indexedLots(project)]).toEqual([200, []]);
+
+  const closed = await mutate(
+    envelope(project, [lotEntry(project, lot("a"), seenLot(project, lot("a")), [held!.execution_ref])], [closeLot(lot("a"))], [])
+  );
+  expect(closed.body.outcome).toBe("applied");
+  await pushFacts(offline, [{ ...sendFact(project, id, "third-card"), lot_id: lot("a") }]);
+
+  expect(
+    offlineRows(offline, "SELECT revision, resolution_id FROM roadmap_sync_conflicts WHERE conflict_id = ?", `fact:${id}`)
+  ).toEqual([{ revision: expect.any(Number), resolution_id: null }]);
+  expect(indexedLots(project)).toEqual([[lot("a"), `fact:${id}`]]);
+}, 30_000);
+
+test("a resolution is judged in as many reads for 1000 lots as for three", async () => {
+  /** A conflict of `lots` lots, resolved as it stands, then one resolved by emptying `moved` of them into one. */
+  const judged = async (lots: number, moved: number) => {
+    const [still, moving] = [queueProject(`resolve-still-${lots}`), queueProject(`resolve-moving-${lots}`)];
+    await mutate(wideMutation(still, `still${lots}`, lots));
+    await mutate(wideMutation(moving, `moving${lots}`, lots));
+    const ops = Array.from({ length: moved }, (_, i) =>
+      moveCards([`moving${lots}-card-${i + 1}`], `moving${lots}-lot-${i + 1}`, `moving${lots}-dst`)
+    );
+    const send = async (body: Record<string, unknown>) => counted("/roadmap/sync/resolve", deckAuthored(body));
+    return [await send(await decision(still)), await send(await decision(moving, { ops }))] as const;
+  };
+
+  const [[narrow, narrowMoving], [wide, wideMoving]] = [await judged(3, 1), await judged(1000, 400)];
+
+  expect([narrow, wide, narrowMoving, wideMoving].map((answer) => answer.status)).toEqual([200, 200, 200, 200]);
+  expect([narrow.queries > 0, wide.queries]).toEqual([true, narrow.queries]);
+  expect([narrowMoving.queries > 0, wideMoving.queries]).toEqual([true, narrowMoving.queries]);
+}, 60_000);

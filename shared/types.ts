@@ -1191,6 +1191,51 @@ export interface RoadmapSyncResolveResponse {
   item: RoadmapItem;
 }
 
+/** The operator's direct resolution of a lot conflict, on an upstream receiving offline lots. */
+export interface RoadmapSyncLotResolveRequest {
+  target: "lot_conflict";
+  /** Signed with the rest of the body: a proof made for another route or broker settles nothing. */
+  route: "/roadmap/sync/resolve";
+  broker_id: string;
+  project_key: string;
+  conflict_id: string;
+  /** Revision of the conflict the operator read. */
+  revision: number;
+  /** Names this decision: its retry, signed again, reads the stored answer back. */
+  resolution_id: string;
+  /** `{ lots, restore?, meta, ops }`, judged by `validateResolution`. */
+  resolution: unknown;
+  by: "deck";
+}
+
+export interface RoadmapSyncLotResolveResponse {
+  resolution_id: string;
+  conflict_id: string;
+  outcome: "resolved";
+  /** Every lot of the conflict and every lot the decision created, as now held. */
+  lots: RoadmapLotMutationState[];
+  /** Revision of the default queue, when a card passed through it. */
+  default_queue_rev?: number;
+  /** Cards whose lot or rank changed, as /roadmap/sync/pull serves them. */
+  items: RoadmapSyncRow[];
+  replayed: boolean;
+}
+
+/** Body code of a refused lot resolution, which writes nothing of the decision. */
+export type RoadmapLotResolutionRefusalCode =
+  | "lot_resolution_unproven"
+  | "lot_resolution_misbound"
+  | "lot_resolution_too_large"
+  | "lot_resolution_invalid"
+  | "lot_resolution_reused"
+  | "lot_resolution_stale"
+  | "lot_resolution_blocked"
+  | "lot_directive"
+  | "lot_conflict_unknown"
+  | "lot_conflict_merged"
+  | "lot_conflict_stale"
+  | "lot_conflict_too_wide";
+
 // --- Peer federation: a replica relays its peers ---
 
 /** A local peer as the replica presents it upstream. Pick-list: no token, no PID. */

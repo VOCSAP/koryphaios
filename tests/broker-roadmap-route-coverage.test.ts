@@ -27,7 +27,7 @@ let broker: TestBroker;
 beforeAll(async () => {
   // serve_replicas ON, no broker_token: the replication routes get past the
   // ROLE refusal so the probe below reaches the CREDENTIAL one it is about.
-  broker = await startBroker({ CLAUDE_PEERS_SERVE_REPLICAS: "1" });
+  broker = await startBroker({ CLAUDE_PEERS_SERVE_REPLICAS: "1", CLAUDE_PEERS_LOT_OFFLINE: "1" });
 });
 
 afterAll(async () => {
@@ -416,6 +416,12 @@ test("every operator-guarded write route refuses a well-formed write with no ope
     const res = await post<{ error?: string }>(`${broker.url}${route}`, makeBody(ctx));
     expect([route, res.status]).toEqual([route, 403]);
   }
+  // The lot half of a resolution shares its route with the card half, which any proven author reaches.
+  const lot = await post<{ code?: string }>(`${broker.url}/roadmap/sync/resolve`, {
+    target: "lot_conflict",
+    by: ctx.victimPeerId,
+  });
+  expect([lot.status, lot.body.code]).toEqual([403, "lot_resolution_unproven"]);
 });
 
 // A second axis, keyed on handler function names rather than routes: proves
@@ -474,6 +480,7 @@ const GUARDED_INACTIVE_HANDLERS = new Set([
 const REPLICATION_INACTIVE_HANDLERS = new Set([
   "handleRoadmapContextDocumentSyncPush",
   "handleRoadmapQueueDelta",
+  "handleRoadmapSyncLotResolve",
   "handleRoadmapSyncPush",
   "handleRoadmapSyncResolve",
 ]);
@@ -585,6 +592,7 @@ const EXPECTED_INACTIVE_HANDLERS = [
   "handleRoadmapSyncFacts",
   "handleRoadmapSyncLock",
   "handleRoadmapSyncLotConflicts",
+  "handleRoadmapSyncLotResolve",
   "handleRoadmapSyncPull",
   "handleRoadmapSyncPush",
   "handleRoadmapSyncResolve",
@@ -789,6 +797,7 @@ const LOT_GUARDED_HANDLERS: Record<string, string> = {
   handleRoadmapSyncPush: "beginOrContinueExecution(",
   handleRoadmapSyncLock: "beginOrContinueExecution(",
   handleRoadmapDispatchAtomic: "atomicDispatchDeps(",
+  handleRoadmapSyncLotResolve: "settleLotResolution(",
 };
 
 /** The functions a guarded handler goes through to reach the door. */
@@ -801,7 +810,7 @@ const LOT_UNGUARDED_HANDLERS: Record<string, string> = {
   handleRoadmapContextDocumentDeport: "text only",
   handleRoadmapContextDocumentSyncPush: "documents only",
   releaseStaleLocks: "releases the lock of an owner that is gone",
-  handleRoadmapSyncResolve: "replica only, where no card of a named lot is claimed",
+  handleRoadmapSyncResolve: "its card half is replica only, where no card of a named lot is claimed",
 };
 
 test("every card writer passes the lot execution door or says why not", () => {
@@ -820,6 +829,9 @@ test("every card writer passes the lot execution door or says why not", () => {
   expect(stripComments(extractFunctionBody(source, "handleRoadmapQueueDelta"))).toContain("applyAutonomousLotMutation(");
   expect(stripComments(extractFunctionBody(source, "applyAutonomousLotMutation"))).toContain("settleAutonomousMutation(");
   expect(stripComments(extractFunctionBody(source, "settleAutonomousMutation"))).toContain("openLotExecution(");
+  // A resolution is refused rather than held, and reads the execution the same way.
+  expect(stripComments(extractFunctionBody(source, "settleLotResolution"))).toContain("resolutionBlocks(");
+  expect(stripComments(extractFunctionBody(source, "resolutionBlocks"))).toContain("openLotExecution(");
   // A dispatch starts executions, which the card door cannot: it is judged on its own path.
   expect(stripComments(extractFunctionBody(source, "atomicDispatchDeps"))).toContain("admitNamedLotSend(");
   expect(stripComments(extractFunctionBody(source, "admitNamedLotSend"))).toContain("judgeNamedLot(");

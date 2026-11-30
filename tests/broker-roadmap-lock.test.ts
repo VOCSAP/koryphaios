@@ -1800,7 +1800,8 @@ const ROUTES_PROBED_ELSEWHERE: Record<string, string> = {
   "/roadmap/sync/lock": "same rowToSyncRow projection as pull and push",
   "/roadmap/sync/queue-delta": "same rowToSyncRow projection as pull and push",
   "/roadmap/sync/conflicts": "tests/broker-roadmap-replica.test.ts compares both sides of a card conflict, the upstream lot reading is probed below",
-  "/roadmap/sync/resolve": "tests/broker-roadmap-replica.test.ts compares it to the resolve reply",
+  "/roadmap/sync/resolve":
+    "tests/broker-roadmap-replica.test.ts compares it to the card reply, tests/broker-roadmap-sync-routes.test.ts to the lot reply",
 };
 
 test("a lock holder's instance_token value appears in no roadmap response, and every roadmap route is probed or classified", async () => {

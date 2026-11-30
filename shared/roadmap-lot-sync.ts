@@ -1055,6 +1055,10 @@ export function validateResolution(raw: unknown, state: LotResolutionState): Lot
     return refuse("invalid", error.message);
   }
   const { meta, restore } = resolution;
+  // Refused here, before any work that grows with the number of changes.
+  if (meta.length + resolution.ops.length + restore.length > QUEUE_DELTA_MAX_OPS) {
+    return refuse("too_large", `the resolution exceeds ${QUEUE_DELTA_MAX_OPS} operations, changes and restorations`);
+  }
   const parsedOps = parseLotQueueOps(resolution.ops);
   if (!parsedOps.ok) return refuse(parsedOps.code === "too_large" ? "too_large" : "invalid", parsedOps.error);
   const { ops } = parsedOps;
@@ -1097,8 +1101,14 @@ export function validateResolution(raw: unknown, state: LotResolutionState): Lot
   if (ops.some((op) => op.op !== "move_members" && op.lot_id === DEFAULT_ROADMAP_LOT_ID)) {
     return refuse("invalid", "a resolution reorders no default queue", { lot_id: DEFAULT_ROADMAP_LOT_ID });
   }
+  const changed = new Map<string, LotDeltaMeta[]>();
+  for (const change of meta) {
+    const own = changed.get(change.lot_id);
+    if (own) own.push(change);
+    else changed.set(change.lot_id, [change]);
+  }
   const made: string[] = [];
-  for (const lot_id of sortedSet([...lotQueueDeltaLots(ops), ...meta.map((change) => change.lot_id)])) {
+  for (const lot_id of sortedSet([...lotQueueDeltaLots(ops), ...changed.keys()])) {
     if (lot_id === DEFAULT_ROADMAP_LOT_ID) continue;
     const { tombstone, snapshot, upstream_rev } = state.lot(lot_id);
     if (tombstone) return refuse("invalid", `purged lot '${lot_id}' takes no change`, { lot_id });
@@ -1106,7 +1116,7 @@ export function validateResolution(raw: unknown, state: LotResolutionState): Lot
     if (snapshot !== null || upstream_rev !== 0) {
       return refuse("invalid", `lot '${lot_id}' is outside the conflict`, { lot_id });
     }
-    const own = meta.filter((change) => change.lot_id === lot_id);
+    const own = changed.get(lot_id) ?? [];
     if (own.length !== 1 || own[0]!.op !== "create") {
       return refuse("invalid", `lot '${lot_id}' is outside the conflict: it takes its creation and no other change`, {
         lot_id,

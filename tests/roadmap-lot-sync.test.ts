@@ -1038,6 +1038,15 @@ describe("conflict resolution", () => {
     expect(refusal(decision({ meta, ops }), state)).toBe("invalid");
   });
 
+  test.each([
+    ["renamed then created", [rename("N"), create("N")]],
+    ["created then renamed", [create("N"), rename("N")]],
+  ])("a lot outside the conflict %s counts both changes", (_, meta) => {
+    const outcome = validateResolution(decision({ meta, ops: [move(["x"], "A", "N")] }), resolving());
+
+    expect(outcome.ok ? "accepted" : outcome.error).toContain("no other change");
+  });
+
   test("a purged id outside the conflict does not pass for a new lot", () => {
     const state = resolving({ lots: { N: heldLot(0, null, PURGED_AT) } });
 
@@ -1282,6 +1291,21 @@ describe("conflict resolution", () => {
       "too_large",
     ]);
     expect([refusal(mixed(497), both), refusal(mixed(498), both)]).toEqual(["accepted", "too_large"]);
+  });
+
+  test("more than 500 changes, operations and restorations are refused before any lot is looked up", () => {
+    const state = resolving();
+    let looked = 0;
+    const counting: LotResolutionState = { ...state, lot: (id) => ((looked += 1), state.lot(id)) };
+    const apart = (count: number) => Array.from({ length: count }, (_, i) => rename(`N${i}`));
+    const moves = [move(["x"], "A", "B")];
+    const restore = [{ lot_id: "P", members: [] }];
+
+    expect(
+      [decision({ meta: apart(501) }), decision({ meta: apart(499), ops: moves, restore })].map((raw) => refusal(raw, counting))
+    ).toEqual(["too_large", "too_large"]);
+    expect(looked).toBe(0);
+    expect(refusal(decision({ meta: apart(500) }), counting)).toBe("invalid");
   });
 
   test.each([
