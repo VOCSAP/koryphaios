@@ -109,6 +109,7 @@ const EXPECTED_PROJECT_KEY_TABLES = [
   "roadmap_queue_receipts",
   "roadmap_queue_state",
   "roadmap_queue_upstream",
+  "roadmap_sync_conflict_lots",
   "roadmap_sync_conflicts",
 ];
 
@@ -216,10 +217,17 @@ test("the offline lot tables are lowered with the others", () => {
      VALUES ('conflict', ?, 1, '[]', '[]', '[]', '[]', '[]')`,
     [mixed]
   );
+  db.run("INSERT INTO roadmap_sync_conflict_lots (project_key, lot_id, conflict_id) VALUES (?, 'lot', 'conflict')", [mixed]);
 
   expect(migrateAll(db, true).status).toBe("written");
 
-  for (const table of ["roadmap_lot_sync_state", "roadmap_lot_facts", "roadmap_lot_tombstones", "roadmap_sync_conflicts"]) {
+  for (const table of [
+    "roadmap_lot_sync_state",
+    "roadmap_lot_facts",
+    "roadmap_lot_tombstones",
+    "roadmap_sync_conflicts",
+    "roadmap_sync_conflict_lots",
+  ]) {
     expect(db.query(`SELECT project_key FROM ${table}`).all(), table).toEqual([{ project_key: mixed.toLowerCase() }]);
   }
 });

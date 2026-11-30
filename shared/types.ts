@@ -1024,6 +1024,8 @@ export type RoadmapSyncOfflineReason = "transport" | "stale_upstream" | "refused
 
 export interface RoadmapSyncStatus {
   mode: RoadmapSyncMode;
+  /** Upstream receiving offline lots only: conflicts open in every project, and refusals since it started. */
+  lot_conflicts?: { open_shape: number; open_fact: number; refused: number };
   /** Set only when mode === 'replica'. */
   upstream_url?: string;
   online?: boolean;

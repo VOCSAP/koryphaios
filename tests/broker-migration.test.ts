@@ -168,7 +168,13 @@ test("the offline lot tables, columns and index are added to an older database, 
   first.proc.kill();
   await first.proc.exited;
 
-  const added = ["roadmap_lot_sync_state", "roadmap_lot_facts", "roadmap_sync_conflicts", "roadmap_lot_tombstones"];
+  const added = [
+    "roadmap_lot_sync_state",
+    "roadmap_lot_facts",
+    "roadmap_sync_conflicts",
+    "roadmap_sync_conflict_lots",
+    "roadmap_lot_tombstones",
+  ];
   const downgrade = openBrokerDb(dbPath);
   downgrade.run("DROP TRIGGER IF EXISTS roadmap_lot_tombstone_ad");
   for (const { name } of downgrade
@@ -228,6 +234,86 @@ test("the offline lot tables, columns and index are added to an older database, 
       );
     fact("first");
     expect(() => fact("second")).toThrow("UNIQUE");
+  } finally {
+    db.close();
+  }
+}, 30_000);
+
+test("the open conflicts of an older database are indexed by lot, sized and given their creating replica, twice over", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cp-legacy-conflict-index-"));
+  seededDirs.push(dir);
+  const dbPath = join(dir, "peers.db");
+  const first = await startBroker({ CLAUDE_PEERS_DB: dbPath });
+  brokers.push(first);
+  first.proc.kill();
+  await first.proc.exited;
+
+  const downgrade = openBrokerDb(dbPath);
+  downgrade.run("DROP TABLE roadmap_sync_conflict_lots");
+  downgrade.run("DROP INDEX idx_roadmap_sync_conflicts_open");
+  downgrade.run("DROP TRIGGER roadmap_sync_conflict_derived_ai");
+  downgrade.run("DROP TRIGGER roadmap_sync_conflict_derived_au");
+  downgrade.run("ALTER TABLE roadmap_sync_conflicts DROP COLUMN resolution_id");
+  for (const column of ["created_by_replica", "branch_count", "branch_bytes", "execution_refs"]) {
+    downgrade.run(`ALTER TABLE roadmap_sync_conflicts DROP COLUMN ${column}`);
+  }
+  const shape = '[{"replica_id":"replica-one","note":"界"},{"replica_id":"replica-two"}]';
+  const copies = JSON.stringify([
+    { fingerprint: "f", fact: { execution_ref: "run-b" } },
+    { fingerprint: "g", fact: { execution_ref: "run-a" } },
+    { fingerprint: "h", fact: { execution_ref: "run-b" } },
+    { fingerprint: "i", fact: null },
+  ]);
+  for (const [id, lots, branches, mergedInto] of [
+    ["open-shape", '["a","b"]', shape, null],
+    ["merged-shape", '["c"]', '[{"replica_id":"replica-two"}]', "open-shape"],
+    ["fact:open", '["a"]', copies, null],
+  ] as const) {
+    downgrade.run(
+      `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons, merged_into)
+       VALUES (?, 'github.com/test/legacy', 1, ?, '[]', '[]', ?, '[]', ?)`,
+      [id, lots, branches, mergedInto]
+    );
+  }
+  downgrade.close();
+
+  const b1 = await startBroker({ CLAUDE_PEERS_DB: dbPath });
+  const b2 = await startBroker({ CLAUDE_PEERS_DB: dbPath });
+  brokers.push(b2, b1);
+
+  const db = openBrokerDb(dbPath);
+  try {
+    expect(db.query("SELECT lot_id, conflict_id FROM roadmap_sync_conflict_lots ORDER BY lot_id, conflict_id").all()).toEqual([
+      { lot_id: "a", conflict_id: "fact:open" },
+      { lot_id: "a", conflict_id: "open-shape" },
+      { lot_id: "b", conflict_id: "open-shape" },
+    ]);
+    expect(
+      db.query("SELECT conflict_id, created_by_replica, resolution_id FROM roadmap_sync_conflicts ORDER BY conflict_id").all()
+    ).toEqual([
+      { conflict_id: "fact:open", created_by_replica: null, resolution_id: null },
+      { conflict_id: "merged-shape", created_by_replica: "replica-two", resolution_id: null },
+      { conflict_id: "open-shape", created_by_replica: "replica-one", resolution_id: null },
+    ]);
+    const derived = () =>
+      db
+        .query(
+          "SELECT conflict_id, branch_count, branch_bytes, execution_refs FROM roadmap_sync_conflicts ORDER BY conflict_id"
+        )
+        .all();
+    const expected = [
+      { conflict_id: "fact:open", branch_count: 4, branch_bytes: Buffer.byteLength(copies), execution_refs: '["run-a","run-b"]' },
+      { conflict_id: "merged-shape", branch_count: 1, branch_bytes: 30, execution_refs: "[]" },
+      { conflict_id: "open-shape", branch_count: 2, branch_bytes: Buffer.byteLength(shape), execution_refs: "[]" },
+    ];
+    expect(derived()).toEqual(expected);
+
+    // One derived column of each row drifts while its branches stay as they are.
+    db.run("UPDATE roadmap_sync_conflicts SET execution_refs = '[\"run-a\"]' WHERE conflict_id = 'fact:open'");
+    db.run("UPDATE roadmap_sync_conflicts SET branch_bytes = 1 WHERE conflict_id = 'merged-shape'");
+    db.run("UPDATE roadmap_sync_conflicts SET branch_count = 1 WHERE conflict_id = 'open-shape'");
+    brokers.push(await startBroker({ CLAUDE_PEERS_DB: dbPath }));
+    expect(derived()).toEqual(expected);
   } finally {
     db.close();
   }

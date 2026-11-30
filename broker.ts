@@ -1450,6 +1450,11 @@ for (const ddl of [
   "ALTER TABLE roadmap_sync_conflicts ADD COLUMN created_seq INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE roadmap_sync_conflicts ADD COLUMN merged_into TEXT",
   "ALTER TABLE roadmap_lot_sync_state ADD COLUMN relayed_created_by TEXT",
+  "ALTER TABLE roadmap_sync_conflicts ADD COLUMN resolution_id TEXT",
+  "ALTER TABLE roadmap_sync_conflicts ADD COLUMN created_by_replica TEXT",
+  "ALTER TABLE roadmap_sync_conflicts ADD COLUMN branch_count INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE roadmap_sync_conflicts ADD COLUMN branch_bytes INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE roadmap_sync_conflicts ADD COLUMN execution_refs TEXT NOT NULL DEFAULT '[]'",
 ]) {
   try {
     db.run(ddl);
@@ -1458,6 +1463,45 @@ for (const ddl of [
     if (!msg.includes("duplicate column name")) log.error(`migration: ${msg}`);
   }
 }
+
+/** A conflict is open until it is merged into another one or resolved. The row must be aliased `c`. */
+const OPEN_CONFLICT = "c.merged_into IS NULL AND c.resolution_id IS NULL";
+// Which conflicts name a lot. Openness is read from the conflict itself.
+db.run(`
+  CREATE TABLE IF NOT EXISTS roadmap_sync_conflict_lots (
+    project_key TEXT NOT NULL,
+    lot_id TEXT NOT NULL,
+    conflict_id TEXT NOT NULL,
+    PRIMARY KEY (project_key, lot_id, conflict_id)
+  )
+`);
+db.run("CREATE INDEX IF NOT EXISTS idx_roadmap_sync_conflict_lots_conflict ON roadmap_sync_conflict_lots(conflict_id)");
+db.run(
+  `CREATE INDEX IF NOT EXISTS idx_roadmap_sync_conflicts_open ON roadmap_sync_conflicts(project_key, created_by_replica)
+    WHERE merged_into IS NULL AND resolution_id IS NULL`
+);
+db.run(
+  `UPDATE roadmap_sync_conflicts SET created_by_replica = json_extract(branches, '$[0].replica_id')
+    WHERE created_by_replica IS NULL`
+);
+// What a conflict derives from `branches`, so that no judgement has to load it.
+const CONFLICT_BRANCH_COUNT = "json_array_length(branches)";
+const CONFLICT_BRANCH_BYTES = "length(CAST(branches AS BLOB))";
+const CONFLICT_EXECUTION_REFS = `(SELECT json_group_array(ref) FROM (
+  SELECT DISTINCT json_extract(b.value, '$.fact.execution_ref') AS ref
+    FROM json_each(roadmap_sync_conflicts.branches) b ORDER BY ref) WHERE ref IS NOT NULL)`;
+const DERIVE_CONFLICT_COLUMNS = `branch_count = ${CONFLICT_BRANCH_COUNT}, branch_bytes = ${CONFLICT_BRANCH_BYTES},
+  execution_refs = ${CONFLICT_EXECUTION_REFS}`;
+// Recompute derived columns before any reader trusts them.
+db.run(
+  `UPDATE roadmap_sync_conflicts SET ${DERIVE_CONFLICT_COLUMNS}
+    WHERE branch_count IS NOT ${CONFLICT_BRANCH_COUNT} OR branch_bytes IS NOT ${CONFLICT_BRANCH_BYTES}
+       OR execution_refs IS NOT ${CONFLICT_EXECUTION_REFS}`
+);
+db.run(
+  `INSERT OR IGNORE INTO roadmap_sync_conflict_lots (project_key, lot_id, conflict_id)
+   SELECT c.project_key, j.value, c.conflict_id FROM roadmap_sync_conflicts c, json_each(c.lot_ids) j WHERE ${OPEN_CONFLICT}`
+);
 
 // Replication columns (DESIGN-OFFLINE-REPLICA §3.1). `rev` is the pull cursor
 // (bumped by ANY tracked write), `content_rev` versions the fifteen content
@@ -1759,6 +1803,8 @@ for (const name of [
   "roadmap_lot_coord_item_bi",
   "roadmap_lot_coord_item_au",
   "roadmap_lot_coord_item_ad",
+  "roadmap_sync_conflict_derived_ai",
+  "roadmap_sync_conflict_derived_au",
 ]) {
   db.run(`DROP TRIGGER IF EXISTS ${name}`);
 }
@@ -1956,6 +2002,18 @@ for (const [name, event, when, body] of [
   ],
 ] as const) {
   db.run(`CREATE TRIGGER ${name} ${event} WHEN NOT (${IS_REPLICA}) AND ${when} BEGIN ${body} END`);
+}
+
+// In the database so that no writer of `branches` can leave what derives from it behind.
+for (const [name, event] of [
+  ["roadmap_sync_conflict_derived_ai", "AFTER INSERT"],
+  ["roadmap_sync_conflict_derived_au", "AFTER UPDATE OF branches"],
+] as const) {
+  db.run(
+    `CREATE TRIGGER ${name} ${event} ON roadmap_sync_conflicts BEGIN
+       UPDATE roadmap_sync_conflicts SET ${DERIVE_CONFLICT_COLUMNS} WHERE conflict_id = new.conflict_id;
+     END`
+  );
 }
 
 // Lock scope is replica-only state, so all three lock triggers are gated on
@@ -3141,8 +3199,8 @@ const IDLE_CLOSED_LOT = `closed_at IS NOT NULL AND NOT EXISTS (
   SELECT 1 FROM roadmap_lot_executions e
    WHERE e.project_key = roadmap_lots.project_key AND e.lot_id = roadmap_lots.id AND e.state <> 'closed')
   AND NOT EXISTS (
-  SELECT 1 FROM roadmap_sync_conflicts c, json_each(c.lot_ids) j
-   WHERE c.project_key = roadmap_lots.project_key AND c.merged_into IS NULL AND j.value = roadmap_lots.id)`;
+  SELECT 1 FROM roadmap_sync_conflict_lots l JOIN roadmap_sync_conflicts c ON c.conflict_id = l.conflict_id
+   WHERE l.project_key = roadmap_lots.project_key AND l.lot_id = roadmap_lots.id AND ${OPEN_CONFLICT})`;
 
 /**
  * Drops each closed lot past its retention, cards first: a card naming a lot
@@ -8416,6 +8474,13 @@ function listRoadmapLots(projectKey: string): RoadmapLot[] {
 const SHOWN_LOT_CREATOR = `COALESCE((SELECT s.relayed_created_by FROM roadmap_lot_sync_state s
    WHERE s.project_key = roadmap_lots.project_key AND s.lot_id = roadmap_lots.id), roadmap_lots.created_by)`;
 
+const shownCreator = (lot: RoadmapLot): string =>
+  (
+    db
+      .query(`SELECT ${SHOWN_LOT_CREATOR} AS created_by FROM roadmap_lots WHERE project_key = ? AND id = ?`)
+      .get(lot.project_key, lot.id) as { created_by: string }
+  ).created_by;
+
 /** The lots of one project, or of all of them, as a replica or the operator reads them. */
 function shownRoadmapLots(projectKey?: string): RoadmapLot[] {
   // Columns named one by one, for the reason rowToSyncRow picks its own.
@@ -8600,7 +8665,7 @@ function handleRoadmapLotRename(body: RoadmapLotRenameRequest): RoadmapLotRename
     const lot = openRoadmapLot(projectKey, lotId);
     if ("error" in lot) return lot;
     db.run("UPDATE roadmap_lots SET name = ? WHERE project_key = ? AND id = ?", [named.name, projectKey, lotId]);
-    return { lot: { ...lot, name: named.name } };
+    return { lot: { ...lot, name: named.name, created_by: shownCreator(lot) } };
   });
   return rename();
 }
@@ -8645,7 +8710,10 @@ function handleRoadmapLotClose(body: RoadmapLotShutRequest): RoadmapLotShutRespo
       projectKey,
       lotId,
     ]);
-    return { lot: { ...lot, closed_at: closedAt, color: null }, released: released.map((card) => card.id) };
+    return {
+      lot: { ...lot, created_by: shownCreator(lot), closed_at: closedAt, color: null },
+      released: released.map((card) => card.id),
+    };
   });
   return close();
 }
@@ -10245,11 +10313,77 @@ const LOT_FACT_TEXT_MAX = 65_536;
 const LOT_FACT_CONFLICT_BRANCH_MAX = 16;
 const LOT_FACT_CONFLICT_BYTES_MAX = 1_048_576;
 
-/** Thrown inside the ingestion so that a batch overflowing a conflict writes nothing. */
+// Bounds on the conflicts open at once. Only opening one is refused: joining or merging never is.
+const LOT_SHAPE_OPEN_PER_PROJECT = 64;
+// A replica declares its own replica_id, so this share only contains a faulty one: a hostile one names another.
+const LOT_SHAPE_OPEN_PER_REPLICA = 32;
+const LOT_FACT_OPEN_PER_LOT = 16;
+const LOT_FACT_OPEN_PER_PROJECT = 256;
+/** Refusals for a full conflict or a full bound since this broker started. */
+let lotConflictRefusals = 0;
+
+/** Thrown inside the ingestion so that a batch overflowing a conflict, or opening one too many, writes nothing. */
 class LotConflictFull extends Error {
-  constructor(readonly factIndex: number, factId: string) {
-    super(`the conflict of fact '${factId}' holds no further copy`);
+  constructor(readonly factIndex: number, message: string) {
+    super(message);
   }
+}
+
+function indexConflictLots(projectKey: string, conflictId: string, lotIds: Iterable<string>): void {
+  for (const lotId of lotIds) {
+    db.run("INSERT OR IGNORE INTO roadmap_sync_conflict_lots (project_key, lot_id, conflict_id) VALUES (?, ?, ?)", [
+      projectKey,
+      lotId,
+      conflictId,
+    ]);
+  }
+}
+
+/** Why one more provenance conflict cannot be opened over these lots, null while it can. */
+function openFactRefusal(projectKey: string, lotIds: readonly string[]): string | null {
+  const project = db
+    .query(
+      `SELECT COUNT(*) AS n FROM roadmap_sync_conflicts c
+        WHERE c.project_key = ? AND c.conflict_id LIKE 'fact:%' AND ${OPEN_CONFLICT}`
+    )
+    .get(projectKey) as { n: number };
+  if (project.n >= LOT_FACT_OPEN_PER_PROJECT) {
+    return `this project already holds ${LOT_FACT_OPEN_PER_PROJECT} open provenance conflicts`;
+  }
+  const held = db.query(
+    `SELECT COUNT(*) AS n FROM roadmap_sync_conflict_lots l JOIN roadmap_sync_conflicts c ON c.conflict_id = l.conflict_id
+      WHERE l.project_key = ? AND l.lot_id = ? AND l.conflict_id LIKE 'fact:%' AND ${OPEN_CONFLICT}`
+  );
+  const full = lotIds.find((lotId) => (held.get(projectKey, lotId) as { n: number }).n >= LOT_FACT_OPEN_PER_LOT);
+  return full === undefined ? null : `lot '${full}' already holds ${LOT_FACT_OPEN_PER_LOT} open provenance conflicts`;
+}
+
+/** Why this replica cannot open one more conflict about the shape of lots, null while it can. */
+function openShapeRefusal(projectKey: string, replicaId: string): string | null {
+  const open = db
+    .query(
+      `SELECT COUNT(*) AS project, COALESCE(SUM(c.created_by_replica = ?2), 0) AS replica FROM roadmap_sync_conflicts c
+        WHERE c.project_key = ?1 AND c.conflict_id NOT LIKE 'fact:%' AND ${OPEN_CONFLICT}`
+    )
+    .get(projectKey, replicaId) as { project: number; replica: number };
+  if (open.project >= LOT_SHAPE_OPEN_PER_PROJECT) {
+    return `this project already holds ${LOT_SHAPE_OPEN_PER_PROJECT} open lot conflicts`;
+  }
+  return open.replica >= LOT_SHAPE_OPEN_PER_REPLICA
+    ? `this replica already opened ${LOT_SHAPE_OPEN_PER_REPLICA} of the open lot conflicts of this project`
+    : null;
+}
+
+/** What an upstream receiving offline lots shows the operator; nothing with the flag off. */
+function lotConflictStatus(): Pick<RoadmapSyncStatus, "lot_conflicts"> {
+  if (!LOT_OFFLINE_UPSTREAM) return {};
+  const open = db
+    .query(
+      `SELECT COALESCE(SUM(c.conflict_id NOT LIKE 'fact:%'), 0) AS shape, COALESCE(SUM(c.conflict_id LIKE 'fact:%'), 0) AS fact
+         FROM roadmap_sync_conflicts c WHERE ${OPEN_CONFLICT}`
+    )
+    .get() as { shape: number; fact: number };
+  return { lot_conflicts: { open_shape: open.shape, open_fact: open.fact, refused: lotConflictRefusals } };
 }
 
 interface LotFactRow {
@@ -10339,12 +10473,14 @@ function readSyncFact(raw: unknown): { fact: LotFact; text: string } | { error: 
  * Keeps both copies of a fact id in one conflict per id, whose revision moves
  * only on a copy it does not hold yet. The held row is never rewritten. Null,
  * with nothing written, when a new copy would pass a bound of the conflict.
+ * A copy not held yet reopens a resolved conflict. Throws LotConflictFull when
+ * opening or reopening it would be one open conflict too many.
  */
-function recordFactDivergence(held: LotFactRow, fact: LotFact, fingerprint: string): string | null {
+function recordFactDivergence(held: LotFactRow, fact: LotFact, fingerprint: string, factIndex: number): string | null {
   const conflictId = `fact:${held.fact_id}`;
   const stored = db
-    .query("SELECT lot_ids, branches FROM roadmap_sync_conflicts WHERE conflict_id = ?")
-    .get(conflictId) as { lot_ids: string; branches: string } | null;
+    .query("SELECT lot_ids, branches, resolution_id FROM roadmap_sync_conflicts WHERE conflict_id = ?")
+    .get(conflictId) as { lot_ids: string; branches: string; resolution_id: string | null } | null;
   const branches: { fingerprint: string; fact: LotFact | null }[] = stored
     ? JSON.parse(stored.branches)
     : [{ fingerprint: held.fingerprint, fact: storedLotFact(held) }];
@@ -10357,15 +10493,19 @@ function recordFactDivergence(held: LotFactRow, fact: LotFact, fingerprint: stri
   if (branches.length > LOT_FACT_CONFLICT_BRANCH_MAX || Buffer.byteLength(kept, "utf8") > LOT_FACT_CONFLICT_BYTES_MAX) {
     return null;
   }
+  const opens = stored === null || stored.resolution_id !== null;
+  const crowded = opens ? openFactRefusal(held.project_key, [...lotIds]) : null;
+  if (crowded !== null) throw new LotConflictFull(factIndex, crowded);
   db.run(
     `INSERT INTO roadmap_sync_conflicts
        (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons, created_seq)
      VALUES (?, ?, 1, ?, '[]', '[]', ?, '["fact_provenance"]',
        (SELECT COALESCE(MAX(created_seq), 0) + 1 FROM roadmap_sync_conflicts))
      ON CONFLICT(conflict_id) DO UPDATE SET revision = revision + 1, lot_ids = excluded.lot_ids,
-       branches = excluded.branches`,
+       branches = excluded.branches, resolution_id = NULL`,
     [conflictId, held.project_key, JSON.stringify([...lotIds].sort()), kept]
   );
+  indexConflictLots(held.project_key, conflictId, lotIds);
   log.warn(`roadmap sync: lot fact ${held.fact_id} received with two contents, conflict ${conflictId}`);
   return conflictId;
 }
@@ -10406,8 +10546,10 @@ function handleRoadmapSyncFacts(
       const verdict = judgeFact(held?.fingerprint ?? null, fingerprint);
       if (verdict === "replay") response.replayed.push(fact.fact_id);
       else if (verdict === "diverged") {
-        const conflictId = recordFactDivergence(held!, fact, fingerprint);
-        if (conflictId === null) throw new LotConflictFull(index, fact.fact_id);
+        const conflictId = recordFactDivergence(held!, fact, fingerprint, index);
+        if (conflictId === null) {
+          throw new LotConflictFull(index, `the conflict of fact '${fact.fact_id}' holds no further copy`);
+        }
         response.diverged.push({ fact_id: fact.fact_id, conflict_id: conflictId });
       } else {
         db.run(
@@ -10431,7 +10573,8 @@ function handleRoadmapSyncFacts(
     return { response: ingest() };
   } catch (error) {
     if (!(error instanceof LotConflictFull)) throw error;
-    return refuse(error.message, "lot_conflict_full", error.factIndex);
+    lotConflictRefusals += 1;
+    return { ...refuse(error.message, "lot_conflict_full", error.factIndex), status: 409 };
   }
 }
 
@@ -11513,8 +11656,8 @@ type LotMutationResult =
 
 /** Thrown inside the transaction so that a mutation overflowing its conflict writes nothing. */
 class LotMutationConflictFull extends Error {
-  constructor() {
-    super("the conflict this mutation belongs to holds no further branch");
+  constructor(message = "the conflict this mutation belongs to holds no further branch") {
+    super(message);
   }
 }
 
@@ -11590,29 +11733,56 @@ interface LotConflictRow {
   reasons: string;
 }
 
-/** Open conflicts about the shape of lots. A provenance conflict blocks no mutation and is merged into none. */
-function openLotConflicts(projectKey: string): LotConflictRow[] {
+/**
+ * Condition on `c`: an open conflict about the shape of one of the lots bound as
+ * a project key and a JSON list of lot ids. A provenance conflict blocks no
+ * mutation and is merged into none.
+ */
+const OPEN_SHAPE_CONFLICT_OF_LOTS = `c.conflict_id IN (SELECT conflict_id FROM roadmap_sync_conflict_lots
+    WHERE project_key = ? AND lot_id IN (SELECT value FROM json_each(?)))
+  AND ${OPEN_CONFLICT} AND c.conflict_id NOT LIKE 'fact:%'`;
+
+function joinsLotConflict(projectKey: string, lotIds: readonly string[]): boolean {
+  const found = db
+    .query(`SELECT 1 FROM roadmap_sync_conflicts c WHERE ${OPEN_SHAPE_CONFLICT_OF_LOTS} LIMIT 1`)
+    .get(projectKey, JSON.stringify(lotIds));
+  return found !== null;
+}
+
+/**
+ * Loads the open conflicts of these lots, at most one per lot, to merge them with
+ * one more branch. Throws before loading any when the result would pass a bound.
+ */
+function openLotConflicts(projectKey: string, lotIds: readonly string[], branch: object): LotConflictRow[] {
+  const bound = [projectKey, JSON.stringify(lotIds)];
+  const held = db
+    .query(
+      `SELECT COUNT(*) AS conflicts, COALESCE(SUM(c.branch_count), 0) AS branches, COALESCE(SUM(c.branch_bytes), 0) AS bytes
+         FROM roadmap_sync_conflicts c WHERE ${OPEN_SHAPE_CONFLICT_OF_LOTS}`
+    )
+    .get(...bound) as { conflicts: number; branches: number; bytes: number };
+  // Merging the stored lists drops one bracket pair per conflict and adds one comma each.
+  const bytes = 2 + held.bytes - held.conflicts + Buffer.byteLength(JSON.stringify(branch), "utf8");
+  if (held.branches + 1 > LOT_CONFLICT_BRANCH_MAX || bytes > LOT_CONFLICT_BYTES_MAX) throw new LotMutationConflictFull();
   return db
     .query(
-      `SELECT conflict_id, revision, lot_ids, card_ids, bases, branches, reasons FROM roadmap_sync_conflicts
-        WHERE project_key = ? AND merged_into IS NULL AND conflict_id NOT LIKE 'fact:%' ORDER BY created_seq`
+      `SELECT conflict_id, revision, lot_ids, card_ids, bases, branches, reasons FROM roadmap_sync_conflicts c
+        WHERE ${OPEN_SHAPE_CONFLICT_OF_LOTS} ORDER BY c.created_seq`
     )
-    .all(projectKey) as LotConflictRow[];
+    .all(...bound) as LotConflictRow[];
 }
 
 /** Executions named by any copy of a fact this lot holds under two contents. */
 function ambiguousExecutions(projectKey: string, lotId: string): Set<string> {
   const rows = db
     .query(
-      `SELECT c.branches FROM roadmap_sync_conflicts c, json_each(c.lot_ids) j
-        WHERE c.project_key = ? AND c.merged_into IS NULL AND c.conflict_id LIKE 'fact:%' AND j.value = ?`
+      `SELECT j.value AS execution_ref
+         FROM roadmap_sync_conflict_lots l JOIN roadmap_sync_conflicts c ON c.conflict_id = l.conflict_id,
+           json_each(c.execution_refs) j
+        WHERE l.project_key = ? AND l.lot_id = ? AND l.conflict_id LIKE 'fact:%' AND ${OPEN_CONFLICT}`
     )
-    .all(projectKey, lotId) as { branches: string }[];
-  return new Set(
-    rows.flatMap((row) =>
-      (JSON.parse(row.branches) as { fact: LotFact | null }[]).flatMap((branch) => branch.fact?.execution_ref ?? [])
-    )
-  );
+    .all(projectKey, lotId) as { execution_ref: string }[];
+  return new Set(rows.map((row) => row.execution_ref));
 }
 
 /**
@@ -11638,7 +11808,6 @@ function restsOnAmbiguousFact(
  */
 function recordLotConflict(
   projectKey: string,
-  open: readonly LotConflictRow[],
   mutation: {
     replica_id: string;
     mutation_id: string;
@@ -11650,19 +11819,18 @@ function recordLotConflict(
 ): string {
   const lists = <T>(rows: readonly LotConflictRow[], column: "lot_ids" | "card_ids" | "bases" | "branches" | "reasons") =>
     rows.flatMap((row) => JSON.parse(row[column]) as T[]);
+  const branch = {
+    replica_id: mutation.replica_id,
+    mutation_id: mutation.mutation_id,
+    mutation: JSON.parse(mutation.text) as object,
+  };
+  const tied = openLotConflicts(projectKey, mutation.lot_ids, branch);
   const linked = linkedLots(
-    [...open.map((row) => ({ lot_ids: lists<string>([row], "lot_ids") })), { lot_ids: mutation.lot_ids }],
+    [...tied.map((row) => ({ lot_ids: lists<string>([row], "lot_ids") })), { lot_ids: mutation.lot_ids }],
     mutation.lot_ids
   );
-  const tied = open.filter((row) => lists<string>([row], "lot_ids").some((id) => linked.includes(id)));
-  const branches = [
-    ...lists<object>(tied, "branches"),
-    { replica_id: mutation.replica_id, mutation_id: mutation.mutation_id, mutation: JSON.parse(mutation.text) as object },
-  ];
+  const branches = [...lists<object>(tied, "branches"), branch];
   const kept = JSON.stringify(branches);
-  if (branches.length > LOT_CONFLICT_BRANCH_MAX || Buffer.byteLength(kept, "utf8") > LOT_CONFLICT_BYTES_MAX) {
-    throw new LotMutationConflictFull();
-  }
   // The first base each lot was seen at stays: later gestures depend on it.
   const bases = new Map<string, object>();
   for (const seen of [
@@ -11672,11 +11840,14 @@ function recordLotConflict(
     if (!bases.has(seen.lot_id)) bases.set(seen.lot_id, seen);
   }
   const union = (held: string[], added: Iterable<string>) => JSON.stringify([...new Set([...held, ...added])].sort());
+  const crowded = tied.length > 0 ? null : openShapeRefusal(projectKey, mutation.replica_id);
+  if (crowded !== null) throw new LotMutationConflictFull(crowded);
   const survivor = tied[0]?.conflict_id ?? randomUUID();
+  // The creating replica is stored on insertion alone: joining a conflict does not take it over.
   db.run(
     `INSERT INTO roadmap_sync_conflicts
-       (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons, created_seq)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(created_seq), 0) + 1 FROM roadmap_sync_conflicts))
+       (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons, created_seq, created_by_replica)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(created_seq), 0) + 1 FROM roadmap_sync_conflicts), ?)
      ON CONFLICT(conflict_id) DO UPDATE SET revision = excluded.revision, lot_ids = excluded.lot_ids,
        card_ids = excluded.card_ids, bases = excluded.bases, branches = excluded.branches, reasons = excluded.reasons`,
     [
@@ -11688,11 +11859,14 @@ function recordLotConflict(
       JSON.stringify([...bases.values()]),
       kept,
       union(lists<string>(tied, "reasons"), mutation.reasons),
+      mutation.replica_id,
     ]
   );
   for (const row of tied.slice(1)) {
     db.run("UPDATE roadmap_sync_conflicts SET merged_into = ? WHERE conflict_id = ?", [survivor, row.conflict_id]);
+    db.run("DELETE FROM roadmap_sync_conflict_lots WHERE conflict_id = ?", [row.conflict_id]);
   }
+  indexConflictLots(projectKey, survivor, linked);
   log.warn(`roadmap sync: lot mutation ${mutation.mutation_id} of replica ${mutation.replica_id} held in conflict ${survivor}`);
   return survivor;
 }
@@ -11806,8 +11980,7 @@ function settleAutonomousMutation(
     }
   }
 
-  const open = openLotConflicts(projectKey);
-  const joined = open.some((row) => (JSON.parse(row.lot_ids) as string[]).some((id) => namedLots.includes(id)));
+  const joined = joinsLotConflict(projectKey, namedLots);
   const linked = new Set(namedLots);
   let moves: { id: string; lot_id: string | null; queue: number | null }[] = [];
   if (proposal.ok && reasons.size === 0 && !joined) {
@@ -11857,7 +12030,7 @@ function settleAutonomousMutation(
   const conflicted = joined || reasons.size > 0;
   let conflictId: string | undefined;
   if (conflicted) {
-    conflictId = recordLotConflict(projectKey, open, {
+    conflictId = recordLotConflict(projectKey, {
       replica_id: replicaId,
       mutation_id: mutationId,
       delta: sent,
@@ -11955,6 +12128,7 @@ function applyAutonomousLotMutation(
     return "error" in result ? refused(result) : result;
   } catch (error) {
     if (error instanceof LotMutationConflictFull) {
+      lotConflictRefusals += 1;
       return refused({ error: error.message, status: 409, code: "lot_conflict_full" });
     }
     log.error(`${route}: v3 lot mutation write failed`, error);
@@ -12096,8 +12270,8 @@ function handleRoadmapSyncLock(body: RoadmapSyncLockRequest): SyncLockResult {
  * directly, so it holds no cursor and no conflicts of its own.
  */
 function handleRoadmapSyncStatus(): RoadmapSyncStatus {
-  if (BROKER_MODE === "local") return { mode: "local" };
-  if (BROKER_MODE === "remote") return { mode: "upstream" };
+  if (BROKER_MODE === "local") return { mode: "local", ...lotConflictStatus() };
+  if (BROKER_MODE === "remote") return { mode: "upstream", ...lotConflictStatus() };
   // `conflicts`, `pending_push` and `refused` are BROKER-WIDE, every project
   // included: a replica mirrors every project its upstream carries, and the
   // operator's badge must not hide work waiting under another project_key.

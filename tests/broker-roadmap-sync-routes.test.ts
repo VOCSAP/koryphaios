@@ -3855,6 +3855,7 @@ test("with the offline flag off, health, pull, push and queue-delta v2 answer as
   expect(Object.keys(on).filter((key) => !(key in off))).toEqual(["lot_offline_protocol"]);
   expect([on.lot_offline_protocol, "lot_offline_protocol" in off]).toEqual([1, false]);
 
+  expect((await post(`${shared.url}/roadmap/sync/status`, {})).body).toEqual({ mode: "local" });
   const page = await pullFacts(shared, 0);
   expect(Object.keys(page.body).sort()).toEqual(
     ["items", "lot_protocol", "lot_queue_revs", "lots", "next_rev", "queue_revs"].sort()
@@ -3933,8 +3934,22 @@ test("facts are stored once, and a divergent copy opens one conflict that never 
     foreign,
   ]);
 
-  const twice = await pushFacts(offline, [sendFact(project, "batch-fact"), sendFact(project, "batch-fact", "again")]);
-  expect([twice.body.accepted, twice.body.diverged?.length]).toEqual([["batch-fact"], 1]);
+  expect(
+    offlineRows<{ lot_id: string }>(
+      offline,
+      "SELECT lot_id FROM roadmap_sync_conflict_lots WHERE conflict_id = 'fact:diverge-fact' ORDER BY lot_id"
+    ).map((row) => row.lot_id)
+  ).toEqual(["fact-lot", "fact-lot-two"]);
+  expect(
+    offlineRows(
+      offline,
+      `SELECT branch_count, branch_bytes - length(CAST(branches AS BLOB)) AS drift, execution_refs
+         FROM roadmap_sync_conflicts WHERE conflict_id = 'fact:diverge-fact'`
+    )
+  ).toEqual([{ branch_count: 4, drift: 0, execution_refs: '["fact-run"]' }]);
+
+  const batched =await pushFacts(offline, [sendFact(project, "batch-fact"), sendFact(project, "batch-fact", "again")]);
+  expect([batched.body.accepted, batched.body.diverged?.length]).toEqual([["batch-fact"], 1]);
 }, 30_000);
 
 test("a facts batch is refused whole on a closed-list, project, lot, identifier or origin fault", async () => {
@@ -4032,7 +4047,7 @@ test("a fact conflict at its branch bound refuses the whole batch and still take
   expect((await pushFacts(offline, [copy(3)])).body.diverged?.length).toBe(1);
   const refused = await pushFacts(offline, [sendFact(project, "bound-count-fresh"), copy(16)]);
 
-  expect([refused.status, refused.body.code, refused.body.fact_index]).toEqual([400, "lot_conflict_full", 1]);
+  expect([refused.status, refused.body.code, refused.body.fact_index]).toEqual([409, "lot_conflict_full", 1]);
   expect([factCount(offline, project), factConflict("bound-count").revision, branchCount("bound-count")]).toEqual([1, 15, 16]);
 }, 30_000);
 
@@ -4050,7 +4065,7 @@ test("a fact conflict at its byte bound refuses the whole batch before its branc
 
   const refused = await pushFacts(offline, [sendFact(project, "bound-bytes-fresh"), copy(15)]);
 
-  expect([refused.status, refused.body.code, refused.body.fact_index]).toEqual([400, "lot_conflict_full", 1]);
+  expect([refused.status, refused.body.code, refused.body.fact_index]).toEqual([409, "lot_conflict_full", 1]);
   expect([factCount(offline, project), factConflict("bound-bytes").revision, branchCount("bound-bytes")]).toEqual([1, 14, 15]);
   expect(Buffer.byteLength(factConflict("bound-bytes").branches, "utf8")).toBeLessThanOrEqual(1_048_576);
 }, 30_000);
@@ -4414,6 +4429,10 @@ test("a later mutation on a conflicted lot joins the conflict, and one tying two
     { id: older!.id, revision: 3, lots: [lot("a"), lot("b")], merged_into: null, branches: 4 },
     { id: newer!.id, revision: 2, merged_into: older!.id },
   ]);
+  expect(indexedLots(project)).toEqual([
+    [lot("a"), older!.id],
+    [lot("b"), older!.id],
+  ]);
 }, 30_000);
 
 test("a mutation on a purged lot id conflicts and creates nothing, a plain creation included", async () => {
@@ -4620,24 +4639,332 @@ test("a lot made offline keeps its creator, shows it as relayed, and takes a bas
 }, 30_000);
 
 test("an expired closed lot an open conflict names is not purged", async () => {
-  const { project, lot } = await offlineProject("kept", ["named", "plain"]);
+  const { project, lot } = await offlineProject("kept", ["merged", "plain", "resolved"]);
   lotSql(offline, "UPDATE roadmap_lots SET closed_at = '2000-01-01T00:00:00.000Z', color = NULL WHERE project_key = ?", project);
-  lotSql(
-    offline,
-    `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
-     VALUES (?, ?, 1, ?, '[]', '[]', '[]', '["name"]')`,
-    "kept-conflict",
-    project,
-    JSON.stringify([lot("named")])
-  );
+  for (const key of ["merged", "resolved"]) {
+    lotSql(
+      offline,
+      `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
+       VALUES (?, ?, 1, ?, '[]', '[]', '[]', '["name"]')`,
+      `kept-${key}`,
+      project,
+      JSON.stringify([lot(key)])
+    );
+    lotSql(
+      offline,
+      "INSERT INTO roadmap_sync_conflict_lots (project_key, lot_id, conflict_id) VALUES (?, ?, ?)",
+      project,
+      lot(key),
+      `kept-${key}`
+    );
+  }
   const sweep = async () => {
     await fetch(`${offline.url}/admin/purge-messages`, { headers: { authorization: `Bearer ${TOKEN}` } });
     return lotNames(project).map(([id]) => id);
   };
 
-  expect(await sweep()).toEqual([lot("named")]);
-  lotSql(offline, "UPDATE roadmap_sync_conflicts SET merged_into = 'other' WHERE conflict_id = 'kept-conflict'");
+  expect(await sweep()).toEqual([lot("merged"), lot("resolved")]);
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET merged_into = 'other' WHERE conflict_id = 'kept-merged'");
+  expect(await sweep()).toEqual([lot("resolved")]);
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET resolution_id = 'settled' WHERE conflict_id = 'kept-resolved'");
   expect(await sweep()).toEqual([]);
+}, 30_000);
+
+const indexedLots = (project: string) =>
+  offlineRows<{ lot_id: string; conflict_id: string }>(
+    offline,
+    "SELECT lot_id, conflict_id FROM roadmap_sync_conflict_lots WHERE project_key = ? ORDER BY lot_id, conflict_id",
+    project
+  ).map((row) => [row.lot_id, row.conflict_id]);
+
+const conflictCounts = async () =>
+  (await post<RoadmapSyncStatus>(`${offline.url}/roadmap/sync/status`, {})).body.lot_conflicts!;
+
+/** A rename of a lot sent with an unknown base, which conflicts whatever the lot holds. */
+const unseen = (project: string, lotIds: string[], replica_id = R1) =>
+  mutate({
+    ...envelope(
+      project,
+      lotIds.map((id) => lotEntry(project, id, null)),
+      lotIds.map((id) => renameLot(id, "mine")),
+      []
+    ),
+    replica_id,
+  });
+
+test("an upstream opens 32 shape conflicts per relaying replica and 64 per project, and only a creation is refused", async () => {
+  const project = queueProject("shape-bound");
+  const open = (n: number, replica?: string) => unseen(project, [`shape-${n}`], replica);
+  const before = await conflictCounts();
+  for (let i = 0; i < 32; i += 1) expect((await open(i)).body.outcome).toBe("conflict");
+  const full = conflictsOf(project);
+
+  const refused = await open(32);
+
+  expect([refused.status, refused.body.code]).toEqual([409, "lot_conflict_full"]);
+  expect([conflictsOf(project), receiptCount(offline, project), indexedLots(project).length]).toEqual([full, 32, 32]);
+  expect((await open(0)).body.conflict_id).toBe(full[0]!.id);
+  expect((await unseen(project, ["shape-1", "shape-2"])).body.conflict_id).toBe(full[1]!.id);
+  expect((await open(32)).body.outcome).toBe("conflict");
+  expect((await open(33)).status).toBe(409);
+  expect((await open(3, R2)).body.conflict_id).toBe(full[3]!.id);
+  expect((await open(33)).status).toBe(409);
+
+  for (let i = 100; i < 132; i += 1) expect((await open(i, R2)).body.outcome).toBe("conflict");
+  const over = await open(200, "replica-three");
+  expect([over.status, over.body.code]).toEqual([409, "lot_conflict_full"]);
+  expect((await open(100, "replica-three")).body.outcome).toBe("conflict");
+
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET resolution_id = 'settled' WHERE conflict_id = ?", full[0]!.id);
+  const reopened = await open(0, "replica-three");
+  expect([reopened.body.outcome, reopened.body.conflict_id === full[0]!.id]).toEqual(["conflict", false]);
+
+  const after = await conflictCounts();
+  expect([after.open_shape - before.open_shape, after.refused - before.refused]).toEqual([64, 4]);
+}, 60_000);
+
+/** A fact and a copy of it with another content: pushing both opens its provenance conflict. */
+const twice = (project: string, id: string, lot_id = "fact-lot"): LotFact[] => [
+  { ...sendFact(project, id), lot_id },
+  { ...sendFact(project, id, "another-card"), lot_id },
+];
+
+test("a lot holds 16 open fact conflicts at most, and the batch opening one more is refused whole", async () => {
+  const project = queueProject("fact-bound-lot");
+  const filled = await pushFacts(offline, Array.from({ length: 15 }, (_, i) => twice(project, `per-lot-${i}`)).flat());
+  expect([filled.status, filled.body.diverged?.length]).toEqual([200, 15]);
+  const before = await conflictCounts();
+
+  const batch = await pushFacts(offline, [...twice(project, "per-lot-15"), ...twice(project, "per-lot-16")]);
+
+  expect([batch.status, batch.body.code, batch.body.fact_index]).toEqual([409, "lot_conflict_full", 3]);
+  expect([factCount(offline, project), indexedLots(project).length]).toEqual([15, 15]);
+  expect((await pushFacts(offline, twice(project, "per-lot-15"))).status).toBe(200);
+  expect((await pushFacts(offline, [sendFact(project, "per-lot-0", "third-card")])).body.diverged?.length).toBe(1);
+  expect((await pushFacts(offline, twice(project, "per-lot-other", "other-lot"))).status).toBe(200);
+  const [held, copy] = twice(project, "per-lot-cross", "other-lot");
+  await pushFacts(offline, [held]);
+  expect((await pushFacts(offline, [{ ...copy!, lot_id: "fact-lot" }])).status).toBe(409);
+
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET resolution_id = 'settled' WHERE conflict_id = 'fact:per-lot-0'");
+  expect((await pushFacts(offline, twice(project, "per-lot-16"))).status).toBe(200);
+  const reopening = await pushFacts(offline, [{ ...sendFact(project, "per-lot-0", "fourth-card") }]);
+  expect([reopening.status, reopening.body.code, reopening.body.fact_index]).toEqual([409, "lot_conflict_full", 0]);
+  expect((await conflictCounts()).refused - before.refused).toBe(3);
+}, 60_000);
+
+test("a project holds 256 open fact conflicts at most, whatever the lots", async () => {
+  const project = queueProject("fact-bound-project");
+  const pairs = Array.from({ length: 256 }, (_, i) => twice(project, `per-project-${i}`, `crowd-${i % 16}`));
+  const before = await conflictCounts();
+  for (const half of [pairs.slice(0, 128), pairs.slice(128)]) {
+    expect((await pushFacts(offline, half.flat())).status).toBe(200);
+  }
+
+  const over = await pushFacts(offline, twice(project, "per-project-over", "crowd-free"));
+
+  expect([over.status, over.body.code, over.body.fact_index]).toEqual([409, "lot_conflict_full", 1]);
+  expect(factCount(offline, project)).toBe(256);
+  expect((await pushFacts(offline, [sendFact(project, "per-project-0", "third-card")])).status).toBe(200);
+  expect((await conflictCounts()).open_fact - before.open_fact).toBe(256);
+}, 60_000);
+
+test("a resolved provenance conflict no longer makes its execution ambiguous", async () => {
+  const { project, lot } = await offlineProject("settled", ["a"]);
+  const run: LotFact = {
+    ...factIdentity(project, "settled-start"),
+    lot_id: lot("a"),
+    execution_ref: "settled-run",
+    kind: "start",
+    frontier: { seen_facts: [], accepted_closed_predecessors: [] },
+    payload: { epoch: 1 },
+  };
+  await pushFacts(offline, [run]);
+  await pushFacts(offline, [{ ...run, payload: { epoch: 2 } } as LotFact]);
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET resolution_id = 'settled' WHERE conflict_id = 'fact:settled-start'");
+
+  const closed = await mutate(
+    envelope(project, [lotEntry(project, lot("a"), seenLot(project, lot("a")), ["settled-run"])], [closeLot(lot("a"))], [])
+  );
+
+  expect(closed.body.outcome).toBe("applied");
+}, 30_000);
+
+test("a copy not held yet reopens a resolved provenance conflict, a replayed one does not", async () => {
+  const { project, lot } = await offlineProject("reopen", ["a"]);
+  const run: LotFact = {
+    ...factIdentity(project, "reopen-start"),
+    lot_id: lot("a"),
+    execution_ref: "reopen-run",
+    kind: "start",
+    frontier: { seen_facts: [], accepted_closed_predecessors: [] },
+    payload: { epoch: 1 },
+  };
+  const second = { ...run, payload: { epoch: 2 } } as LotFact;
+  const third = { ...run, execution_ref: "reopen-run-late", payload: { epoch: 3 } } as LotFact;
+  await pushFacts(offline, [run]);
+  await pushFacts(offline, [second]);
+  const resolution = () =>
+    offlineRows<{ resolution_id: string | null }>(
+      offline,
+      "SELECT resolution_id FROM roadmap_sync_conflicts WHERE conflict_id = 'fact:reopen-start'"
+    )[0]!.resolution_id;
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET resolution_id = 'settled' WHERE conflict_id = 'fact:reopen-start'");
+
+  await pushFacts(offline, [second]);
+  expect(resolution()).toBe("settled");
+  await pushFacts(offline, [third]);
+  expect(resolution()).toBe(null);
+
+  // The base already saw the first run: only the run named by the late copy is new and doubtful.
+  const base = seenLot(project, lot("a"));
+  const closed = await mutate(
+    envelope(
+      project,
+      [
+        lotEntry(project, lot("a"), { ...base, snapshot: { ...base.snapshot, execution_refs: ["reopen-run"] } }, [
+          "reopen-run",
+          "reopen-run-late",
+        ]),
+      ],
+      [closeLot(lot("a"))],
+      []
+    )
+  );
+  expect(closed.body.reasons).toEqual(["fact_provenance"]);
+}, 30_000);
+
+/** The stored sizes of the shape conflicts of a project, beside what their branches measure. */
+const conflictSizes = (project: string) =>
+  offlineRows<{ branch_count: number; branch_bytes: number; measured: number; branches: string }>(
+    offline,
+    `SELECT branch_count, branch_bytes, length(CAST(branches AS BLOB)) AS measured, branches
+       FROM roadmap_sync_conflicts WHERE project_key = ? ORDER BY created_seq`,
+    project
+  );
+
+test("a join past a bound is refused on the stored sizes, before any conflict is loaded", async () => {
+  const { project, lot } = await offlineProject("sizes", ["a"]);
+  const stale = [lotEntry(project, lot("a"))];
+  renameUpstream(project, lot("a"), "theirs");
+  const push = () => mutate(envelope(project, stale, [renameLot(lot("a"), "mine")], []));
+  await push();
+  const first = conflictSizes(project)[0]!;
+  expect([first.branch_count, first.branch_bytes]).toEqual([1, first.measured]);
+  const branch = first.measured - 2;
+  const stored = (count: number, bytes: number) =>
+    lotSql(
+      offline,
+      "UPDATE roadmap_sync_conflicts SET branch_count = ?, branch_bytes = ? WHERE project_key = ?",
+      count,
+      bytes,
+      project
+    );
+  // Unreadable branches can only be stored with the trigger that derives from them set aside.
+  const overwrite = (branches: string) => {
+    const db = openBrokerDb(offline.dbPath);
+    try {
+      const { sql } = db.query("SELECT sql FROM sqlite_master WHERE name = 'roadmap_sync_conflict_derived_au'").get() as {
+        sql: string;
+      };
+      db.run("DROP TRIGGER roadmap_sync_conflict_derived_au");
+      db.run("UPDATE roadmap_sync_conflicts SET branches = ? WHERE project_key = ?", [branches, project]);
+      db.run(sql);
+    } finally {
+      db.close();
+    }
+  };
+
+  overwrite("unreadable");
+  stored(16, 100);
+  const full = await push();
+  overwrite(first.branches);
+  stored(1, 4_194_304 - branch);
+  const heavy = await push();
+  expect([full.status, full.body.code, heavy.status, heavy.body.code]).toEqual([
+    409,
+    "lot_conflict_full",
+    409,
+    "lot_conflict_full",
+  ]);
+
+  stored(1, 4_194_303 - branch);
+  expect((await push()).body.outcome).toBe("conflict");
+  const joined = conflictSizes(project)[0]!;
+  expect([joined.branch_count, joined.branch_bytes]).toEqual([2, joined.measured]);
+}, 30_000);
+
+test("the database derives the sizes and executions of a conflict rewritten in as many bytes", async () => {
+  const { project, lot } = await offlineProject("derived", ["facts", "shape"]);
+  const stale = [lotEntry(project, lot("shape"))];
+  renameUpstream(project, lot("shape"), "theirs");
+  const push = () => mutate(envelope(project, stale, [renameLot(lot("shape"), "mine")], []));
+  await push();
+  const bytes = conflictSizes(project)[0]!.measured;
+  const sixteen = (pad: number) => JSON.stringify([{ pad: "x".repeat(pad) }, ...Array(15).fill({})]);
+
+  lotSql(
+    offline,
+    "UPDATE roadmap_sync_conflicts SET branches = ? WHERE project_key = ?",
+    sixteen(bytes - sixteen(0).length),
+    project
+  );
+
+  const rewritten = conflictSizes(project)[0]!;
+  expect([rewritten.branch_count, rewritten.branch_bytes]).toEqual([16, bytes]);
+  expect((await push()).body.code).toBe("lot_conflict_full");
+
+  const run: LotFact = {
+    ...factIdentity(project, "derived-start"),
+    lot_id: lot("facts"),
+    execution_ref: "derived-run",
+    kind: "start",
+    frontier: { seen_facts: [], accepted_closed_predecessors: [] },
+    payload: { epoch: 1 },
+  };
+  await pushFacts(offline, [run]);
+  await pushFacts(offline, [{ ...run, payload: { epoch: 2 } } as LotFact]);
+  lotSql(
+    offline,
+    "UPDATE roadmap_sync_conflicts SET branches = replace(branches, 'derived-run', 'derived-ran') WHERE conflict_id = 'fact:derived-start'"
+  );
+  const base = seenLot(project, lot("facts"));
+  const closed = await mutate(
+    envelope(
+      project,
+      [
+        lotEntry(project, lot("facts"), { ...base, snapshot: { ...base.snapshot, execution_refs: ["derived-run"] } }, [
+          "derived-ran",
+          "derived-run",
+        ]),
+      ],
+      [closeLot(lot("facts"))],
+      []
+    )
+  );
+  expect(closed.body.reasons).toEqual(["fact_provenance"]);
+}, 30_000);
+
+test("rename and close answer the relayed creator of a lot, and the export keeps the canonical one", async () => {
+  const { project, lot } = await offlineProject("shown", []);
+  const create = { op: "create", lot_id: lot("made"), name: "made", color: 2, created_by: "deck", created_at: "2026-01-05T00:00:00.000Z" };
+  const made = await mutate(envelope(project, [lotEntry(project, lot("made"), { kind: "new" })], [create], []));
+  const shown = made.body.lots![0]!.snapshot!.created_by;
+  const write = (route: string, extra: Record<string, unknown> = {}) =>
+    post<{ lot: RoadmapLot }>(
+      `${offline.url}/roadmap/lot/${route}`,
+      deckAuthored({ project_key: project, lot_id: lot("made"), ...extra })
+    );
+
+  const renamed = await write("rename", { name: "renamed" });
+  const closed = await write("close");
+
+  expect(shown).toMatch(/^via:.+:deck$/);
+  expect([renamed.body.lot?.created_by, closed.body.lot?.created_by]).toEqual([shown, shown]);
+  const exported = await fetch(`${offline.url}/roadmap/export?project_key=${encodeURIComponent(project)}`, {
+    headers: { authorization: `Bearer ${TOKEN}` },
+  });
+  expect(((await exported.json()) as { lots: RoadmapLot[] }).lots.map((entry) => entry.created_by)).toEqual(["deck"]);
 }, 30_000);
 
 const rawMutation = async (text: string) => {
