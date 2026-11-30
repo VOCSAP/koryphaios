@@ -67,6 +67,7 @@ export const FACE_GEOMETRY = {
   perdu: { eyes: EYES.tragic, brows: BROWS.tragic, mouth: MOUTHS.tragic, crack: false, halo: false, tilt: 0 },
   courrier: { eyes: EYES.neutral, brows: BROWS.neutral, mouth: MOUTHS.neutral, gaze: { dx: 5, dy: -3 }, crack: false, halo: false, tilt: 0 },
   travaille: { eyes: EYES.comic, brows: BROWS.raised, mouth: MOUTHS.smile, gaze: { dx: -5, dy: -1.5 }, crack: false, halo: false, tilt: 0 },
+  fond: { eyes: EYES.neutral, brows: BROWS.neutral, mouth: MOUTHS.neutral, crack: false, halo: false, tilt: 0 },
   endormi: { eyes: EYES.half, brows: BROWS.relaxed, mouth: MOUTHS.slit, crack: false, halo: false, tilt: 0 },
   seul: { eyes: EYES.shut, brows: BROWS.low, mouth: MOUTHS.slitLow, crack: false, halo: false, tilt: -12 }
 } as const satisfies Record<AvatarFace, FaceGeometry>

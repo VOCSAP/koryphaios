@@ -26,7 +26,8 @@ function projectSummary(summary: AvatarSummary, locale: SupportedLocale): Avatar
       unknown: summary.counters.unknown,
       waiting: summary.counters.waiting,
       exited: summary.counters.exited,
-      rateLimited: summary.counters.rateLimited
+      rateLimited: summary.counters.rateLimited,
+      background: summary.counters.background
     },
     unread: summary.unread,
     decks: summary.decks.map((deck) => ({
@@ -40,7 +41,8 @@ function projectSummary(summary: AvatarSummary, locale: SupportedLocale): Avatar
         unknown: deck.counters.unknown,
         waiting: deck.counters.waiting,
         exited: deck.counters.exited,
-        rateLimited: deck.counters.rateLimited
+        rateLimited: deck.counters.rateLimited,
+        background: deck.counters.background
       },
       unread: deck.unread,
       suspect: deck.suspect,

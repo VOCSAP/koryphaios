@@ -27,8 +27,9 @@ function session(overrides: Partial<SessionRuntime>): SessionRuntime {
     needsAttention: false,
     claudeLaunch: true,
     liveStatus: null,
+    backgroundCounts: null,
     ...overrides
-  }
+  } as SessionRuntime
 }
 
 test('projects every live SessionRuntime state into distinct Avatar counters', () => {
@@ -48,10 +49,36 @@ test('projects every live SessionRuntime state into distinct Avatar counters', (
       unknown: 1,
       waiting: 1,
       exited: 1,
-      rateLimited: 1
+      rateLimited: 1,
+      background: 0
     },
     unread: 0
   })
+})
+
+test('a session that is not working and still runs shells or sub-agents is counted as background, inside its own bucket', () => {
+  const shell = { subagents: 0, shells: 1 }
+  const subagent = { subagents: 2, shells: 0 }
+  const projection = projectAvatarCounters([
+    session({ id: 'idle-shell', activity: 'idle', backgroundCounts: shell }),
+    session({ id: 'unknown-subagent', activity: 'unknown', backgroundCounts: subagent }),
+    session({ id: 'idle-nothing', activity: 'idle', backgroundCounts: { subagents: 0, shells: 0 } }),
+    session({ id: 'idle-unreported', activity: 'idle', backgroundCounts: null })
+  ])
+
+  expect(projection.counters).toMatchObject({ idle: 3, unknown: 1, background: 2 })
+})
+
+test('a working, waiting, rate-limited or exited session never counts as background', () => {
+  const backgroundCounts = { subagents: 1, shells: 1 }
+  const projection = projectAvatarCounters([
+    session({ id: 'working', activity: 'working', backgroundCounts }),
+    session({ id: 'waiting', activity: 'idle', needsAttention: true, backgroundCounts }),
+    session({ id: 'limited', activity: 'idle', rateLimited: true, backgroundCounts }),
+    session({ id: 'exited', activity: 'idle', status: 'exited', backgroundCounts })
+  ])
+
+  expect(projection.counters.background).toBe(0)
 })
 
 test('prioritizes exited, attention, and rate-limited states over activity', () => {
@@ -67,7 +94,8 @@ test('prioritizes exited, attention, and rate-limited states over activity', () 
     unknown: 0,
     waiting: 1,
     exited: 1,
-    rateLimited: 1
+    rateLimited: 1,
+    background: 0
   })
 })
 

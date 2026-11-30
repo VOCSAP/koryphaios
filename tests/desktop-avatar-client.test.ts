@@ -58,8 +58,9 @@ async function closeResponseServer(server: Server): Promise<void> {
   await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
 }
 
-function session(activity: SessionRuntime['activity']): SessionRuntime {
-  return { status: 'running', activity, rateLimited: false, needsAttention: false } as SessionRuntime
+function session(activity: SessionRuntime['activity'], shells = 0): SessionRuntime {
+  const backgroundCounts = { subagents: 0, shells }
+  return { status: 'running', activity, rateLimited: false, needsAttention: false, backgroundCounts } as SessionRuntime
 }
 
 class FakeClientSocket extends EventEmitter implements AvatarClientSocket {
@@ -242,7 +243,7 @@ test('attaches, binds, pushes state on change and repeats it every five seconds'
     path: '/state',
     body: {
       identity,
-      counters: { working: 1, idle: 2, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 },
+      counters: { working: 1, idle: 2, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 },
       unread: 0
     }
   })
@@ -252,6 +253,22 @@ test('attaches, binds, pushes state on change and repeats it every five seconds'
   expect(paths(posts)).toEqual(['/attach', '/state', '/state', '/state'])
   expect(posts[3]!.body).toEqual(posts[2]!.body)
   expect(sockets).toHaveLength(1)
+  await client.stop()
+})
+
+test('pushes the state when only the background count of a session changes', async () => {
+  const { client, posts, live } = harness()
+  live.sessions = [session('idle', 1)]
+  client.start()
+  await flush()
+  live.sessions = [session('idle')]
+  client.sessionsChanged()
+  await flush()
+
+  expect(posts.filter((post) => post.path === '/state').map((post) => (post.body as { counters: object }).counters)).toEqual([
+    expect.objectContaining({ idle: 1, background: 1 }),
+    expect.objectContaining({ idle: 1, background: 0 })
+  ])
   await client.stop()
 })
 
@@ -395,7 +412,7 @@ test('pushes the pending Courrier requests and the unread inbox it is given, neu
   await flush()
   expect(posts.at(-1)).toEqual({
     path: '/state',
-    body: { identity, counters: { working: 0, idle: 0, unknown: 0, waiting: 1, exited: 0, rateLimited: 0 }, unread: 3 }
+    body: { identity, counters: { working: 0, idle: 0, unknown: 0, waiting: 1, exited: 0, rateLimited: 0, background: 0 }, unread: 3 }
   })
   await client.stop()
 })

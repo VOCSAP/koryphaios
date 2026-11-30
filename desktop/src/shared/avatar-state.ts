@@ -1,7 +1,7 @@
 export const AVATAR_HEARTBEAT_MS = 5_000
 export const AVATAR_SUSPECT_AFTER_MS = 15_000
 
-export type AvatarFace = 'panne' | 'reclame' | 'perdu' | 'courrier' | 'travaille' | 'endormi' | 'seul'
+export type AvatarFace = 'panne' | 'reclame' | 'perdu' | 'courrier' | 'travaille' | 'fond' | 'endormi' | 'seul'
 
 export interface AvatarDeckIdentity {
   deckRunId: string
@@ -15,6 +15,8 @@ export interface AvatarDeckCounters {
   waiting: number
   exited: number
   rateLimited: number
+  /** The idle or unknown sessions that still run background shells or sub-agents: a subset, not a seventh bucket. */
+  background: number
 }
 
 export interface AvatarDeckSnapshot {
@@ -69,7 +71,8 @@ const ZERO_COUNTERS: AvatarDeckCounters = {
   unknown: 0,
   waiting: 0,
   exited: 0,
-  rateLimited: 0
+  rateLimited: 0,
+  background: 0
 }
 
 type UrgentAvatarFace = 'panne' | 'reclame' | 'perdu'
@@ -100,7 +103,8 @@ function addCounters(left: AvatarDeckCounters, right: AvatarDeckCounters): Avata
     unknown: left.unknown + right.unknown,
     waiting: left.waiting + right.waiting,
     exited: left.exited + right.exited,
-    rateLimited: left.rateLimited + right.rateLimited
+    rateLimited: left.rateLimited + right.rateLimited,
+    background: left.background + right.background
   }
 }
 
@@ -194,6 +198,7 @@ export class AvatarState {
     if (urgent !== null) return { face: urgent[0], counters, unread, decks, manualStop }
     if (unread > 0) return { face: 'courrier', counters, unread, decks, manualStop }
     if (counters.working > 0) return { face: 'travaille', counters, unread, decks, manualStop }
+    if (counters.background > 0) return { face: 'fond', counters, unread, decks, manualStop }
     return { face: 'endormi', counters, unread, decks, manualStop }
   }
 }

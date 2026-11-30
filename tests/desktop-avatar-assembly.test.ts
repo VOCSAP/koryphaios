@@ -256,7 +256,7 @@ describe('Avatar assembly', () => {
     const window = await s.open()
     s.assembly.state.receiveSnapshot({
       identity: { deckRunId: 'deck-run-1', broker_url: 'http://127.0.0.1:7899' },
-      counters: { working: 0, idle: 0, unknown: 0, waiting: 1, exited: 0, rateLimited: 0 },
+      counters: { working: 0, idle: 0, unknown: 0, waiting: 1, exited: 0, rateLimited: 0, background: 0 },
       unread: 0
     })
 
@@ -269,7 +269,7 @@ describe('Avatar assembly', () => {
   test('a double-click is forwarded while a Deck waits even if another Deck shows the panne face', async () => {
     const s = setup()
     const window = await s.open()
-    const counters = { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 }
+    const counters = { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 }
     s.assembly.state.receiveSnapshot({
       identity: { deckRunId: 'deck-waiting', broker_url: 'http://127.0.0.1:7899' },
       counters: { ...counters, waiting: 1 },
@@ -393,7 +393,7 @@ describe('Avatar assembly', () => {
     const deck = { deckRunId: 'deck-1', broker_url: 'http://127.0.0.1:7899' }
     s.assembly.state.receiveSnapshot({
       identity: deck,
-      counters: { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 },
+      counters: { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 },
       unread: 4
     })
 

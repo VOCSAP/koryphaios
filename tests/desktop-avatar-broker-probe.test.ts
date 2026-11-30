@@ -223,7 +223,7 @@ test('a Deck /state heartbeat does not heal an unreachable broker', async () => 
   const state = new AvatarState({ now: () => 0 })
   const snapshot = {
     identity: { deckRunId: 'deck-run-1', broker_url: localBroker },
-    counters: { working: 1, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 },
+    counters: { working: 1, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 },
     unread: 0
   }
   state.receiveSnapshot(snapshot)

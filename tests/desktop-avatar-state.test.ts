@@ -19,7 +19,7 @@ function snapshot(
 ): AvatarDeckSnapshot {
   return {
     identity: identity(deckRunId, broker_url),
-    counters: { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, ...counters },
+    counters: { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0, ...counters },
     unread: 0
   }
 }
@@ -72,6 +72,30 @@ test('a valid snapshot restores freshness and preserves priority ordering', () =
   expect(state.summary().face).toBe('travaille')
 })
 
+test('background work shows its own face: under work and every urgent state, over sleep', () => {
+  const state = new AvatarState({ now: () => 0 })
+  const face = (counters: Partial<AvatarDeckSnapshot['counters']>, unread = 0): string => {
+    state.receiveSnapshot({ ...snapshot('run-a', { idle: 1, ...counters }), unread })
+    return state.summary().face
+  }
+
+  expect(face({ background: 1 })).toBe('fond')
+  expect(face({ background: 1, working: 1 })).toBe('travaille')
+  expect(face({ background: 1 }, 1)).toBe('courrier')
+  expect(face({ background: 1, rateLimited: 1 })).toBe('perdu')
+  expect(face({ background: 1, waiting: 1 })).toBe('reclame')
+  expect(face({ background: 0 })).toBe('endormi')
+})
+
+test('one Deck running only in the background is seen beside a quiet one, and the totals add up', () => {
+  const state = new AvatarState({ now: () => 0 })
+  state.receiveSnapshot(snapshot('run-a', { idle: 1 }))
+  state.receiveSnapshot(snapshot('run-b', { idle: 2, background: 2 }))
+  state.receiveSnapshot(snapshot('run-c', { idle: 1, background: 1 }))
+
+  expect(state.summary()).toMatchObject({ face: 'fond', counters: { idle: 4, background: 3 } })
+})
+
 test('keeps broker failures independent from state heartbeats', () => {
   const state = new AvatarState({ now: () => 0 })
   state.receiveSnapshot(snapshot('run-a', { working: 1 }))
@@ -118,7 +142,7 @@ test('scopes broker failure to its Deck and aggregates every Deck contribution',
 
   const summary = state.summary()
   expect(summary.face).toBe('panne')
-  expect(summary.counters).toEqual({ working: 2, idle: 4, unknown: 1, waiting: 1, exited: 0, rateLimited: 0 })
+  expect(summary.counters).toEqual({ working: 2, idle: 4, unknown: 1, waiting: 1, exited: 0, rateLimited: 0, background: 0 })
   expect(summary.unread).toBe(8)
   expect(summary.decks).toEqual(expect.arrayContaining([
     expect.objectContaining({ identity: identity('run-a', failedBroker), brokerReachable: false, torchOut: true }),
@@ -129,7 +153,7 @@ test('scopes broker failure to its Deck and aggregates every Deck contribution',
 test('prioritizes waiting work over failed, unread, and active counts', () => {
   const state = new AvatarState({ now: () => 0 })
   state.receiveSnapshot({
-    ...snapshot('run-a', { working: 1, waiting: 1, exited: 1, rateLimited: 1 }),
+    ...snapshot('run-a', { working: 1, waiting: 1, exited: 1, rateLimited: 1, background: 0 }),
     unread: 1
   })
 

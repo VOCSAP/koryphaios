@@ -3,7 +3,7 @@ import { avatarFaceCopy } from '../desktop/src/main/avatar-face-copy.ts'
 import { AvatarState, type AvatarDeckCounters, type AvatarDeckStatus, type AvatarFace, type AvatarSummary } from '../desktop/src/shared/avatar-state.ts'
 import { SUPPORTED_LOCALES } from '../desktop/src/main/i18n.ts'
 
-const ZERO: AvatarDeckCounters = { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 }
+const ZERO: AvatarDeckCounters = { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 }
 
 function deck(patch: Partial<AvatarDeckStatus> = {}): AvatarDeckStatus {
   return {
@@ -31,7 +31,8 @@ test('a manual broker stop names itself instead of counting silent Decks, in Eng
   expect(en).not.toBe(avatarFaceCopy({ ...stopped, manualStop: false }, 'en').title)
 })
 
-const SEVEN: Record<AvatarFace, AvatarSummary> = {
+const PER_FACE: Record<AvatarFace, AvatarSummary> = {
+  fond: summary('fond', { counters: { ...ZERO, idle: 4, background: 3 } }),
   panne: summary('panne', { decks: [deck({ torchOut: true }), deck({ torchOut: true }), deck()] }),
   reclame: summary('reclame', { counters: { ...ZERO, waiting: 3 } }),
   perdu: summary('perdu', { counters: { ...ZERO, exited: 3, rateLimited: 4 } }),
@@ -42,7 +43,7 @@ const SEVEN: Record<AvatarFace, AvatarSummary> = {
 }
 
 test('every face has a distinct non-empty English and French copy carrying its count', () => {
-  for (const [face, input] of Object.entries(SEVEN) as [AvatarFace, AvatarSummary][]) {
+  for (const [face, input] of Object.entries(PER_FACE) as [AvatarFace, AvatarSummary][]) {
     const en = avatarFaceCopy(input, 'en')
     const fr = avatarFaceCopy(input, 'fr')
     expect(en.title.length, `${face} en title`).toBeGreaterThan(0)
@@ -58,13 +59,14 @@ test('every face has a distinct non-empty English and French copy carrying its c
 })
 
 test('each face reads its own counter, not a neighbour', () => {
-  expect(avatarFaceCopy(SEVEN.panne, 'en').title).toBe('2 Decks are not responding')
-  expect(avatarFaceCopy(SEVEN.reclame, 'en').title).toBe('3 sessions are waiting for you')
-  expect(avatarFaceCopy(SEVEN.perdu, 'en').title).toBe('3 sessions stopped, 4 sessions rate-limited')
-  expect(avatarFaceCopy(SEVEN.courrier, 'en').title).toBe('3 unread messages')
-  expect(avatarFaceCopy(SEVEN.travaille, 'en').title).toBe('3 sessions working')
-  expect(avatarFaceCopy(SEVEN.endormi, 'en').title).toBe('All quiet on 3 Decks')
-  expect(avatarFaceCopy(SEVEN.seul, 'fr')).toEqual({ title: 'Aucun Deck attaché', ariaLabel: 'Avatar Koryphaios : Aucun Deck attaché' })
+  expect(avatarFaceCopy(PER_FACE.panne, 'en').title).toBe('2 Decks are not responding')
+  expect(avatarFaceCopy(PER_FACE.reclame, 'en').title).toBe('3 sessions are waiting for you')
+  expect(avatarFaceCopy(PER_FACE.perdu, 'en').title).toBe('3 sessions stopped, 4 sessions rate-limited')
+  expect(avatarFaceCopy(PER_FACE.courrier, 'en').title).toBe('3 unread messages')
+  expect(avatarFaceCopy(PER_FACE.travaille, 'en').title).toBe('3 sessions working')
+  expect(avatarFaceCopy(PER_FACE.fond, 'en').title).toBe('3 sessions running in the background')
+  expect(avatarFaceCopy(PER_FACE.endormi, 'en').title).toBe('All quiet on 3 Decks')
+  expect(avatarFaceCopy(PER_FACE.seul, 'fr')).toEqual({ title: 'Aucun Deck attaché', ariaLabel: 'Avatar Koryphaios : Aucun Deck attaché' })
 })
 
 test('plural follows each language: English singular at 1 only, French singular at 0 and 1', () => {
@@ -86,6 +88,7 @@ test('every face reads naturally in French at one and at two', () => {
     perdu: summary('perdu', { counters: { ...ZERO, exited: count } }),
     courrier: summary('courrier', { unread: count }),
     travaille: summary('travaille', { counters: { ...ZERO, working: count } }),
+    fond: summary('fond', { counters: { ...ZERO, background: count } }),
     endormi: summary('endormi', { decks: Array.from({ length: count }, () => deck()) }),
     seul: summary('seul', { decks: [] })
   })
@@ -101,6 +104,8 @@ test('every face reads naturally in French at one and at two', () => {
   expect(avatarFaceCopy(two.courrier, 'fr').title).toBe('2 messages non lus')
   expect(avatarFaceCopy(one.travaille, 'fr').title).toBe('1 session au travail')
   expect(avatarFaceCopy(two.travaille, 'fr').title).toBe('2 sessions au travail')
+  expect(avatarFaceCopy(one.fond, 'fr').title).toBe('1 session active en arrière-plan')
+  expect(avatarFaceCopy(two.fond, 'fr').title).toBe('2 sessions actives en arrière-plan')
   expect(avatarFaceCopy(one.endormi, 'fr').title).toBe('Tout est calme sur 1 Deck')
   expect(avatarFaceCopy(two.endormi, 'fr').title).toBe('Tout est calme sur 2 Decks')
   expect(avatarFaceCopy(one.seul, 'fr').title).toBe('Aucun Deck attaché')
@@ -130,6 +135,7 @@ test('every face AvatarState produces gets a title carrying the counter that fac
     ['perdu', produce([{ broker: brokerA, counters: { ...busy, exited: 2 }, unread: 4 }]), 2],
     ['courrier', produce([{ broker: brokerA, counters: busy, unread: 4 }]), 4],
     ['travaille', produce([{ broker: brokerA, counters: busy }]), 3],
+    ['fond', produce([{ broker: brokerA, counters: { idle: 5, background: 4 } }]), 4],
     ['endormi', produce([{ broker: brokerA, counters: { idle: 5 } }, { broker: brokerB }, { broker: brokerB }]), 3]
   ]
   for (const [face, produced, count] of cases) {

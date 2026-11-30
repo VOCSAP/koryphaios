@@ -34,7 +34,7 @@ const DECK_A: AvatarDeckIdentity = { deckRunId: "run-a", broker_url: BROKER };
 const DECK_B: AvatarDeckIdentity = { deckRunId: "run-b", broker_url: BROKER };
 
 function counters(partial: Partial<AvatarDeckCounters> = {}): AvatarDeckCounters {
-  return { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, ...partial };
+  return { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0, ...partial };
 }
 
 function produced(build: (state: AvatarState, clock: { now: number }) => void): AvatarSummary {
@@ -61,6 +61,11 @@ const SCENARIOS: Record<AvatarFace, () => AvatarSummary> = {
       s.receiveSnapshot({ identity: DECK_B, counters: counters({ idle: 1 }), unread: 0 });
     }),
   courrier: () => produced((s) => s.receiveSnapshot({ identity: DECK_A, counters: counters({ idle: 1 }), unread: 3 })),
+  fond: () =>
+    produced((s) => {
+      s.receiveSnapshot({ identity: DECK_A, counters: counters({ idle: 2, background: 1 }), unread: 0 });
+      s.receiveSnapshot({ identity: DECK_B, counters: counters({ idle: 1 }), unread: 0 });
+    }),
   perdu: () =>
     produced((s) => {
       s.receiveSnapshot({ identity: DECK_A, counters: counters({ exited: 1 }), unread: 0 });
@@ -146,7 +151,7 @@ for (const [skinId, skin] of Object.entries(AVATAR_SKINS) as [string, Skin][]) {
       });
     }
 
-    test("the seven faces are seven different drawings", () => {
+    test("every face is a different drawing", () => {
       const signatures = AVATAR_FACES.map((face) => drawingSignature(render(skin, SCENARIOS[face]())));
       expect(new Set(signatures).size, "two faces share a drawing").toBe(AVATAR_FACES.length);
     });
@@ -182,6 +187,26 @@ for (const [skinId, skin] of Object.entries(AVATAR_SKINS) as [string, Skin][]) {
       );
       const both = produced((s) => s.receiveSnapshot({ identity: DECK_A, counters: counters({ exited: 1, rateLimited: 2 }), unread: 0 }));
       expect(markers(render(skin, both)), "exited and rate-limited at once is lost").toEqual([{ deck: keyOf(DECK_A), kind: "lost" }]);
+    });
+
+    test("a Deck running only in the background wears its own marker, under work and every worse condition", () => {
+      expect(byDeck(markers(render(skin, SCENARIOS.fond())))).toEqual(
+        byDeck([
+          { deck: keyOf(DECK_A), kind: "background" },
+          { deck: keyOf(DECK_B), kind: "idle" }
+        ])
+      );
+      for (const [over, kind] of [[{ working: 1 }, "working"], [{ rateLimited: 1 }, "quota"], [{ exited: 1 }, "lost"]] as const) {
+        const both = produced((s) => s.receiveSnapshot({ identity: DECK_A, counters: counters({ idle: 1, background: 1, ...over }), unread: 0 }));
+        expect(markers(render(skin, both)), `background beside ${kind}`).toEqual([{ deck: keyOf(DECK_A), kind }]);
+      }
+    });
+
+    test("past the capacity a background Deck keeps its slot before a quiet one", () => {
+      const summary = decks(13, [{ idle: 1 }]);
+      const last = summary.decks.at(-1)!;
+      last.counters = counters({ idle: 1, background: 1 });
+      expect(markers(render(skin, summary))).toContainEqual({ deck: deckIdentityKey(last), kind: "background" });
     });
 
     test("markers follow the deck identity pair, not the order or the run id alone", () => {
@@ -511,7 +536,7 @@ describe("mask skin geometry", () => {
       ["lost", new Set(["lost"]), (n) => decks(n, [{ exited: 1 }])],
       ["quota", new Set(["quota"]), (n) => decks(n, [{ rateLimited: 1 }])],
       ["fault", new Set(["fault"]), faultDecks],
-      ["capsules", new Set(["idle", "working"]), (n) => decks(n, [{ idle: 1 }, { working: 1 }])]
+      ["capsules", new Set(["idle", "working", "background"]), (n) => decks(n, [{ idle: 1 }, { working: 1 }, { background: 1 }])]
     ];
     const capacity = geometry.STAGE_MARKER.capacity;
     // The label counts count - (capacity - 1) hidden decks: these counts cross
@@ -603,7 +628,7 @@ describe("mask skin geometry", () => {
   }
 
   for (const [label, kinds] of [
-    ["capsules", [{ idle: 1 }, { working: 1 }]],
+    ["capsules", [{ idle: 1 }, { working: 1 }, { background: 1 }]],
     ["fault/lost/quota glyphs", [{ exited: 1 }, { rateLimited: 1 }]]
   ] as const) {
     test(`up to the stage capacity, ${label} never overlap`, () => {

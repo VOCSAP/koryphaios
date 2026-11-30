@@ -224,7 +224,7 @@ test('attaches one Deck per identity, receives state, and makes detach idempoten
 
     expect(await post(server, '/state', JSON.stringify({
       identity: { deckRunId: attach.deckRunId, broker_url: attach.broker_url },
-      counters: { working: 2, idle: 1, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 },
+      counters: { working: 2, idle: 1, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 },
       unread: 3
     }))).toEqual({ status: 200, body: { ok: true } })
     expect(state.summary()).toMatchObject({
@@ -645,7 +645,7 @@ test('keeps distinct broker identities with the same Deck run id attached', asyn
       unknown: MAX_AVATAR_COUNTER,
       waiting: MAX_AVATAR_COUNTER,
       exited: MAX_AVATAR_COUNTER,
-      rateLimited: MAX_AVATAR_COUNTER
+      rateLimited: MAX_AVATAR_COUNTER, background: MAX_AVATAR_COUNTER
     }
     for (const broker_url of [attach.broker_url, otherBroker]) {
       expect(await post(server, '/state', JSON.stringify({
@@ -780,7 +780,7 @@ test('rejects and traces untrusted, malformed, oversized, and unattached request
     })
     expect(await post(server, '/state', JSON.stringify({
       identity: { deckRunId: attach.deckRunId, broker_url: attach.broker_url },
-      counters: { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 },
+      counters: { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 },
       unread: 0
     }))).toMatchObject({
       status: 409,
@@ -1504,7 +1504,7 @@ test('an accepted /state asks the hub to renew its Deck, a refused one does not,
   }
   const { server } = await openServer({ createHub })
   let closed = false
-  const counters = { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 }
+  const counters = { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 }
   try {
     expect(await post(server, '/attach', JSON.stringify(attach))).toMatchObject({ status: 200 })
     expect(calls, 'an attach alone renews nothing').toEqual([])

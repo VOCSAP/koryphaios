@@ -339,7 +339,7 @@ export async function startAvatarServer(options: AvatarServerOptions): Promise<A
         if (!previous) {
           options.state.receiveSnapshot({
             identity: { deckRunId: attach.deckRunId, broker_url: attach.broker_url },
-            counters: { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 },
+            counters: { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 },
             unread: 0
           })
         }

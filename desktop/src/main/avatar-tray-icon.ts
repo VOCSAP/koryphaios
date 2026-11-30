@@ -5,7 +5,7 @@ export const AVATAR_TRAY_ICON_DIRNAME = 'avatar-tray'
 
 export type AvatarTrayVariant = 'endormi' | 'eveille' | 'reclame' | 'panne'
 
-// Seven faces do not read apart at 16 px: the icon keeps the mask's sleep, its
+// The faces do not read apart at 16 px: the icon keeps the mask's sleep, its
 // waking, the gold point of a claim and the outage; the tooltip names the face.
 const VARIANT_BY_FACE: Record<AvatarFace, AvatarTrayVariant> = {
   panne: 'panne',
@@ -13,6 +13,7 @@ const VARIANT_BY_FACE: Record<AvatarFace, AvatarTrayVariant> = {
   perdu: 'eveille',
   courrier: 'eveille',
   travaille: 'eveille',
+  fond: 'eveille',
   endormi: 'endormi',
   seul: 'endormi'
 }

@@ -16,7 +16,8 @@ function emptyCounters(): AvatarDeckCounters {
     unknown: 0,
     waiting: 0,
     exited: 0,
-    rateLimited: 0
+    rateLimited: 0,
+    background: 0
   }
 }
 
@@ -58,6 +59,8 @@ export function projectAvatarCounters(
       counters.rateLimited += 1
     } else {
       counters[session.activity] += 1
+      const behind = session.backgroundCounts
+      if (session.activity !== 'working' && behind !== null && behind.subagents + behind.shells > 0) counters.background += 1
     }
   }
 

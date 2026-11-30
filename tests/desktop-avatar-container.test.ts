@@ -26,7 +26,7 @@ const { MOTION_LIMITS } = await import("../desktop/src/renderer/src/avatar/motio
 const DECK = { deckRunId: "run-a", broker_url: "http://127.0.0.1:7899" };
 
 function counters(partial: Partial<AvatarDeckCounters> = {}): AvatarDeckCounters {
-  return { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, ...partial };
+  return { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0, ...partial };
 }
 
 function summaryOf(partial: Partial<AvatarDeckCounters> | null): AvatarSummary {

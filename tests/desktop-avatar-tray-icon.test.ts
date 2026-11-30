@@ -53,7 +53,7 @@ function summaryWithFace(face: AvatarFace): AvatarViewSummary {
   return {
     face,
     faceCopy: { title: face, ariaLabel: face },
-    counters: { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 },
+    counters: { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 },
     unread: 0,
     decks: []
   }
@@ -75,6 +75,7 @@ const BRIEF_VARIANT_BY_FACE = {
   travaille: 'eveille',
   perdu: 'eveille',
   courrier: 'eveille',
+  fond: 'eveille',
   reclame: 'reclame',
   panne: 'panne'
 } as const satisfies Record<AvatarFace, string>

@@ -41,6 +41,7 @@ export const FACE_LOOPS = {
   perdu: { durationMs: 10000, steps: 10 },
   courrier: { durationMs: 10000, steps: 10 },
   travaille: { durationMs: 1500, steps: 3 },
+  fond: null,
   endormi: { durationMs: 4000, steps: 8 },
   seul: null
 } as const satisfies Record<AvatarFace, AvatarLoop | null>

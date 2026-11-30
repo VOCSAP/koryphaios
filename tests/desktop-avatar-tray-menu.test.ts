@@ -27,12 +27,12 @@ function stateSummary(): AvatarViewSummary {
   const state = new AvatarState({ now: () => now })
   state.receiveSnapshot({
     identity: { deckRunId: 'deck-1', broker_url: 'https://broker-one.test/?a=1&b=2' },
-    counters: { working: 2, idle: 0, unknown: 0, waiting: 1, exited: 0, rateLimited: 0 },
+    counters: { working: 2, idle: 0, unknown: 0, waiting: 1, exited: 0, rateLimited: 0, background: 0 },
     unread: 1
   })
   state.receiveSnapshot({
     identity: { deckRunId: 'deck-2', broker_url: 'https://broker-two.test/?x=3&y=4' },
-    counters: { working: 1, idle: 1, unknown: 0, waiting: 1, exited: 0, rateLimited: 0 },
+    counters: { working: 1, idle: 1, unknown: 0, waiting: 1, exited: 0, rateLimited: 0, background: 0 },
     unread: 3
   })
   return view(state.summary())

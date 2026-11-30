@@ -33,7 +33,7 @@ test('projects one summary and the machine snapshot into a view state', () => {
   const state = new AvatarState({ now: () => now })
   state.receiveSnapshot({
     identity: { deckRunId: 'deck-1', broker_url: 'https://broker.test' },
-    counters: { working: 1, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 },
+    counters: { working: 1, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 },
     unread: 0
   })
   const presentation = createAvatarPresentation({ state, theme: 'dark', locale: 'en' })
@@ -53,11 +53,11 @@ test('projects one summary and the machine snapshot into a view state', () => {
     summary: {
       face: 'travaille',
       faceCopy: { title: '1 session working', ariaLabel: 'Koryphaios avatar: 1 session working' },
-      counters: { working: 1, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 },
+      counters: { working: 1, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 },
       unread: 0,
       decks: [{
         identity: { deckRunId: 'deck-1', broker_url: 'https://broker.test' },
-        counters: { working: 1, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 },
+        counters: { working: 1, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 },
         unread: 0,
         suspect: false,
         brokerReachable: true,
@@ -77,6 +77,22 @@ test('projects one summary and the machine snapshot into a view state', () => {
       idleOpacity: 0.5
     }
   })
+})
+
+test('carries the background count to the view, in the totals and on each Deck', () => {
+  const state = new AvatarState({ now: () => now })
+  state.receiveSnapshot({
+    identity: { deckRunId: 'deck-1', broker_url: 'https://broker.test' },
+    counters: { working: 0, idle: 3, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 2 },
+    unread: 0
+  })
+
+  const { summary } = createAvatarPresentation({ state, theme: 'dark', locale: 'en' }).project(publication())
+
+  expect(summary.face).toBe('fond')
+  expect(summary.faceCopy.title).toBe('2 sessions running in the background')
+  expect(summary.counters.background).toBe(2)
+  expect(summary.decks.map((deck) => deck.counters.background)).toEqual([2])
 })
 
 test('takes visibility, lock and position from the snapshot it is given, never from an earlier call', () => {

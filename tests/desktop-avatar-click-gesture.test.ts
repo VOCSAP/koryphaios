@@ -8,7 +8,7 @@ const down = { deckRunId: 'run-a-down', broker_url: 'http://127.0.0.1:7900' }
 function status(identity: AvatarDeckIdentity, counters: Partial<AvatarDeckStatus['counters']> = {}, torchOut = false): AvatarDeckStatus {
   return {
     identity,
-    counters: { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, ...counters },
+    counters: { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0, ...counters },
     unread: 0,
     suspect: torchOut,
     brokerReachable: !torchOut,

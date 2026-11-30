@@ -8,6 +8,7 @@ const FACE_DOMAIN = {
   perdu: true,
   courrier: true,
   travaille: true,
+  fond: true,
   endormi: true,
   seul: true
 } as const satisfies Record<AvatarFace, true>

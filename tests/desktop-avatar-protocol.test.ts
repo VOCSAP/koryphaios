@@ -126,7 +126,8 @@ test('bounds Avatar state counters at the safe aggregation limit', () => {
     unknown: MAX_AVATAR_COUNTER,
     waiting: MAX_AVATAR_COUNTER,
     exited: MAX_AVATAR_COUNTER,
-    rateLimited: MAX_AVATAR_COUNTER
+    rateLimited: MAX_AVATAR_COUNTER,
+    background: MAX_AVATAR_COUNTER
   }
   const state = {
     identity: { deckRunId: validAttach.deckRunId, broker_url: validAttach.broker_url },
@@ -140,6 +141,31 @@ test('bounds Avatar state counters at the safe aggregation limit', () => {
     )
   }
   expect(() => parseAvatarStateRequest({ ...state, unread: MAX_AVATAR_COUNTER + 1 })).toThrow(/invalid Avatar attach request/)
+})
+
+test('a snapshot from a Deck that sends no background count is accepted and reads zero', () => {
+  const counters = { working: 0, idle: 2, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 }
+  const state = { identity: { deckRunId: validAttach.deckRunId, broker_url: validAttach.broker_url }, counters, unread: 0 }
+
+  expect(parseAvatarStateRequest(state).counters).toEqual({ ...counters, background: 0 })
+  for (const background of [null, -1, 1.5, '1']) {
+    expect(() => parseAvatarStateRequest({ ...state, counters: { ...counters, background } }), String(background)).toThrow(
+      /invalid Avatar attach request/
+    )
+  }
+})
+
+test('a background count is a subset of the idle and unknown sessions', () => {
+  const counters = { working: 0, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 }
+  const state = (patch: Partial<typeof counters>) => ({
+    identity: { deckRunId: validAttach.deckRunId, broker_url: validAttach.broker_url },
+    counters: { ...counters, ...patch },
+    unread: 0
+  })
+
+  expect(() => parseAvatarStateRequest(state({ background: 1 }))).toThrow(/invalid Avatar attach request/)
+  expect(() => parseAvatarStateRequest(state({ idle: 1, unknown: 1, background: 3 }))).toThrow(/invalid Avatar attach request/)
+  expect(parseAvatarStateRequest(state({ idle: 1, unknown: 1, background: 2 })).counters.background).toBe(2)
 })
 
 test('requires the identity fields that distinguish concurrent Decks', () => {

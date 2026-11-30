@@ -265,14 +265,18 @@ function requiredCounter(value: unknown): number {
 
 function parseAvatarDeckCounters(value: unknown): AvatarDeckCounters {
   const input = record(value)
-  return {
+  const counters: AvatarDeckCounters = {
     working: requiredCounter(input.working),
     idle: requiredCounter(input.idle),
     unknown: requiredCounter(input.unknown),
     waiting: requiredCounter(input.waiting),
     exited: requiredCounter(input.exited),
-    rateLimited: requiredCounter(input.rateLimited)
+    rateLimited: requiredCounter(input.rateLimited),
+    // One Avatar serves Decks of several builds: a Deck that sends no count has none.
+    background: input.background === undefined ? 0 : requiredCounter(input.background)
   }
+  if (counters.background > counters.idle + counters.unknown) invalidAttachRequest()
+  return counters
 }
 
 export function parseAvatarDetachRequest(value: unknown): AvatarDeckIdentity {

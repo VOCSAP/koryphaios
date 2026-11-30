@@ -454,6 +454,21 @@ failure shape as a className matching no selector at all, different cause.
   `--avatar-*` palette, so the face never follows a light system theme, and
   the underlay ring takes the frame colour. The whole frame is the grab and
   hover target; only the area outside its rounded corners stays click-through.
+- **Avatar background state.** When no model works and background shells or
+  sub-agents still run, the face is `fond`: awake (neutral eyes, brows and
+  mouth, `--avatar-ink`, never `--avatar-dim`), no gaze and no loop, so it
+  reads apart from the scanning `travaille` mask and the dim sleeping one. The
+  Deck's pill is a hollow `--avatar-work` ring (`.avatar-pill.is-background`,
+  `paint-order: normal` so the whole stroke shows); the filled green pill stays
+  reserved for a model turn, and the gold halo for a session waiting on the
+  operator. Every other condition outranks it: outage, claim, stopped or
+  rate-limited session, unread mail, then work.
+  The counts follow the tile's turn signals, so the state can be stale or
+  missing in four cases: the turn that wakes a session when a shell ends is
+  interrupted (the count holds until the next main turn ends); a shell is
+  stopped without waking its session; the tile is sandboxed, or its CLI is too
+  old to report counts (no count, so the mask sleeps); a shell started by a
+  sub-agent is not counted.
 
 ## 5. Iconography — the Greek glyph set
 

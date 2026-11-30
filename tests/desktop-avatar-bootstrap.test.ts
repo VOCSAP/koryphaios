@@ -28,7 +28,7 @@ test('connects AvatarState attachment, broker state, suspicion and detach to the
 
   bootstrap.state.receiveSnapshot({
     identity,
-    counters: { working: 1, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 },
+    counters: { working: 1, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 },
     unread: 0
   })
   expect(bootstrap.presentation.project(publication(1)).summary).toMatchObject({ face: 'travaille', faceCopy: { title: '1 session au travail' } })

@@ -10392,6 +10392,13 @@ html.avatar-document body {
   stroke: var(--avatar-ink);
 }
 
+/* Hollow ring: the stroke paints over the fill, so its whole width shows. */
+.avatar-root .avatar-skin .avatar-pill.is-background {
+  fill: var(--avatar-underlay);
+  stroke: var(--avatar-work);
+  paint-order: normal;
+}
+
 .avatar-root .avatar-skin[data-face='endormi'] .avatar-pill.is-idle {
   stroke: var(--avatar-dim);
 }

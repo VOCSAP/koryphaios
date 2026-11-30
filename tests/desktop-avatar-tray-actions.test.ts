@@ -148,7 +148,7 @@ async function setup(appearanceOverride: Partial<AvatarAppearance> = {}) {
   })
   assembly.state.receiveSnapshot({
     identity: { deckRunId: DECK.deckRunId, broker_url: DECK.broker_url },
-    counters: { working: 1, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0 },
+    counters: { working: 1, idle: 0, unknown: 0, waiting: 0, exited: 0, rateLimited: 0, background: 0 },
     unread: 0
   })
   const dependencies: AvatarTrayDependencies = {

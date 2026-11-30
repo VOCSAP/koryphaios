@@ -8,6 +8,7 @@ interface AvatarFaceParams {
   perdu: { exited: number; rateLimited: number }
   courrier: { count: number }
   travaille: { count: number }
+  fond: { count: number }
   endormi: { decks: number }
   seul: Record<string, never>
 }
@@ -53,6 +54,10 @@ const AVATAR_FACE_TITLES = {
     en: ({ count }) => plural('en', count, 'session working', 'sessions working'),
     fr: ({ count }) => plural('fr', count, 'session au travail', 'sessions au travail')
   },
+  fond: {
+    en: ({ count }) => plural('en', count, 'session running in the background', 'sessions running in the background'),
+    fr: ({ count }) => plural('fr', count, 'session active en arrière-plan', 'sessions actives en arrière-plan')
+  },
   endormi: {
     en: ({ decks }) => `All quiet on ${plural('en', decks, 'Deck', 'Decks')}`,
     fr: ({ decks }) => `Tout est calme sur ${plural('fr', decks, 'Deck', 'Decks')}`
@@ -86,6 +91,8 @@ function faceTitle(summary: AvatarSummary, locale: SupportedLocale): string {
       return AVATAR_FACE_TITLES.courrier[locale]({ count: summary.unread })
     case 'travaille':
       return AVATAR_FACE_TITLES.travaille[locale]({ count: summary.counters.working })
+    case 'fond':
+      return AVATAR_FACE_TITLES.fond[locale]({ count: summary.counters.background })
     case 'endormi':
       return AVATAR_FACE_TITLES.endormi[locale]({ decks: summary.decks.length })
     case 'seul':

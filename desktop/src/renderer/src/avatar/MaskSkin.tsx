@@ -21,7 +21,7 @@ import {
 } from '@shared/avatar-mask-geometry'
 import { GLYPHS, GLYPH_BADGES } from '../components/icons'
 
-export const PILL_KINDS = ['fault', 'lost', 'quota', 'working', 'idle'] as const
+export const PILL_KINDS = ['fault', 'lost', 'quota', 'working', 'background', 'idle'] as const
 
 export type AvatarPillKind = (typeof PILL_KINDS)[number]
 
@@ -31,6 +31,7 @@ export function pillKind(deck: AvatarDeckStatus): AvatarPillKind {
   if (deck.counters.exited > 0) return 'lost'
   if (deck.counters.rateLimited > 0) return 'quota'
   if (deck.counters.working > 0) return 'working'
+  if (deck.counters.background > 0) return 'background'
   return 'idle'
 }
 
@@ -38,7 +39,7 @@ export function deckIdentityKey(deck: AvatarDeckStatus): string {
   return JSON.stringify([deck.identity.deckRunId, deck.identity.broker_url])
 }
 
-const URGENCY: Record<AvatarPillKind, number> = { fault: 0, lost: 1, quota: 2, working: 3, idle: 4 }
+const URGENCY: Record<AvatarPillKind, number> = { fault: 0, lost: 1, quota: 2, working: 3, background: 4, idle: 5 }
 
 /** Past the stage capacity, the most urgent decks keep a slot (in their own
  * order) and the rest is counted by the "+N" marker. */

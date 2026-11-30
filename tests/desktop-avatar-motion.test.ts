@@ -24,7 +24,7 @@ function other(face: AvatarFace): AvatarFace {
   return face === "endormi" ? "travaille" : "endormi";
 }
 
-describe("matrix: 3 choices x 2 OS preferences x 7 faces x visibility/DND x transition kinds", () => {
+describe("matrix: 3 choices x 2 OS preferences x every face x visibility/DND x transition kinds", () => {
   for (const choice of CHOICES) {
     for (const osReducedMotion of [false, true]) {
       for (const face of FACES) {
@@ -80,8 +80,9 @@ describe("loops", () => {
     }
   });
 
-  test("Seul never loops and Endormi breathes", () => {
+  test("Seul and Fond never loop, Endormi breathes", () => {
     expect(FACE_LOOPS.seul).toBeNull();
+    expect(FACE_LOOPS.fond).toBeNull();
     expect(FACE_LOOPS.endormi).not.toBeNull();
   });
 
