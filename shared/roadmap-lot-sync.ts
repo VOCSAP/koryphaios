@@ -832,9 +832,11 @@ export function planApply(
     reason,
     item_id,
   });
-  const missing = [...lotQueueDeltaCardIds(delta.ops), ...[...writes.values()].flatMap((lot) => lot.members)].find(
-    (id) => !cards.has(id)
-  );
+  const missing = [
+    ...lotQueueDeltaCardIds(delta.ops),
+    ...[...writes.values()].flatMap((lot) => lot.members),
+    ...(proposal.default_waves ?? []).flat(),
+  ].find((id) => !cards.has(id));
   if (missing !== undefined) return invalid("unknown_card", missing);
   for (const op of delta.ops) {
     if (op.op !== "move_members" && op.op !== "place" && op.op !== "join") continue;
@@ -939,4 +941,202 @@ export function planApply(
  */
 export function judgeTombstone(tombstoned: boolean, restored: UpstreamLotSnapshot | null): "purged" | null {
   return tombstoned && !restored?.snapshot.closed_at ? "purged" : null;
+}
+
+// --- Resolution of a lot conflict: the operator's decision, written over the receiver's current state ---
+
+/** One lot as the receiver holds it; a null snapshot is a lot it has no row of. */
+export interface LotResolutionHeld {
+  upstream_rev: number;
+  snapshot: LotSnapshot | null;
+  tombstone: { closed_at: string } | null;
+}
+
+export interface LotResolutionState {
+  conflict: {
+    conflict_id: string;
+    lot_ids: readonly string[];
+    card_ids: readonly string[];
+    bases: readonly { lot_id: string; base: LotBase | null }[];
+  };
+  lot: (lot_id: string) => LotResolutionHeld;
+  default_queue: { rev: number; waves: readonly (readonly string[])[] };
+  /** Every card of those lots, every card the resolution names and every ranked card of the default queue. */
+  cards: ReadonlyMap<string, LotPlanCard>;
+}
+
+export type LotResolutionOutcome =
+  | {
+      ok: true;
+      delta: AutonomousDelta;
+      writes: Map<string, LotSnapshot>;
+      moves: Extract<LotApplyPlan, { ok: true }>["moves"];
+      /** The purged lots among the writes. */
+      restored: string[];
+    }
+  | {
+      ok: false;
+      code: "invalid" | "too_large" | "stale" | "directive" | "blocked";
+      error: string;
+      lot_id?: string;
+      item_id?: string;
+      reasons?: LotConflictReason[];
+    };
+
+function readResolution(raw: unknown) {
+  const o = exactly(raw, ["lots", "restore", "meta", "ops"], "resolution");
+  const lots = list(o.lots, "lots").map((entry) => {
+    const { lot_id, expected_upstream_rev } = exactly(entry, ["lot_id", "expected_upstream_rev"], "lot");
+    if (!isCount(expected_upstream_rev)) throw new TypeError("expected_upstream_rev must be a non-negative integer");
+    return { lot_id: readId(lot_id, "lot_id"), expected_upstream_rev };
+  });
+  const restore = (o.restore === undefined ? [] : list(o.restore, "restore")).map((entry) => {
+    const { lot_id, members } = exactly(entry, ["lot_id", "members"], "restore");
+    return { lot_id: readId(lot_id, "lot_id"), members: distinctIds(members, "members") };
+  });
+  for (const named of [lots, restore]) {
+    if (new Set(named.map((entry) => entry.lot_id)).size !== named.length) throw new TypeError("a lot is listed twice");
+  }
+  return { lots, restore, meta: list(o.meta, "meta").map(readMeta), ops: list(o.ops, "ops") };
+}
+
+/**
+ * Judges a resolution as it comes off the wire: `{ lots, restore?, meta, ops }`,
+ * where `lots` names every lot of the conflict at the revision the operator read,
+ * plus the default queue when a card passes through it. It may write a lot of the
+ * conflict, a lot never heard of that it creates and leaves holding a card, and
+ * the default queue as one end of a move; the current state is the base of each.
+ * A purged lot comes back through `restore: [{ lot_id, members }]` alone: closed
+ * at its tombstone date, named by the conflict base, holding chosen cards that
+ * are terminal and in no lot. Without any change the resolution keeps what the
+ * receiver holds.
+ */
+export function validateResolution(raw: unknown, state: LotResolutionState): LotResolutionOutcome {
+  const refuse = (
+    code: Extract<LotResolutionOutcome, { ok: false }>["code"],
+    error: string,
+    named: { lot_id?: string; item_id?: string; reasons?: LotConflictReason[] } = {}
+  ): LotResolutionOutcome => ({ ok: false, code, error, ...named });
+  let resolution: ReturnType<typeof readResolution>;
+  try {
+    resolution = readResolution(raw);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return refuse("invalid", error.message);
+  }
+  const { meta, restore } = resolution;
+  const parsedOps = parseLotQueueOps(resolution.ops);
+  if (!parsedOps.ok) return refuse(parsedOps.code === "too_large" ? "too_large" : "invalid", parsedOps.error);
+  const { ops } = parsedOps;
+
+  const { conflict } = state;
+  const inConflict = new Set(conflict.lot_ids);
+  const listed = new Map(resolution.lots.map((entry) => [entry.lot_id, entry.expected_upstream_rev]));
+  const left = conflict.lot_ids.find((id) => !listed.has(id));
+  if (left !== undefined) return refuse("invalid", `lot '${left}' of the conflict is not listed`, { lot_id: left });
+  const added = [...listed.keys()].find((id) => id !== DEFAULT_ROADMAP_LOT_ID && !inConflict.has(id));
+  if (added !== undefined) return refuse("invalid", `lot '${added}' is listed outside the conflict`, { lot_id: added });
+  const changes = meta.length + ops.length + restore.length;
+  // The stored facts are observations: settling their divergence writes none of them.
+  if (changes > 0 && conflict.conflict_id.startsWith("fact:")) {
+    return refuse("invalid", "a provenance conflict is resolved without a change");
+  }
+  for (const [lot_id, expected] of listed) {
+    const rev = lot_id === DEFAULT_ROADMAP_LOT_ID ? state.default_queue.rev : state.lot(lot_id).upstream_rev;
+    if (rev !== expected) return refuse("stale", `lot '${lot_id}' is at revision ${rev}`, { lot_id });
+  }
+
+  const restoredMeta: LotDeltaMeta[] = [];
+  const restoredOps: LotQueueDeltaOp[] = [];
+  for (const { lot_id, members } of restore) {
+    if (!inConflict.has(lot_id)) return refuse("invalid", `lot '${lot_id}' is not of the conflict`, { lot_id });
+    const { tombstone } = state.lot(lot_id);
+    if (!tombstone) return refuse("invalid", `lot '${lot_id}' is not a purged one`, { lot_id });
+    const base = conflict.bases.find((entry) => entry.lot_id === lot_id)?.base;
+    if (base?.kind !== "known") {
+      return refuse("invalid", `no base of the conflict names lot '${lot_id}' and its creator`, { lot_id });
+    }
+    const { name, created_by, created_at } = base.snapshot;
+    restoredMeta.push(
+      { op: "create", lot_id, name, color: null, created_by, created_at },
+      { op: "close", lot_id, closed_at: tombstone.closed_at }
+    );
+    if (members.length > 0) restoredOps.push({ op: "move_members", ids: members, from: null, to: lot_id });
+  }
+
+  if (ops.some((op) => op.op !== "move_members" && op.lot_id === DEFAULT_ROADMAP_LOT_ID)) {
+    return refuse("invalid", "a resolution reorders no default queue", { lot_id: DEFAULT_ROADMAP_LOT_ID });
+  }
+  const made: string[] = [];
+  for (const lot_id of sortedSet([...lotQueueDeltaLots(ops), ...meta.map((change) => change.lot_id)])) {
+    if (lot_id === DEFAULT_ROADMAP_LOT_ID) continue;
+    const { tombstone, snapshot, upstream_rev } = state.lot(lot_id);
+    if (tombstone) return refuse("invalid", `purged lot '${lot_id}' takes no change`, { lot_id });
+    if (inConflict.has(lot_id)) continue;
+    if (snapshot !== null || upstream_rev !== 0) {
+      return refuse("invalid", `lot '${lot_id}' is outside the conflict`, { lot_id });
+    }
+    const own = meta.filter((change) => change.lot_id === lot_id);
+    if (own.length !== 1 || own[0]!.op !== "create") {
+      return refuse("invalid", `lot '${lot_id}' is outside the conflict: it takes its creation and no other change`, {
+        lot_id,
+      });
+    }
+    made.push(lot_id);
+  }
+  const operated = new Set(lotQueueDeltaCardIds(ops));
+  const returned = restore.flatMap((entry) => entry.members);
+  const concerned = new Set([
+    ...conflict.card_ids,
+    ...conflict.bases.flatMap((entry) => (entry.base?.kind === "known" ? entry.base.snapshot.members : [])),
+    ...conflict.lot_ids.flatMap((id) => state.lot(id).snapshot?.members ?? []),
+  ]);
+  const foreign = [...operated, ...returned].find((id) => !concerned.has(id));
+  if (foreign !== undefined) return refuse("invalid", `card '${foreign}' is outside the conflict`, { item_id: foreign });
+  // Moved out of a lot first, a card would pass for one in no lot.
+  const rerouted = returned.find((id) => operated.has(id));
+  if (rerouted !== undefined) {
+    return refuse("invalid", `card '${rerouted}' goes back to a purged lot and nowhere else`, { item_id: rerouted });
+  }
+
+  const allMeta = [...meta, ...restoredMeta];
+  const allOps = [...ops, ...restoredOps];
+  const touched = sortedSet([...lotQueueDeltaLots(allOps), ...allMeta.map((change) => change.lot_id)]);
+  if (listed.has(DEFAULT_ROADMAP_LOT_ID) !== touched.includes(DEFAULT_ROADMAP_LOT_ID)) {
+    return refuse("invalid", "the default queue is listed exactly when a card passes through it", {
+      lot_id: DEFAULT_ROADMAP_LOT_ID,
+    });
+  }
+  if (changes === 0) {
+    const delta: AutonomousDelta = { lots: [], default_queue: null, meta: [], ops: [] };
+    return { ok: true, delta, writes: new Map(), moves: [], restored: [] };
+  }
+
+  const parsed = parseAutonomousDelta(
+    touched.map((lot_id) => {
+      if (lot_id === DEFAULT_ROADMAP_LOT_ID) return { lot_id, expected_queue_rev: state.default_queue.rev };
+      const { upstream_rev, snapshot } = state.lot(lot_id);
+      const base: LotBase = snapshot ? { kind: "known", upstream_rev, snapshot } : { kind: "new" };
+      return { lot_id, base, execution_refs: [] };
+    }),
+    allMeta,
+    allOps
+  );
+  if (!parsed.ok) return refuse(parsed.code === "too_large" ? "too_large" : "invalid", parsed.error);
+  const { delta } = parsed;
+  const proposal = proposeLots(delta, delta.default_queue ? state.default_queue.waves : null);
+  if (!proposal.ok) return refuse("invalid", proposal.code === "invalid" ? proposal.error : proposal.code);
+  // A new lot exists to take offline work, so the cards of the conflict bound how many there are.
+  const hollow = made.find((id) => proposal.lots.get(id)!.members.length === 0);
+  if (hollow !== undefined) return refuse("invalid", `new lot '${hollow}' holds no card`, { lot_id: hollow });
+  const plan = planApply(delta, proposal, proposal.lots, state.cards, state.default_queue.rev);
+  if (!plan.ok) {
+    if (plan.code === "conflict") {
+      const { reasons } = plan;
+      return refuse("blocked", `the current state refuses the resolution: ${reasons.join(", ")}`, { reasons });
+    }
+    const code = plan.reason === "lot_directive" ? "directive" : "invalid";
+    return refuse(code, `${plan.reason}: card '${plan.item_id}'`, { item_id: plan.item_id });
+  }
+  return { ok: true, delta, writes: proposal.lots, moves: plan.moves, restored: restore.map((entry) => entry.lot_id) };
 }

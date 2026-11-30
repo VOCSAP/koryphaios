@@ -17,7 +17,10 @@ import {
   relateStarts,
   samePlan,
   unionLots,
+  validateResolution,
   type AutonomousDelta,
+  type LotResolutionHeld,
+  type LotResolutionState,
   type LotBase,
   type LotFact,
   type LotPlanCard,
@@ -799,6 +802,17 @@ describe("autonomous mutation: apply plan", () => {
     expect(plan(leaving(3), cards)).toMatchObject({ ok: false, code: "conflict", reasons: ["default_queue"] });
   });
 
+  test("a current default queue naming a card that was not given is refused, not left unnumbered", () => {
+    const cards = upstreamCards({ d1: card("default", 1) });
+
+    expect(plan(leaving(4), cards, undefined, 4, [["d1"], ["d2"]])).toEqual({
+      ok: false,
+      code: "invalid",
+      reason: "unknown_card",
+      item_id: "d2",
+    });
+  });
+
   test("a stale default revision stays a conflict when the anchor it named left the queue", () => {
     const mutation = delta(
       [entry("A"), { lot_id: "default", expected_queue_rev: 3 }],
@@ -885,6 +899,399 @@ describe("tombstone", () => {
       judgeTombstone(true, restored(snap())),
       judgeTombstone(true, restored(closed())),
     ]).toEqual([null, "purged", "purged", null]);
+  });
+});
+
+type Held = LotResolutionHeld;
+
+const NEVER_HELD: Held = { upstream_rev: 0, snapshot: null, tombstone: null };
+const heldLot = (upstream_rev: number, snapshot: LotSnapshot | null, closed_at?: string): Held => ({
+  upstream_rev,
+  snapshot,
+  tombstone: closed_at === undefined ? null : { closed_at },
+});
+const upstreamA = () => snap({ name: "upstream name" });
+
+/** A conflict over lots A and B, which the receiver holds at revisions 5 and 6. */
+function resolving(
+  over: {
+    conflict?: Partial<LotResolutionState["conflict"]>;
+    lots?: Record<string, Held>;
+    cards?: Record<string, LotPlanCard>;
+    waves?: string[][];
+  } = {}
+): LotResolutionState {
+  const lots: Record<string, Held> = { A: heldLot(5, upstreamA()), B: heldLot(6, lotB()), ...over.lots };
+  return {
+    conflict: {
+      conflict_id: "conflict-1",
+      lot_ids: ["A", "B"],
+      card_ids: ["x"],
+      bases: [
+        { lot_id: "A", base: known(lotA()) },
+        { lot_id: "B", base: known(lotB()) },
+      ],
+      ...over.conflict,
+    },
+    lot: (id) => lots[id] ?? NEVER_HELD,
+    default_queue: { rev: 4, waves: over.waves ?? [] },
+    cards: upstreamCards(over.cards),
+  };
+}
+
+const listedAt = (revs: Record<string, number>) =>
+  Object.entries(revs).map(([lot_id, expected_upstream_rev]) => ({ lot_id, expected_upstream_rev }));
+const decision = (over: Record<string, unknown> = {}) => ({ lots: listedAt({ A: 5, B: 6 }), meta: [], ops: [], ...over });
+
+const PURGED_AT = "2026-03-01T00:00:00.000Z";
+const seenPurged = () =>
+  snap({
+    name: "purged lot",
+    created_by: "offline-deck",
+    created_at: "2026-01-03T00:00:00.000Z",
+    members: ["done", "late"],
+    waves: [["late"]],
+  });
+
+/** A conflict over lot P, closed then purged here, whose cards are in no lot. */
+function purgedConflict(over: Parameters<typeof resolving>[0] = {}): LotResolutionState {
+  return resolving({
+    ...over,
+    conflict: { lot_ids: ["P"], card_ids: ["done", "late"], bases: [{ lot_id: "P", base: known(seenPurged()) }], ...over.conflict },
+    lots: { P: heldLot(9, null, PURGED_AT), ...over.lots },
+    cards: { done: card(null, null, { terminal: true }), late: card(null, null), ...over.cards },
+  });
+}
+
+const keeping = (members: string[] = ["done"], over: Record<string, unknown> = {}) =>
+  decision({ lots: listedAt({ P: 9 }), restore: [{ lot_id: "P", members }], ...over });
+
+const refusal = (raw: unknown, state: LotResolutionState) => {
+  const outcome = validateResolution(raw, state);
+  return outcome.ok ? "accepted" : outcome.code;
+};
+const accepted = (raw: unknown, state: LotResolutionState) => {
+  const outcome = validateResolution(raw, state);
+  if (!outcome.ok) throw new Error(outcome.error);
+  return outcome;
+};
+
+describe("conflict resolution", () => {
+  test("the current state, not the conflict base, is what a resolution writes over", () => {
+    const outcome = accepted(decision({ meta: [rename("A")] }), resolving());
+
+    expect(outcome.delta.lots).toEqual([
+      { lot_id: "A", base: { kind: "known", upstream_rev: 5, snapshot: upstreamA() }, execution_refs: [] },
+    ]);
+    expect([...outcome.writes]).toEqual([["A", { ...upstreamA(), name: "renamed" }]]);
+    expect([outcome.moves, outcome.restored]).toEqual([[], []]);
+  });
+
+  test("a resolution without any change keeps what the receiver holds", () => {
+    expect(accepted(decision(), resolving())).toEqual({
+      ok: true,
+      delta: { lots: [], default_queue: null, meta: [], ops: [] },
+      writes: new Map(),
+      moves: [],
+      restored: [],
+    });
+  });
+
+  test("every lot of the conflict is listed, and no other", () => {
+    expect(refusal(decision({ lots: listedAt({ A: 5 }) }), resolving())).toBe("invalid");
+    expect(refusal(decision({ lots: listedAt({ A: 5, B: 6, C: 0 }) }), resolving())).toBe("invalid");
+  });
+
+  test("a revision the operator did not read is stale, with or without a change", () => {
+    const behind = listedAt({ A: 4, B: 6 });
+
+    expect([
+      refusal(decision({ lots: behind }), resolving()),
+      refusal(decision({ lots: behind, meta: [rename("A")] }), resolving()),
+    ]).toEqual(["stale", "stale"]);
+  });
+
+  test("a lot outside the conflict is written only when it was never heard of and is created", () => {
+    const state = resolving({ lots: { C: heldLot(2, snap({ members: [], waves: [] })), D: heldLot(3, null) } });
+    const into = (lot_id: string) => decision({ meta: [create(lot_id)], ops: [move(["x"], "A", lot_id)] });
+
+    expect(refusal(decision({ meta: [rename("C")] }), state)).toBe("invalid");
+    expect(refusal(into("D"), state)).toBe("invalid");
+    expect(refusal(decision({ ops: [move(["x"], "A", "N")] }), state)).toBe("invalid");
+    expect(accepted(into("N"), state).moves).toEqual([
+      { id: "x", lot_id: "N", queue: null },
+      { id: "y", lot_id: "A", queue: 1 },
+    ]);
+  });
+
+  test.each([
+    ["takes no card", [create("N")], []],
+    ["is closed as it is made", [create("N"), close("N")], [move(["x"], "A", "N")]],
+    ["is renamed as it is made", [create("N"), rename("N")], [move(["x"], "A", "N")]],
+    ["is emptied again", [create("N"), create("M")], [move(["x"], "A", "N"), move(["x"], "N", "M")]],
+  ])("a lot outside the conflict that %s is refused", (_, meta, ops) => {
+    const state = resolving({ cards: { x: card("A", null, { terminal: true }) } });
+
+    expect(refusal(decision({ meta, ops }), state)).toBe("invalid");
+  });
+
+  test("a purged id outside the conflict does not pass for a new lot", () => {
+    const state = resolving({ lots: { N: heldLot(0, null, PURGED_AT) } });
+
+    expect(refusal(decision({ meta: [create("N")], ops: [move(["x"], "A", "N")] }), state)).toBe("invalid");
+  });
+
+  test("a revision behind on any one lot of the conflict is stale", () => {
+    expect(refusal(decision({ lots: listedAt({ A: 5, B: 5 }) }), resolving())).toBe("stale");
+  });
+
+  test("a card leaves a closed lot for an open one", () => {
+    const state = resolving({
+      lots: { A: heldLot(5, closed()) },
+      cards: { x: card("A", null, { terminal: true }), y: card("A", null, { terminal: true }) },
+    });
+
+    const outcome = accepted(decision({ ops: [move(["x"], "A", "B")] }), state);
+
+    expect([...outcome.writes].map(([id, lot]) => [id, lot.closed_at !== null, lot.members])).toEqual([
+      ["A", true, ["y"]],
+      ["B", false, ["x", "z"]],
+    ]);
+    expect(outcome.moves).toEqual([{ id: "x", lot_id: "B", queue: null }]);
+  });
+
+  test("every purged lot named for restoration comes back with its own cards", () => {
+    const seen = (name: string, member: string) => known(snap({ name, members: [member], waves: [] }));
+    const state = purgedConflict({
+      conflict: {
+        lot_ids: ["P", "Q"],
+        card_ids: ["done", "other"],
+        bases: [
+          { lot_id: "P", base: seen("first purged", "done") },
+          { lot_id: "Q", base: seen("second purged", "other") },
+        ],
+      },
+      lots: { Q: heldLot(3, null, PURGED_AT) },
+      cards: { other: card(null, null, { terminal: true }) },
+    });
+    const raw = decision({
+      lots: listedAt({ P: 9, Q: 3 }),
+      restore: [
+        { lot_id: "P", members: ["done"] },
+        { lot_id: "Q", members: ["other"] },
+      ],
+    });
+
+    const outcome = accepted(raw, state);
+
+    expect([...outcome.writes].map(([id, lot]) => [id, lot.name, lot.members])).toEqual([
+      ["P", "first purged", ["done"]],
+      ["Q", "second purged", ["other"]],
+    ]);
+    expect(outcome.moves).toEqual([
+      { id: "done", lot_id: "P", queue: null },
+      { id: "other", lot_id: "Q", queue: null },
+    ]);
+    expect(outcome.restored).toEqual(["P", "Q"]);
+  });
+
+  test("a lot of the conflict this broker never held is listed at revision 0 and may be created", () => {
+    const state = resolving({ conflict: { lot_ids: ["A", "M"] } });
+    const lots = listedAt({ A: 5, M: 0 });
+
+    expect(accepted(decision({ lots }), state).writes.size).toBe(0);
+    expect([...accepted(decision({ lots, meta: [create("M")] }), state).writes.keys()]).toEqual(["M"]);
+  });
+
+  test("a card outside the conflict is neither moved nor put back", () => {
+    const cards = { w: card(null, null, { terminal: true }) };
+
+    expect(refusal(decision({ ops: [move(["w"], null, "A")] }), resolving({ cards }))).toBe("invalid");
+    expect(refusal(keeping(["done", "w"]), purgedConflict({ cards }))).toBe("invalid");
+  });
+
+  test.each([
+    ["renamed", [rename("A")], []],
+    ["closed again", [close("A")], []],
+    ["created again", [create("A")], []],
+    ["given a card", [], [move(["z"], "B", "A")]],
+  ])("a closed lot is not %s", (_, meta, ops) => {
+    const state = resolving({ lots: { A: heldLot(5, closed()) } });
+
+    expect(refusal(decision({ meta, ops }), state)).toBe("invalid");
+  });
+
+  test("a purged id is neither created again nor changed outside a restoration", () => {
+    const again = decision({ lots: listedAt({ P: 9 }), meta: [create("P")] });
+    const filled = decision({ lots: listedAt({ P: 9 }), meta: [create("P")], ops: [move(["late"], null, "P")] });
+
+    expect([refusal(again, purgedConflict()), refusal(filled, purgedConflict())]).toEqual(["invalid", "invalid"]);
+    expect(refusal(keeping(["done"], { meta: [rename("P")] }), purgedConflict())).toBe("invalid");
+  });
+
+  test.each([
+    ["a lot this broker still holds", heldLot(9, closed())],
+    ["a lot never purged", heldLot(9, null)],
+    ["a purged id holding a lot again", heldLot(9, closed(), PURGED_AT)],
+  ])("%s is not restored", (_, held) => {
+    expect(refusal(keeping(), purgedConflict({ lots: { P: held } }))).toBe("invalid");
+  });
+
+  test("a purged lot outside the conflict is not restored, whatever base names it", () => {
+    const raw = decision({ restore: [{ lot_id: "P", members: [] }] });
+    const state = resolving({
+      conflict: { bases: [{ lot_id: "P", base: known(seenPurged()) }] },
+      lots: { P: heldLot(9, null, PURGED_AT) },
+    });
+
+    expect(refusal(raw, state)).toBe("invalid");
+  });
+
+  test("a kept lot comes back closed at its tombstone date, named by the base, with the chosen cards", () => {
+    const outcome = accepted(keeping(), purgedConflict());
+
+    expect([...outcome.writes]).toEqual([
+      [
+        "P",
+        {
+          name: "purged lot",
+          color: null,
+          closed_at: PURGED_AT,
+          created_by: "offline-deck",
+          created_at: "2026-01-03T00:00:00.000Z",
+          members: ["done"],
+          waves: [],
+          execution_refs: [],
+        },
+      ],
+    ]);
+    expect([outcome.moves, outcome.restored]).toEqual([[{ id: "done", lot_id: "P", queue: null }], ["P"]]);
+    expect([...accepted(keeping([]), purgedConflict()).writes.get("P")!.members]).toEqual([]);
+  });
+
+  test.each([
+    ["no base", []],
+    ["an unknown base", [{ lot_id: "P", base: null }]],
+    ["a base that never saw it", [{ lot_id: "P", base: { kind: "new" as const } }]],
+  ])("a purged lot with %s is not restored", (_, bases) => {
+    expect(refusal(keeping(), purgedConflict({ conflict: { bases } }))).toBe("invalid");
+  });
+
+  test("a restored lot takes only terminal cards that are in no lot", () => {
+    const filed = purgedConflict({ cards: { done: card("B", null, { terminal: true }) } });
+
+    expect(validateResolution(keeping(["done", "late"]), purgedConflict())).toMatchObject({
+      code: "blocked",
+      reasons: ["card_state"],
+    });
+    expect(validateResolution(keeping(), filed)).toMatchObject({ code: "blocked", reasons: ["source"] });
+  });
+
+  test("a card taken out of a lot is not put back in a restored one", () => {
+    const state = purgedConflict({
+      conflict: { lot_ids: ["A", "P"], card_ids: ["x", "done"] },
+      cards: { x: card("A", 1, { terminal: true }) },
+    });
+    const raw = decision({
+      lots: listedAt({ A: 5, P: 9 }),
+      restore: [{ lot_id: "P", members: ["x"] }],
+      ops: [move(["x"], "A", null)],
+    });
+
+    expect(refusal(raw, state)).toBe("invalid");
+  });
+
+  test("offline work goes to a new lot in the resolution that keeps the purged one", () => {
+    const raw = keeping(["done"], { meta: [create("N")], ops: [move(["late"], null, "N")] });
+
+    const outcome = accepted(raw, purgedConflict());
+
+    expect([...outcome.writes].map(([id, lot]) => [id, lot.closed_at, lot.members])).toEqual([
+      ["N", null, ["late"]],
+      ["P", PURGED_AT, ["done"]],
+    ]);
+    expect(outcome.restored).toEqual(["P"]);
+  });
+
+  test("a transfer is not halved: a card is taken from the lot that holds it", () => {
+    const from = (source: string | null) => decision({ meta: [create("N")], ops: [move(["x"], source, "N")] });
+
+    expect(validateResolution(from(null), resolving())).toMatchObject({ code: "blocked", reasons: ["source"] });
+    expect(refusal(from("B"), resolving())).toBe("invalid");
+  });
+
+  test("a directive enters no named lot, moved or restored", () => {
+    const moved = resolving({ cards: { x: card("A", 1, { directive: true }) } });
+    const restored = purgedConflict({ cards: { done: card(null, null, { terminal: true, directive: true }) } });
+
+    expect([refusal(decision({ ops: [move(["x"], "A", "B")] }), moved), refusal(keeping(), restored)]).toEqual([
+      "directive",
+      "directive",
+    ]);
+  });
+
+  test("a provenance conflict is settled without a change, and takes none", () => {
+    const state = resolving({ conflict: { conflict_id: "fact:fact-1" } });
+    const purged = purgedConflict({ conflict: { conflict_id: "fact:fact-1" } });
+
+    expect(accepted(decision(), state).writes.size).toBe(0);
+    expect([
+      refusal(decision({ meta: [rename("A")] }), state),
+      refusal(decision({ ops: [move(["x"], "A", "B")] }), state),
+      refusal(keeping(), purged),
+    ]).toEqual(["invalid", "invalid", "invalid"]);
+  });
+
+  test("a default queue card moves under the listed queue revision, and no queue operation touches it", () => {
+    const state = resolving({
+      conflict: { card_ids: ["x", "d1"] },
+      cards: { d1: card("default", 1), d2: card("default", 2) },
+      waves: [["d1"], ["d2"]],
+    });
+    const leaving = (defaultRev?: number) =>
+      decision({
+        lots: listedAt({ A: 5, B: 6, ...(defaultRev === undefined ? {} : { default: defaultRev }) }),
+        ops: [move(["d1"], "default", "B")],
+      });
+
+    expect(accepted(leaving(4), state).moves).toEqual([
+      { id: "d1", lot_id: "B", queue: null },
+      { id: "d2", lot_id: "default", queue: 1 },
+    ]);
+    expect([refusal(leaving(), state), refusal(leaving(3), state)]).toEqual(["invalid", "stale"]);
+    expect(refusal(decision({ lots: listedAt({ A: 5, B: 6, default: 4 }) }), state)).toBe("invalid");
+    expect(
+      refusal(
+        decision({ lots: listedAt({ A: 5, B: 6, default: 4 }), ops: [{ op: "clear", lot_id: "default" }] }),
+        state
+      )
+    ).toBe("invalid");
+  });
+
+  test("the bounds of a version 3 envelope hold, restorations counted", () => {
+    const renames = (count: number) => Array.from({ length: count }, () => rename("A"));
+    const mixed = (count: number) =>
+      decision({ lots: listedAt({ A: 5, P: 9 }), restore: [{ lot_id: "P", members: ["done"] }], meta: renames(count) });
+    const both = purgedConflict({ conflict: { lot_ids: ["A", "P"] } });
+
+    expect([refusal(decision({ meta: renames(500) }), resolving()), refusal(decision({ meta: renames(501) }), resolving())]).toEqual([
+      "accepted",
+      "too_large",
+    ]);
+    expect([refusal(mixed(497), both), refusal(mixed(498), both)]).toEqual(["accepted", "too_large"]);
+  });
+
+  test.each([
+    ["an unlisted key", decision({ run_ref: "x" })],
+    ["an unlisted key on a lot", decision({ lots: [{ lot_id: "A", expected_upstream_rev: 5, base: null }] })],
+    ["a lot listed twice", decision({ lots: [...listedAt({ A: 5, B: 6 }), ...listedAt({ A: 5 })] })],
+    ["a revision that is no count", decision({ lots: listedAt({ A: 5, B: -1 }) })],
+    ["a card restored twice in one lot", keeping(["done", "done"])],
+    ["a name past its bound", decision({ meta: [{ ...rename("A"), name: "n".repeat(121) }] })],
+    ["a malformed operation", decision({ ops: [{ op: "recolor", lot_id: "A" }] })],
+    ["no object", null],
+  ])("a resolution carrying %s is refused", (_, raw) => {
+    expect(refusal(raw, resolving())).toBe("invalid");
   });
 });
 
