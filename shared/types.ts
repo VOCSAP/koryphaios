@@ -1208,6 +1208,21 @@ export interface RoadmapSyncLotResolveRequest {
   by: "deck";
 }
 
+/** What a resolution decides, whichever door brings it. */
+export type RoadmapLotResolutionDecision = Pick<
+  RoadmapSyncLotResolveRequest,
+  "project_key" | "conflict_id" | "revision" | "resolution_id" | "resolution"
+>;
+
+/**
+ * A resolution the operator of a replica took, relayed by that replica: it is
+ * attributed to the replica and proves no operator here.
+ */
+export interface RoadmapSyncLotRelayRequest {
+  replica_id: string;
+  lot_resolution: RoadmapLotResolutionDecision;
+}
+
 export interface RoadmapSyncLotResolveResponse {
   resolution_id: string;
   conflict_id: string;
@@ -1223,9 +1238,11 @@ export interface RoadmapSyncLotResolveResponse {
 
 /** Body code of a refused lot resolution, which writes nothing of the decision. */
 export type RoadmapLotResolutionRefusalCode =
+  | "lot_offline_unsupported"
   | "lot_resolution_unproven"
   | "lot_resolution_misbound"
   | "lot_resolution_too_large"
+  | "lot_resolution_misrouted"
   | "lot_resolution_invalid"
   | "lot_resolution_reused"
   | "lot_resolution_stale"

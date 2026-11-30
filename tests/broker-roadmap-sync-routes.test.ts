@@ -5943,9 +5943,9 @@ const heldBy = (project: string) =>
   ].map((sql) => offlineRows(offline, sql, project));
 
 /** The refusal a resolution gets, after checking that it wrote nothing. */
-async function refusedWith(project: string, body: Record<string, unknown>) {
+async function refusedWith(project: string, body: Record<string, unknown>, send = resolve) {
   const before = heldBy(project);
-  const answer = await resolve(body);
+  const answer = await send(body);
   expect(heldBy(project), "a refused resolution writes nothing").toEqual(before);
   return [answer.status, answer.body.code, answer.body.reasons];
 }
@@ -6357,12 +6357,160 @@ test("a resolved provenance conflict stops blocking closures until a new copy re
     envelope(project, [lotEntry(project, lot("a"), seenLot(project, lot("a")), [held!.execution_ref])], [closeLot(lot("a"))], [])
   );
   expect(closed.body.outcome).toBe("applied");
+  const state = () =>
+    offlineRows(offline, "SELECT revision, resolution_id FROM roadmap_sync_conflicts WHERE conflict_id = ?", `fact:${id}`);
+  const settled = state();
+  await pushFacts(offline, [held, copy]);
+  expect([state(), indexedLots(project)]).toEqual([settled, []]);
   await pushFacts(offline, [{ ...sendFact(project, id, "third-card"), lot_id: lot("a") }]);
 
-  expect(
-    offlineRows(offline, "SELECT revision, resolution_id FROM roadmap_sync_conflicts WHERE conflict_id = ?", `fact:${id}`)
-  ).toEqual([{ revision: expect.any(Number), resolution_id: null }]);
+  expect(state()).toEqual([{ revision: 2, resolution_id: null }]);
   expect(indexedLots(project)).toEqual([[lot("a"), `fact:${id}`]]);
+}, 30_000);
+
+// ----- the same resolution relayed by a replica, on its own route -----
+
+/** What a replica sends for a decision its operator took over this conflict. */
+function relayedBy(replica_id: string, sent: Awaited<ReturnType<typeof decision>>) {
+  const { project_key, conflict_id, revision, resolution_id, resolution } = sent;
+  return { replica_id, lot_resolution: { project_key, conflict_id, revision, resolution_id, resolution } };
+}
+
+const RELAY_ROUTE = "/roadmap/sync/resolve-relayed";
+const relay = (body: unknown, b: TestBroker = offline) => post<ResolveBody>(`${b.url}${RELAY_ROUTE}`, body);
+
+test("a relayed resolution is attributed to its replica, and replayed to that replica alone", async () => {
+  const { project, lot, card } = await disputed("relay-apply");
+  const made = lot("made");
+  const create = { op: "create", lot_id: made, name: "made", color: null, created_by: "deck", created_at: "2000-01-01T00:00:00.000Z" };
+  const decided = await decision(project, { meta: [create], ops: [moveCards([card("x")], lot("a"), made)] });
+  const body = relayedBy(R1, decided);
+
+  const applied = await relay(body);
+
+  const by = "via:replica-:deck";
+  expect([applied.status, applied.body.error, applied.body.outcome]).toEqual([200, undefined, "resolved"]);
+  expect(applied.body.items!.map((row) => [row.id, row.lot_id, row.updated_by])).toEqual([[card("x"), made, by]]);
+  expect(applied.body.lots!.at(-1)!.snapshot!.created_by).toBe(by);
+  expect(offlineRows(offline, "SELECT resolved_by FROM roadmap_lot_resolutions WHERE project_key = ?", project)).toEqual([
+    { resolved_by: by },
+  ]);
+  const retried = await relay(body);
+  expect([retried.status, retried.body]).toEqual([200, { ...applied.body, replayed: true }]);
+  expect(await refusedWith(project, decided)).toEqual([409, "lot_resolution_reused", undefined]);
+  expect(await refusedWith(project, relayedBy(R2, decided), relay)).toEqual([409, "lot_resolution_reused", undefined]);
+
+  const direct = await disputed("relay-direct");
+  const own = await decision(direct.project);
+  expect((await resolve(own)).status).toBe(200);
+  expect(await refusedWith(direct.project, relayedBy(R1, own), relay)).toEqual([409, "lot_resolution_reused", undefined]);
+}, 30_000);
+
+test("the relayed door takes a replica's word on an upstream receiving offline lots, under no author of its choosing", async () => {
+  const { project } = await disputed("relay-gates");
+  const body = relayedBy(R1, await decision(project));
+  const inside = (over: Record<string, unknown>) => ({ ...body, lot_resolution: { ...body.lot_resolution, ...over } });
+  const before = [heldBy(project), factCount(offline, project)];
+
+  for (const [sent, status, code] of [
+    [{ ...body, by: "deck" }, 400, "lot_resolution_invalid"],
+    [inside({ by: "deck" }), 400, "lot_resolution_invalid"],
+    [inside({ resolved_by: "deck" }), 400, "lot_resolution_invalid"],
+    [{ ...body, facts: [sendFact(project, "relay-gates-fact")] }, 400, "lot_resolution_invalid"],
+    [{ ...body, item: {} }, 400, "lot_resolution_invalid"],
+    [{ ...body, lot_resolution: null }, 400, "lot_resolution_invalid"],
+    [inside({ revision: 0 }), 400, "lot_resolution_invalid"],
+    [{ ...body, replica_id: "x" }, 400, undefined],
+    [null, 400, undefined],
+    [inside({ conflict_id: "no-such-conflict" }), 404, "lot_conflict_unknown"],
+  ] as const) {
+    const answer = await relay(sent);
+    expect([sent, answer.status, answer.body.code]).toEqual([sent, status, code]);
+  }
+  const off = await relay(body, shared);
+  expect([off.status, off.body.code]).toEqual([400, "lot_offline_unsupported"]);
+  const replica = await relay(body, deadReplica);
+  expect([replica.status, replica.body.error!.includes("replica")]).toEqual([403, true]);
+  const roleless = await relay(body, noRole);
+  expect([roleless.status, roleless.body.error!.includes("serve_replicas")]).toEqual([403, true]);
+  const bare = (url: string) => fetch(`${url}${RELAY_ROUTE}`, { method: "POST", body: JSON.stringify(body) });
+  const tokenless = await bare(openOffline.url);
+  expect([tokenless.status, ((await tokenless.json()) as ResolveBody).error!.includes("broker_token")]).toEqual([403, true]);
+  expect((await bare(offline.url)).status).toBe(401);
+  expect([heldBy(project), factCount(offline, project)]).toEqual(before);
+}, 30_000);
+
+test("a relayed resolution moves a locked card for the replica relaying its lock, while that lock lives", async () => {
+  const { project, lot, card } = await disputed("relay-lock");
+  const token = crypto.randomUUID();
+  const lockedAgo = (age: string) =>
+    lotSql(
+      offline,
+      "UPDATE roadmap_items SET locked = 1, locked_by = 'holder', locked_by_token = ?, lock_relay = ?, lock_relay_seen = datetime('now', ?) WHERE id = ?",
+      token,
+      R1,
+      age,
+      card("x")
+    );
+  const move = await decision(project, { ops: [moveCards([card("x")], lot("a"), lot("b"))] });
+
+  lockedAgo("+0 seconds");
+  expect(await refusedWith(project, relayedBy(R2, move), relay)).toEqual(blocked("locked"));
+  expect(await refusedWith(project, move)).toEqual(blocked("locked"));
+  lockedAgo("-1 day");
+  expect(await refusedWith(project, relayedBy(R1, move), relay)).toEqual(blocked("locked"));
+  lockedAgo("+0 seconds");
+
+  const moved = await relay(relayedBy(R1, move));
+  expect([moved.status, moved.body.items!.map((row) => row.id).includes(card("x"))]).toEqual([200, true]);
+  expect(JSON.stringify(moved.body)).not.toContain(token);
+}, 30_000);
+
+test("a relayed resolution body over 2097152 bytes is refused before it is parsed, whatever the broker serves", async () => {
+  const { project } = await disputed("relay-bytes");
+  const body = relayedBy(R1, await decision(project));
+  const send = async (route: string, wire: unknown, bytes: number) => {
+    const text = JSON.stringify(wire);
+    const res = await fetch(`${offline.url}${route}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
+      body: text + " ".repeat(bytes - Buffer.byteLength(text)),
+    });
+    return [res.status, ((await res.json()) as ResolveBody).code];
+  };
+  const before = heldBy(project);
+
+  for (const b of [offline, shared]) {
+    // The body never arrives: a broker that parses before it measures never answers.
+    expect(await openUpload(b, "Content-Length: 2097153", "", "", RELAY_ROUTE)).toEqual({
+      status: "413",
+      code: "lot_resolution_too_large",
+      closing: true,
+      responses: 1,
+    });
+  }
+
+  expect(heldBy(project)).toEqual(before);
+  expect(await send("/roadmap/sync/push", { replica_id: R1, facts: [sendFact(project, "relay-bytes-fact")] }, 2_097_153)).toEqual([
+    200,
+    undefined,
+  ]);
+  expect(await send(RELAY_ROUTE, body, 2_097_152)).toEqual([200, undefined]);
+}, 30_000);
+
+test("a content push carrying a resolution is refused and writes nothing, with or without the offline flag", async () => {
+  const { project } = await disputed("relay-misrouted");
+  const body = relayedBy(R1, await decision(project));
+  const before = [heldBy(project), factCount(offline, project)];
+
+  for (const b of [offline, shared]) {
+    for (const sent of [body, { ...body, item: {} }, { ...body, facts: [sendFact(project, "relay-misrouted-fact")] }]) {
+      const answer = await post<ResolveBody>(`${b.url}/roadmap/sync/push`, sent);
+      expect([sent, answer.status, answer.body.code]).toEqual([sent, 400, "lot_resolution_misrouted"]);
+    }
+  }
+
+  expect([heldBy(project), factCount(offline, project)]).toEqual(before);
 }, 30_000);
 
 test("a resolution is judged in as many reads for 1000 lots as for three", async () => {

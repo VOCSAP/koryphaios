@@ -453,6 +453,8 @@ import type {
   RoadmapSyncResolveResponse,
   RoadmapSyncLotResolveRequest,
   RoadmapSyncLotResolveResponse,
+  RoadmapSyncLotRelayRequest,
+  RoadmapLotResolutionDecision,
   RoadmapLotResolutionRefusalCode,
   RoadmapSyncOfflineReason,
   RoadmapSyncRow,
@@ -12638,7 +12640,8 @@ function resolutionBlocks(
   plan: Extract<LotResolutionOutcome, { ok: true }>,
   added: readonly string[],
   stored: ReadonlyMap<string, LotSnapshot>,
-  cards: ReadonlyMap<string, RoadmapRow>
+  cards: ReadonlyMap<string, RoadmapRow>,
+  relay: string | null
 ): RoadmapLotMutationReason[] {
   const { delta, writes, moves, restored } = plan;
   const reasons = new Set<RoadmapLotMutationReason>();
@@ -12674,21 +12677,30 @@ function resolutionBlocks(
   );
   if (stranded) reasons.add("open_send");
   const moved = new Set(lotQueueDeltaMovedIds(delta.ops));
-  // As for a mutation: a lock protects a card moved or unqueued, not one merely renumbered.
-  if (moves.some((move) => (moved.has(move.id) || move.queue === null) && cards.get(move.id)!.locked === 1)) {
-    reasons.add("locked");
-  }
+  // As for a mutation: a lock protects a card moved or unqueued, not one merely renumbered,
+  // and yields to the replica relaying it.
+  const held = moves.some(
+    (move) =>
+      (moved.has(move.id) || move.queue === null) &&
+      cards.get(move.id)!.locked === 1 &&
+      !(relay !== null && relayHoldsLock(move.id, relay))
+  );
+  if (held) reasons.add("locked");
   return [...reasons].sort();
 }
 
 /** Run inside the resolution's transaction: every refusal returns before the first write of the decision. */
 function settleLotResolution(
-  request: RoadmapSyncLotResolveRequest,
+  decision: RoadmapLotResolutionDecision,
   canonical: string,
-  by: string
+  by: string,
+  relay: string | null
 ): RoadmapSyncLotResolveResponse | LotResolveRefusal {
-  const { project_key: projectKey, conflict_id, revision, resolution_id } = request;
-  const digest = createHash("sha256").update(canonical).digest("hex");
+  const { project_key: projectKey, conflict_id, revision, resolution_id } = decision;
+  // The relayed author keeps a prefix of the replica id alone: the whole one is digested.
+  const digest = createHash("sha256")
+    .update(relay === null ? canonical : `${canonical}\n${relay}`)
+    .digest("hex");
   const receipt = db
     .query("SELECT digest, resolved_by, response FROM roadmap_lot_resolutions WHERE resolution_id = ?")
     .get(resolution_id) as { digest: string; resolved_by: string; response: string } | null;
@@ -12729,7 +12741,7 @@ function settleLotResolution(
   const revs = new Map(lotMutationStates(projectKey, asked, stored).map((lot) => [lot.lot_id, lot.upstream_rev]));
   const ranked = rankedDefaultCards(projectKey);
   const cards = new Map<string, RoadmapRow>();
-  const outcome = validateResolution(request.resolution, {
+  const outcome = validateResolution(decision.resolution, {
     conflict: {
       conflict_id,
       lot_ids: lotIds,
@@ -12762,7 +12774,7 @@ function settleLotResolution(
   const { delta, writes, moves, restored } = outcome;
   const conflictLots = new Set(lotIds);
   const added = [...writes.keys()].filter((id) => !conflictLots.has(id));
-  const reasons = resolutionBlocks(projectKey, outcome, added, stored, cards);
+  const reasons = resolutionBlocks(projectKey, outcome, added, stored, cards, relay);
   if (reasons.length > 0) {
     const error = `this broker refuses the resolution: ${reasons.join(", ")}`;
     return refuseResolution(409, "lot_resolution_blocked", error, { reasons });
@@ -12828,27 +12840,23 @@ function settleLotResolution(
   return response;
 }
 
-function handleRoadmapSyncLotResolve(
-  body: RoadmapSyncLotResolveRequest,
-  author: RoadmapAuthor
-): RoadmapSyncLotResolveResponse | LotResolveRefusal | { error: string; status: number } {
-  const route = "/roadmap/sync/resolve";
-  const refused = (result: LotResolveRefusal): LotResolveRefusal => {
-    log.warn(`${route}: lot resolution refused (${result.status} ${result.code}): ${result.error}`);
-    return result;
-  };
-  const invalid = (error: string) => refused(refuseResolution(400, "lot_resolution_invalid", error));
-  // 'deck' is reserved, taken under the operator's signature alone; every other reserved name is one too.
-  if (author.by !== "deck") {
-    return refused(refuseResolution(403, "lot_resolution_unproven", "a lot conflict is resolved by the operator alone, as 'deck'"));
-  }
-  const closed = refuseWhenReplica(route) ?? requireServeReplicas(route) ?? requireBrokerToken(route);
-  if (closed) return closed;
-  // Both are signed: a proof made for another door or another broker settles nothing here.
-  if (body.route !== route || body.broker_id !== BROKER_ID) {
-    return refused(refuseResolution(403, "lot_resolution_misbound", "this proof was made for another route or broker"));
-  }
-  const { project_key, conflict_id, revision, resolution_id, resolution } = body;
+type LotResolutionResult = RoadmapSyncLotResolveResponse | LotResolveRefusal | { error: string; status: number };
+
+function tracedResolutionRefusal(route: string, result: LotResolveRefusal): LotResolveRefusal {
+  log.warn(`${route}: lot resolution refused (${result.status} ${result.code}): ${result.error}`);
+  return result;
+}
+
+/** Reads a decision off the wire, whichever door brought it, and settles it in one transaction. */
+function applyLotResolution(
+  route: string,
+  decision: RoadmapLotResolutionDecision,
+  by: string,
+  relay: string | null
+): LotResolutionResult {
+  const invalid = (error: string) =>
+    tracedResolutionRefusal(route, refuseResolution(400, "lot_resolution_invalid", error));
+  const { project_key, conflict_id, revision, resolution_id, resolution } = decision;
   if (typeof project_key !== "string" || !validateProjectKey(project_key).ok) return invalid("project_key is invalid");
   const caseRefusal = projectKeyCaseRefusal(project_key);
   if (caseRefusal) return invalid(caseRefusal);
@@ -12865,12 +12873,57 @@ function handleRoadmapSyncLotResolve(
     return invalid(error.message);
   }
   try {
-    const result = db.transaction(() => settleLotResolution(body, canonical, author.by))();
-    return "error" in result ? refused(result) : result;
+    const result = db.transaction(() => settleLotResolution(decision, canonical, by, relay))();
+    return "error" in result ? tracedResolutionRefusal(route, result) : result;
   } catch (error) {
     log.error(`${route}: lot resolution write failed`, error);
     return { error: "lot resolution write failed", status: 500 };
   }
+}
+
+/** The direct door: this broker's operator, whose proof names this door and this broker. */
+function handleRoadmapSyncLotResolve(body: RoadmapSyncLotResolveRequest, author: RoadmapAuthor): LotResolutionResult {
+  const route = "/roadmap/sync/resolve";
+  const refused = (status: number, code: RoadmapLotResolutionRefusalCode, error: string) =>
+    tracedResolutionRefusal(route, refuseResolution(status, code, error));
+  // 'deck' is reserved, taken under the operator's signature alone; every other reserved name is one too.
+  if (author.by !== "deck") {
+    return refused(403, "lot_resolution_unproven", "a lot conflict is resolved by the operator alone, as 'deck'");
+  }
+  const closed = refuseWhenReplica(route) ?? requireServeReplicas(route) ?? requireBrokerToken(route);
+  if (closed) return closed;
+  // Both are signed: a proof made for another door or another broker settles nothing here.
+  if (body.route !== route || body.broker_id !== BROKER_ID) {
+    return refused(403, "lot_resolution_misbound", "this proof was made for another route or broker");
+  }
+  return applyLotResolution(route, body, author.by, null);
+}
+
+const LOT_RELAY_KEYS = ["replica_id", "lot_resolution"];
+const LOT_DECISION_KEYS = ["project_key", "conflict_id", "revision", "resolution_id", "resolution"];
+
+/**
+ * The relayed door: a decision proven by the operator of a replica, on that
+ * replica. Here it is only the replica's word under the Bearer, so the body
+ * names no author and the write is attributed to the replica.
+ */
+function handleRoadmapSyncLotRelay(body: RoadmapSyncLotRelayRequest): LotResolutionResult {
+  const route = "/roadmap/sync/resolve-relayed";
+  const closed = refuseWhenReplica(route) ?? requireServeReplicas(route) ?? requireBrokerToken(route);
+  if (closed) return closed;
+  const replicaId = syncReplicaId(body.replica_id);
+  if (typeof replicaId !== "string") return replicaId;
+  const refused = (code: RoadmapLotResolutionRefusalCode, error: string) =>
+    tracedResolutionRefusal(route, refuseResolution(400, code, error));
+  if (!LOT_OFFLINE_UPSTREAM) return refused("lot_offline_unsupported", "this broker does not receive lot resolutions");
+  const decision = Object(body.lot_resolution) as RoadmapLotResolutionDecision;
+  const extra =
+    Object.keys(body).find((key) => !LOT_RELAY_KEYS.includes(key)) ??
+    Object.keys(decision).find((key) => !LOT_DECISION_KEYS.includes(key));
+  if (extra !== undefined) {
+    return refused("lot_resolution_invalid", `a relayed resolution takes no key '${extra.slice(0, 64)}'`);
+  }
+  return applyLotResolution(route, decision, relayedAuthor("deck", replicaId), replicaId);
 }
 
 type SyncLockResult =
@@ -13196,7 +13249,7 @@ function readSyncBase(id: string, raw: string | null): RoadmapSyncContent | null
 
 function handleRoadmapSyncResolve(
   body: RoadmapSyncResolveRequest
-): RoadmapSyncResolveResponse | ReturnType<typeof handleRoadmapSyncLotResolve> {
+): RoadmapSyncResolveResponse | LotResolutionResult {
   // Same author proof as /roadmap/upsert -- this is a Deck write, and 'deck'
   // names the operator -- resolved BEFORE the mode check so an unprovable
   // author is refused identically on every deployment.
@@ -19559,7 +19612,7 @@ const server = Bun.serve<WsData>({
       const bounded =
         path === "/roadmap/sync/queue-delta"
           ? { code: "lot_delta_too_large", body: "envelope", refused: "queue delta" }
-          : LOT_OFFLINE_UPSTREAM && path === "/roadmap/sync/resolve"
+          : path === "/roadmap/sync/resolve-relayed" || (LOT_OFFLINE_UPSTREAM && path === "/roadmap/sync/resolve")
             ? { code: "lot_resolution_too_large", body: "resolution", refused: "lot resolution" }
             : null;
       if (bounded) {
@@ -19908,6 +19961,15 @@ const server = Bun.serve<WsData>({
         case "/roadmap/sync/push": {
           // Without the facts capability a body carrying an item stays a content push.
           const wire = Object(body) as object;
+          // Its body is not bounded before it is parsed: a resolution has its own route.
+          if (Object.hasOwn(wire, "lot_resolution")) {
+            const error = "a lot resolution is sent to /roadmap/sync/resolve-relayed";
+            const { status, ...refusal } = tracedResolutionRefusal(
+              path,
+              refuseResolution(400, "lot_resolution_misrouted", error)
+            );
+            return Response.json(refusal, { status });
+          }
           if (Object.hasOwn(wire, "facts") && (LOT_OFFLINE_UPSTREAM || !Object.hasOwn(wire, "item"))) {
             const received = handleRoadmapSyncFacts(wire as RoadmapSyncFactsRequest);
             if ("error" in received) {
@@ -19924,6 +19986,14 @@ const server = Bun.serve<WsData>({
           // upstream row the replica needs to arbitrate against.
           if (!result.ok) return Response.json(result.conflict, { status: 409 });
           return Response.json(result.response);
+        }
+        case "/roadmap/sync/resolve-relayed": {
+          const settled = handleRoadmapSyncLotRelay(Object(body) as RoadmapSyncLotRelayRequest);
+          if ("error" in settled) {
+            const { status, ...refusal } = settled;
+            return Response.json(refusal, { status });
+          }
+          return Response.json(settled);
         }
         case "/roadmap/sync/queue-delta": {
           const result = handleRoadmapQueueDelta(body as RoadmapQueueDeltaRequest);

@@ -57,12 +57,12 @@ const READ_ROUTES = new Set([
 ]);
 
 /**
- * The two replication WRITE routes. They are exempt from the author guard by
+ * The replication WRITE routes. They are exempt from the author guard by
  * construction, not by oversight: their caller is a replica BROKER, and what
  * they write is a state another broker already resolved and attributed, for
  * agents that have no `peers` row here to prove anything with. What stands in
- * for resolveRoadmapAuthor on these two is a chain of three guarantees, each
- * asserted where the routes themselves are tested:
+ * for resolveRoadmapAuthor, the first on all of them and the other two on the
+ * content push, each asserted where the routes themselves are tested:
  *
  * 1. the deployment must opt into the upstream ROLE (`serve_replicas`) AND
  *    have a shared broker_token -- either one missing and the routes are not
@@ -89,6 +89,7 @@ const EXEMPT_ROUTES = new Set<string>([
   "/roadmap/context-document/sync/push",
   "/roadmap/sync/push",
   "/roadmap/sync/queue-delta",
+  "/roadmap/sync/resolve-relayed",
   "/roadmap/sync/lock",
 ]);
 
@@ -210,6 +211,7 @@ const EXPECTED_ROUTES = [
   "/roadmap/sync/push",
   "/roadmap/sync/queue-delta",
   "/roadmap/sync/resolve",
+  "/roadmap/sync/resolve-relayed",
   "/roadmap/sync/status",
   "/roadmap/upsert",
 ];
@@ -312,6 +314,16 @@ test("the author-exempt replication routes are not open: with no broker_token th
       mutation_id: "mutation-coverage-exempt",
       expected_queue_rev: 0,
       ops: [{ op: "clear" }],
+    },
+    "/roadmap/sync/resolve-relayed": {
+      replica_id: "replica-coverage",
+      lot_resolution: {
+        project_key: PK,
+        conflict_id: "conflict-coverage-exempt",
+        revision: 1,
+        resolution_id: "resolution-coverage-exempt",
+        resolution: {},
+      },
     },
     "/roadmap/sync/lock": {
       replica_id: "replica-coverage",
@@ -480,6 +492,7 @@ const GUARDED_INACTIVE_HANDLERS = new Set([
 const REPLICATION_INACTIVE_HANDLERS = new Set([
   "handleRoadmapContextDocumentSyncPush",
   "handleRoadmapQueueDelta",
+  "handleRoadmapSyncLotRelay",
   "handleRoadmapSyncLotResolve",
   "handleRoadmapSyncPush",
   "handleRoadmapSyncResolve",
@@ -592,6 +605,7 @@ const EXPECTED_INACTIVE_HANDLERS = [
   "handleRoadmapSyncFacts",
   "handleRoadmapSyncLock",
   "handleRoadmapSyncLotConflicts",
+  "handleRoadmapSyncLotRelay",
   "handleRoadmapSyncLotResolve",
   "handleRoadmapSyncPull",
   "handleRoadmapSyncPush",
@@ -797,7 +811,8 @@ const LOT_GUARDED_HANDLERS: Record<string, string> = {
   handleRoadmapSyncPush: "beginOrContinueExecution(",
   handleRoadmapSyncLock: "beginOrContinueExecution(",
   handleRoadmapDispatchAtomic: "atomicDispatchDeps(",
-  handleRoadmapSyncLotResolve: "settleLotResolution(",
+  handleRoadmapSyncLotResolve: "applyLotResolution(",
+  handleRoadmapSyncLotRelay: "applyLotResolution(",
 };
 
 /** The functions a guarded handler goes through to reach the door. */
@@ -830,6 +845,7 @@ test("every card writer passes the lot execution door or says why not", () => {
   expect(stripComments(extractFunctionBody(source, "applyAutonomousLotMutation"))).toContain("settleAutonomousMutation(");
   expect(stripComments(extractFunctionBody(source, "settleAutonomousMutation"))).toContain("openLotExecution(");
   // A resolution is refused rather than held, and reads the execution the same way.
+  expect(stripComments(extractFunctionBody(source, "applyLotResolution"))).toContain("settleLotResolution(");
   expect(stripComments(extractFunctionBody(source, "settleLotResolution"))).toContain("resolutionBlocks(");
   expect(stripComments(extractFunctionBody(source, "resolutionBlocks"))).toContain("openLotExecution(");
   // A dispatch starts executions, which the card door cannot: it is judged on its own path.
