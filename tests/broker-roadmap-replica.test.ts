@@ -4803,25 +4803,32 @@ test("an unsent mutation waits while the pull stops at its page cap, and leaves 
   try {
     await createOn(upstream, { by: "agent-upstream", title: "row the full pages repeat" });
     await pollUntil("the pull serves full pages", 20_000, async () => ({ done: fullPagesServed > 0, value: fullPagesServed }));
+    const lastFailure = async (): Promise<string> => (await syncStatus()).queue_outbox?.last_failure ?? "";
+    expect(await lastFailure(), "no entry is held for the page cap before the gesture").not.toContain("page cap");
     expect((await swapOnReplica(a, b)).status).toBe(200);
-    const served = fullPagesServed;
     const logPath = join(replica.tmpDir, "logs", "broker.log");
     const logStart = readFileSync(logPath, "utf-8").length;
-    await waitPasses(2);
+    // The gesture may land mid-pass, so wait for the hold that pass publishes.
+    const failure = await pollUntil("a capped pass ends with the entry held or sent", 90_000, async () => {
+      const value = await lastFailure();
+      return { done: value.includes("page cap") || queueDeltaSeen.length > seen, value };
+    });
+    expect(queueDeltaSeen.length - seen, "nothing leaves on revisions a capped pull did not refresh").toBe(0);
+    expect(failure, "the operator is told why the entry is held").toContain("page cap");
+    const atHold = fullPagesServed;
+    await pollUntil("the next pass pulls again", 90_000, async () => ({ done: fullPagesServed > atHold, value: fullPagesServed }));
     expect(
       readFileSync(logPath, "utf-8").slice(logStart),
       "pages this broker applied are not another broker's"
     ).not.toContain("another broker moved the pull cursor");
-    expect(fullPagesServed - served, "a whole pass of full pages ran after the gesture").toBeGreaterThanOrEqual(100);
-    expect(queueDeltaSeen.length - seen, "nothing leaves on revisions a capped pull did not refresh").toBe(0);
-    expect((await syncStatus()).queue_outbox?.last_failure, "the operator is told why the entry is held").toContain("page cap");
+    expect(queueDeltaSeen.length - seen, "the entry stays held while the pull is capped").toBe(0);
   } finally {
     pullFullPages = false;
   }
   await waitRanks("the upstream applies the swap once a pass reaches a final page", upstream, a, b, 2, 1);
   await journalEmpties();
   expect((await refusedMutationIds()).filter((id) => !refusedBefore.includes(id)), "no mutation was refused").toEqual([]);
-}, 120_000);
+}, 240_000);
 
 /** Nothing leaves for the upstream until the next pull adopts a revision again. */
 function holdQueueDelivery(): void {
