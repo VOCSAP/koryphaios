@@ -536,6 +536,8 @@ const READ_ONLY_INACTIVE_HANDLERS = new Set([
   "handleRoadmapSyncPull",
   "handleRoadmapSyncStatus",
   "handleRoadmapSyncConflicts",
+  // Facts write the observation journal and the conflict table, never a card.
+  "handleRoadmapSyncFacts",
 ]);
 
 function unclassifiedInactiveHandlers(handlers: string[]): string[] {
@@ -579,6 +581,7 @@ const EXPECTED_INACTIVE_HANDLERS = [
   "handleRoadmapQueueDelta",
   "handleRoadmapReorder",
   "handleRoadmapSyncConflicts",
+  "handleRoadmapSyncFacts",
   "handleRoadmapSyncLock",
   "handleRoadmapSyncPull",
   "handleRoadmapSyncPush",

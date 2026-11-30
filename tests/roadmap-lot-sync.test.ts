@@ -362,6 +362,16 @@ describe("lot comparison", () => {
     }
   });
 
+  test("two closed sides with disjoint changes merge into one closed lot", () => {
+    const mine = closed(name);
+    const theirs = closed({ ...members, closed_at: "2026-03-01T00:00:00.000Z" });
+
+    expect(compareLot(known(snap()), mine, theirs)).toEqual({
+      outcome: "merged",
+      merged: closed({ ...name, ...members, closed_at: "2026-03-01T00:00:00.000Z" }),
+    });
+  });
+
   test("a closed lot never reopens", () => {
     for (const [local, remote] of [[snap(), closed()], [closed(), snap()], [snap(), snap()]] as const) {
       expect(compareLot(known(closed()), local, remote)).toEqual({ outcome: "conflict", reasons: ["closure"] });

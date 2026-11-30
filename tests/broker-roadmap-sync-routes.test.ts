@@ -18,6 +18,7 @@ import {
 } from "./_helper.ts";
 import { buildRoadmapAppendHeader } from "../shared/roadmap-append.ts";
 import { ROADMAP_TITLE_MAX } from "../shared/roadmap-title.ts";
+import { canonicalLotFact, type LotFact } from "../shared/roadmap-lot-sync.ts";
 import type {
   RegisterResponse,
   RoadmapContextDocument,
@@ -28,6 +29,7 @@ import type {
   RoadmapLotQueueDeltaResponse,
   RoadmapQueueDeltaConflict,
   RoadmapQueueDeltaResponse,
+  RoadmapSyncFactsResponse,
   RoadmapSyncLockClaimResponse,
   RoadmapSyncLockReleaseResponse,
   RoadmapSyncPullResponse,
@@ -163,9 +165,10 @@ let openUpstream: TestBroker;
 let noRole: TestBroker;
 let bare: TestBroker;
 let deadReplica: TestBroker;
+let offline: TestBroker;
 
 beforeAll(async () => {
-  [shared, openUpstream, noRole, bare, deadReplica] = await Promise.all([
+  [shared, openUpstream, noRole, bare, deadReplica, offline] = await Promise.all([
     startBroker(),
     startPlainBroker({ CLAUDE_PEERS_SERVE_REPLICAS: "1" }),
     startPlainBroker({ CLAUDE_PEERS_BROKER_TOKEN: TOKEN }),
@@ -175,11 +178,14 @@ beforeAll(async () => {
       CLAUDE_PEERS_OFFLINE_REPLICA: "1",
       CLAUDE_PEERS_SYNC_TICK_MS: "60000",
     }),
+    startBroker({ CLAUDE_PEERS_LOT_OFFLINE: "1" }),
   ]);
 }, 30_000);
 
 afterAll(async () => {
-  await Promise.all([shared, openUpstream, noRole, bare, deadReplica].map((b) => (b ? stopBroker(b) : undefined)));
+  await Promise.all(
+    [shared, openUpstream, noRole, bare, deadReplica, offline].map((b) => (b ? stopBroker(b) : undefined))
+  );
 });
 
 test.concurrent("pull pages by rev, answers a cursor, and caps the page size at 500", async () => {
@@ -3784,4 +3790,256 @@ test("lock relay: no replica takes a card of a named lot or re-asserts on a held
   ]);
   const retaken = await relay(relayed, "claim");
   expect([retaken.status, retaken.body.scope]).toEqual([409, "contested"]);
+}, 30_000);
+
+// ----- facts of lots processed offline, behind CLAUDE_PEERS_LOT_OFFLINE -----
+
+const factIdentity = (project: string, id: string) => ({
+  fact_id: id,
+  origin_broker_id: "replica-broker-one",
+  project_key: project,
+  lot_id: "fact-lot",
+  execution_ref: "fact-run",
+  parents: [] as string[],
+});
+
+const sendFact = (project: string, id: string, card_id = "fact-card"): LotFact => ({
+  ...factIdentity(project, id),
+  kind: "send",
+  payload: { operator_id: "operator", operation_id: "operation", card_id },
+});
+
+const pushFacts = (b: TestBroker, facts: unknown, over: Record<string, unknown> = {}) =>
+  post<Partial<RoadmapSyncFactsResponse> & { error?: string; code?: string; fact_index?: number }>(
+    `${b.url}/roadmap/sync/push`,
+    { replica_id: R1, facts, ...over }
+  );
+
+const pullFacts = (b: TestBroker, facts_since?: number) =>
+  post<RoadmapSyncPullResponse>(`${b.url}/roadmap/sync/pull`, {
+    replica_id: R1,
+    since_rev: 0,
+    limit: 1,
+    lot_offline_protocol: 1,
+    ...(facts_since === undefined ? {} : { facts_since }),
+  });
+
+function offlineRows<T>(b: TestBroker, statement: string, ...params: (string | number)[]): T[] {
+  const db = openBrokerDb(b.dbPath, { readonly: true });
+  try {
+    return db.query(statement).all(...params) as T[];
+  } finally {
+    db.close();
+  }
+}
+
+const factCount = (b: TestBroker, project: string) =>
+  offlineRows<{ n: number }>(b, "SELECT COUNT(*) AS n FROM roadmap_lot_facts WHERE project_key = ?", project)[0]!.n;
+
+test("with the offline flag off, health, pull, push and queue-delta v2 answer as before and facts are refused", async () => {
+  const project = queueProject("flag-off");
+  await seedQueue(shared, project, [["off-card", null]]);
+  const health = async (b: TestBroker) => (await (await fetch(`${b.url}/health`)).json()) as Record<string, unknown>;
+  const [off, on] = [await health(shared), await health(offline)];
+  expect(Object.keys(on).filter((key) => !(key in off))).toEqual(["lot_offline_protocol"]);
+  expect([on.lot_offline_protocol, "lot_offline_protocol" in off]).toEqual([1, false]);
+
+  const page = await pullFacts(shared, 0);
+  expect(Object.keys(page.body).sort()).toEqual(
+    ["items", "lot_protocol", "lot_queue_revs", "lots", "next_rev", "queue_revs"].sort()
+  );
+  expect((await pull(shared, 0, 1)).body).toEqual(page.body);
+
+  const refused = await pushFacts(shared, [sendFact(project, "off-fact")]);
+  expect([refused.status, refused.body.code]).toEqual([400, "lot_offline_unsupported"]);
+  expect(factCount(shared, project)).toBe(0);
+
+  const content = await post<Record<string, unknown>>(`${shared.url}/roadmap/sync/push`, {
+    replica_id: R1,
+    item: pushItem({ id: "off-content", project_key: project }),
+    expected_content_rev: null,
+    facts: [],
+  });
+  expect([content.status, Object.keys(content.body).sort()]).toEqual([200, ["content_rev", "item", "rev"]]);
+
+  lotSql(
+    shared,
+    "INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at, color) VALUES (?, 'off-lot', 'lot', 'deck', '2026-01-01T00:00:00.000Z', NULL, 0)",
+    project
+  );
+  const delta = await sendLotDelta(shared, project, currentLots(shared, project, ["off-lot"]), [
+    { op: "move_members", ids: ["off-card"], from: null, to: "off-lot" },
+  ]);
+  expect([delta.status, Object.keys(delta.body).sort()]).toEqual([
+    200,
+    ["items", "lot_revs", "mutation_id", "payload_hash", "replayed"],
+  ]);
+}, 30_000);
+
+test("facts are stored once, and a divergent copy opens one conflict that never rewrites the held fact", async () => {
+  const project = queueProject("facts-diverge");
+  const held = sendFact(project, "diverge-fact");
+  const other = sendFact(project, "diverge-fact", "another-card");
+  const third: LotFact = { ...sendFact(project, "diverge-fact", "third-card"), lot_id: "fact-lot-two" };
+  const stored = () =>
+    offlineRows<{ payload: string; fingerprint: string }>(
+      offline,
+      "SELECT payload, fingerprint FROM roadmap_lot_facts WHERE fact_id = 'diverge-fact'"
+    );
+  const conflicts = () =>
+    offlineRows<{ conflict_id: string; revision: number; lot_ids: string; branches: string; reasons: string }>(
+      offline,
+      "SELECT conflict_id, revision, lot_ids, branches, reasons FROM roadmap_sync_conflicts WHERE project_key = ?",
+      project
+    );
+
+  expect((await pushFacts(offline, [held])).body).toEqual({ accepted: ["diverge-fact"], replayed: [], diverged: [] });
+  const before = stored();
+  expect((await pushFacts(offline, [held])).body).toEqual({ accepted: [], replayed: ["diverge-fact"], diverged: [] });
+  expect(conflicts()).toEqual([]);
+
+  const first = await pushFacts(offline, [other]);
+  expect(first.body.accepted).toEqual([]);
+  expect(first.body.diverged).toEqual([{ fact_id: "diverge-fact", conflict_id: "fact:diverge-fact" }]);
+  await pushFacts(offline, [other]);
+  expect(conflicts().map((row) => [row.revision, row.reasons])).toEqual([[1, '["fact_provenance"]']]);
+
+  const foreign: LotFact = { ...third, project_key: queueProject("facts-elsewhere"), lot_id: "foreign-lot" };
+  await pushFacts(offline, [third]);
+  await pushFacts(offline, [foreign]);
+
+  expect(stored()).toEqual(before);
+  const [conflict] = conflicts();
+  expect([conflicts().length, conflict!.revision, JSON.parse(conflict!.lot_ids)]).toEqual([
+    1,
+    3,
+    ["fact-lot", "fact-lot-two"],
+  ]);
+  expect((JSON.parse(conflict!.branches) as { fact: LotFact }[]).map((branch) => branch.fact)).toEqual([
+    held,
+    other,
+    third,
+    foreign,
+  ]);
+
+  const twice = await pushFacts(offline, [sendFact(project, "batch-fact"), sendFact(project, "batch-fact", "again")]);
+  expect([twice.body.accepted, twice.body.diverged?.length]).toEqual([["batch-fact"], 1]);
+}, 30_000);
+
+test("a facts batch is refused whole on a closed-list, project, lot, identifier or origin fault", async () => {
+  const project = queueProject("facts-refused");
+  const good = sendFact(project, "refused-good");
+  const [{ value: ownId } = { value: "" }] = offlineRows<{ value: string }>(
+    offline,
+    "SELECT value FROM roadmap_sync_meta WHERE key = 'broker_id'"
+  );
+  const bad = sendFact(project, "refused-bad");
+  const faults: Array<[string, unknown, string]> = [
+    ["a run reference", { ...bad, payload: { ...bad.payload, run_ref: "dummy" } }, "lot_fact_invalid"],
+    ["a mixed-case project", { ...bad, project_key: "github.com/VOCSAP/facts" }, "lot_fact_invalid"],
+    ["the default lot", { ...bad, lot_id: "default" }, "lot_fact_invalid"],
+    ["a malformed parent", { ...bad, parents: ["no spaces allowed"] }, "lot_fact_invalid"],
+    ["a fact that is no object", null, "lot_fact_invalid"],
+    ["this broker's own origin", { ...bad, origin_broker_id: ownId }, "lot_fact_origin"],
+    ["this broker's origin in another case", { ...bad, origin_broker_id: ownId.toUpperCase() }, "lot_fact_origin"],
+  ];
+
+  for (const [fault, fact, code] of faults) {
+    const res = await pushFacts(offline, [good, fact]);
+    expect([fault, res.status, res.body.code, res.body.fact_index]).toEqual([fault, 400, code, 1]);
+  }
+  const shapes = [
+    await pushFacts(offline, []),
+    await pushFacts(offline, Array.from({ length: 501 }, () => good)),
+    await pushFacts(offline, [good], { item: pushItem({ id: "refused-item", project_key: project }) }),
+  ];
+  expect(shapes.map((res) => [res.status, res.body.code])).toEqual(Array(3).fill([400, "lot_fact_invalid"]));
+  expect((await pushFacts(offline, [good], { replica_id: "x" })).status).toBe(400);
+  for (const [b, status] of [[openUpstream, 403], [noRole, 403], [deadReplica, 403]] as const) {
+    expect((await pushFacts(b, [good])).status).toBe(status);
+  }
+  expect(factCount(offline, project)).toBe(0);
+}, 30_000);
+
+test("facts are bounded by their size in UTF-8 bytes, not in characters", async () => {
+  const project = queueProject("facts-size");
+  const sized = (id: string, operator_id: string): LotFact => ({
+    ...factIdentity(project, id),
+    kind: "send",
+    payload: { operator_id, operation_id: "operation", card_id: "fact-card" },
+  });
+  const bytes = (fact: LotFact) => Buffer.byteLength(canonicalLotFact(fact), "utf8");
+  const atLimit = sized("size-ascii", "a".repeat(65_536 - bytes(sized("size-ascii", ""))));
+  const over = sized("size-utf8", "界".repeat(30_000));
+  expect([bytes(atLimit), bytes(over) > 65_536, canonicalLotFact(over).length < 65_536]).toEqual([65_536, true, true]);
+
+  const refused = await pushFacts(offline, [over]);
+  expect([refused.status, refused.body.code, refused.body.error]).toEqual([
+    400,
+    "lot_fact_invalid",
+    "the fact is too large",
+  ]);
+  expect(factCount(offline, project)).toBe(0);
+  expect((await pushFacts(offline, [atLimit])).body.accepted).toEqual(["size-ascii"]);
+}, 30_000);
+
+test("receiving facts writes no card, no execution, no participant and no send", async () => {
+  const project = queueProject("facts-authority");
+  await seedQueue(offline, project, [["fact-card", null]]);
+  const authority = () =>
+    ["roadmap_items", "roadmap_lot_executions", "roadmap_lot_participants", "roadmap_lot_dispatched", "roadmap_lots"].map(
+      (table) => offlineRows(offline, `SELECT * FROM ${table} WHERE project_key = ?`, project)
+    );
+  const before = authority();
+  const identity = (id: string) => factIdentity(project, id);
+  const facts: LotFact[] = [
+    { ...identity("auth-start"), kind: "start", frontier: { seen_facts: [], accepted_closed_predecessors: [] }, payload: { epoch: 7 } },
+    sendFact(project, "auth-send"),
+    { ...identity("auth-claim"), kind: "claim", payload: {} },
+    {
+      ...identity("auth-settle"),
+      kind: "settle",
+      payload: { sends: [{ origin_broker_id: "replica-broker-one", operator_id: "operator", operation_id: "operation", card_id: "fact-card" }] },
+    },
+    { ...identity("auth-interrupt"), kind: "interrupt", payload: {} },
+    { ...identity("auth-close"), kind: "close", payload: {} },
+  ];
+
+  const res = await pushFacts(offline, facts);
+
+  expect([res.status, res.body.accepted?.length]).toEqual([200, 6]);
+  expect(authority()).toEqual(before);
+}, 30_000);
+
+test("a pull asking for facts gets them after its cursor, field by field, and no stored row outside the closed list", async () => {
+  const project = queueProject("facts-pull");
+  const start = (await pullFacts(offline)).body.facts_next!;
+  let cursor = start;
+  for (let page = await pullFacts(offline, cursor); page.body.facts!.length > 0; page = await pullFacts(offline, cursor)) {
+    cursor = page.body.facts_next!;
+  }
+  const opened: LotFact = {
+    ...factIdentity(project, "pull-start"),
+    kind: "start",
+    frontier: { seen_facts: ["pull-seen"], accepted_closed_predecessors: [] },
+    payload: { epoch: 1 },
+  };
+  const sent = sendFact(project, "pull-send");
+  await pushFacts(offline, [opened, sendFact(project, "pull-tampered"), sent]);
+  lotSql(
+    offline,
+    `UPDATE roadmap_lot_facts SET payload = '{"operator_id":"operator","operation_id":"operation","card_id":"x","run_ref":"leaked"}' WHERE fact_id = ?`,
+    "pull-tampered"
+  );
+
+  const page = await pullFacts(offline, cursor);
+  const after = await pullFacts(offline, page.body.facts_next);
+  const unasked = await pull(offline, 0, 1);
+
+  expect(page.body.facts).toEqual([opened, sent]);
+  expect(JSON.stringify(page.body)).not.toContain("leaked");
+  expect(page.body.facts_next).toBeGreaterThan(cursor);
+  expect([after.body.facts, after.body.facts_next]).toEqual([[], page.body.facts_next!]);
+  expect([unasked.body.lot_offline_protocol, "facts" in unasked.body, "facts_next" in unasked.body]).toEqual([1, false, false]);
+  expect((await pullFacts(offline, -1)).status).toBe(400);
 }, 30_000);

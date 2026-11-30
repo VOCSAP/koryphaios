@@ -18,7 +18,9 @@ import {
   operatorTrustFilePath,
   settingsFilePath,
   upstreamUrl,
+  parseBooleanFlag,
 } from "./shared/config.ts";
+import { canonicalLotFact, judgeFact, type LotFact } from "./shared/roadmap-lot-sync.ts";
 import {
   MAX_OPEN_DELEGATED_TASKS,
   isDelegationTaskAction,
@@ -414,6 +416,9 @@ import type {
   RoadmapSyncPushItem,
   RoadmapSyncPushRequest,
   RoadmapSyncPushResponse,
+  RoadmapSyncFactsRefusalCode,
+  RoadmapSyncFactsRequest,
+  RoadmapSyncFactsResponse,
   RoadmapSyncResolveRequest,
   RoadmapSyncResolveResponse,
   RoadmapSyncOfflineReason,
@@ -561,6 +566,9 @@ const UPSTREAM_URL = upstreamUrl(config);
 // replication routes are refused even to a caller presenting the right Bearer,
 // so a deployment never starts serving replicas by accident.
 const SERVE_REPLICAS = config.serve_replicas;
+/** Whether this upstream receives the facts of lots processed offline. Off unless asked for. */
+const LOT_OFFLINE_UPSTREAM =
+  BROKER_MODE !== "replica" && SERVE_REPLICAS && parseBooleanFlag(process.env.CLAUDE_PEERS_LOT_OFFLINE, false);
 // Cadence of the replication pass. Floored at 200 ms: a lower value would
 // spend the broker's time on round-trips rather than on serving its clients.
 const SYNC_TICK_MS = envDuration("CLAUDE_PEERS_SYNC_TICK_MS", {
@@ -10064,6 +10072,13 @@ function handleRoadmapSyncPull(
       "SELECT project_key, id, name, created_by, created_at, closed_at, color FROM roadmap_lots ORDER BY project_key, created_at, id"
     )
     .all() as RoadmapLot[];
+  const asksFacts = LOT_OFFLINE_UPSTREAM && body.lot_offline_protocol === 1;
+  let factsSince = 0;
+  if (asksFacts && body.facts_since !== undefined) {
+    const asked = syncInteger(body.facts_since, "facts_since", 0);
+    if (typeof asked !== "number") return asked;
+    factsSince = asked;
+  }
   const rows = db
     .query("SELECT * FROM roadmap_items WHERE rev > ? ORDER BY rev LIMIT ?")
     .all(since, limit) as RoadmapRow[];
@@ -10071,7 +10086,187 @@ function handleRoadmapSyncPull(
   // The last row of an ORDER BY rev page carries the greatest rev; an empty
   // page leaves the cursor where it was.
   const next_rev = items.length > 0 ? items[items.length - 1]!.rev : since;
-  return { items, next_rev, queue_revs, lot_protocol: 2, lot_queue_revs, lots };
+  return {
+    items,
+    next_rev,
+    queue_revs,
+    lot_protocol: 2,
+    lot_queue_revs,
+    lots,
+    ...(LOT_OFFLINE_UPSTREAM ? { lot_offline_protocol: 1 as const } : {}),
+    ...(asksFacts ? lotFactsAfter(factsSince) : {}),
+  };
+}
+
+// --- Facts of lots processed offline: observations, which grant nothing here ---
+
+const LOT_FACT_BATCH_MAX = 500;
+const LOT_FACT_PAGE = 500;
+const LOT_FACT_TEXT_MAX = 65_536;
+
+interface LotFactRow {
+  seq: number;
+  fact_id: string;
+  fingerprint: string;
+  origin_broker_id: string;
+  project_key: string;
+  lot_id: string;
+  execution_ref: string;
+  kind: string;
+  parents: string;
+  frontier: string | null;
+  payload: string;
+}
+
+/** Rebuilt column by column and judged again: a stored row outside the closed payloads is not served. */
+function storedLotFact(row: LotFactRow): LotFact | null {
+  try {
+    const fact = {
+      fact_id: row.fact_id,
+      origin_broker_id: row.origin_broker_id,
+      project_key: row.project_key,
+      lot_id: row.lot_id,
+      execution_ref: row.execution_ref,
+      kind: row.kind,
+      parents: JSON.parse(row.parents),
+      payload: JSON.parse(row.payload),
+      ...(row.frontier === null ? {} : { frontier: JSON.parse(row.frontier) }),
+    } as LotFact;
+    canonicalLotFact(fact);
+    return fact;
+  } catch (error) {
+    log.error(`roadmap sync: stored lot fact ${row.fact_id} is not servable, skipped`, error);
+    return null;
+  }
+}
+
+function lotFactsAfter(since: number): { facts: LotFact[]; facts_next: number } {
+  const rows = db
+    .query("SELECT * FROM roadmap_lot_facts WHERE seq > ? ORDER BY seq LIMIT ?")
+    .all(since, LOT_FACT_PAGE) as LotFactRow[];
+  return {
+    facts: rows.flatMap((row) => storedLotFact(row) ?? []),
+    facts_next: rows.length > 0 ? rows[rows.length - 1]!.seq : since,
+  };
+}
+
+type SyncFactsRefusal = { error: string; status: number; code?: RoadmapSyncFactsRefusalCode; fact_index?: number };
+
+/** A fact from the wire, judged on its shape, its identifiers and the origin it claims. */
+function readSyncFact(raw: unknown): { fact: LotFact; text: string } | { error: string; code: RoadmapSyncFactsRefusalCode } {
+  const invalid = (error: string) => ({ error, code: "lot_fact_invalid" as const });
+  let text: string;
+  try {
+    text = canonicalLotFact(raw as LotFact);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return invalid(error.message);
+  }
+  if (Buffer.byteLength(text, "utf8") > LOT_FACT_TEXT_MAX) return invalid("the fact is too large");
+  const fact = raw as LotFact;
+  const projectKeyCheck = validateProjectKey(fact.project_key);
+  if (!projectKeyCheck.ok) return invalid(`project_key is invalid (${projectKeyCheck.reason})`);
+  const caseRefusal = projectKeyCaseRefusal(fact.project_key);
+  if (caseRefusal) return invalid(caseRefusal);
+  const ids = [
+    fact.fact_id,
+    fact.lot_id,
+    fact.execution_ref,
+    ...fact.parents,
+    ...(fact.kind === "start" ? [...fact.frontier.seen_facts, ...fact.frontier.accepted_closed_predecessors] : []),
+  ];
+  if (!ids.every((id) => ROADMAP_ID_REGEX.test(id))) return invalid("an identifier is malformed");
+  if (!isNamedRoadmapLot(fact.lot_id)) return invalid("lot_id must name a lot other than the default one");
+  if (!BROKER_ID_REGEX.test(fact.origin_broker_id)) return invalid("origin_broker_id is malformed");
+  if (fact.origin_broker_id.toLowerCase() === BROKER_ID.toLowerCase()) {
+    return { error: "origin_broker_id claims this broker, which sends it no fact of its own", code: "lot_fact_origin" };
+  }
+  return { fact, text };
+}
+
+/**
+ * Keeps both copies of a fact id in one conflict per id, whose revision moves
+ * only on a copy it does not hold yet. The held row is never rewritten.
+ */
+function recordFactDivergence(held: LotFactRow, fact: LotFact, fingerprint: string): string {
+  const conflictId = `fact:${held.fact_id}`;
+  const stored = db
+    .query("SELECT lot_ids, branches FROM roadmap_sync_conflicts WHERE conflict_id = ?")
+    .get(conflictId) as { lot_ids: string; branches: string } | null;
+  const branches: { fingerprint: string; fact: LotFact | null }[] = stored
+    ? JSON.parse(stored.branches)
+    : [{ fingerprint: held.fingerprint, fact: storedLotFact(held) }];
+  if (branches.some((branch) => branch.fingerprint === fingerprint)) return conflictId;
+  branches.push({ fingerprint, fact });
+  const lotIds = new Set<string>(stored ? JSON.parse(stored.lot_ids) : [held.lot_id]);
+  // A copy naming another project ties none of its lots to this one.
+  if (fact.project_key === held.project_key) lotIds.add(fact.lot_id);
+  db.run(
+    `INSERT INTO roadmap_sync_conflicts
+       (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
+     VALUES (?, ?, 1, ?, '[]', '[]', ?, '["fact_provenance"]')
+     ON CONFLICT(conflict_id) DO UPDATE SET revision = revision + 1, lot_ids = excluded.lot_ids,
+       branches = excluded.branches`,
+    [conflictId, held.project_key, JSON.stringify([...lotIds].sort()), JSON.stringify(branches)]
+  );
+  log.warn(`roadmap sync: lot fact ${held.fact_id} received with two contents, conflict ${conflictId}`);
+  return conflictId;
+}
+
+/** Writes the fact journal and the conflicts, no table any judge reads. */
+function handleRoadmapSyncFacts(
+  body: RoadmapSyncFactsRequest
+): { response: RoadmapSyncFactsResponse } | SyncFactsRefusal {
+  const route = "/roadmap/sync/push";
+  const refused = refuseWhenReplica(route);
+  if (refused) return refused;
+  const notAnUpstream = requireServeReplicas(route);
+  if (notAnUpstream) return notAnUpstream;
+  const unauthenticated = requireBrokerToken(route);
+  if (unauthenticated) return unauthenticated;
+  const replicaId = syncReplicaId(body.replica_id);
+  if (typeof replicaId !== "string") return replicaId;
+  const refuse = (error: string, code: RoadmapSyncFactsRefusalCode, fact_index?: number): SyncFactsRefusal => {
+    log.warn(`${route}: facts of replica ${replicaId} refused (${code}): ${error}`);
+    return { error, status: 400, code, ...(fact_index === undefined ? {} : { fact_index }) };
+  };
+  if (!LOT_OFFLINE_UPSTREAM) return refuse("this broker does not receive lot facts", "lot_offline_unsupported");
+  if (Object.hasOwn(body, "item")) return refuse("a push carries either an item or facts", "lot_fact_invalid");
+  if (!Array.isArray(body.facts) || body.facts.length === 0 || body.facts.length > LOT_FACT_BATCH_MAX) {
+    return refuse(`facts must be a list of 1 to ${LOT_FACT_BATCH_MAX}`, "lot_fact_invalid");
+  }
+  const facts: { fact: LotFact; text: string }[] = [];
+  for (const [index, raw] of (body.facts as unknown[]).entries()) {
+    const read = readSyncFact(raw);
+    if ("error" in read) return refuse(read.error, read.code, index);
+    facts.push(read);
+  }
+  const ingest = db.transaction((): RoadmapSyncFactsResponse => {
+    const response: RoadmapSyncFactsResponse = { accepted: [], replayed: [], diverged: [] };
+    for (const { fact, text } of facts) {
+      const fingerprint = createHash("sha256").update(text).digest("hex");
+      const held = db.query("SELECT * FROM roadmap_lot_facts WHERE fact_id = ?").get(fact.fact_id) as LotFactRow | null;
+      const verdict = judgeFact(held?.fingerprint ?? null, fingerprint);
+      if (verdict === "replay") response.replayed.push(fact.fact_id);
+      else if (verdict === "diverged") {
+        response.diverged.push({ fact_id: fact.fact_id, conflict_id: recordFactDivergence(held!, fact, fingerprint) });
+      } else {
+        db.run(
+          `INSERT INTO roadmap_lot_facts
+             (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            fact.fact_id, fingerprint, fact.origin_broker_id, fact.project_key, fact.lot_id, fact.execution_ref,
+            fact.kind, JSON.stringify(fact.parents),
+            fact.kind === "start" ? JSON.stringify(fact.frontier) : null, JSON.stringify(fact.payload),
+          ]
+        );
+        response.accepted.push(fact.fact_id);
+      }
+    }
+    return response;
+  });
+  return { response: ingest() };
 }
 
 type SyncPushResult =
@@ -17734,6 +17929,7 @@ const server = Bun.serve<WsData>({
           untracked_reply_version: UNTRACKED_REPLY_VERSION,
           atomic_dispatch: atomicDispatchCapability(BROKER_ID),
           dispatch_request_lots: 1,
+          ...(LOT_OFFLINE_UPSTREAM ? { lot_offline_protocol: 1 } : {}),
           // Only a replica has an upstream to be online against; on the other
           // modes the field is absent rather than a misleading `true`.
           ...(BROKER_MODE === "replica"
@@ -18134,6 +18330,16 @@ const server = Bun.serve<WsData>({
           return Response.json(result);
         }
         case "/roadmap/sync/push": {
+          // Without the facts capability a body carrying an item stays a content push.
+          const wire = Object(body) as object;
+          if (Object.hasOwn(wire, "facts") && (LOT_OFFLINE_UPSTREAM || !Object.hasOwn(wire, "item"))) {
+            const received = handleRoadmapSyncFacts(wire as RoadmapSyncFactsRequest);
+            if ("error" in received) {
+              const { error, code, fact_index, status } = received;
+              return Response.json({ error, code, fact_index }, { status });
+            }
+            return Response.json(received.response);
+          }
           const result = handleRoadmapSyncPush(body as RoadmapSyncPushRequest);
           if ("error" in result) {
             return Response.json({ error: result.error, code: result.code }, { status: result.status });

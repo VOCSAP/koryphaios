@@ -2,6 +2,7 @@ import type { DelegationPolicy, DelegationTaskAction, DelegationTaskStatus } fro
 import type { PeerTelemetrySnapshot } from "./peer-telemetry.ts";
 import type { LotQueueDeltaOp, LotQueueRev, QueueDeltaOp } from "./roadmap-queue-delta.ts";
 import type { RoadmapLot } from "./roadmap-lot.ts";
+import type { LotFact } from "./roadmap-lot-sync.ts";
 
 // Display name for a peer, mutable via set_id, unique per (peer_id, group_id).
 export type PeerId = string;
@@ -739,6 +740,10 @@ export interface RoadmapSyncPullRequest {
   since_rev: number;
   /** Page size, capped at 500 server-side. */
   limit?: number;
+  /** Asks for lot facts; ignored by an upstream that does not announce the same field. */
+  lot_offline_protocol?: 1;
+  /** Exclusive lower bound on the upstream's fact cursor; 0 or absent on first sync. */
+  facts_since?: number;
 }
 
 export interface RoadmapSyncPullResponse {
@@ -756,7 +761,30 @@ export interface RoadmapSyncPullResponse {
   lot_queue_revs?: Record<string, Record<string, number>>;
   /** Every lot of every project, closed ones included, to be read only. */
   lots?: RoadmapLot[];
+  /** 1 from an upstream that receives lot facts; absent otherwise. */
+  lot_offline_protocol?: 1;
+  /** Present with `facts_next` when the request asked for facts, 500 at most per page. */
+  facts?: LotFact[];
+  facts_next?: number;
 }
+
+/** A batch of public observations, sent to /roadmap/sync/push in place of a card. */
+export interface RoadmapSyncFactsRequest {
+  replica_id: string;
+  facts: LotFact[];
+}
+
+export interface RoadmapSyncFactsResponse {
+  /** Fact ids stored by this batch. */
+  accepted: string[];
+  /** Fact ids already held with the same content. */
+  replayed: string[];
+  /** Fact ids held with another content: the held copy stands and the conflict keeps both. */
+  diverged: { fact_id: string; conflict_id: string }[];
+}
+
+/** 400 body code of a refused batch, with `fact_index` when one fact is at fault. */
+export type RoadmapSyncFactsRefusalCode = "lot_offline_unsupported" | "lot_fact_invalid" | "lot_fact_origin";
 
 /**
  * What a replica pushes: content plus the attribution/timestamp columns that
