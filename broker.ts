@@ -21,6 +21,15 @@ import {
   parseBooleanFlag,
 } from "./shared/config.ts";
 import {
+  BROKER_ID_REGEX,
+  LOT_CONFLICT_BRANCH_MAX,
+  LOT_CONFLICT_LOTS_MAX,
+  LOT_CONFLICT_PAGE,
+  LOT_CONFLICT_PAGE_BYTES,
+  LOT_FACT_PAGE,
+  LOT_STATE_PAGE,
+  LOT_TOMBSTONE_PAGE,
+  QUEUE_MUTATION_ID_REGEX,
   canonicalAutonomousDelta,
   canonicalLotBase,
   canonicalLotFact,
@@ -33,11 +42,17 @@ import {
   parseAutonomousDelta,
   planApply,
   proposeLots,
+  readLotPullPage,
+  readWireLotFact,
+  takeLotPage,
   validateResolution,
   type AutonomousDelta,
   type LotBase,
   type LotFact,
   type LotPlanCard,
+  type LotPullCursors,
+  type LotPullPage,
+  type LotReading,
   type LotResolutionOutcome,
   type LotSnapshot,
 } from "./shared/roadmap-lot-sync.ts";
@@ -605,6 +620,9 @@ const SERVE_REPLICAS = config.serve_replicas;
 /** Whether this upstream receives the facts of lots processed offline. Off unless asked for. */
 const LOT_OFFLINE_UPSTREAM =
   BROKER_MODE !== "replica" && SERVE_REPLICAS && parseBooleanFlag(process.env.CLAUDE_PEERS_LOT_OFFLINE, false);
+/** Whether this replica asks its upstream for what lots processed offline need. Off unless asked for. */
+const LOT_OFFLINE_REPLICA =
+  BROKER_MODE === "replica" && parseBooleanFlag(process.env.CLAUDE_PEERS_LOT_OFFLINE, false);
 // Cadence of the replication pass. Floored at 200 ms: a lower value would
 // spend the broker's time on round-trips rather than on serving its clients.
 const SYNC_TICK_MS = envDuration("CLAUDE_PEERS_SYNC_TICK_MS", {
@@ -1499,6 +1517,22 @@ db.run(`
   )
 `);
 
+// The upstream's lot conflicts as a replica reads them, in summary. Apart from
+// roadmap_sync_conflicts, so that no judgement takes one for a conflict of its own.
+db.run(`
+  CREATE TABLE IF NOT EXISTS roadmap_lot_upstream_conflicts (
+    conflict_id TEXT PRIMARY KEY,
+    project_key TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    lot_ids TEXT NOT NULL,
+    card_ids TEXT NOT NULL,
+    reasons TEXT NOT NULL,
+    state TEXT NOT NULL,
+    merged_into TEXT,
+    resolution_id TEXT
+  )
+`);
+
 /** A conflict is open until it is merged into another one or resolved. The row must be aliased `c`. */
 const OPEN_CONFLICT = "c.merged_into IS NULL AND c.resolution_id IS NULL";
 // Which conflicts name a lot. Openness is read from the conflict itself.
@@ -1641,7 +1675,6 @@ function syncMetaSet(key: string, value: string): void {
   );
 }
 
-const BROKER_ID_REGEX = /^[A-Za-z0-9-]{8,64}$/;
 /**
  * This broker's persistent identity, minted once per database in every mode:
  * a replica qualifies the message ids it pulls with it, so an upstream whose
@@ -10451,11 +10484,6 @@ function offlineLotPage(cursors: LotPageCursors, itemsFinal: boolean) {
 
 // --- Lot conflicts as read outside this database: rebuilt field by field, never the stored JSON ---
 
-const LOT_CONFLICT_PAGE = 64;
-// A summary can list megabytes of card ids, so a page of them is bounded in bytes as well as in rows.
-const LOT_CONFLICT_PAGE_BYTES = 4_194_304;
-const LOT_TOMBSTONE_PAGE = 500;
-const LOT_STATE_PAGE = 500;
 const LOT_FINGERPRINT_REGEX = /^[0-9a-f]{64}$/;
 const LOT_CONFLICT_SUMMARY_COLUMNS =
   "c.conflict_id, c.project_key, c.revision, c.lot_ids, c.card_ids, c.reasons, c.merged_into, c.resolution_id, c.change_seq";
@@ -10637,8 +10665,6 @@ function handleRoadmapSyncLotConflicts(body: RoadmapSyncConflictsRequest): Roadm
 // --- Facts of lots processed offline: observations, which grant nothing here ---
 
 const LOT_FACT_BATCH_MAX = 500;
-const LOT_FACT_PAGE = 500;
-const LOT_FACT_TEXT_MAX = 65_536;
 // Every new copy rewrites the whole list, so one conflict is bounded in both.
 const LOT_FACT_CONFLICT_BRANCH_MAX = 16;
 const LOT_FACT_CONFLICT_BYTES_MAX = 1_048_576;
@@ -10769,37 +10795,35 @@ type SyncFactsRefusal = { error: string; status: number; code?: RoadmapSyncFacts
 
 /** A fact from the wire, judged on its shape, its identifiers and the origin it claims. */
 function readSyncFact(raw: unknown): { fact: LotFact; text: string } | { error: string; code: RoadmapSyncFactsRefusalCode } {
-  const invalid = (error: string) => ({ error, code: "lot_fact_invalid" as const });
-  let text: string;
+  let read: { fact: LotFact; text: string };
   try {
-    text = canonicalLotFact(raw as LotFact);
+    read = readWireLotFact(raw);
   } catch (error) {
     if (!(error instanceof TypeError)) throw error;
-    return invalid(error.message);
+    return { error: error.message, code: "lot_fact_invalid" };
   }
-  // The canonical text deduplicates id lists, which are stored and served as sent.
-  if ([text, JSON.stringify(raw)].some((form) => Buffer.byteLength(form, "utf8") > LOT_FACT_TEXT_MAX)) {
-    return invalid("the fact is too large");
-  }
-  const fact = raw as LotFact;
-  const projectKeyCheck = validateProjectKey(fact.project_key);
-  if (!projectKeyCheck.ok) return invalid(`project_key is invalid (${projectKeyCheck.reason})`);
-  const caseRefusal = projectKeyCaseRefusal(fact.project_key);
-  if (caseRefusal) return invalid(caseRefusal);
-  const ids = [
-    fact.fact_id,
-    fact.lot_id,
-    fact.execution_ref,
-    ...fact.parents,
-    ...(fact.kind === "start" ? [...fact.frontier.seen_facts, ...fact.frontier.accepted_closed_predecessors] : []),
-  ];
-  if (!ids.every((id) => ROADMAP_ID_REGEX.test(id))) return invalid("an identifier is malformed");
-  if (!isNamedRoadmapLot(fact.lot_id)) return invalid("lot_id must name a lot other than the default one");
-  if (!BROKER_ID_REGEX.test(fact.origin_broker_id)) return invalid("origin_broker_id is malformed");
-  if (fact.origin_broker_id.toLowerCase() === BROKER_ID.toLowerCase()) {
+  if (read.fact.origin_broker_id.toLowerCase() === BROKER_ID.toLowerCase()) {
     return { error: "origin_broker_id claims this broker, which sends it no fact of its own", code: "lot_fact_origin" };
   }
-  return { fact, text };
+  return read;
+}
+
+const lotFactFingerprint = (text: string): string => createHash("sha256").update(text).digest("hex");
+
+/** `replicaId` names who relayed the fact here, null for one pulled from the upstream. */
+function insertLotFact(fact: LotFact, fingerprint: string, replicaId: string | null): void {
+  db.run(
+    `INSERT INTO roadmap_lot_facts
+       (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload,
+        replica_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      fact.fact_id, fingerprint, fact.origin_broker_id, fact.project_key, fact.lot_id, fact.execution_ref,
+      fact.kind, JSON.stringify(fact.parents),
+      fact.kind === "start" ? JSON.stringify(fact.frontier) : null, JSON.stringify(fact.payload),
+      replicaId,
+    ]
+  );
 }
 
 /**
@@ -10893,7 +10917,7 @@ function handleRoadmapSyncFacts(
   const ingest = db.transaction((): RoadmapSyncFactsResponse => {
     const response: RoadmapSyncFactsResponse = { accepted: [], replayed: [], diverged: [] };
     for (const [index, { fact, text }] of facts.entries()) {
-      const fingerprint = createHash("sha256").update(text).digest("hex");
+      const fingerprint = lotFactFingerprint(text);
       const held = db.query("SELECT * FROM roadmap_lot_facts WHERE fact_id = ?").get(fact.fact_id) as LotFactRow | null;
       const verdict = judgeFact(held?.fingerprint ?? null, fingerprint);
       if (verdict === "replay") response.replayed.push(fact.fact_id);
@@ -10904,18 +10928,7 @@ function handleRoadmapSyncFacts(
         }
         response.diverged.push({ fact_id: fact.fact_id, conflict_id: conflictId });
       } else {
-        db.run(
-          `INSERT INTO roadmap_lot_facts
-             (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload,
-              replica_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            fact.fact_id, fingerprint, fact.origin_broker_id, fact.project_key, fact.lot_id, fact.execution_ref,
-            fact.kind, JSON.stringify(fact.parents),
-            fact.kind === "start" ? JSON.stringify(fact.frontier) : null, JSON.stringify(fact.payload),
-            replicaId,
-          ]
-        );
+        insertLotFact(fact, fingerprint, replicaId);
         response.accepted.push(fact.fact_id);
       }
     }
@@ -11527,8 +11540,6 @@ type QueueDeltaResult =
   | { ok: false; conflict: RoadmapQueueDeltaConflict }
   | { error: string; status: number; op_index?: number; item_id?: string };
 
-const QUEUE_MUTATION_ID_REGEX = /^[A-Za-z0-9-]{8,64}$/;
-
 /**
  * What a receipt keeps: the identity of the mutation and which cards it moved,
  * never the cards themselves. A receipt is never purged, so a stored row would
@@ -11986,10 +11997,7 @@ function judgeLotQueueMutation(
 const LOT_DELTA_BODY_MAX = 2_097_152;
 /** Also what one conflict branch holds, so it stays well under the bound of a conflict. */
 const LOT_DELTA_TEXT_MAX = 1_048_576;
-const LOT_CONFLICT_BRANCH_MAX = 16;
 const LOT_CONFLICT_BYTES_MAX = 4_194_304;
-// A resolution lists every lot of its conflict and a detail shows each: as many as one envelope lists at most.
-const LOT_CONFLICT_LOTS_MAX = 1000;
 const LOT_MUTATION_KEYS = ["replica_id", "project_key", "mutation_id", "version", "lots", "meta", "ops"];
 
 type LotMutationRefusal = {
@@ -13622,9 +13630,11 @@ function lotFieldsRefusal(rows: readonly RoadmapSyncRow[], lotsAnnounced: boolea
  * replaced, so the pass can report how much local ordering the upstream order
  * overwrote (losing a local order must not be silent). The echo of an
  * acknowledged push is the one pulled row that keeps a rank moved since that
- * push was sent.
+ * push was sent. With `takesPlaces` false the row brings content alone: a held
+ * card keeps its lot, rank and lock, a new one arrives outside any lot and
+ * unlocked.
  */
-function applyPulledRow(remote: RoadmapSyncRow): boolean {
+function applyPulledRow(remote: RoadmapSyncRow, takesPlaces: boolean): boolean {
   // Checked before every branch: the conflict branch parks the row in
   // sync_remote, which a later resolve would write back as the card.
   const titleRefusal = syncTitleRefusal(remote.title);
@@ -13641,7 +13651,7 @@ function applyPulledRow(remote: RoadmapSyncRow): boolean {
   // Written on every branch that touches the lock columns, and never on its
   // own: it rides the statements that already write `queue`, so mirroring it
   // costs no extra row version.
-  const contestedJson = JSON.stringify(foreignContested(remote.lock_contested_by));
+  const contestedJson = JSON.stringify(takesPlaces ? foreignContested(remote.lock_contested_by) : []);
   // Absent from an upstream that predates lots, which then says nothing about them.
   const remoteLot = remote.lot_id === undefined ? local?.lot_id ?? null : storedNullableText(remote.lot_id);
   if (!local) {
@@ -13655,11 +13665,11 @@ function applyPulledRow(remote: RoadmapSyncRow): boolean {
       log.warn(`roadmap sync: pulled card ${remote.id} skipped, ${caseRefusal}`);
       return false;
     }
-    const lockedRemotely = remote.locked && remote.locked_by !== null;
+    const lockedRemotely = takesPlaces && remote.locked && remote.locked_by !== null;
     const insertFrozen =
-      queueFreeze.get(remote.project_key)?.lots.has(remoteLot ?? DEFAULT_ROADMAP_LOT_ID) === true;
+      takesPlaces && queueFreeze.get(remote.project_key)?.lots.has(remoteLot ?? DEFAULT_ROADMAP_LOT_ID) === true;
     if (insertFrozen) withholdPulledPlace(remote.project_key, remote, remoteLot);
-    const insertRank = insertFrozen ? null : upstreamRank(remote);
+    const insertRank = !takesPlaces || insertFrozen ? null : upstreamRank(remote);
     db.run(
       `INSERT INTO roadmap_items
          (id, project_key, kind, title, description, rationale, context, priority, value,
@@ -13674,7 +13684,7 @@ function applyPulledRow(remote: RoadmapSyncRow): boolean {
         content.rationale, content.context, content.priority, content.value, content.effort,
         content.status, content.triage, JSON.stringify(content.tags), JSON.stringify(content.depends_on),
         createdBy, updatedBy, remote.created_at, remote.updated_at,
-        content.deleted_at, insertRank, lotForRank(remoteLot, insertRank), content.directive,
+        content.deleted_at, insertRank, takesPlaces ? lotForRank(remoteLot, insertRank) : null, content.directive,
         JSON.stringify(content.target_peer_ids), content.inactive ? 1 : 0,
         lockedRemotely ? 1 : 0, lockedRemotely ? remote.locked_by : null,
         lockedRemotely ? remote.locked_group : null, lockedRemotely ? remote.locked_at : null,
@@ -13698,9 +13708,9 @@ function applyPulledRow(remote: RoadmapSyncRow): boolean {
   const freeze = queueFreeze.get(local.project_key);
   // An upstream that predates lots ranks this card in its single queue.
   const foreignRank = remote.lot_id === undefined && isNamedRoadmapLot(local.lot_id);
-  if (foreignRank && remote.queue !== local.queue) warnForeignRank(remote.id);
+  if (takesPlaces && foreignRank && remote.queue !== local.queue) warnForeignRank(remote.id);
   const setAside =
-    freeze !== undefined && !foreignRank && withholdPulledPlace(local.project_key, remote, remoteLot);
+    takesPlaces && freeze !== undefined && !foreignRank && withholdPulledPlace(local.project_key, remote, remoteLot);
   // A card a pending mutation moves between lots keeps the place it was given here.
   const movedHere = freeze?.moved.has(remote.id) === true;
   // The ranks of a lot with a pending mutation are not written by the pull. A
@@ -13788,6 +13798,8 @@ function applyPulledRow(remote: RoadmapSyncRow): boolean {
     log.info(`roadmap sync: card ${remote.id} diverged from the upstream, operator arbitration needed`);
     if (isTerminalStatus(content.status)) unnameTerminalCard(local.project_key, remote.id);
   }
+
+  if (!takesPlaces) return false;
 
   // Queue and locks travel outside the content protocol and are applied on
   // every branch, conflict included.
@@ -13985,28 +13997,149 @@ function restartUpstreamPull(why: string): void {
   log.info(`roadmap sync: ${why}, pulling every card again`);
 }
 
+// --- What a replica reads of lots processed offline: observations, which grant nothing here ---
+
+function lotPullCursors(reading: LotReading): LotPullCursors {
+  const stored = (key: string): number => parseInt(syncMetaGet(key) ?? "0", 10);
+  return {
+    facts_since: stored("lot_facts_cursor"),
+    conflicts_since: stored("lot_conflicts_cursor"),
+    tombstones_since: stored("lot_tombstones_cursor"),
+    ...reading.next,
+  };
+}
+
+/** The last foreign upstream named in the log: a pass every few seconds would log it all day. */
+let foreignUpstreamLogged: string | null | undefined;
+
+/**
+ * The cursors, the observations and the places of cards and lots here belong to
+ * the first upstream the lots were read from. `brokerId` is null for a page
+ * that announces no offline lots.
+ */
+function fromBoundUpstream(brokerId: string | null): boolean {
+  const bound = syncMetaGet("lot_upstream_broker_id");
+  if (bound === null || bound === brokerId) {
+    foreignUpstreamLogged = undefined;
+    return true;
+  }
+  if (foreignUpstreamLogged !== brokerId) {
+    const seen = brokerId === null ? "announces no offline lots" : `is broker ${brokerId}`;
+    log.error(
+      `roadmap sync: the upstream ${seen}, the lots here were read from ${bound}: nothing of its lots is taken`
+    );
+    foreignUpstreamLogged = brokerId;
+  }
+  return false;
+}
+
+/** True while the last page applied came from another upstream than the bound one. */
+const lotPlacesWithheld = (): boolean => syncMetaGet("lot_places_withheld") === "1";
+
+/** Run in the transaction that applies the page, so that no cursor moves apart from what it covers. */
+function storeLotObservations(page: LotPullPage): void {
+  for (const { fact, text } of page.facts) {
+    const fingerprint = lotFactFingerprint(text);
+    const held = db.query("SELECT fingerprint FROM roadmap_lot_facts WHERE fact_id = ?").get(fact.fact_id) as {
+      fingerprint: string;
+    } | null;
+    const verdict = judgeFact(held?.fingerprint ?? null, fingerprint);
+    if (verdict === "new") insertLotFact(fact, fingerprint, null);
+    // The upstream alone opens conflicts.
+    else if (verdict === "diverged") {
+      log.warn(`roadmap sync: lot fact ${fact.fact_id} came with another content, the held copy stands`);
+    }
+  }
+  for (const conflict of page.lot_conflicts) {
+    db.run(
+      `INSERT OR REPLACE INTO roadmap_lot_upstream_conflicts
+         (conflict_id, project_key, revision, lot_ids, card_ids, reasons, state, merged_into, resolution_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        conflict.conflict_id, conflict.project_key, conflict.revision, JSON.stringify(conflict.lot_ids),
+        JSON.stringify(conflict.card_ids), JSON.stringify(conflict.reasons), conflict.state, conflict.merged_into,
+        conflict.resolution_id,
+      ]
+    );
+  }
+  for (const tombstone of page.tombstones) {
+    db.run(
+      `INSERT INTO roadmap_lot_tombstones (project_key, lot_id, closed_at, final_queue_rev, deleted_at, seq)
+         VALUES (?, ?, ?, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM roadmap_lot_tombstones))
+         ON CONFLICT(project_key, lot_id) DO UPDATE SET closed_at = excluded.closed_at,
+           final_queue_rev = excluded.final_queue_rev, deleted_at = excluded.deleted_at, seq = excluded.seq`,
+      [
+        tombstone.project_key, tombstone.lot_id, tombstone.closed_at, tombstone.final_queue_rev,
+        new Date().toISOString(),
+      ]
+    );
+  }
+  syncMetaSet("lot_upstream_broker_id", page.broker_id);
+  syncMetaSet("lot_facts_cursor", String(page.facts_next));
+  syncMetaSet("lot_conflicts_cursor", String(page.conflicts_next));
+  syncMetaSet("lot_tombstones_cursor", String(page.tombstones_next));
+}
+
+/** A lot the upstream lists in a complete reading outlives its tombstone. A lot it does not list says nothing. */
+function dropListedTombstones(states: readonly RoadmapLotUpstreamRev[]): void {
+  for (const { project_key, lot_id } of states) {
+    db.run("DELETE FROM roadmap_lot_tombstones WHERE project_key = ? AND lot_id = ?", [project_key, lot_id]);
+  }
+}
+
 /** Said once per run of refused pull pages and re-armed by the next readable one. */
 let pageRefusalLogged = false;
 
-function applyPulledPage(page: RoadmapSyncPullResponse, nextRev: number, isFinal: boolean): void {
+/**
+ * Returns whether the page ends the pull: the last page of cards, or, from an
+ * upstream whose lot pages are read, the one completing its snapshot.
+ */
+function applyPulledPage(
+  page: RoadmapSyncPullResponse,
+  nextRev: number,
+  cardsFinal: boolean,
+  offline: { reading: LotReading; asked: LotPullCursors } | null
+): boolean {
   const { items } = page;
-  const refusal = lotFieldsRefusal(items, page.lot_protocol === 2);
+  const offered =
+    offline && page.lot_offline_protocol === 1 ? readLotPullPage(page, offline.asked, offline.reading.items) : null;
+  const refusal =
+    lotFieldsRefusal(items, page.lot_protocol === 2) ?? (offered && !offered.ok ? offered.error : null);
   if (refusal !== null) {
     if (!pageRefusalLogged) log.warn(`roadmap sync: pull page refused, ${refusal}`);
     pageRefusalLogged = true;
     throw new Error(refusal);
   }
   pageRefusalLogged = false;
+  const read = offered?.ok ? offered.page : null;
+  // With the flag off every page places cards and lots.
+  const takesPlaces = offline === null || fromBoundUpstream(read?.broker_id ?? null);
+  const lots = takesPlaces ? read : null;
+  let isFinal = lots ? lots.snapshot_complete : cardsFinal;
   withApplying(() => {
     loadQueueFreeze();
     let queueReplaced = 0;
     for (const remote of items) {
-      if (applyPulledRow(remote)) queueReplaced += 1;
+      if (applyPulledRow(remote, takesPlaces)) queueReplaced += 1;
     }
     // The cursor advances in the same transaction as the rows it covers: a
     // crash between the two would otherwise skip a page for good.
     setUpstreamCursor(String(nextRev));
-    if (isFinal) adoptUpstreamAnnouncement(page);
+    if (offline && !takesPlaces) syncMetaSet("lot_places_withheld", "1");
+    else if (offline && lotPlacesWithheld()) {
+      syncMetaSet("lot_places_withheld", "0");
+      // The cards pulled meanwhile are behind the cursor without their places.
+      restartUpstreamPull("the upstream the lots here were read from is back");
+      isFinal = false;
+    }
+    if (lots) {
+      storeLotObservations(lots);
+      takeLotPage(offline!.reading, lots);
+    }
+    if (isFinal) {
+      if (lots) dropListedTombstones(offline!.reading.states);
+      if (takesPlaces) adoptUpstreamAnnouncement(page);
+    }
     if (queueReplaced > 0) {
       syncQueueReplacedTotal += queueReplaced;
       log.info(
@@ -14014,6 +14147,7 @@ function applyPulledPage(page: RoadmapSyncPullResponse, nextRev: number, isFinal
       );
     }
   });
+  return isFinal;
 }
 
 /** Stored upstream rows (by card id and content) whose refusal was already logged. */
@@ -14069,14 +14203,17 @@ async function syncPullPass(): Promise<void> {
   ) {
     restartUpstreamPull("another broker moved the pull cursor");
   }
+  const reading: LotReading | null = LOT_OFFLINE_REPLICA ? { next: {}, states: [], items: 0 } : null;
   // Bounded so one pass cannot loop forever on a broker whose cursor never
   // advances; the next pass simply continues where this one stopped.
   for (let page = 0; page < 100; page++) {
     const since = parseInt(syncMetaGet("upstream_cursor") ?? "0", 10);
+    const offline = reading ? { reading, asked: lotPullCursors(reading) } : null;
     const res = await upstreamPost<RoadmapSyncPullResponse>("/roadmap/sync/pull", {
       replica_id: REPLICA_ID,
       since_rev: Number.isFinite(since) ? since : 0,
       limit: SYNC_PULL_LIMIT_MAX,
+      ...(offline ? { lot_offline_protocol: 1, ...offline.asked } : {}),
     });
     if (res.status !== 200 || !res.body || !Array.isArray(res.body.items)) {
       const message = `pull refused (${res.status}): ${upstreamErrorText(res.body)}`;
@@ -14085,8 +14222,7 @@ async function syncPullPass(): Promise<void> {
       throw new Error(message);
     }
     const nextRev = typeof res.body.next_rev === "number" ? res.body.next_rev : since;
-    const finalPage = res.body.items.length < SYNC_PULL_LIMIT_MAX;
-    applyPulledPage(res.body, nextRev, finalPage);
+    const finalPage = applyPulledPage(res.body, nextRev, res.body.items.length < SYNC_PULL_LIMIT_MAX, offline);
     if (finalPage) {
       if (announcedQueueRevs(res.body) === undefined) refuseQueueRevs("it is absent: the upstream predates queue-delta");
       return;
@@ -14748,6 +14884,10 @@ async function sendQueueMutation(head: QueueOutboxRow): Promise<void> {
   // since is in the row, not in the copy.
   const entry = db.query("SELECT * FROM roadmap_queue_outbox WHERE seq = ?").get(head.seq) as QueueOutboxRow | null;
   if (entry === null) return;
+  // Its acknowledgement writes places, and a refusal restores them.
+  if (LOT_OFFLINE_REPLICA && lotPlacesWithheld()) {
+    throw new QueueDeliveryError("held: the upstream is not the one the lots here were read from", 0);
+  }
   const byLot = entry.version !== 1;
   // Sent or not: an upstream without the protocol would answer 400 to it, and a
   // sent envelope is never rewritten as version 1.

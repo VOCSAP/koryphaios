@@ -43,6 +43,7 @@
     "../shared/roadmap-lot-sync.ts",
     "../shared/delegated-task.ts",
     "../shared/project-key.ts",
+    "../shared/project-key-rules.ts",
     "../shared/approval-client.ts",
     "shared/permission-lease.ts",
     "../shared/peer-cache.ts",

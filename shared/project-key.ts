@@ -4,6 +4,10 @@
 // unconditionally, so it cannot be imported directly for a unit test.
 
 import { createHash } from "node:crypto";
+// Extensionless: the renderer project compiles this file and refuses a `.ts` import path.
+import { PROJECT_KEY_MAX_LENGTH } from "./project-key-rules";
+
+export { projectKeyCaseRefusal, validateProjectKey, type ProjectKeyValidation } from "./project-key-rules";
 
 /**
  * Normalizes a git remote URL into a stable cross-PC key: the entire key (host
@@ -56,44 +60,6 @@ export function normalizeRemoteUrl(url: string): string | null {
   }
 
   return s.toLowerCase();
-}
-
-const PROJECT_KEY_MAX_LENGTH = 256;
-// C0 (U+0000-001F, covers NUL/\n/\r/\t), DEL (U+007F), C1 (U+0080-009F).
-const PROJECT_KEY_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F\u0080-\u009F]/;
-
-export type ProjectKeyValidation =
-  | { ok: true }
-  | { ok: false; reason: "empty" | "too_long" | "surrounding_whitespace" | "control_char" };
-
-/**
- * Deny-list only, never a charset allow-list: normalizeRemoteUrl legitimately
- * produces non-ASCII and backslashes/colons/spaces for local-path remotes,
- * which an allow-list would reject.
- * Rejects control chars, DEL, leading/trailing whitespace, empty, and over 256
- * chars, by refusing rather than truncating.
- * Any write path (an INSERT or the row-selecting side of an UPDATE) using
- * project_key must call this and refuse on rejection; a pure read filter may
- * skip it since a malformed value merely fails to match.
- */
-export function validateProjectKey(value: string): ProjectKeyValidation {
-  if (value.length === 0) return { ok: false, reason: "empty" };
-  if (value.length > PROJECT_KEY_MAX_LENGTH) return { ok: false, reason: "too_long" };
-  if (value.trim() !== value) return { ok: false, reason: "surrounding_whitespace" };
-  if (PROJECT_KEY_CONTROL_CHAR_RE.test(value)) return { ok: false, reason: "control_char" };
-  return { ok: true };
-}
-
-/**
- * Every producer emits a lowercase key (a normalized remote, or the
- * local:<hex> fallback): a miscased key is a hand-typed one that would open a
- * phantom project. Returns the refusal message, or null for a canonical key.
- * Compared to its own toLowerCase(), never to normalizeRemoteUrl(): that one
- * strips a trailing .git a legitimate key can carry.
- */
-export function projectKeyCaseRefusal(value: string): string | null {
-  const lower = value.toLowerCase();
-  return value === lower ? null : `project_key must be lowercase: "${lower}"`;
 }
 
 /**

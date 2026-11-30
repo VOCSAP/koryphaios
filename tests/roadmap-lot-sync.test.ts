@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { RoadmapLot } from "../shared/roadmap-lot.ts";
+import type { RoadmapLotConflictSummary } from "../shared/types.ts";
 import {
   adoptAck,
   adoptPull,
@@ -15,8 +16,17 @@ import {
   parseAutonomousDelta,
   planApply,
   proposeLots,
+  LOT_CONFLICT_LOTS_MAX,
+  LOT_CONFLICT_PAGE,
+  LOT_CONFLICT_PAGE_BYTES,
+  LOT_FACT_PAGE,
+  LOT_READING_ITEMS_MAX,
+  LOT_STATE_PAGE,
+  LOT_TOMBSTONE_PAGE,
+  readLotPullPage,
   relateStarts,
   samePlan,
+  takeLotPage,
   unionLots,
   validateResolution,
   type AutonomousDelta,
@@ -25,6 +35,8 @@ import {
   type LotBase,
   type LotFact,
   type LotPlanCard,
+  type LotPullCursors,
+  type LotReading,
   type LotSnapshot,
   type LotStartFact,
   type LotSyncState,
@@ -1409,6 +1421,179 @@ describe("resolution cards and digest text", () => {
   test("a resolution outside its wire shape has no text", () => {
     expect(() => decided({ run_ref: "x" })).toThrow(TypeError);
     expect(() => decided({ ops: [{ op: "recolor", lot_id: "A" }] })).toThrow(TypeError);
+  });
+});
+
+describe("lot fields of a pull page", () => {
+  const where = { project_key: PROJECT, lot_id: "one" };
+  const fact = (fact_id: string): LotFact => ({ ...base, fact_id, execution_ref: "run", kind: "close" });
+  const summary = {
+    conflict_id: "fact:f1",
+    project_key: PROJECT,
+    revision: 1,
+    lot_ids: ["one"],
+    card_ids: ["x"],
+    reasons: ["name"],
+    state: "open",
+    merged_into: null,
+    resolution_id: null,
+  };
+  const page = (over: Record<string, unknown> = {}) => ({
+    broker_id: "broker-upstream",
+    lot_states: [{ ...where, upstream_rev: 4 }],
+    lot_states_next: 7,
+    lot_states_high_water: 9,
+    facts: [fact("f1")],
+    facts_next: 3,
+    lot_conflicts: [summary],
+    conflicts_next: 2,
+    tombstones: [{ ...where, closed_at: "2026-02-01T00:00:00.000Z", final_queue_rev: 0 }],
+    tombstones_next: 5,
+    snapshot_complete: false,
+    ...over,
+  });
+  const asked: LotPullCursors = { facts_since: 3, conflicts_since: 2, tombstones_since: 5 };
+
+  const tombstone = { ...where, closed_at: "2026-02-01T00:00:00.000Z", final_queue_rev: 0 };
+
+  test("a well formed page is rebuilt without the card fields it came with", () => {
+    const resolved = { ...summary, state: "resolved", resolution_id: "resolution-1" };
+
+    expect(
+      readLotPullPage(page({ items: [], next_rev: 3, lot_protocol: 2, lots: [], lot_conflicts: [resolved] }), asked, 0)
+    ).toEqual({
+      ok: true,
+      page: {
+        ...page(),
+        facts: [{ fact: fact("f1"), text: canonicalLotFact(fact("f1")) }],
+        lot_conflicts: [resolved as RoadmapLotConflictSummary],
+      },
+    });
+  });
+
+  const foreign = { project_key: "github.com/Test/lot-sync" };
+  const state = { ...where, upstream_rev: 1 };
+  test.each<[string, Record<string, unknown>]>([
+    ["a broker id", { broker_id: "short" }],
+    ["a completion that is not a boolean", { snapshot_complete: "true" }],
+    ["a missing list", { tombstones: undefined }],
+    ["a second fact with a key of its own", { facts: [fact("f1"), { ...fact("f2"), token: "t" }] }],
+    ["a fact of the default lot", { facts: [{ ...fact("f1"), lot_id: "default" }] }],
+    ["a fact with a mixed-case project", { facts: [{ ...fact("f1"), ...foreign }] }],
+    ["a lot state of the default lot", { lot_states: [{ ...where, lot_id: "default", upstream_rev: 1 }] }],
+    ["a lot state revision below zero", { lot_states: [{ ...where, upstream_rev: -1 }] }],
+    ["a lot state with a mixed-case project", { lot_states: [{ ...where, ...foreign, upstream_rev: 1 }] }],
+    ["a tombstone without a closing date", { tombstones: [{ ...where, final_queue_rev: 0 }] }],
+    ["a tombstone revision that is not an integer", { tombstones: [{ ...tombstone, final_queue_rev: 0.5 }] }],
+    ["a tombstone closing date that is no date", { tombstones: [{ ...tombstone, closed_at: "then" }] }],
+    ["a tombstone closing day its month lacks", { tombstones: [{ ...tombstone, closed_at: "2026-02-30T00:00:00.000Z" }] }],
+    ["an unlisted page key", { extra: "x" }],
+    ["an unlisted lot state key", { lot_states: [{ ...state, extra: "x" }] }],
+    ["an unlisted conflict key", { lot_conflicts: [{ ...summary, extra: "x" }] }],
+    ["an unlisted tombstone key", { tombstones: [{ ...tombstone, extra: "x" }] }],
+    ["a lot state listed twice", { lot_states: [state, { ...state, upstream_rev: 2 }] }],
+    ["a fact listed twice", { facts: [fact("f1"), fact("f1")] }],
+    ["a conflict listed twice", { lot_conflicts: [summary, { ...summary, revision: 2 }] }],
+    ["a tombstone listed twice", { tombstones: [tombstone, tombstone] }],
+    ["a conflict naming a lot twice", { lot_conflicts: [{ ...summary, lot_ids: ["one", "one"] }] }],
+    ["a conflict naming a card twice", { lot_conflicts: [{ ...summary, card_ids: ["x", "x"] }] }],
+    ["a conflict giving a reason twice", { lot_conflicts: [{ ...summary, reasons: ["name", "name"] }] }],
+    ["a reason that is no reason name", { lot_conflicts: [{ ...summary, reasons: ["a".repeat(65)] }] }],
+    [
+      "a conflict giving too many reasons",
+      { lot_conflicts: [{ ...summary, reasons: Array.from({ length: 33 }, (_, i) => "r".repeat(i + 1)) }] },
+    ],
+    ["a resolution id out of its grammar", { lot_conflicts: [{ ...summary, resolution_id: "r".repeat(65) }] }],
+    ["a conflict state", { lot_conflicts: [{ ...summary, state: "closed" }] }],
+    ["a conflict revision of zero", { lot_conflicts: [{ ...summary, revision: 0 }] }],
+    ["a conflict card id", { lot_conflicts: [{ ...summary, card_ids: ["not an id"] }] }],
+    ["a conflict merged into a number", { lot_conflicts: [{ ...summary, merged_into: 3 }] }],
+    ["a conflict with a mixed-case project", { lot_conflicts: [{ ...summary, ...foreign }] }],
+    ["a facts cursor going back", { facts_next: 2 }],
+    ["a conflicts cursor going back", { conflicts_next: 1 }],
+    ["a tombstones cursor going back", { tombstones_next: 4 }],
+    ["a lot state cursor past the high-water mark", { lot_states_next: 10 }],
+    ["a cursor that is not a number", { facts_next: "3" }],
+  ])("%s refuses the whole page", (_, over) => {
+    expect(readLotPullPage(page(over), asked, 0)).toMatchObject({ ok: false });
+  });
+
+  test("within a reading, the mark stays and the lot state cursor goes forward", () => {
+    const within = (over: Partial<LotPullCursors>) =>
+      readLotPullPage(page(), { ...asked, lot_states_since: 6, lot_states_high_water: 9, ...over }, 0).ok;
+
+    expect([within({}), within({ lot_states_high_water: 8 }), within({ lot_states_since: 8 })]).toEqual([true, false, false]);
+  });
+
+  test.each<[string, number, (i: number) => unknown]>([
+    ["lot_states", LOT_STATE_PAGE, (i) => ({ ...state, lot_id: `lot-${i}` })],
+    ["facts", LOT_FACT_PAGE, (i) => fact(`f${i}`)],
+    ["lot_conflicts", LOT_CONFLICT_PAGE, (i) => ({ ...summary, conflict_id: `c${i}` })],
+    ["tombstones", LOT_TOMBSTONE_PAGE, (i) => ({ ...tombstone, lot_id: `lot-${i}` })],
+  ])("%s holds the %i entries an upstream page holds at most", (name, max, entry) => {
+    const holding = (count: number) =>
+      readLotPullPage(page({ [name]: Array.from({ length: count }, (_, i) => entry(i)) }), asked, 0).ok;
+
+    expect([holding(max), holding(max + 1)]).toEqual([true, false]);
+  });
+
+  test.each<[string, number]>([
+    ["lot_ids", LOT_CONFLICT_LOTS_MAX],
+    // Sixteen mutations of 5000 cards and 500 anchors each.
+    ["card_ids", 88_000],
+  ])("one conflict summary holds the %s an upstream conflict names at most", (name, max) => {
+    const holding = (count: number) => {
+      const ids = Array.from({ length: count }, (_, i) => `id-${i}`);
+      return readLotPullPage(page({ lot_conflicts: [{ ...summary, [name]: ids }] }), asked, 0).ok;
+    };
+
+    expect([holding(max), holding(max + 1)]).toEqual([true, false]);
+  });
+
+  test("several conflict summaries hold the list bytes of an upstream page at most, and one alone any size", () => {
+    const cardId = (i: number) => `${i}`.padStart(60, "c");
+    const wide = (conflict_id: string, count: number, last: string[] = []) => ({
+      ...summary,
+      conflict_id,
+      card_ids: [...Array.from({ length: count }, (_, i) => cardId(i)), ...last],
+    });
+    const listBytes = (s: typeof summary) =>
+      [s.lot_ids, s.card_ids, s.reasons].reduce((n, entries) => n + JSON.stringify(entries).length, 0);
+    const pair = (excess: number) => {
+      const first = wide("c1", 33_000);
+      const room = LOT_CONFLICT_PAGE_BYTES + excess - listBytes(first) - listBytes(wide("c2", 31_000));
+      // An id appended to a list costs its length and three bytes.
+      const more = Math.floor((room - 4) / 63);
+      return [first, wide("c2", 31_000 + more, ["z".repeat(room - more * 63 - 3)])];
+    };
+    const holds = (lot_conflicts: unknown[]) => readLotPullPage(page({ lot_conflicts }), asked, 0).ok;
+    const alone = wide("c1", 70_000);
+
+    expect([0, 1].map((excess) => pair(excess).reduce((n, s) => n + listBytes(s), 0) - LOT_CONFLICT_PAGE_BYTES)).toEqual([
+      0, 1,
+    ]);
+    expect(listBytes(alone)).toBeGreaterThan(LOT_CONFLICT_PAGE_BYTES);
+    expect([holds(pair(0)), holds(pair(1)), holds([alone])]).toEqual([true, false, true]);
+  });
+
+  test("a reading counts the entries of its pages and takes no more than its bound", () => {
+    const first = readLotPullPage(page(), asked, 0);
+    if (!first.ok) throw new Error(first.error);
+    const reading: LotReading = { next: {}, states: [], items: 0 };
+    takeLotPage(reading, first.page);
+    takeLotPage(reading, first.page);
+
+    expect(reading).toEqual({
+      next: { lot_states_since: 7, lot_states_high_water: 9 },
+      states: [...first.page.lot_states, ...first.page.lot_states],
+      items: 8,
+    });
+    const after = (held: number) => readLotPullPage(page(), asked, held).ok;
+    expect([after(LOT_READING_ITEMS_MAX - 4), after(LOT_READING_ITEMS_MAX - 3), after(Number.NaN)]).toEqual([
+      true,
+      false,
+      false,
+    ]);
   });
 });
 

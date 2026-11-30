@@ -23,6 +23,19 @@ import {
   wavesToRanks,
   type LotQueueDeltaOp,
 } from "./roadmap-queue-delta.ts";
+import { projectKeyCaseRefusal, validateProjectKey } from "./project-key-rules.ts";
+import type {
+  RoadmapLotConflictSummary,
+  RoadmapLotTombstone,
+  RoadmapLotUpstreamRev,
+  RoadmapSyncPullResponse,
+} from "./types.ts";
+
+/** A broker's persistent identity. */
+export const BROKER_ID_REGEX = /^[A-Za-z0-9-]{8,64}$/;
+
+/** The id a sender gives one mutation or one resolution, repeated on each retry. */
+export const QUEUE_MUTATION_ID_REGEX = /^[A-Za-z0-9-]{8,64}$/;
 
 /** Two creations are two lots, whatever their names. */
 export interface LotRef {
@@ -171,6 +184,44 @@ export function canonicalLotFact(fact: LotFact): string {
     },
     payload: canonicalPayload(kind, raw.payload),
   });
+}
+
+const LOT_FACT_TEXT_MAX = 65_536;
+
+const utf8Bytes = (value: string): number => new TextEncoder().encode(value).length;
+
+function readProjectKey(value: unknown): string {
+  const key = text(value, "project_key");
+  const check = validateProjectKey(key);
+  if (!check.ok) throw new TypeError(`project_key is invalid (${check.reason})`);
+  const refusal = projectKeyCaseRefusal(key);
+  if (refusal) throw new TypeError(refusal);
+  return key;
+}
+
+/**
+ * A fact as another broker sends it, judged on its shape, its size and its
+ * identifiers, with the text its fingerprint is taken over. Throws TypeError.
+ */
+export function readWireLotFact(raw: unknown): { fact: LotFact; text: string } {
+  const canonical = canonicalLotFact(raw as LotFact);
+  // The canonical text deduplicates id lists, which are stored and served as sent.
+  if ([canonical, JSON.stringify(raw)].some((form) => utf8Bytes(form) > LOT_FACT_TEXT_MAX)) {
+    throw new TypeError("the fact is too large");
+  }
+  const fact = raw as LotFact;
+  readProjectKey(fact.project_key);
+  const ids = [
+    fact.fact_id,
+    fact.lot_id,
+    fact.execution_ref,
+    ...fact.parents,
+    ...(fact.kind === "start" ? [...fact.frontier.seen_facts, ...fact.frontier.accepted_closed_predecessors] : []),
+  ];
+  if (!ids.every((id) => ROADMAP_ID_REGEX.test(id))) throw new TypeError("an identifier is malformed");
+  if (!isNamedRoadmapLot(fact.lot_id)) throw new TypeError("lot_id must name a lot other than the default one");
+  if (!BROKER_ID_REGEX.test(fact.origin_broker_id)) throw new TypeError("origin_broker_id is malformed");
+  return { fact, text: canonical };
 }
 
 /** `diverged` keeps both copies: a held fact is never replaced. */
@@ -1190,4 +1241,253 @@ export function validateResolution(raw: unknown, state: LotResolutionState): Lot
     return refuse(code, `${plan.reason}: card '${plan.item_id}'`, { item_id: plan.item_id });
   }
   return { ok: true, delta, writes: proposal.lots, moves: plan.moves, restored: restore.map((entry) => entry.lot_id) };
+}
+
+// --- What an upstream's pull page says of lots processed offline, as a replica takes it ---
+
+/** The most entries one pull page holds in each list: an upstream writes no more, a replica takes no more. */
+export const LOT_STATE_PAGE = 500;
+export const LOT_FACT_PAGE = 500;
+export const LOT_CONFLICT_PAGE = 64;
+export const LOT_TOMBSTONE_PAGE = 500;
+/** The most entries of the four lists one reading takes: twice the lot states one pull pass can page through. */
+export const LOT_READING_ITEMS_MAX = 100_000;
+
+// A summary can list megabytes of card ids, so a page of them is bounded in bytes as well as in rows.
+export const LOT_CONFLICT_PAGE_BYTES = 4_194_304;
+// A resolution lists every lot of its conflict and a detail shows each: as many as one envelope lists at most.
+export const LOT_CONFLICT_LOTS_MAX = 1000;
+/** The most mutations one conflict about the shape of lots holds. */
+export const LOT_CONFLICT_BRANCH_MAX = 16;
+/** Each mutation of a conflict names the cards of its operations, and one anchor per operation at most. */
+export const LOT_CONFLICT_CARDS_MAX = LOT_CONFLICT_BRANCH_MAX * (QUEUE_DELTA_MAX_IDS + QUEUE_DELTA_MAX_OPS);
+
+/** The cursors a pull asks from. The lot state ones are absent on the first page of a reading. */
+export interface LotPullCursors {
+  facts_since: number;
+  conflicts_since: number;
+  tombstones_since: number;
+  lot_states_since?: number;
+  lot_states_high_water?: number;
+}
+
+/**
+ * One reading of the upstream's lot pages, over the pages of one pass. A pass
+ * that ends before the reading is complete drops it, and the next starts over.
+ */
+export interface LotReading {
+  next: Pick<LotPullCursors, "lot_states_since" | "lot_states_high_water">;
+  /** The lot states read so far. */
+  states: RoadmapLotUpstreamRev[];
+  /** Entries taken so far, the four lists together. */
+  items: number;
+}
+
+export function takeLotPage(reading: LotReading, page: LotPullPage): void {
+  reading.items += page.lot_states.length + page.facts.length + page.lot_conflicts.length + page.tombstones.length;
+  reading.states.push(...page.lot_states);
+  reading.next = { lot_states_since: page.lot_states_next, lot_states_high_water: page.lot_states_high_water };
+}
+
+export interface LotPullPage {
+  broker_id: string;
+  lot_states: RoadmapLotUpstreamRev[];
+  lot_states_next: number;
+  lot_states_high_water: number;
+  facts: { fact: LotFact; text: string }[];
+  facts_next: number;
+  lot_conflicts: RoadmapLotConflictSummary[];
+  conflicts_next: number;
+  tombstones: RoadmapLotTombstone[];
+  tombstones_next: number;
+  snapshot_complete: boolean;
+}
+
+/** The keys of a wire shape: one the type gains does not compile until it is listed. */
+const keysOf = <T>(keys: Record<keyof T, true>): string[] => Object.keys(keys);
+
+const PULL_PAGE_KEYS = keysOf<RoadmapSyncPullResponse>({
+  items: true,
+  next_rev: true,
+  queue_revs: true,
+  lot_protocol: true,
+  lot_queue_revs: true,
+  lots: true,
+  lot_offline_protocol: true,
+  broker_id: true,
+  lot_states: true,
+  lot_states_next: true,
+  lot_states_high_water: true,
+  facts: true,
+  facts_next: true,
+  lot_conflicts: true,
+  conflicts_next: true,
+  tombstones: true,
+  tombstones_next: true,
+  snapshot_complete: true,
+});
+const LOT_STATE_KEYS = keysOf<RoadmapLotUpstreamRev>({ project_key: true, lot_id: true, upstream_rev: true });
+const TOMBSTONE_KEYS = keysOf<RoadmapLotTombstone>({
+  project_key: true,
+  lot_id: true,
+  closed_at: true,
+  final_queue_rev: true,
+});
+const CONFLICT_SUMMARY_KEYS = keysOf<RoadmapLotConflictSummary>({
+  conflict_id: true,
+  project_key: true,
+  revision: true,
+  lot_ids: true,
+  card_ids: true,
+  reasons: true,
+  state: true,
+  merged_into: true,
+  resolution_id: true,
+});
+const LOT_REASON_REGEX = /^[a-z_]{1,64}$/;
+const LOT_REASONS_MAX = 32;
+
+function boundedList(value: unknown, max: number, where: string): unknown[] {
+  const entries = list(value, where);
+  if (entries.length > max) throw new TypeError(`${where} holds ${entries.length} entries, ${max} at most`);
+  return entries;
+}
+
+/** Throws when two entries of one list name the same thing. */
+function distinct<T>(entries: T[], name: (entry: T) => string, where: string): T[] {
+  if (new Set(entries.map(name)).size !== entries.length) throw new TypeError(`${where} names an entry twice`);
+  return entries;
+}
+
+function readReason(value: unknown): string {
+  const reason = text(value, "reasons");
+  if (!LOT_REASON_REGEX.test(reason)) throw new TypeError("a reason is malformed");
+  return reason;
+}
+
+function readResolutionId(value: unknown): string {
+  const id = text(value, "resolution_id");
+  if (!QUEUE_MUTATION_ID_REGEX.test(id)) throw new TypeError("resolution_id is malformed");
+  return id;
+}
+
+function readCursor(value: unknown, since: number, where: string): number {
+  if (!isCount(value) || value < since) throw new TypeError(`${where} must be an integer of ${since} at least`);
+  return value;
+}
+
+function readNamedLotId(value: unknown): string {
+  const lotId = readId(value, "lot_id");
+  if (!isNamedRoadmapLot(lotId)) throw new TypeError("lot_id must name a lot other than the default one");
+  return lotId;
+}
+
+/** A conflict is named by an id, prefixed `fact:` when two copies of one fact opened it. */
+function readConflictId(value: unknown, where: string): string {
+  const id = text(value, where);
+  readId(id.startsWith("fact:") ? id.slice("fact:".length) : id, where);
+  return id;
+}
+
+function readConflictSummary(raw: unknown): RoadmapLotConflictSummary {
+  const o = exactly(raw, CONFLICT_SUMMARY_KEYS, "lot conflict");
+  const { state, merged_into, resolution_id } = o;
+  if (state !== "open" && state !== "merged" && state !== "resolved") {
+    throw new TypeError("a lot conflict is open, merged or resolved");
+  }
+  const revision = readCursor(o.revision, 1, "revision");
+  return {
+    conflict_id: readConflictId(o.conflict_id, "conflict_id"),
+    project_key: readProjectKey(o.project_key),
+    revision,
+    lot_ids: distinctIds(boundedList(o.lot_ids, LOT_CONFLICT_LOTS_MAX, "lot_ids"), "lot_ids"),
+    card_ids: distinctIds(boundedList(o.card_ids, LOT_CONFLICT_CARDS_MAX, "card_ids"), "card_ids"),
+    reasons: distinct(boundedList(o.reasons, LOT_REASONS_MAX, "reasons").map(readReason), String, "reasons"),
+    state,
+    merged_into: merged_into === null ? null : readConflictId(merged_into, "merged_into"),
+    resolution_id: resolution_id === null ? null : readResolutionId(resolution_id),
+  };
+}
+
+/** The bytes of one summary's lists, counted as the upstream counts them to cut its page. */
+function conflictListBytes(raw: unknown): number {
+  const o = exactly(raw, CONFLICT_SUMMARY_KEYS, "lot conflict");
+  return (["lot_ids", "card_ids", "reasons"] as const).reduce(
+    (bytes, key) => bytes + utf8Bytes(JSON.stringify(list(o[key], key))),
+    0
+  );
+}
+
+function readUpstreamLotRev(raw: unknown): RoadmapLotUpstreamRev {
+  const o = exactly(raw, LOT_STATE_KEYS, "lot state");
+  return {
+    project_key: readProjectKey(o.project_key),
+    lot_id: readNamedLotId(o.lot_id),
+    upstream_rev: readCursor(o.upstream_rev, 0, "upstream_rev"),
+  };
+}
+
+function readTombstone(raw: unknown): RoadmapLotTombstone {
+  const o = exactly(raw, TOMBSTONE_KEYS, "tombstone");
+  return {
+    project_key: readProjectKey(o.project_key),
+    lot_id: readNamedLotId(o.lot_id),
+    closed_at: readDate(o.closed_at, "closed_at"),
+    final_queue_rev: readCursor(o.final_queue_rev, 0, "final_queue_rev"),
+  };
+}
+
+/**
+ * The lot fields of one page, rebuilt from the listed keys and refused whole on
+ * the first fault: a part taken would leave its cursor past what was dropped.
+ * `held` is the number of entries the reading has already taken.
+ */
+export function readLotPullPage(
+  raw: unknown,
+  asked: LotPullCursors,
+  held: number
+): { ok: true; page: LotPullPage } | { ok: false; error: string } {
+  try {
+    const o = exactly(raw, PULL_PAGE_KEYS, "page");
+    const broker_id = text(o.broker_id, "broker_id");
+    if (!BROKER_ID_REGEX.test(broker_id)) throw new TypeError("broker_id is malformed");
+    if (typeof o.snapshot_complete !== "boolean") throw new TypeError("snapshot_complete must be a boolean");
+    const highWater = readCursor(o.lot_states_high_water, 0, "lot_states_high_water");
+    if (asked.lot_states_high_water !== undefined && highWater !== asked.lot_states_high_water) {
+      throw new TypeError(`lot_states_high_water moved from ${asked.lot_states_high_water} within a reading`);
+    }
+    const statesNext = readCursor(o.lot_states_next, asked.lot_states_since ?? 0, "lot_states_next");
+    if (statesNext > highWater) throw new TypeError("lot_states_next is past the high-water mark");
+    const states = boundedList(o.lot_states, LOT_STATE_PAGE, "lot_states");
+    const facts = boundedList(o.facts, LOT_FACT_PAGE, "facts");
+    const conflicts = boundedList(o.lot_conflicts, LOT_CONFLICT_PAGE, "lot_conflicts");
+    const tombstones = boundedList(o.tombstones, LOT_TOMBSTONE_PAGE, "tombstones");
+    // Negated so that a count that is no number is refused too.
+    if (!(held + states.length + facts.length + conflicts.length + tombstones.length <= LOT_READING_ITEMS_MAX)) {
+      throw new TypeError(`the reading would take more than ${LOT_READING_ITEMS_MAX} entries`);
+    }
+    // One summary is served whatever its size, so that no conflict can stall the pages.
+    if (conflicts.length > 1 && conflicts.reduce<number>((n, c) => n + conflictListBytes(c), 0) > LOT_CONFLICT_PAGE_BYTES) {
+      throw new TypeError(`the lists of the lot conflicts pass ${LOT_CONFLICT_PAGE_BYTES} bytes`);
+    }
+    return {
+      ok: true,
+      page: {
+        broker_id,
+        lot_states: distinct(states.map(readUpstreamLotRev), lotKey, "lot_states"),
+        lot_states_next: statesNext,
+        lot_states_high_water: highWater,
+        facts: distinct(facts.map(readWireLotFact), ({ fact }) => fact.fact_id, "facts"),
+        facts_next: readCursor(o.facts_next, asked.facts_since, "facts_next"),
+        lot_conflicts: distinct(conflicts.map(readConflictSummary), (c) => c.conflict_id, "lot_conflicts"),
+        conflicts_next: readCursor(o.conflicts_next, asked.conflicts_since, "conflicts_next"),
+        tombstones: distinct(tombstones.map(readTombstone), lotKey, "tombstones"),
+        tombstones_next: readCursor(o.tombstones_next, asked.tombstones_since, "tombstones_next"),
+        snapshot_complete: o.snapshot_complete,
+      },
+    };
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return { ok: false, error: `unreadable lot page: ${error.message}` };
+  }
 }
