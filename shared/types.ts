@@ -784,7 +784,11 @@ export interface RoadmapSyncFactsResponse {
 }
 
 /** 400 body code of a refused batch, with `fact_index` when one fact is at fault. */
-export type RoadmapSyncFactsRefusalCode = "lot_offline_unsupported" | "lot_fact_invalid" | "lot_fact_origin";
+export type RoadmapSyncFactsRefusalCode =
+  | "lot_offline_unsupported"
+  | "lot_fact_invalid"
+  | "lot_fact_origin"
+  | "lot_conflict_full";
 
 /**
  * What a replica pushes: content plus the attribution/timestamp columns that

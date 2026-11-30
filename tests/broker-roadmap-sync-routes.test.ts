@@ -3983,6 +3983,191 @@ test("facts are bounded by their size in UTF-8 bytes, not in characters", async 
   expect((await pushFacts(offline, [atLimit])).body.accepted).toEqual(["size-ascii"]);
 }, 30_000);
 
+test("a fact is bounded by the JSON it would be stored as, duplicated ids included", async () => {
+  const project = queueProject("facts-raw-size");
+  const padded: LotFact = { ...sendFact(project, "size-raw"), parents: Array<string>(20_000).fill("parent") };
+  expect([Buffer.byteLength(JSON.stringify(padded)) > 65_536, Buffer.byteLength(canonicalLotFact(padded)) < 1_024]).toEqual([
+    true,
+    true,
+  ]);
+
+  const refused = await pushFacts(offline, [sendFact(project, "size-raw-good"), padded]);
+
+  expect([refused.status, refused.body.code, refused.body.error, refused.body.fact_index]).toEqual([
+    400,
+    "lot_fact_invalid",
+    "the fact is too large",
+    1,
+  ]);
+  expect(factCount(offline, project)).toBe(0);
+}, 30_000);
+
+const factConflict = (id: string) =>
+  offlineRows<{ revision: number; branches: string; created_seq: number; merged_into: string | null }>(
+    offline,
+    "SELECT revision, branches, created_seq, merged_into FROM roadmap_sync_conflicts WHERE conflict_id = ?",
+    `fact:${id}`
+  )[0]!;
+
+const branchCount = (id: string) => (JSON.parse(factConflict(id).branches) as unknown[]).length;
+
+test("a fact conflict at its branch bound refuses the whole batch and still takes a replay", async () => {
+  const project = queueProject("facts-bound-count");
+  const copy = (n: number) => sendFact(project, "bound-count", `copy-${n}`);
+  await pushFacts(offline, [copy(0)]);
+  const filled = await pushFacts(offline, Array.from({ length: 15 }, (_, i) => copy(i + 1)));
+  expect([filled.status, filled.body.diverged?.length, branchCount("bound-count")]).toEqual([200, 15, 16]);
+
+  expect((await pushFacts(offline, [copy(3)])).body.diverged?.length).toBe(1);
+  const refused = await pushFacts(offline, [sendFact(project, "bound-count-fresh"), copy(16)]);
+
+  expect([refused.status, refused.body.code, refused.body.fact_index]).toEqual([400, "lot_conflict_full", 1]);
+  expect([factCount(offline, project), factConflict("bound-count").revision, branchCount("bound-count")]).toEqual([1, 15, 16]);
+}, 30_000);
+
+test("a fact conflict at its byte bound refuses the whole batch before its branch bound", async () => {
+  const project = queueProject("facts-bound-bytes");
+  const sized = (operator_id: string, n: number): LotFact => ({
+    ...factIdentity(project, "bound-bytes"),
+    kind: "send",
+    payload: { operator_id, operation_id: "operation", card_id: `copy-${String(n).padStart(2, "0")}` },
+  });
+  const room = 65_536 - Buffer.byteLength(canonicalLotFact(sized("", 0)), "utf8");
+  const copy = (n: number) => sized("a".repeat(room), n);
+  await pushFacts(offline, [copy(0)]);
+  expect((await pushFacts(offline, Array.from({ length: 14 }, (_, i) => copy(i + 1)))).status).toBe(200);
+
+  const refused = await pushFacts(offline, [sendFact(project, "bound-bytes-fresh"), copy(15)]);
+
+  expect([refused.status, refused.body.code, refused.body.fact_index]).toEqual([400, "lot_conflict_full", 1]);
+  expect([factCount(offline, project), factConflict("bound-bytes").revision, branchCount("bound-bytes")]).toEqual([1, 14, 15]);
+  expect(Buffer.byteLength(factConflict("bound-bytes").branches, "utf8")).toBeLessThanOrEqual(1_048_576);
+}, 30_000);
+
+test("a stored fact keeps the replica that relayed it first, which no pull serves", async () => {
+  const project = queueProject("facts-relayer");
+  const fact = sendFact(project, "relayed-fact");
+  await pushFacts(offline, [fact]);
+  await pushFacts(offline, [fact], { replica_id: R2 });
+
+  const rows = offlineRows<{ seq: number; replica_id: string | null }>(
+    offline,
+    "SELECT seq, replica_id FROM roadmap_lot_facts WHERE fact_id = 'relayed-fact'"
+  );
+  const page = await pullFacts(offline, rows[0]!.seq - 1);
+
+  expect(rows.map((row) => row.replica_id)).toEqual([R1]);
+  expect(page.body.facts).toEqual([fact]);
+  expect(JSON.stringify(page.body.facts)).not.toContain(R1);
+}, 30_000);
+
+test("each new conflict records its creation order and starts unmerged", async () => {
+  const project = queueProject("facts-order");
+  for (const id of ["order-first", "order-second"]) {
+    await pushFacts(offline, [sendFact(project, id)]);
+    await pushFacts(offline, [sendFact(project, id, "another-card")]);
+  }
+  await pushFacts(offline, [sendFact(project, "order-first", "third-card")]);
+
+  const [first, second] = [factConflict("order-first"), factConflict("order-second")];
+
+  expect(first.created_seq).toBeGreaterThan(0);
+  expect([second.created_seq - first.created_seq, first.merged_into, second.merged_into]).toEqual([1, null, null]);
+}, 30_000);
+
+/** Writes the lot tables as any writer would, and reads every lot's coordination revision after each step. */
+async function coordinationWrites(b: TestBroker, name: string): Promise<Array<[string, Record<string, number>]>> {
+  const project = queueProject(name);
+  const created = await post<{ item: { id: string } }>(`${b.url}/roadmap/upsert`, {
+    project_key: project,
+    by: "agent-coordination",
+    title: "coordination card",
+  });
+  const card = created.body.item.id;
+  const db = openBrokerDb(b.dbPath);
+  const seen: Array<[string, Record<string, number>]> = [];
+  const step = (label: string, ...statements: string[]) => {
+    for (const statement of statements) db.run(statement);
+    const rows = db
+      .query("SELECT lot_id, coordination_rev AS rev FROM roadmap_lot_sync_state WHERE project_key = ?")
+      .all(project) as { lot_id: string; rev: number }[];
+    seen.push([label, Object.fromEntries(rows.map((row) => [row.lot_id, row.rev]))]);
+  };
+  const lot = (set: string, id: string) => `UPDATE roadmap_lots SET ${set} WHERE project_key = '${project}' AND id = '${id}'`;
+  const item = (set: string) => `UPDATE roadmap_items SET ${set} WHERE id = '${card}'`;
+  try {
+    step(
+      "lots created",
+      ...["a", "b"].map(
+        (id) =>
+          `INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at, color)
+           VALUES ('${project}', '${id}', '${id}', 'deck', '2026-01-01T00:00:00.000Z', NULL, 0)`
+      )
+    );
+    step("same name", lot("name = 'a'", "a"));
+    step("rename", lot("name = 'renamed'", "a"));
+    step("recolour", lot("color = 3", "a"));
+    step("close", lot("closed_at = '2026-01-02T00:00:00.000Z'", "b"));
+    step("card text", item("title = 'retitled'"));
+    step("into a", item("lot_id = 'a'"));
+    step("a to b", item("lot_id = 'b'"));
+    step("ranked", item("queue = 1"));
+    step("claimed", item("status = 'in_progress'"));
+    step("done with its rank", item("status = 'done'"));
+    step("archived", item("status = 'archived'"));
+    step("unranked", item("queue = NULL"));
+    step("reopened", item("status = 'planned'"));
+    step("to default", item("lot_id = 'default'"));
+    step("back into a", item("lot_id = 'a'"));
+    step(
+      "replaced into b",
+      `CREATE TEMP TABLE replacement AS SELECT * FROM roadmap_items WHERE id = '${card}'`,
+      "UPDATE replacement SET lot_id = 'b'",
+      "INSERT OR REPLACE INTO roadmap_items SELECT * FROM replacement",
+      "DROP TABLE replacement"
+    );
+    step("deleted", `DELETE FROM roadmap_items WHERE id = '${card}'`);
+    step(
+      "fact stored",
+      `INSERT INTO roadmap_lot_facts (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload)
+       VALUES ('${name}-fact', 'f', 'broker', '${project}', 'a', 'run', 'claim', '[]', '{}')`
+    );
+  } finally {
+    db.close();
+  }
+  return seen;
+}
+
+test("every change of a named lot moves its coordination revision, with the offline flag off", async () => {
+  expect(await coordinationWrites(shared, "coordination-upstream")).toEqual([
+    ["lots created", { a: 1, b: 1 }],
+    ["same name", { a: 1, b: 1 }],
+    ["rename", { a: 2, b: 1 }],
+    ["recolour", { a: 3, b: 1 }],
+    ["close", { a: 3, b: 2 }],
+    ["card text", { a: 3, b: 2 }],
+    ["into a", { a: 4, b: 2 }],
+    ["a to b", { a: 5, b: 3 }],
+    ["ranked", { a: 5, b: 4 }],
+    ["claimed", { a: 5, b: 4 }],
+    ["done with its rank", { a: 5, b: 5 }],
+    ["archived", { a: 5, b: 5 }],
+    ["unranked", { a: 5, b: 6 }],
+    ["reopened", { a: 5, b: 6 }],
+    ["to default", { a: 5, b: 7 }],
+    ["back into a", { a: 6, b: 7 }],
+    ["replaced into b", { a: 7, b: 8 }],
+    ["deleted", { a: 7, b: 9 }],
+    ["fact stored", { a: 8, b: 9 }],
+  ]);
+}, 30_000);
+
+test("a replica writes no coordination revision", async () => {
+  const seen = await coordinationWrites(deadReplica, "coordination-replica");
+  expect(seen.filter(([, revs]) => Object.keys(revs).length > 0)).toEqual([]);
+  expect(seen).toHaveLength(19);
+}, 30_000);
+
 test("receiving facts writes no card, no execution, no participant and no send", async () => {
   const project = queueProject("facts-authority");
   await seedQueue(offline, project, [["fact-card", null]]);

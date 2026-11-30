@@ -171,6 +171,11 @@ test("the offline lot tables, columns and index are added to an older database, 
   const added = ["roadmap_lot_sync_state", "roadmap_lot_facts", "roadmap_sync_conflicts", "roadmap_lot_tombstones"];
   const downgrade = openBrokerDb(dbPath);
   downgrade.run("DROP TRIGGER IF EXISTS roadmap_lot_tombstone_ad");
+  for (const { name } of downgrade
+    .query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'roadmap\\_lot\\_coord\\_%' ESCAPE '\\'")
+    .all() as { name: string }[]) {
+    downgrade.run(`DROP TRIGGER ${name}`);
+  }
   for (const table of added) downgrade.run(`DROP TABLE ${table}`);
   downgrade.run("DROP INDEX idx_roadmap_lot_executions_ref");
   downgrade.run("ALTER TABLE roadmap_lot_executions DROP COLUMN execution_ref");
@@ -195,6 +200,11 @@ test("the offline lot tables, columns and index are added to an older database, 
       { tbl_name: "roadmap_lots" },
     ]);
     expect(columns("roadmap_queue_outbox")).toContain("bases");
+    expect(columns("roadmap_lot_facts")).toContain("replica_id");
+    expect(columns("roadmap_sync_conflicts").filter((column) => column === "created_seq" || column === "merged_into")).toEqual([
+      "created_seq",
+      "merged_into",
+    ]);
     expect(db.query("SELECT epoch, execution_ref FROM roadmap_lot_executions").all()).toEqual([
       { epoch: 1, execution_ref: null },
     ]);

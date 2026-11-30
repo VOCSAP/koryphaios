@@ -1422,6 +1422,21 @@ db.run(`
   )
 `);
 
+// `replica_id` is who relayed a fact first. `created_seq` orders conflicts: an
+// implicit rowid is not a stored order. `merged_into` is null while one is open.
+for (const ddl of [
+  "ALTER TABLE roadmap_lot_facts ADD COLUMN replica_id TEXT",
+  "ALTER TABLE roadmap_sync_conflicts ADD COLUMN created_seq INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE roadmap_sync_conflicts ADD COLUMN merged_into TEXT",
+]) {
+  try {
+    db.run(ddl);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!msg.includes("duplicate column name")) log.error(`migration: ${msg}`);
+  }
+}
+
 // Replication columns (DESIGN-OFFLINE-REPLICA §3.1). `rev` is the pull cursor
 // (bumped by ANY tracked write), `content_rev` versions the fifteen content
 // columns alone, and the sync_* group is the replica's reconciliation state
@@ -1715,6 +1730,13 @@ for (const name of [
   "roadmap_fts_ad",
   "roadmap_fts_au",
   "roadmap_lot_tombstone_ad",
+  "roadmap_lot_coord_ai",
+  "roadmap_lot_coord_au",
+  "roadmap_lot_coord_facts_ai",
+  "roadmap_lot_coord_item_ai",
+  "roadmap_lot_coord_item_bi",
+  "roadmap_lot_coord_item_au",
+  "roadmap_lot_coord_item_ad",
 ]) {
   db.run(`DROP TRIGGER IF EXISTS ${name}`);
 }
@@ -1851,6 +1873,60 @@ db.run(`
       final_queue_rev = excluded.final_queue_rev, deleted_at = excluded.deleted_at;
   END
 `);
+
+// The coordination revision orders the states a broker that is not a replica
+// shows of one named lot. In triggers, so that no writer of a lot can skip it.
+const BUMP_COORDINATION_REV = (projectKey: string, lotId: string, when = "1"): string =>
+  `INSERT INTO roadmap_lot_sync_state (project_key, lot_id, coordination_rev)
+     SELECT ${projectKey}, ${lotId}, 1 WHERE ${lotId} IS NOT NULL AND ${lotId} <> '${DEFAULT_ROADMAP_LOT_ID}' AND ${when}
+     ON CONFLICT(project_key, lot_id) DO UPDATE SET coordination_rev = coordination_rev + 1;`;
+const TERMINAL_CARD = (row: "old" | "new"): string => `(${row}.status IN ('done', 'archived'))`;
+const REPLACED_CARD = (column: string): string => `(SELECT ${column} FROM roadmap_items WHERE id = new.id)`;
+
+for (const [name, event, when, body] of [
+  ["roadmap_lot_coord_ai", "AFTER INSERT ON roadmap_lots", "1", BUMP_COORDINATION_REV("new.project_key", "new.id")],
+  [
+    "roadmap_lot_coord_au",
+    "AFTER UPDATE OF name, color, closed_at ON roadmap_lots",
+    "(old.name IS NOT new.name OR old.color IS NOT new.color OR old.closed_at IS NOT new.closed_at)",
+    BUMP_COORDINATION_REV("new.project_key", "new.id"),
+  ],
+  [
+    "roadmap_lot_coord_facts_ai",
+    "AFTER INSERT ON roadmap_lot_facts",
+    "1",
+    BUMP_COORDINATION_REV("new.project_key", "new.lot_id"),
+  ],
+  [
+    "roadmap_lot_coord_item_ai",
+    "AFTER INSERT ON roadmap_items",
+    "1",
+    BUMP_COORDINATION_REV("new.project_key", "new.lot_id"),
+  ],
+  // A replacement drops the old row without firing a delete trigger.
+  [
+    "roadmap_lot_coord_item_bi",
+    "BEFORE INSERT ON roadmap_items",
+    "EXISTS (SELECT 1 FROM roadmap_items WHERE id = new.id)",
+    BUMP_COORDINATION_REV(REPLACED_CARD("project_key"), REPLACED_CARD("lot_id")),
+  ],
+  [
+    "roadmap_lot_coord_item_au",
+    "AFTER UPDATE OF queue, lot_id, status ON roadmap_items",
+    `(old.queue IS NOT new.queue OR old.lot_id IS NOT new.lot_id
+       OR (new.queue IS NOT NULL AND ${TERMINAL_CARD("old")} <> ${TERMINAL_CARD("new")}))`,
+    `${BUMP_COORDINATION_REV("new.project_key", "old.lot_id")}
+     ${BUMP_COORDINATION_REV("new.project_key", "new.lot_id", "old.lot_id IS NOT new.lot_id")}`,
+  ],
+  [
+    "roadmap_lot_coord_item_ad",
+    "AFTER DELETE ON roadmap_items",
+    "1",
+    BUMP_COORDINATION_REV("old.project_key", "old.lot_id"),
+  ],
+] as const) {
+  db.run(`CREATE TRIGGER ${name} ${event} WHEN NOT (${IS_REPLICA}) AND ${when} BEGIN ${body} END`);
+}
 
 // Lock scope is replica-only state, so all three lock triggers are gated on
 // the mode AND on the applying flag: a scope the replication pass itself wrote
@@ -10103,6 +10179,16 @@ function handleRoadmapSyncPull(
 const LOT_FACT_BATCH_MAX = 500;
 const LOT_FACT_PAGE = 500;
 const LOT_FACT_TEXT_MAX = 65_536;
+// Every new copy rewrites the whole list, so one conflict is bounded in both.
+const LOT_FACT_CONFLICT_BRANCH_MAX = 16;
+const LOT_FACT_CONFLICT_BYTES_MAX = 1_048_576;
+
+/** Thrown inside the ingestion so that a batch overflowing a conflict writes nothing. */
+class LotConflictFull extends Error {
+  constructor(readonly factIndex: number, factId: string) {
+    super(`the conflict of fact '${factId}' holds no further copy`);
+  }
+}
 
 interface LotFactRow {
   seq: number;
@@ -10162,7 +10248,10 @@ function readSyncFact(raw: unknown): { fact: LotFact; text: string } | { error: 
     if (!(error instanceof TypeError)) throw error;
     return invalid(error.message);
   }
-  if (Buffer.byteLength(text, "utf8") > LOT_FACT_TEXT_MAX) return invalid("the fact is too large");
+  // The canonical text deduplicates id lists, which are stored and served as sent.
+  if ([text, JSON.stringify(raw)].some((form) => Buffer.byteLength(form, "utf8") > LOT_FACT_TEXT_MAX)) {
+    return invalid("the fact is too large");
+  }
   const fact = raw as LotFact;
   const projectKeyCheck = validateProjectKey(fact.project_key);
   if (!projectKeyCheck.ok) return invalid(`project_key is invalid (${projectKeyCheck.reason})`);
@@ -10186,9 +10275,10 @@ function readSyncFact(raw: unknown): { fact: LotFact; text: string } | { error: 
 
 /**
  * Keeps both copies of a fact id in one conflict per id, whose revision moves
- * only on a copy it does not hold yet. The held row is never rewritten.
+ * only on a copy it does not hold yet. The held row is never rewritten. Null,
+ * with nothing written, when a new copy would pass a bound of the conflict.
  */
-function recordFactDivergence(held: LotFactRow, fact: LotFact, fingerprint: string): string {
+function recordFactDivergence(held: LotFactRow, fact: LotFact, fingerprint: string): string | null {
   const conflictId = `fact:${held.fact_id}`;
   const stored = db
     .query("SELECT lot_ids, branches FROM roadmap_sync_conflicts WHERE conflict_id = ?")
@@ -10201,13 +10291,18 @@ function recordFactDivergence(held: LotFactRow, fact: LotFact, fingerprint: stri
   const lotIds = new Set<string>(stored ? JSON.parse(stored.lot_ids) : [held.lot_id]);
   // A copy naming another project ties none of its lots to this one.
   if (fact.project_key === held.project_key) lotIds.add(fact.lot_id);
+  const kept = JSON.stringify(branches);
+  if (branches.length > LOT_FACT_CONFLICT_BRANCH_MAX || Buffer.byteLength(kept, "utf8") > LOT_FACT_CONFLICT_BYTES_MAX) {
+    return null;
+  }
   db.run(
     `INSERT INTO roadmap_sync_conflicts
-       (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
-     VALUES (?, ?, 1, ?, '[]', '[]', ?, '["fact_provenance"]')
+       (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons, created_seq)
+     VALUES (?, ?, 1, ?, '[]', '[]', ?, '["fact_provenance"]',
+       (SELECT COALESCE(MAX(created_seq), 0) + 1 FROM roadmap_sync_conflicts))
      ON CONFLICT(conflict_id) DO UPDATE SET revision = revision + 1, lot_ids = excluded.lot_ids,
        branches = excluded.branches`,
-    [conflictId, held.project_key, JSON.stringify([...lotIds].sort()), JSON.stringify(branches)]
+    [conflictId, held.project_key, JSON.stringify([...lotIds].sort()), kept]
   );
   log.warn(`roadmap sync: lot fact ${held.fact_id} received with two contents, conflict ${conflictId}`);
   return conflictId;
@@ -10243,22 +10338,26 @@ function handleRoadmapSyncFacts(
   }
   const ingest = db.transaction((): RoadmapSyncFactsResponse => {
     const response: RoadmapSyncFactsResponse = { accepted: [], replayed: [], diverged: [] };
-    for (const { fact, text } of facts) {
+    for (const [index, { fact, text }] of facts.entries()) {
       const fingerprint = createHash("sha256").update(text).digest("hex");
       const held = db.query("SELECT * FROM roadmap_lot_facts WHERE fact_id = ?").get(fact.fact_id) as LotFactRow | null;
       const verdict = judgeFact(held?.fingerprint ?? null, fingerprint);
       if (verdict === "replay") response.replayed.push(fact.fact_id);
       else if (verdict === "diverged") {
-        response.diverged.push({ fact_id: fact.fact_id, conflict_id: recordFactDivergence(held!, fact, fingerprint) });
+        const conflictId = recordFactDivergence(held!, fact, fingerprint);
+        if (conflictId === null) throw new LotConflictFull(index, fact.fact_id);
+        response.diverged.push({ fact_id: fact.fact_id, conflict_id: conflictId });
       } else {
         db.run(
           `INSERT INTO roadmap_lot_facts
-             (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload,
+              replica_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             fact.fact_id, fingerprint, fact.origin_broker_id, fact.project_key, fact.lot_id, fact.execution_ref,
             fact.kind, JSON.stringify(fact.parents),
             fact.kind === "start" ? JSON.stringify(fact.frontier) : null, JSON.stringify(fact.payload),
+            replicaId,
           ]
         );
         response.accepted.push(fact.fact_id);
@@ -10266,7 +10365,12 @@ function handleRoadmapSyncFacts(
     }
     return response;
   });
-  return { response: ingest() };
+  try {
+    return { response: ingest() };
+  } catch (error) {
+    if (!(error instanceof LotConflictFull)) throw error;
+    return refuse(error.message, "lot_conflict_full", error.factIndex);
+  }
 }
 
 type SyncPushResult =
