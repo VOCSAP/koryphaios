@@ -2,7 +2,7 @@ import type { DelegationPolicy, DelegationTaskAction, DelegationTaskStatus } fro
 import type { PeerTelemetrySnapshot } from "./peer-telemetry.ts";
 import type { LotQueueDeltaOp, LotQueueRev, QueueDeltaOp } from "./roadmap-queue-delta.ts";
 import type { RoadmapLot } from "./roadmap-lot.ts";
-import type { LotFact } from "./roadmap-lot-sync.ts";
+import type { LotConflictReason, LotDeltaEntry, LotDeltaMeta, LotFact, LotSnapshot } from "./roadmap-lot-sync.ts";
 
 // Display name for a peer, mutable via set_id, unique per (peer_id, group_id).
 export type PeerId = string;
@@ -908,6 +908,57 @@ export interface RoadmapLotQueueDeltaConflict {
   lot_id?: string;
   item_id?: string;
 }
+
+/**
+ * A mutation written over bases its author froze, on the same route. `lots` holds
+ * one entry per named lot touched, plus `{ lot_id: "default", expected_queue_rev? }`
+ * when the default queue is touched.
+ */
+export interface RoadmapLotMutationRequest {
+  replica_id: string;
+  project_key: string;
+  mutation_id: string;
+  version: 3;
+  lots: (LotDeltaEntry | { lot_id: string; expected_queue_rev?: number })[];
+  meta: LotDeltaMeta[];
+  ops: LotQueueDeltaOp[];
+}
+
+export type RoadmapLotMutationReason = LotConflictReason | "fact_provenance";
+
+/** One named lot as the upstream holds it once the mutation is settled; `snapshot` is null for a lot it has not. */
+export interface RoadmapLotMutationState {
+  lot_id: string;
+  /** Coordination revision of the lot. */
+  upstream_rev: number;
+  queue_rev: number;
+  snapshot: LotSnapshot | null;
+}
+
+/** The receipt of a version 3 envelope, stored whole and returned again to its retry. */
+export interface RoadmapLotMutationResponse {
+  mutation_id: string;
+  payload_hash: string;
+  /** `merged`: the accepted lots differ from the proposal. `conflict`: nothing was written. */
+  outcome: "applied" | "merged" | "conflict";
+  conflict_id?: string;
+  /** Why this mutation joined or opened the conflict; empty when it only touched a lot already in one. */
+  reasons?: RoadmapLotMutationReason[];
+  lots: RoadmapLotMutationState[];
+  /** Revision of the default queue, when the mutation touched it. */
+  default_queue_rev?: number;
+  /** Cards whose lot or rank changed, as /roadmap/sync/pull serves them. */
+  items: RoadmapSyncRow[];
+  replayed: boolean;
+}
+
+/** Body code of a refused version 3 envelope, which leaves no receipt. */
+export type RoadmapLotMutationRefusalCode =
+  | "lot_delta_invalid"
+  | "lot_delta_too_large"
+  | "lot_directive"
+  | "lot_unknown_card"
+  | "lot_conflict_full";
 
 /** A queue mutation the upstream refused: its cards were restored to the upstream's places and the entry is gone. */
 export interface RoadmapQueueOutboxRefusal {

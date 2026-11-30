@@ -814,6 +814,10 @@ test("every card writer passes the lot execution door or says why not", () => {
     expect([name, stripComments(extractFunctionBody(source, name)).includes("beginOrContinueExecution(")]).toEqual([name, true]);
   }
   expect(stripComments(extractFunctionBody(source, "applyLotQueueMutation"))).toContain("judgeLotQueueMutation(");
+  // The autonomous envelope holds a conflict where the card door would refuse, so it reads the execution itself.
+  expect(stripComments(extractFunctionBody(source, "handleRoadmapQueueDelta"))).toContain("applyAutonomousLotMutation(");
+  expect(stripComments(extractFunctionBody(source, "applyAutonomousLotMutation"))).toContain("settleAutonomousMutation(");
+  expect(stripComments(extractFunctionBody(source, "settleAutonomousMutation"))).toContain("openLotExecution(");
   // A dispatch starts executions, which the card door cannot: it is judged on its own path.
   expect(stripComments(extractFunctionBody(source, "atomicDispatchDeps"))).toContain("admitNamedLotSend(");
   expect(stripComments(extractFunctionBody(source, "admitNamedLotSend"))).toContain("judgeNamedLot(");
@@ -839,7 +843,7 @@ const RANK_STATEMENTS_WITHOUT_LOT: Record<string, string> = {
 };
 
 // A dropped extraction would hide a statement from the rule below.
-const EXPECTED_RANK_STATEMENTS = 42;
+const EXPECTED_RANK_STATEMENTS = 45;
 
 test("the rank statement extractor bites: it finds both quote styles and skips other tables", () => {
   const fixture = `

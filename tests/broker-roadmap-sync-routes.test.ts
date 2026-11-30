@@ -5,7 +5,9 @@
 // across the boundary.
 
 import { test, expect, beforeAll, afterAll } from "bun:test";
+import { connect } from "node:net";
 import { join } from "node:path";
+import { reachedWithin } from "./_bounded-await.ts";
 import {
   startBroker as startPlainBroker,
   stopBroker,
@@ -18,8 +20,17 @@ import {
 } from "./_helper.ts";
 import { buildRoadmapAppendHeader } from "../shared/roadmap-append.ts";
 import { ROADMAP_TITLE_MAX } from "../shared/roadmap-title.ts";
-import { canonicalLotFact, type LotFact } from "../shared/roadmap-lot-sync.ts";
+import {
+  canonicalAutonomousDelta,
+  canonicalLotFact,
+  parseAutonomousDelta,
+  type LotBase,
+  type LotFact,
+} from "../shared/roadmap-lot-sync.ts";
+import { queueToWaves } from "../shared/roadmap-queue-delta.ts";
+import type { RoadmapLot } from "../shared/roadmap-lot.ts";
 import type {
+  RoadmapLotMutationResponse,
   RegisterResponse,
   RoadmapContextDocument,
   RoadmapContextDocumentSyncPullResponse,
@@ -4227,4 +4238,558 @@ test("a pull asking for facts gets them after its cursor, field by field, and no
   expect([after.body.facts, after.body.facts_next]).toEqual([[], page.body.facts_next!]);
   expect([unasked.body.lot_offline_protocol, "facts" in unasked.body, "facts_next" in unasked.body]).toEqual([1, false, false]);
   expect((await pullFacts(offline, -1)).status).toBe(400);
+}, 30_000);
+
+// ----- autonomous lot mutations (queue-delta version 3), behind CLAUDE_PEERS_LOT_OFFLINE -----
+
+type MutationBody = Partial<RoadmapLotMutationResponse> &
+  Partial<Pick<RoadmapLotQueueDeltaConflict, "reason">> & { error?: string; code?: string; item_id?: string };
+
+/** Named lots and cards placed in them on the offline upstream, each id prefixed with the test's own name. */
+async function offlineProject(name: string, lots: string[], cards: Array<[string, string | null, number | null]> = []) {
+  const project = queueProject(`v3-${name}`);
+  const lot = (key: string) => `${name}-${key}`;
+  const card = (key: string) => `qd3-${name}-${key}`;
+  for (const key of lots) {
+    lotSql(
+      offline,
+      "INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at, color) VALUES (?, ?, 'lot', 'deck', '2026-01-01T00:00:00.000Z', NULL, 0)",
+      project,
+      lot(key)
+    );
+  }
+  await seedQueue(offline, project, cards.map(([key]) => [card(key), null] as [string, null]));
+  for (const [key, where, rank] of cards) {
+    const lotId = where === null || where === "default" ? where : lot(where);
+    lotSql(offline, "UPDATE roadmap_items SET lot_id = ?, queue = ? WHERE id = ?", lotId, rank, card(key));
+  }
+  return { project, lot, card };
+}
+
+/** What a replica pulling now would hold as the base of one lot. */
+function seenLot(project: string, lotId: string): Extract<LotBase, { kind: "known" }> {
+  const lot = offlineRows<RoadmapLot>(offline, "SELECT * FROM roadmap_lots WHERE project_key = ? AND id = ?", project, lotId)[0]!;
+  const cards = offlineRows<{ id: string; queue: number | null }>(
+    offline,
+    "SELECT id, queue FROM roadmap_items WHERE project_key = ? AND lot_id = ? ORDER BY id",
+    project,
+    lotId
+  );
+  const { name, color, closed_at, created_by, created_at } = lot;
+  const waves = queueToWaves(cards.filter((c): c is { id: string; queue: number } => c.queue !== null));
+  return {
+    kind: "known",
+    upstream_rev: 0,
+    snapshot: { name, color, closed_at, created_by, created_at, members: cards.map((c) => c.id), waves, execution_refs: [] },
+  };
+}
+
+const lotEntry = (project: string, lotId: string, base: LotBase | null = seenLot(project, lotId), execution_refs: string[] = []) => ({
+  lot_id: lotId,
+  base,
+  execution_refs,
+});
+const renameLot = (lot_id: string, name: string) => ({ op: "rename", lot_id, name });
+const closeLot = (lot_id: string) => ({ op: "close", lot_id, closed_at: "2026-02-01T00:00:00.000Z" });
+const moveCards = (ids: string[], from: string | null, to: string | null) => ({ op: "move_members", ids, from, to });
+
+const envelope = (project: string, lots: unknown[], meta: unknown[], ops: unknown[]) => ({
+  replica_id: R1,
+  project_key: project,
+  mutation_id: crypto.randomUUID(),
+  version: 3,
+  lots,
+  meta,
+  ops,
+});
+const deltaRoute = () => `${offline.url}/roadmap/sync/queue-delta`;
+const mutate = (body: unknown) => post<MutationBody>(deltaRoute(), body);
+
+const conflictsOf = (project: string) =>
+  offlineRows<{ conflict_id: string; revision: number; lot_ids: string; reasons: string; merged_into: string | null; branches: string }>(
+    offline,
+    "SELECT * FROM roadmap_sync_conflicts WHERE project_key = ? ORDER BY created_seq",
+    project
+  ).map((row) => ({
+    id: row.conflict_id,
+    revision: row.revision,
+    lots: JSON.parse(row.lot_ids) as string[],
+    reasons: JSON.parse(row.reasons) as string[],
+    merged_into: row.merged_into,
+    branches: (JSON.parse(row.branches) as unknown[]).length,
+  }));
+
+const lotNames = (project: string) =>
+  offlineRows<{ id: string; name: string; closed_at: string | null }>(
+    offline,
+    "SELECT id, name, closed_at FROM roadmap_lots WHERE project_key = ? ORDER BY id",
+    project
+  ).map((row) => [row.id, row.name, row.closed_at]);
+
+const renameUpstream = (project: string, lotId: string, name: string) =>
+  lotSql(offline, "UPDATE roadmap_lots SET name = ? WHERE project_key = ? AND id = ?", name, project, lotId);
+
+test("an autonomous transfer is applied whole, and its retry returns the stored receipt although the lot moved since", async () => {
+  const { project, lot, card } = await offlineProject("apply", ["a", "b"], [["x", "a", 1], ["y", "a", 2], ["z", "b", 1]]);
+  const body = envelope(
+    project,
+    [lotEntry(project, lot("a")), lotEntry(project, lot("b"))],
+    [renameLot(lot("a"), "renamed")],
+    [moveCards([card("x")], lot("a"), lot("b")), { op: "place", lot_id: lot("b"), ids: [card("x")], at: "end" }]
+  );
+
+  const first = await mutate(body);
+
+  expect([first.status, first.body.outcome, first.body.replayed], JSON.stringify(first.body)).toEqual([200, "applied", false]);
+  expect(placesOf(offline, project)).toEqual([[card("x"), lot("b"), 2], [card("y"), lot("a"), 1], [card("z"), lot("b"), 1]]);
+  expect(lotNames(project)).toEqual([[lot("a"), "renamed", null], [lot("b"), "lot", null]]);
+  expect(first.body.lots!.map((state) => [state.lot_id, state.snapshot!.name, state.snapshot!.members])).toEqual([
+    [lot("a"), "renamed", [card("y")]],
+    [lot("b"), "lot", [card("x"), card("z")]],
+  ]);
+  expect(first.body.lots!.every((state) => state.upstream_rev > 0)).toBe(true);
+
+  renameUpstream(project, lot("b"), "moved on");
+  const retried = await mutate(body);
+
+  expect(retried.body).toEqual({ ...first.body, replayed: true });
+  const reused = await mutate({ ...body, meta: [renameLot(lot("a"), "other")] });
+  expect([reused.status, reused.body.reason]).toEqual([409, "mutation_reused"]);
+}, 30_000);
+
+test("a transfer conflicting on one lot changes neither lot, and its replay moves nothing", async () => {
+  const { project, lot, card } = await offlineProject("half", ["a", "b"], [["x", "a", 1], ["z", "b", 1]]);
+  const lots = [lotEntry(project, lot("a")), lotEntry(project, lot("b"))];
+  renameUpstream(project, lot("b"), "theirs");
+  const before = placesOf(offline, project);
+  const body = envelope(project, lots, [renameLot(lot("b"), "mine")], [moveCards([card("x")], lot("a"), lot("b"))]);
+
+  const first = await mutate(body);
+
+  expect([first.status, first.body.outcome, first.body.reasons]).toEqual([200, "conflict", ["name"]]);
+  expect(placesOf(offline, project)).toEqual(before);
+  expect(lotNames(project)).toEqual([[lot("a"), "lot", null], [lot("b"), "theirs", null]]);
+  const recorded = conflictsOf(project);
+  expect(recorded).toMatchObject([{ id: first.body.conflict_id, revision: 1, lots: [lot("a"), lot("b")], branches: 1 }]);
+
+  const retried = await mutate(body);
+
+  expect(retried.body).toEqual({ ...first.body, replayed: true });
+  expect(conflictsOf(project)).toEqual(recorded);
+  expect(receiptCount(offline, project)).toBe(1);
+}, 30_000);
+
+test("a change merged with an upstream change of another field keeps both", async () => {
+  const { project, lot } = await offlineProject("merge", ["a"]);
+  const lots = [lotEntry(project, lot("a"))];
+  lotSql(offline, "UPDATE roadmap_lots SET color = 5 WHERE project_key = ?", project);
+
+  const res = await mutate(envelope(project, lots, [renameLot(lot("a"), "mine")], []));
+
+  expect([res.body.outcome, res.body.lots![0]!.snapshot!.name, res.body.lots![0]!.snapshot!.color]).toEqual(["merged", "mine", 5]);
+}, 30_000);
+
+test("a later mutation on a conflicted lot joins the conflict, and one tying two conflicts keeps the oldest", async () => {
+  const { project, lot, card } = await offlineProject("tie", ["a", "b", "c"], [["x", "a", 1]]);
+  for (const key of ["a", "b"]) {
+    const lots = [lotEntry(project, lot(key))];
+    renameUpstream(project, lot(key), "theirs");
+    await mutate(envelope(project, lots, [renameLot(lot(key), "mine")], []));
+  }
+  const [older, newer] = conflictsOf(project);
+
+  const joined = await mutate(envelope(project, [lotEntry(project, lot("b"))], [renameLot(lot("b"), "later")], []));
+
+  expect([joined.body.outcome, joined.body.conflict_id]).toEqual(["conflict", newer!.id]);
+  expect(lotNames(project)[1]).toEqual([lot("b"), "theirs", null]);
+  const independent = await mutate(envelope(project, [lotEntry(project, lot("c"))], [renameLot(lot("c"), "free")], []));
+  expect(independent.body.outcome).toBe("applied");
+
+  const tying = await mutate(
+    envelope(project, [lotEntry(project, lot("a")), lotEntry(project, lot("b"))], [], [moveCards([card("x")], lot("a"), lot("b"))])
+  );
+
+  expect(tying.body.conflict_id).toBe(older!.id);
+  expect(conflictsOf(project)).toMatchObject([
+    { id: older!.id, revision: 3, lots: [lot("a"), lot("b")], merged_into: null, branches: 4 },
+    { id: newer!.id, revision: 2, merged_into: older!.id },
+  ]);
+}, 30_000);
+
+test("a mutation on a purged lot id conflicts and creates nothing, a plain creation included", async () => {
+  const { project, lot } = await offlineProject("purged", ["back"]);
+  for (const key of ["gone", "back"]) {
+    lotSql(
+      offline,
+      "INSERT INTO roadmap_lot_tombstones (project_key, lot_id, closed_at, final_queue_rev, deleted_at) VALUES (?, ?, '2026-01-02T00:00:00.000Z', 0, '2026-02-02T00:00:00.000Z')",
+      project,
+      lot(key)
+    );
+  }
+  const create = { op: "create", lot_id: lot("gone"), name: "again", color: 1, created_by: "deck", created_at: "2026-01-01T00:00:00.000Z" };
+
+  const created = await mutate(envelope(project, [lotEntry(project, lot("gone"), { kind: "new" })], [create], []));
+  const restored = await mutate(envelope(project, [lotEntry(project, lot("back"))], [renameLot(lot("back"), "mine")], []));
+
+  expect([created.body.reasons, restored.body.reasons]).toEqual([["purged"], ["purged"]]);
+  expect(lotNames(project)).toEqual([[lot("back"), "lot", null]]);
+}, 30_000);
+
+test("a card moved upstream into an unlisted lot is not taken back, and its lot joins the conflict", async () => {
+  const { project, lot, card } = await offlineProject("source", ["a", "c"], [["s", null, null]]);
+  const lots = [lotEntry(project, lot("a"))];
+  lotSql(offline, "UPDATE roadmap_items SET lot_id = ? WHERE id = ?", lot("c"), card("s"));
+
+  const res = await mutate(envelope(project, lots, [], [moveCards([card("s")], null, lot("a"))]));
+
+  expect([res.body.outcome, res.body.reasons]).toEqual(["conflict", ["source"]]);
+  expect(placesOf(offline, project)).toEqual([[card("s"), lot("c"), null]]);
+  expect(conflictsOf(project)[0]!.lots).toEqual([lot("a"), lot("c")]);
+}, 30_000);
+
+const openSend = (project: string, lotId: string, cardId: string) =>
+  lotSql(
+    offline,
+    `INSERT INTO roadmap_lot_dispatched (project_key, lot_id, epoch, card_id, operator_id, operation_id, mode, target_peer_id, sent_at)
+     VALUES (?, ?, 1, ?, 'operator', ?, 'direct', 'peer', '2026-01-03T00:00:00.000Z')`,
+    project,
+    lotId,
+    cardId,
+    `op-${cardId}-${lotId}`
+  );
+
+test("a mutation on a lot under an upstream execution becomes a conflict", async () => {
+  const { project, lot } = await offlineProject("running", ["a"]);
+  lotSql(
+    offline,
+    `INSERT INTO roadmap_lot_executions
+       (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id, started_at)
+     VALUES (?, ?, 1, 'running', 'operator', 'group', 'run', 'controller', 'peer', '2026-01-01T00:00:00.000Z')`,
+    project,
+    lot("a")
+  );
+
+  const res = await mutate(envelope(project, [lotEntry(project, lot("a"))], [renameLot(lot("a"), "mine")], []));
+
+  expect([res.body.outcome, res.body.reasons]).toEqual(["conflict", ["open_execution"]]);
+  expect(lotNames(project)).toEqual([[lot("a"), "lot", null]]);
+}, 30_000);
+
+test("a closure facing an open upstream send, and a card leaving with one, become conflicts", async () => {
+  const { project, lot, card } = await offlineProject("sent", ["a", "b"], [["x", null, null], ["y", "b", 1]]);
+  openSend(project, lot("a"), card("x"));
+  openSend(project, lot("b"), card("y"));
+
+  const closing = await mutate(envelope(project, [lotEntry(project, lot("a"))], [closeLot(lot("a"))], []));
+  const leaving = await mutate(envelope(project, [lotEntry(project, lot("b"))], [], [moveCards([card("y")], lot("b"), null)]));
+
+  expect([closing.body.reasons, leaving.body.reasons]).toEqual([["open_send"], ["open_send"]]);
+  expect(lotNames(project).map(([, , closedAt]) => closedAt)).toEqual([null, null]);
+  expect(placesOf(offline, project)[1]).toEqual([card("y"), lot("b"), 1]);
+}, 30_000);
+
+test("a card another holder locks upstream does not move", async () => {
+  const { project, lot, card } = await offlineProject("locked", ["a"], [["x", "a", 1]]);
+  const lots = [lotEntry(project, lot("a"))];
+  lotSql(offline, "UPDATE roadmap_items SET locked = 1, locked_by = 'holder' WHERE id = ?", card("x"));
+
+  const res = await mutate(envelope(project, lots, [], [moveCards([card("x")], lot("a"), null)]));
+
+  expect([res.body.outcome, res.body.reasons]).toEqual(["conflict", ["locked"]]);
+  expect(placesOf(offline, project)).toEqual([[card("x"), lot("a"), 1]]);
+}, 30_000);
+
+test("a directive entering a named lot, an unknown card and a mutation its bases contradict write nothing", async () => {
+  const { project, lot, card } = await offlineProject("integrity", ["a", "b"], [["x", "a", 1]]);
+  await post(`${offline.url}/roadmap/sync/push`, {
+    replica_id: R1,
+    item: pushItem({ id: card("directive"), project_key: project, kind: "directive", directive: "clear" }),
+    expected_content_rev: null,
+  });
+  const lots = [lotEntry(project, lot("a"))];
+  const both = [lotEntry(project, lot("a")), lotEntry(project, lot("b"))];
+
+  const refused = [
+    await mutate(envelope(project, lots, [], [moveCards([card("directive")], null, lot("a"))])),
+    await mutate(envelope(project, lots, [], [moveCards([card("missing")], null, lot("a"))])),
+    await mutate(envelope(project, both, [], [moveCards([card("x")], lot("b"), lot("a"))])),
+    await mutate({ ...envelope(project, lots, [renameLot(lot("a"), "mine")], []), expected_queue_rev: 0 }),
+  ];
+
+  expect(refused.map((res) => [res.status, res.body.code])).toEqual([
+    [400, "lot_directive"],
+    [404, "lot_unknown_card"],
+    [400, "lot_delta_invalid"],
+    [400, "lot_delta_invalid"],
+  ]);
+  expect([receiptCount(offline, project), conflictsOf(project)]).toEqual([0, []]);
+}, 30_000);
+
+test("with the offline flag off a version 3 envelope is refused as before", async () => {
+  const project = queueProject("v3-flag-off");
+
+  const res = await post<MutationBody>(
+    `${shared.url}/roadmap/sync/queue-delta`,
+    envelope(project, [{ lot_id: "any-lot", base: null, execution_refs: [] }], [renameLot("any-lot", "x")], [])
+  );
+
+  expect([res.status, res.body]).toEqual([400, { error: "version must be 2 for an envelope that carries one" }]);
+  expect(receiptCount(shared, project)).toBe(0);
+}, 30_000);
+
+test("an unknown base conflicts without writing, and a default rank needs its current revision", async () => {
+  const { project, lot, card } = await offlineProject("bases", ["a", "b"], [["x", "a", 1], ["d", "default", 1]]);
+  const unknown = await mutate(envelope(project, [lotEntry(project, lot("b"), null)], [renameLot(lot("b"), "mine")], []));
+  expect(unknown.body.reasons).toEqual(["unknown_base"]);
+
+  const reorder = (rev: number) =>
+    envelope(
+      project,
+      [lotEntry(project, lot("a")), { lot_id: "default", expected_queue_rev: rev }],
+      [],
+      [moveCards([card("x")], lot("a"), "default"), { op: "place", lot_id: "default", ids: [card("x")], at: "start" }]
+    );
+  const current = lotRev(offline, project, "default");
+  const stale = await mutate(reorder(current + 1));
+  expect([stale.body.reasons, conflictsOf(project)[1]!.lots]).toEqual([["default_queue"], [lot("a")]]);
+
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET merged_into = 'settled' WHERE project_key = ?", project);
+  const applied = await mutate(reorder(current));
+
+  expect([applied.body.outcome, applied.body.default_queue_rev! > current]).toEqual(["applied", true]);
+  expect(placesOf(offline, project)).toEqual([[card("d"), "default", 2], [card("x"), "default", 1]]);
+}, 30_000);
+
+test("a closure resting on an execution of an ambiguous fact is refused, an unrelated change is not", async () => {
+  const { project, lot } = await offlineProject("ambiguous", ["clear", "doubt"]);
+  const run = (key: string): LotFact => ({
+    ...factIdentity(project, `ambiguous-start-${key}`),
+    lot_id: lot(key),
+    execution_ref: `run-${key}`,
+    kind: "start",
+    frontier: { seen_facts: [], accepted_closed_predecessors: [] },
+    payload: { epoch: 1 },
+  });
+  await pushFacts(offline, [run("clear"), run("doubt")]);
+  await pushFacts(offline, [{ ...run("doubt"), payload: { epoch: 2 } } as LotFact]);
+  const closing = (key: string) =>
+    envelope(project, [lotEntry(project, lot(key), seenLot(project, lot(key)), [`run-${key}`])], [closeLot(lot(key))], []);
+
+  const renamed = await mutate(envelope(project, [lotEntry(project, lot("doubt"))], [renameLot(lot("doubt"), "free")], []));
+  const [clear, doubt] = [await mutate(closing("clear")), await mutate(closing("doubt"))];
+
+  expect([renamed.body.outcome, clear.body.outcome, doubt.body.reasons]).toEqual(["merged", "applied", ["fact_provenance"]]);
+  expect(lotNames(project)[1]).toEqual([lot("doubt"), "free", null]);
+}, 30_000);
+
+test("a lot made offline keeps its creator, shows it as relayed, and takes a base built from either", async () => {
+  const { project, lot } = await offlineProject("creator", []);
+  const create = { op: "create", lot_id: lot("made"), name: "made", color: 2, created_by: "deck", created_at: "2026-01-05T00:00:00.000Z" };
+
+  const made = await mutate(envelope(project, [lotEntry(project, lot("made"), { kind: "new" })], [create], []));
+
+  const shown = made.body.lots![0]!.snapshot!.created_by;
+  expect(shown).toMatch(/^via:.+:deck$/);
+  const stored = () =>
+    offlineRows<{ created_by: string }>(offline, "SELECT created_by FROM roadmap_lots WHERE project_key = ?", project)[0]!.created_by;
+  expect(stored()).toBe("deck");
+  const listed = await post<{ lots: RoadmapLot[] }>(`${offline.url}/roadmap/lot/list`, { project_key: project });
+  const pulled = (await pull(offline, 0, 1)).body.lots!.filter((entry) => entry.project_key === project);
+  expect([listed.body.lots[0]!.created_by, pulled[0]!.created_by]).toEqual([shown, shown]);
+
+  for (const [name, base] of [
+    ["from the answer", { kind: "known", upstream_rev: 1, snapshot: made.body.lots![0]!.snapshot! }],
+    ["from the stored row", null],
+  ] as const) {
+    const res = await mutate(
+      envelope(project, [lotEntry(project, lot("made"), base ?? seenLot(project, lot("made")))], [renameLot(lot("made"), name)], [])
+    );
+    expect([name, res.body.outcome]).toEqual([name, "applied"]);
+  }
+  expect(stored()).toBe("deck");
+
+  lotSql(offline, "DELETE FROM roadmap_lots WHERE project_key = ?", project);
+  lotSql(
+    offline,
+    "INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at, color) VALUES (?, ?, 'imported', 'deck', '2026-03-01T00:00:00.000Z', NULL, 0)",
+    project,
+    lot("made")
+  );
+  const relisted = await post<{ lots: RoadmapLot[] }>(`${offline.url}/roadmap/lot/list`, { project_key: project });
+  expect(relisted.body.lots[0]!.created_by).toBe("deck");
+}, 30_000);
+
+test("an expired closed lot an open conflict names is not purged", async () => {
+  const { project, lot } = await offlineProject("kept", ["named", "plain"]);
+  lotSql(offline, "UPDATE roadmap_lots SET closed_at = '2000-01-01T00:00:00.000Z', color = NULL WHERE project_key = ?", project);
+  lotSql(
+    offline,
+    `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
+     VALUES (?, ?, 1, ?, '[]', '[]', '[]', '["name"]')`,
+    "kept-conflict",
+    project,
+    JSON.stringify([lot("named")])
+  );
+  const sweep = async () => {
+    await fetch(`${offline.url}/admin/purge-messages`, { headers: { authorization: `Bearer ${TOKEN}` } });
+    return lotNames(project).map(([id]) => id);
+  };
+
+  expect(await sweep()).toEqual([lot("named")]);
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET merged_into = 'other' WHERE conflict_id = 'kept-conflict'");
+  expect(await sweep()).toEqual([]);
+}, 30_000);
+
+const rawMutation = async (text: string) => {
+  const res = await fetch(deltaRoute(), {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
+    body: text,
+    keepalive: false,
+  });
+  return { status: res.status, body: (await res.json()) as MutationBody };
+};
+
+test("an envelope is read up to 2097152 raw bytes and no further", async () => {
+  const { project, lot } = await offlineProject("raw", ["a"]);
+  const text = JSON.stringify(envelope(project, [lotEntry(project, lot("a"))], [renameLot(lot("a"), "mine")], []));
+  const padded = (bytes: number) => text + " ".repeat(bytes - Buffer.byteLength(text));
+
+  // The broker closes a refused upload that may still be arriving, so the reset can overtake the answer.
+  const over = await rawMutation(padded(2_097_153)).then(
+    (res) => `${res.status} ${res.body.code}`,
+    (error: { code?: string }) => `cut ${error.code}`
+  );
+
+  expect(["413 lot_delta_too_large", "cut ECONNRESET", "cut EPIPE"]).toContain(over);
+  expect([receiptCount(offline, project), conflictsOf(project)]).toEqual([0, []]);
+  const atLimit = await rawMutation(padded(2_097_152));
+  expect([atLimit.status, atLimit.body.outcome]).toEqual([200, "applied"]);
+  expect(receiptCount(offline, project)).toBe(1);
+}, 30_000);
+
+/**
+ * Posts a queue delta whose body never ends, then, once answered, ends it and sends a second request on the
+ * same socket. Settles when the broker closes the connection, on everything it wrote.
+ */
+function openUpload(b: TestBroker, framing: string, sent: string, ending: string) {
+  const { hostname, port } = new URL(b.url);
+  const socket = connect(Number(port), hostname);
+  const head = (headers: string) =>
+    `POST /roadmap/sync/queue-delta HTTP/1.1\r\nHost: ${hostname}:${port}\r\n` +
+    `Content-Type: application/json\r\nAuthorization: Bearer ${TOKEN}\r\n${headers}\r\n\r\n`;
+  const closed = new Promise<string>((resolve) => {
+    let received = "";
+    let followed = false;
+    // A reset is one way for the broker to close, and "close" follows it.
+    socket.on("error", () => {});
+    socket.on("data", (chunk) => {
+      received += chunk.toString("utf8");
+      if (followed || !received.includes('"code":')) return;
+      followed = true;
+      socket.write(`${ending}${head("Content-Length: 2")}{}`);
+    });
+    socket.on("close", () => resolve(received));
+    socket.write(head(framing) + sent);
+  });
+  return reachedWithin(closed, `the broker closing an open upload (${framing})`)
+    .then((received) => ({
+      status: /^HTTP\/1\.1 (\d{3})/.exec(received)?.[1],
+      code: /"code":"([a-z_]+)"/.exec(received)?.[1],
+      closing: /^connection: close\r$/im.test(received),
+      responses: received.split("HTTP/1.1 ").length - 1,
+    }))
+    .finally(() => socket.destroy());
+}
+
+test("a queue delta over 2097152 bytes is refused while it is still being sent, whatever the broker serves", async () => {
+  const { project, lot } = await offlineProject("stream", ["a"]);
+  const text = JSON.stringify(envelope(project, [lotEntry(project, lot("a"))], [renameLot(lot("a"), "mine")], []));
+  const over = text + " ".repeat(2_097_153 - Buffer.byteLength(text));
+  const chunk = `${Buffer.byteLength(over).toString(16)}\r\n${over}\r\n`;
+  const refusal = { status: "413", code: "lot_delta_too_large", closing: true, responses: 1 };
+
+  for (const b of [offline, shared]) {
+    expect(await openUpload(b, "Transfer-Encoding: chunked", chunk, "0\r\n\r\n")).toEqual(refusal);
+    expect(await openUpload(b, "Content-Length: 2097153", "", "")).toEqual(refusal);
+  }
+
+  expect([receiptCount(offline, project), conflictsOf(project)]).toEqual([0, []]);
+  const next = await mutate(JSON.parse(text));
+  expect([next.status, next.body.outcome]).toEqual([200, "applied"]);
+}, 30_000);
+
+/** An envelope on one lot whose base lists `cards` cards, tuned to a canonical text of `bytes` bytes. */
+function sizedMutation(project: string, lotId: string, cards: number, bytes: number) {
+  const id = (i: number) => `${"m".repeat(58)}${String(i).padStart(6, "0")}`;
+  const members = Array.from({ length: cards }, (_, i) => id(i));
+  const build = (removed: number, tail: number) => {
+    const base = seenLot(project, lotId);
+    const body = envelope(
+      project,
+      [lotEntry(project, lotId, { ...base, snapshot: { ...base.snapshot, members, waves: members.map((card) => [card]) } })],
+      [...Array.from({ length: 498 }, () => renameLot(lotId, "界".repeat(120))), renameLot(lotId, "t".repeat(tail))],
+      [{ op: "remove", lot_id: lotId, ids: members.slice(0, removed) }]
+    );
+    const parsed = parseAutonomousDelta(body.lots, body.meta, body.ops);
+    if (!parsed.ok) throw new Error(parsed.error);
+    return { body, size: Buffer.byteLength(canonicalAutonomousDelta(project, parsed.delta)) };
+  };
+  const step = build(2, 1).size - build(1, 1).size;
+  const removed = 1 + Math.floor((bytes - build(1, 1).size) / step);
+  const sized = build(removed, 1 + bytes - build(removed, 1).size);
+  expect(sized.size).toBe(bytes);
+  return sized.body;
+}
+
+test("an envelope is hashed up to 1048576 bytes of canonical text and no further", async () => {
+  const { project, lot } = await offlineProject("text", ["a"]);
+
+  const over = await mutate(sizedMutation(project, lot("a"), 4900, 1_048_577));
+  const atLimit = await mutate(sizedMutation(project, lot("a"), 4900, 1_048_576));
+
+  expect([over.status, over.body.code, atLimit.status, atLimit.body.code]).toEqual([
+    413,
+    "lot_delta_too_large",
+    404,
+    "lot_unknown_card",
+  ]);
+  expect(receiptCount(offline, project)).toBe(0);
+}, 30_000);
+
+test("a conflict holds 16 branches at most, and the next mutation is refused whole", async () => {
+  const { project, lot } = await offlineProject("full", ["a"]);
+  const stale = [lotEntry(project, lot("a"))];
+  renameUpstream(project, lot("a"), "theirs");
+  const push = () => mutate(envelope(project, stale, [renameLot(lot("a"), "mine")], []));
+  for (let i = 0; i < 16; i += 1) expect((await push()).body.outcome).toBe("conflict");
+  const full = conflictsOf(project);
+
+  const refused = await push();
+
+  expect([refused.status, refused.body.code]).toEqual([409, "lot_conflict_full"]);
+  expect([conflictsOf(project), receiptCount(offline, project)]).toEqual([full, 16]);
+}, 30_000);
+
+test("a conflict holds 4 MiB of branches at most, reached before its branch bound", async () => {
+  const { project, lot } = await offlineProject("heavy", ["a"]);
+  const members = Array.from({ length: 4000 }, (_, i) => `${"h".repeat(58)}${String(i).padStart(6, "0")}`);
+  const base = seenLot(project, lot("a"));
+  renameUpstream(project, lot("a"), "theirs");
+  const heavy = () =>
+    envelope(
+      project,
+      [lotEntry(project, lot("a"), { ...base, snapshot: { ...base.snapshot, members, waves: members.map((card) => [card]) } })],
+      Array.from({ length: 499 }, () => renameLot(lot("a"), "界".repeat(120))),
+      []
+    );
+  const answers: Array<[number, string | undefined]> = [];
+  while (answers.length < 16 && (answers.at(-1)?.[0] ?? 200) === 200) {
+    const res = await mutate(heavy());
+    answers.push([res.status, res.body.code]);
+  }
+
+  expect(answers.at(-1)).toEqual([409, "lot_conflict_full"]);
+  expect(answers.length).toBeLessThan(16);
+  expect(conflictsOf(project)[0]!.branches).toBe(answers.length - 1);
 }, 30_000);
