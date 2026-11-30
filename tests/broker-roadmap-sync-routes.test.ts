@@ -6532,3 +6532,39 @@ test("a resolution is judged in as many reads for 1000 lots as for three", async
   expect([narrow.queries > 0, wide.queries]).toEqual([true, narrow.queries]);
   expect([narrowMoving.queries > 0, wideMoving.queries]).toEqual([true, narrowMoving.queries]);
 }, 60_000);
+
+test("a resolution of 501 changes is refused on either door before any lot it names is read", async () => {
+  const { project, card } = await disputed("resolve-oversize");
+  const base = await decision(project);
+  const asking = (change: Change) => ({ ...base, resolution: { ...base.resolution, ...change } });
+  const renames = (count: number, lots: number) =>
+    Array.from({ length: count }, (_, i) => renameLot(`unheard-${i % lots}`, "renamed"));
+  const oversize = [
+    asking({ meta: renames(501, 1) }),
+    asking({ meta: renames(501, 501) }),
+    asking({
+      meta: renames(499, 499),
+      ops: [moveCards([card("x")], "unheard-from", "unheard-to")],
+      restore: [{ lot_id: "unheard-restored", members: [] }],
+    }),
+  ];
+  const doors = [
+    (sent: typeof base) => counted("/roadmap/sync/resolve", deckAuthored(sent)),
+    (sent: typeof base) => counted(RELAY_ROUTE, relayedBy(R1, sent)),
+  ];
+  const before = heldBy(project);
+
+  for (const send of doors) {
+    // A stale revision is refused on the conflict row, with no lot read yet.
+    const stale = await send({ ...base, revision: base.revision + 1 });
+    expect([stale.status, stale.queries > 0]).toEqual([409, true]);
+    for (const sent of oversize) {
+      const answer = await send(sent);
+      const { code, error } = answer.body as unknown as ResolveBody;
+      expect([answer.status, code]).toEqual([400, "lot_resolution_invalid"]);
+      expect(error).toContain("exceeds 500 operations, changes and restorations");
+      expect(answer.queries, "statements asked before the size refusal").toBe(stale.queries);
+    }
+  }
+  expect(heldBy(project)).toEqual(before);
+}, 30_000);

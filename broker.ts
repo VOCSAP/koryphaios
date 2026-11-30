@@ -29,6 +29,7 @@ import {
   judgeFact,
   judgeTombstone,
   linkedLots,
+  lotResolutionSizeRefusal,
   parseAutonomousDelta,
   planApply,
   proposeLots,
@@ -12731,8 +12732,10 @@ function settleLotResolution(
     return refuseResolution(409, "lot_conflict_too_wide", error);
   }
 
+  const { meta, ops, restore } = JSON.parse(canonical) as Pick<AutonomousDelta, "meta" | "ops"> & { restore: unknown[] };
+  const oversize = lotResolutionSizeRefusal({ meta, ops, restore });
+  if (oversize) return refuseResolution(400, "lot_resolution_invalid", oversize);
   // Every named lot the decision can ask about, read together.
-  const { meta, ops } = JSON.parse(canonical) as Pick<AutonomousDelta, "meta" | "ops">;
   const asked = [...new Set([...lotIds, ...meta.map((change) => change.lot_id), ...lotQueueDeltaLots(ops)])].filter(
     isNamedRoadmapLot
   );

@@ -1030,6 +1030,17 @@ export function canonicalLotResolution(request: {
   });
 }
 
+/** Why a resolution holds too many changes to be judged, or null. */
+export function lotResolutionSizeRefusal(changes: {
+  meta: readonly unknown[];
+  ops: readonly unknown[];
+  restore: readonly unknown[];
+}): string | null {
+  return changes.meta.length + changes.ops.length + changes.restore.length > QUEUE_DELTA_MAX_OPS
+    ? `the resolution exceeds ${QUEUE_DELTA_MAX_OPS} operations, changes and restorations`
+    : null;
+}
+
 /**
  * Judges a resolution as it comes off the wire: `{ lots, restore?, meta, ops }`,
  * where `lots` names every lot of the conflict at the revision the operator read,
@@ -1056,9 +1067,8 @@ export function validateResolution(raw: unknown, state: LotResolutionState): Lot
   }
   const { meta, restore } = resolution;
   // Refused here, before any work that grows with the number of changes.
-  if (meta.length + resolution.ops.length + restore.length > QUEUE_DELTA_MAX_OPS) {
-    return refuse("too_large", `the resolution exceeds ${QUEUE_DELTA_MAX_OPS} operations, changes and restorations`);
-  }
+  const oversize = lotResolutionSizeRefusal(resolution);
+  if (oversize) return refuse("too_large", oversize);
   const parsedOps = parseLotQueueOps(resolution.ops);
   if (!parsedOps.ok) return refuse(parsedOps.code === "too_large" ? "too_large" : "invalid", parsedOps.error);
   const { ops } = parsedOps;
