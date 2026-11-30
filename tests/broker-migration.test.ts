@@ -251,11 +251,23 @@ test("the open conflicts of an older database are indexed by lot, sized and give
   const downgrade = openBrokerDb(dbPath);
   downgrade.run("DROP TABLE roadmap_sync_conflict_lots");
   downgrade.run("DROP INDEX idx_roadmap_sync_conflicts_open");
-  downgrade.run("DROP TRIGGER roadmap_sync_conflict_derived_ai");
-  downgrade.run("DROP TRIGGER roadmap_sync_conflict_derived_au");
+  for (const trigger of ["derived_ai", "derived_au", "change_ai", "change_au"]) {
+    downgrade.run(`DROP TRIGGER roadmap_sync_conflict_${trigger}`);
+  }
+  downgrade.run("DROP TRIGGER roadmap_lot_tombstone_ad");
+  downgrade.run("DROP INDEX idx_roadmap_sync_conflicts_change");
+  downgrade.run("DROP INDEX idx_roadmap_lot_tombstones_seq");
+  downgrade.run("ALTER TABLE roadmap_lot_tombstones DROP COLUMN seq");
   downgrade.run("ALTER TABLE roadmap_sync_conflicts DROP COLUMN resolution_id");
-  for (const column of ["created_by_replica", "branch_count", "branch_bytes", "execution_refs"]) {
+  for (const column of ["created_by_replica", "branch_count", "branch_bytes", "execution_refs", "fingerprints", "change_seq"]) {
     downgrade.run(`ALTER TABLE roadmap_sync_conflicts DROP COLUMN ${column}`);
+  }
+  for (const [lot, deletedAt] of [["purged-late", "2026-03-01"], ["purged-early", "2026-02-01"]] as const) {
+    downgrade.run(
+      `INSERT INTO roadmap_lot_tombstones (project_key, lot_id, closed_at, final_queue_rev, deleted_at)
+       VALUES ('github.com/test/legacy', ?, '2026-01-01', 0, ?)`,
+      [lot, deletedAt]
+    );
   }
   const shape = '[{"replica_id":"replica-one","note":"界"},{"replica_id":"replica-two"}]';
   const copies = JSON.stringify([
@@ -268,6 +280,7 @@ test("the open conflicts of an older database are indexed by lot, sized and give
     ["open-shape", '["a","b"]', shape, null],
     ["merged-shape", '["c"]', '[{"replica_id":"replica-two"}]', "open-shape"],
     ["fact:open", '["a"]', copies, null],
+    ["fact:other", "[]", '[{"fingerprint":"z","fact":null}]', null],
   ] as const) {
     downgrade.run(
       `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons, merged_into)
@@ -292,28 +305,104 @@ test("the open conflicts of an older database are indexed by lot, sized and give
       db.query("SELECT conflict_id, created_by_replica, resolution_id FROM roadmap_sync_conflicts ORDER BY conflict_id").all()
     ).toEqual([
       { conflict_id: "fact:open", created_by_replica: null, resolution_id: null },
+      { conflict_id: "fact:other", created_by_replica: null, resolution_id: null },
       { conflict_id: "merged-shape", created_by_replica: "replica-two", resolution_id: null },
       { conflict_id: "open-shape", created_by_replica: "replica-one", resolution_id: null },
     ]);
     const derived = () =>
       db
         .query(
-          "SELECT conflict_id, branch_count, branch_bytes, execution_refs FROM roadmap_sync_conflicts ORDER BY conflict_id"
+          "SELECT conflict_id, branch_count, branch_bytes, execution_refs, fingerprints FROM roadmap_sync_conflicts ORDER BY conflict_id"
         )
         .all();
     const expected = [
-      { conflict_id: "fact:open", branch_count: 4, branch_bytes: Buffer.byteLength(copies), execution_refs: '["run-a","run-b"]' },
-      { conflict_id: "merged-shape", branch_count: 1, branch_bytes: 30, execution_refs: "[]" },
-      { conflict_id: "open-shape", branch_count: 2, branch_bytes: Buffer.byteLength(shape), execution_refs: "[]" },
+      {
+        conflict_id: "fact:open",
+        branch_count: 4,
+        branch_bytes: Buffer.byteLength(copies),
+        execution_refs: '["run-a","run-b"]',
+        fingerprints: '["f","g","h","i"]',
+      },
+      { conflict_id: "fact:other", branch_count: 1, branch_bytes: 33, execution_refs: "[]", fingerprints: '["z"]' },
+      { conflict_id: "merged-shape", branch_count: 1, branch_bytes: 30, execution_refs: "[]", fingerprints: "[]" },
+      {
+        conflict_id: "open-shape",
+        branch_count: 2,
+        branch_bytes: Buffer.byteLength(shape),
+        execution_refs: "[]",
+        fingerprints: "[]",
+      },
     ];
     expect(derived()).toEqual(expected);
 
+    expect(db.query("SELECT conflict_id, change_seq FROM roadmap_sync_conflicts ORDER BY change_seq").all()).toEqual([
+      { conflict_id: "open-shape", change_seq: 1 },
+      { conflict_id: "merged-shape", change_seq: 2 },
+      { conflict_id: "fact:open", change_seq: 3 },
+      { conflict_id: "fact:other", change_seq: 4 },
+    ]);
+    expect(db.query("SELECT lot_id, seq FROM roadmap_lot_tombstones ORDER BY seq").all()).toEqual([
+      { lot_id: "purged-early", seq: 1 },
+      { lot_id: "purged-late", seq: 2 },
+    ]);
+
     // One derived column of each row drifts while its branches stay as they are.
+    db.run("UPDATE roadmap_sync_conflicts SET fingerprints = '[]' WHERE conflict_id = 'fact:other'");
     db.run("UPDATE roadmap_sync_conflicts SET execution_refs = '[\"run-a\"]' WHERE conflict_id = 'fact:open'");
     db.run("UPDATE roadmap_sync_conflicts SET branch_bytes = 1 WHERE conflict_id = 'merged-shape'");
     db.run("UPDATE roadmap_sync_conflicts SET branch_count = 1 WHERE conflict_id = 'open-shape'");
     brokers.push(await startBroker({ CLAUDE_PEERS_DB: dbPath }));
     expect(derived()).toEqual(expected);
+  } finally {
+    db.close();
+  }
+}, 30_000);
+
+test("every lot of an older database gets a state row and a change number, twice over", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cp-legacy-lot-changes-"));
+  seededDirs.push(dir);
+  const dbPath = join(dir, "peers.db");
+  const first = await startBroker({ CLAUDE_PEERS_DB: dbPath });
+  brokers.push(first);
+  first.proc.kill();
+  await first.proc.exited;
+
+  const downgrade = openBrokerDb(dbPath);
+  for (const { name } of downgrade
+    .query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'roadmap\\_lot\\_coord\\_%' ESCAPE '\\'")
+    .all() as { name: string }[]) {
+    downgrade.run(`DROP TRIGGER ${name}`);
+  }
+  downgrade.run("DROP INDEX idx_roadmap_lot_sync_state_change");
+  downgrade.run("ALTER TABLE roadmap_lot_sync_state DROP COLUMN change_seq");
+  for (const lot of ["b-moved", "a-unmoved"]) {
+    downgrade.run(
+      `INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at)
+       VALUES ('github.com/test/legacy', ?, 'lot', 'deck', '2026-01-01T00:00:00.000Z')`,
+      [lot]
+    );
+  }
+  for (const [lot, revision] of [["b-moved", 7], ["c-without-a-lot", 2]] as const) {
+    downgrade.run(
+      "INSERT INTO roadmap_lot_sync_state (project_key, lot_id, coordination_rev) VALUES ('github.com/test/legacy', ?, ?)",
+      [lot, revision]
+    );
+  }
+  downgrade.close();
+
+  const b1 = await startBroker({ CLAUDE_PEERS_DB: dbPath });
+  const b2 = await startBroker({ CLAUDE_PEERS_DB: dbPath });
+  brokers.push(b2, b1);
+
+  const db = openBrokerDb(dbPath);
+  try {
+    expect(
+      db.query("SELECT lot_id, coordination_rev, change_seq FROM roadmap_lot_sync_state ORDER BY change_seq").all()
+    ).toEqual([
+      { lot_id: "a-unmoved", coordination_rev: 0, change_seq: 1 },
+      { lot_id: "b-moved", coordination_rev: 7, change_seq: 2 },
+      { lot_id: "c-without-a-lot", coordination_rev: 2, change_seq: 3 },
+    ]);
   } finally {
     db.close();
   }

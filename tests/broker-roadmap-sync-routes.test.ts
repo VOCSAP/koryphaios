@@ -30,7 +30,9 @@ import {
 import { queueToWaves } from "../shared/roadmap-queue-delta.ts";
 import type { RoadmapLot } from "../shared/roadmap-lot.ts";
 import type {
+  RoadmapLotConflictDetail,
   RoadmapLotMutationResponse,
+  RoadmapSyncConflictsResponse,
   RegisterResponse,
   RoadmapContextDocument,
   RoadmapContextDocumentSyncPullResponse,
@@ -177,9 +179,10 @@ let noRole: TestBroker;
 let bare: TestBroker;
 let deadReplica: TestBroker;
 let offline: TestBroker;
+let openOffline: TestBroker;
 
 beforeAll(async () => {
-  [shared, openUpstream, noRole, bare, deadReplica, offline] = await Promise.all([
+  [shared, openUpstream, noRole, bare, deadReplica, offline, openOffline] = await Promise.all([
     startBroker(),
     startPlainBroker({ CLAUDE_PEERS_SERVE_REPLICAS: "1" }),
     startPlainBroker({ CLAUDE_PEERS_BROKER_TOKEN: TOKEN }),
@@ -190,12 +193,13 @@ beforeAll(async () => {
       CLAUDE_PEERS_SYNC_TICK_MS: "60000",
     }),
     startBroker({ CLAUDE_PEERS_LOT_OFFLINE: "1" }),
+    startPlainBroker({ CLAUDE_PEERS_SERVE_REPLICAS: "1", CLAUDE_PEERS_LOT_OFFLINE: "1" }),
   ]);
 }, 30_000);
 
 afterAll(async () => {
   await Promise.all(
-    [shared, openUpstream, noRole, bare, deadReplica, offline].map((b) => (b ? stopBroker(b) : undefined))
+    [shared, openUpstream, noRole, bare, deadReplica, offline, openOffline].map((b) => (b ? stopBroker(b) : undefined))
   );
 });
 
@@ -4843,6 +4847,24 @@ const conflictSizes = (project: string) =>
     project
   );
 
+/**
+ * Rewrites the branches of a project's conflicts with the trigger deriving from them set aside: the only way
+ * to store unreadable ones, which a broker then answers 500 to if it loads them.
+ */
+function overwriteBranches(project: string, branches: string): void {
+  const db = openBrokerDb(offline.dbPath);
+  try {
+    const { sql } = db.query("SELECT sql FROM sqlite_master WHERE name = 'roadmap_sync_conflict_derived_au'").get() as {
+      sql: string;
+    };
+    db.run("DROP TRIGGER roadmap_sync_conflict_derived_au");
+    db.run("UPDATE roadmap_sync_conflicts SET branches = ? WHERE project_key = ?", [branches, project]);
+    db.run(sql);
+  } finally {
+    db.close();
+  }
+}
+
 test("a join past a bound is refused on the stored sizes, before any conflict is loaded", async () => {
   const { project, lot } = await offlineProject("sizes", ["a"]);
   const stale = [lotEntry(project, lot("a"))];
@@ -4860,25 +4882,11 @@ test("a join past a bound is refused on the stored sizes, before any conflict is
       bytes,
       project
     );
-  // Unreadable branches can only be stored with the trigger that derives from them set aside.
-  const overwrite = (branches: string) => {
-    const db = openBrokerDb(offline.dbPath);
-    try {
-      const { sql } = db.query("SELECT sql FROM sqlite_master WHERE name = 'roadmap_sync_conflict_derived_au'").get() as {
-        sql: string;
-      };
-      db.run("DROP TRIGGER roadmap_sync_conflict_derived_au");
-      db.run("UPDATE roadmap_sync_conflicts SET branches = ? WHERE project_key = ?", [branches, project]);
-      db.run(sql);
-    } finally {
-      db.close();
-    }
-  };
 
-  overwrite("unreadable");
+  overwriteBranches(project, "unreadable");
   stored(16, 100);
   const full = await push();
-  overwrite(first.branches);
+  overwriteBranches(project, first.branches);
   stored(1, 4_194_304 - branch);
   const heavy = await push();
   expect([full.status, full.body.code, heavy.status, heavy.body.code]).toEqual([
@@ -4965,6 +4973,427 @@ test("rename and close answer the relayed creator of a lot, and the export keeps
     headers: { authorization: `Bearer ${TOKEN}` },
   });
   expect(((await exported.json()) as { lots: RoadmapLot[] }).lots.map((entry) => entry.created_by)).toEqual(["deck"]);
+}, 30_000);
+
+const brokerCursors = () =>
+  offlineRows<{
+    since_rev: number;
+    facts_since: number;
+    conflicts_since: number;
+    tombstones_since: number;
+    lot_states_since: number;
+  }>(
+    offline,
+    `SELECT (SELECT COALESCE(MAX(rev), 0) FROM roadmap_items) AS since_rev,
+            (SELECT COALESCE(MAX(change_seq), 0) FROM roadmap_lot_sync_state) AS lot_states_since,
+            (SELECT COALESCE(MAX(seq), 0) FROM roadmap_lot_facts) AS facts_since,
+            (SELECT COALESCE(MAX(change_seq), 0) FROM roadmap_sync_conflicts) AS conflicts_since,
+            (SELECT COALESCE(MAX(seq), 0) FROM roadmap_lot_tombstones) AS tombstones_since`
+  )[0]!;
+
+const pullLots = (cursors: Record<string, unknown>) =>
+  post<RoadmapSyncPullResponse & { error?: string }>(`${offline.url}/roadmap/sync/pull`, {
+    replica_id: R1,
+    lot_offline_protocol: 1,
+    ...cursors,
+  });
+
+test("a pull for lots serves their revisions, conflicts without content and purged lots, each behind its cursor", async () => {
+  const { project, lot } = await offlineProject("feed", ["live", "gone"]);
+  const start = brokerCursors();
+  await unseen(project, ["feed-x"]);
+  await unseen(project, ["feed-y"]);
+
+  const first = (await pullLots({ ...start, lot_states_since: 0 })).body;
+
+  const [older, newer] = first.lot_conflicts!;
+  expect(first.lot_conflicts!.map((entry) => [entry.state, entry.lot_ids, entry.revision])).toEqual([
+    ["open", ["feed-x"], 1],
+    ["open", ["feed-y"], 1],
+  ]);
+  expect(Object.keys(older!).sort()).toEqual(
+    ["card_ids", "conflict_id", "lot_ids", "merged_into", "project_key", "reasons", "resolution_id", "revision", "state"]
+  );
+  const health = (await (await fetch(`${offline.url}/health`)).json()) as { atomic_dispatch: { broker_id: string } };
+  expect([first.broker_id, first.snapshot_complete]).toEqual([health.atomic_dispatch.broker_id, true]);
+  const revision = offlineRows<{ coordination_rev: number }>(
+    offline,
+    "SELECT coordination_rev FROM roadmap_lot_sync_state WHERE project_key = ? AND lot_id = ?",
+    project,
+    lot("live")
+  )[0]!.coordination_rev;
+  expect(first.lot_states!.filter((state) => state.project_key === project)).toEqual([
+    { project_key: project, lot_id: lot("live"), upstream_rev: revision },
+    { project_key: project, lot_id: lot("gone"), upstream_rev: revision },
+  ]);
+
+  const next = { ...start, conflicts_since: first.conflicts_next! };
+  const quiet = (await pullLots(next)).body;
+  expect([quiet.lot_conflicts, quiet.conflicts_next]).toEqual([[], first.conflicts_next]);
+
+  await unseen(project, ["feed-x", "feed-y"]);
+  const merged = (await pullLots(next)).body;
+  expect(merged.lot_conflicts!.map((entry) => [entry.conflict_id, entry.state, entry.merged_into, entry.revision])).toEqual(
+    expect.arrayContaining([
+      [older!.conflict_id, "open", null, 2],
+      [newer!.conflict_id, "merged", older!.conflict_id, 1],
+    ])
+  );
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET resolution_id = 'settled' WHERE conflict_id = ?", older!.conflict_id);
+  const resolved = (await pullLots({ ...start, conflicts_since: merged.conflicts_next! })).body;
+  expect(resolved.lot_conflicts!.map((entry) => [entry.conflict_id, entry.state, entry.resolution_id])).toEqual([
+    [older!.conflict_id, "resolved", "settled"],
+  ]);
+
+  const purge = () => {
+    lotSql(offline, "UPDATE roadmap_lots SET closed_at = '2026-01-02T00:00:00.000Z' WHERE project_key = ? AND id = ?", project, lot("gone"));
+    lotSql(offline, "DELETE FROM roadmap_lots WHERE project_key = ? AND id = ?", project, lot("gone"));
+  };
+  purge();
+  const purged = (await pullLots(start)).body;
+  expect(purged.tombstones).toEqual([
+    { project_key: project, lot_id: lot("gone"), closed_at: "2026-01-02T00:00:00.000Z", final_queue_rev: 0 },
+  ]);
+  const after = { ...start, tombstones_since: purged.tombstones_next! };
+  expect((await pullLots(after)).body.tombstones).toEqual([]);
+  lotSql(
+    offline,
+    "INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at, color) VALUES (?, ?, 'back', 'deck', '2026-01-01T00:00:00.000Z', NULL, 0)",
+    project,
+    lot("gone")
+  );
+  purge();
+  expect((await pullLots(after)).body.tombstones!.map((entry) => entry.lot_id)).toEqual([lot("gone")]);
+}, 30_000);
+
+test("a pull is a complete snapshot only when its card, fact, conflict and tombstone pages are all the last", async () => {
+  const project = queueProject("snapshot");
+  await seedQueue(offline, project, [["snapshot-card", null]]);
+  const complete = async (cursors: Record<string, unknown>) => (await pullLots(cursors)).body.snapshot_complete;
+  const end = brokerCursors();
+  expect([await complete(end), await complete({ ...end, since_rev: end.since_rev - 1, limit: 1 })]).toEqual([true, false]);
+
+  for (const [from, to] of [[0, 250], [250, 500]] as const) {
+    await pushFacts(offline, Array.from({ length: to - from }, (_, i) => sendFact(project, `snapshot-fact-${from + i}`)));
+  }
+  expect([await complete(end), await complete({ ...end, facts_since: end.facts_since + 1 })]).toEqual([false, true]);
+
+  const beforeConflicts = brokerCursors();
+  for (let i = 0; i < 32; i += 1) await unseen(project, [`snapshot-${i}`]);
+  for (let i = 32; i < 64; i += 1) await unseen(project, [`snapshot-${i}`], R2);
+  const full = (await pullLots(beforeConflicts)).body;
+  expect([full.lot_conflicts!.length, full.snapshot_complete]).toEqual([64, false]);
+  expect(await complete({ ...beforeConflicts, conflicts_since: full.conflicts_next! })).toBe(true);
+
+  const beforePurge = brokerCursors();
+  lotSql(
+    offline,
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+     INSERT INTO roadmap_lot_tombstones (project_key, lot_id, closed_at, final_queue_rev, deleted_at, seq)
+     SELECT ?, 'snapshot-purged-' || i, '2026-01-02T00:00:00.000Z', 0, '2026-02-02T00:00:00.000Z', ? + i FROM n`,
+    project,
+    beforePurge.tombstones_since
+  );
+  const heavy = (await pullLots(beforePurge)).body;
+  expect([heavy.tombstones!.length, heavy.snapshot_complete]).toEqual([500, false]);
+  expect(await complete({ ...beforePurge, tombstones_since: heavy.tombstones_next! })).toBe(true);
+}, 60_000);
+
+/** An open conflict whose summary measures `bytes`: its card list plus two empty lists of two bytes each. */
+function seedSummary(project: string, conflict_id: string, bytes: number): void {
+  lotSql(
+    offline,
+    `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
+     VALUES (?, ?, 1, '[]', ?, '[]', '[]', '[]')`,
+    conflict_id,
+    project,
+    JSON.stringify(["c".repeat(bytes - 8)])
+  );
+}
+
+test("the open conflicts of a project are listed in pages bounded as a pull's, resumed without loss", async () => {
+  const project = queueProject("list-pages");
+  seedSummary(project, "list-first", 2_097_152);
+  seedSummary(project, "list-settled", 100);
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET resolution_id = 'settled' WHERE conflict_id = 'list-settled'");
+  seedSummary(queueProject("list-elsewhere"), "list-elsewhere", 100);
+  seedSummary(project, "list-second", 2_097_152);
+  seedSummary(project, "list-third", 100);
+  const list = (extra: Record<string, unknown> = {}) =>
+    readConflicts(offline, { project_key: project, lot_offline_protocol: 1, ...extra });
+
+  const pages: [string[], boolean | undefined][] = [];
+  let conflicts_since: number | undefined;
+  for (let i = 0; i < 3; i += 1) {
+    const { body } = await list(conflicts_since === undefined ? {} : { conflicts_since });
+    pages.push([body.lot_conflicts!.map((entry) => entry.conflict_id), body.complete]);
+    conflicts_since = body.conflicts_next;
+  }
+
+  expect(pages).toEqual([
+    [["list-first", "list-second"], false],
+    [["list-third"], true],
+    [[], true],
+  ]);
+  expect((await list({ conflicts_since: -1 })).status).toBe(400);
+}, 30_000);
+
+test("a page of conflict summaries is cut at 4194304 bytes of stored lists, keeps one at least and loses none", async () => {
+  const project = queueProject("page-bytes");
+  let cursors = brokerCursors();
+  const seed = (conflict_id: string, bytes: number) => seedSummary(project, conflict_id, bytes);
+  seed("page-oversized", 4_194_305);
+  seed("page-half", 2_097_152);
+  seed("page-other-half", 2_097_152);
+  seed("page-last", 100);
+
+  const pages: [string[], boolean | undefined][] = [];
+  for (let i = 0; i < 4; i += 1) {
+    const { body } = await pullLots(cursors);
+    pages.push([body.lot_conflicts!.map((entry) => entry.conflict_id), body.snapshot_complete]);
+    cursors = { ...cursors, conflicts_since: body.conflicts_next! };
+  }
+
+  expect(pages).toEqual([
+    [["page-oversized"], false],
+    [["page-half", "page-other-half"], false],
+    [["page-last"], true],
+    [[], true],
+  ]);
+}, 30_000);
+
+const PAGED_LOTS = "github.com/vocsap/paged-lots";
+
+const seedPagedLots = (prefix: string, count: number) =>
+  lotSql(
+    offline,
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+     INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at)
+     SELECT ?, printf('%s-%03d', ?, i), 'paged', 'deck', '2026-01-01T00:00:00.000Z' FROM n`,
+    count,
+    PAGED_LOTS,
+    prefix
+  );
+
+const renamePagedLot = (id: string) =>
+  lotSql(offline, "UPDATE roadmap_lots SET name = name || '.' WHERE project_key = ? AND id = ?", PAGED_LOTS, id);
+
+const statesOf = (body: RoadmapSyncPullResponse) => body.lot_states!.map((state) => [state.lot_id, state.upstream_rev]);
+
+const dropPagedLots = () => lotSql(offline, "DELETE FROM roadmap_lots WHERE project_key = ?", PAGED_LOTS);
+
+test("a lot moved or made between two pages of lot states comes in that reading or the next", async () => {
+  const start = brokerCursors();
+  try {
+    seedPagedLots("m", 502);
+    const first = (await pullLots(start)).body;
+
+    renamePagedLot("m-001");
+    renamePagedLot("m-502");
+    seedPagedLots("a", 1);
+    const second = (
+      await pullLots({ ...start, lot_states_since: first.lot_states_next, lot_states_high_water: first.lot_states_high_water })
+    ).body;
+    const next = (await pullLots({ ...start, lot_states_since: second.lot_states_next })).body;
+
+    expect(statesOf(first)).toEqual(Array.from({ length: 500 }, (_, i) => [`m-${String(i + 1).padStart(3, "0")}`, 1]));
+    expect([first.snapshot_complete, second.snapshot_complete, next.snapshot_complete]).toEqual([false, true, true]);
+    expect([statesOf(second), second.lot_states_next, second.lot_states_high_water]).toEqual([
+      [["m-501", 1]],
+      first.lot_states_high_water,
+      first.lot_states_high_water,
+    ]);
+    expect(statesOf(next)).toEqual([
+      ["m-001", 2],
+      ["m-502", 2],
+      ["a-001", 1],
+    ]);
+  } finally {
+    dropPagedLots();
+  }
+}, 30_000);
+
+test("a reading of lot states ends although more than a page of lots moves between its pages", async () => {
+  const start = brokerCursors();
+  try {
+    seedPagedLots("m", 600);
+    const pages: [number, boolean | undefined][] = [];
+    let cursor: Record<string, unknown> = {};
+    for (let i = 0; i < 4 && pages.at(-1)?.[1] !== true; i += 1) {
+      const { body } = await pullLots({ ...start, ...cursor });
+      pages.push([body.lot_states!.length, body.snapshot_complete]);
+      cursor = { lot_states_since: body.lot_states_next, lot_states_high_water: body.lot_states_high_water };
+      seedPagedLots(`w${i}`, 501);
+    }
+
+    expect(pages).toEqual([
+      [500, false],
+      [100, true],
+    ]);
+  } finally {
+    dropPagedLots();
+  }
+}, 30_000);
+
+test("an upstream with no configured token serves and receives nothing of offline lots", async () => {
+  const project = queueProject("tokenless-lots");
+  lotSql(
+    openOffline,
+    `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
+     VALUES ('tokenless-open', ?, 1, '[]', '[]', '[]', '[]', '[]')`,
+    project
+  );
+  const ask = async (route: string, body: Record<string, unknown>) => {
+    const res = await fetch(`${openOffline.url}${route}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  };
+
+  for (const [route, body] of [
+    ["/roadmap/sync/conflicts", { project_key: project, lot_offline_protocol: 1 }],
+    ["/roadmap/sync/conflicts", { project_key: project, lot_offline_protocol: 1, conflict_id: "tokenless-open" }],
+    ["/roadmap/sync/pull", { replica_id: R1, since_rev: 0, lot_offline_protocol: 1 }],
+    ["/roadmap/sync/push", { replica_id: R1, facts: [sendFact(project, "tokenless-fact")] }],
+    ["/roadmap/sync/queue-delta", { replica_id: R1, project_key: project, mutation_id: "tokenless-mutation", version: 3 }],
+  ] as const) {
+    const answer = await ask(route, body);
+    expect([route, answer.status, Object.keys(answer.body), String(answer.body.error).includes("broker_token")]).toEqual([
+      route,
+      403,
+      ["error"],
+      true,
+    ]);
+  }
+  expect((await ask("/roadmap/sync/status", {})).body).toEqual({ mode: "local" });
+  expect(factCount(openOffline, project)).toBe(0);
+}, 30_000);
+
+test("a pull refuses a malformed lot cursor, and reads none without the capability", async () => {
+  for (const name of ["facts_since", "conflicts_since", "tombstones_since", "lot_states_since", "lot_states_high_water"]) {
+    for (const value of [-1, 1.5, "0", null]) {
+      expect([name, value, (await pullLots({ since_rev: 0, [name]: value })).status]).toEqual([name, value, 400]);
+    }
+  }
+  const plain = await post<Record<string, unknown>>(`${offline.url}/roadmap/sync/pull`, {
+    replica_id: R1,
+    since_rev: 0,
+    conflicts_since: -1,
+  });
+  expect([plain.status, "lot_conflicts" in plain.body, "snapshot_complete" in plain.body]).toEqual([200, false, false]);
+}, 30_000);
+
+const readConflicts = (b: TestBroker, body: Record<string, unknown>) =>
+  post<RoadmapSyncConflictsResponse & { error?: string }>(`${b.url}/roadmap/sync/conflicts`, body);
+
+test("an upstream reads its lot conflicts under the capability only, and answers as before otherwise", async () => {
+  const { project, lot } = await offlineProject("read", ["a", "b"]);
+  await unseen(project, [lot("a")]);
+  await unseen(project, [lot("b")]);
+  const [open, settled] = conflictsOf(project);
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET resolution_id = 'settled' WHERE conflict_id = ?", settled!.id);
+
+  const list = await readConflicts(offline, { project_key: project, lot_offline_protocol: 1 });
+
+  expect([list.status, list.body.items, list.body.lot_conflicts!.map((entry) => entry.conflict_id)]).toEqual([200, [], [open!.id]]);
+  expect("branches" in list.body.lot_conflicts![0]!).toBe(false);
+  const plain = await readConflicts(shared, { project_key: project });
+  for (const refused of [
+    await readConflicts(shared, { project_key: project, lot_offline_protocol: 1 }),
+    await readConflicts(offline, { project_key: project }),
+    await readConflicts(offline, { project_key: project, conflict_id: open!.id }),
+  ]) {
+    expect([refused.status, refused.body]).toEqual([409, plain.body]);
+  }
+  const elsewhere = await readConflicts(offline, { project_key: queueProject("read-other"), lot_offline_protocol: 1, conflict_id: open!.id });
+  const missing = await readConflicts(offline, { project_key: project, lot_offline_protocol: 1, conflict_id: "nothing" });
+  expect([elsewhere.status, missing.status]).toEqual([404, 404]);
+}, 30_000);
+
+test("a conflict in detail is rebuilt from its grammar, never copied from what is stored", async () => {
+  const { project, lot, card } = await offlineProject("detail", ["a"], [["x", "default", null]]);
+  const stale = [lotEntry(project, lot("a")), { lot_id: "default" }];
+  renameUpstream(project, lot("a"), "theirs");
+  const body = envelope(project, stale, [renameLot(lot("a"), "mine")], [moveCards([card("x")], "default", lot("a"))]);
+  const sent = await mutate(body);
+  const detail = async (conflict_id: string) =>
+    (await readConflicts(offline, { project_key: project, lot_offline_protocol: 1, conflict_id })).body
+      .lot_conflicts![0] as RoadmapLotConflictDetail;
+
+  const whole = await detail(sent.body.conflict_id!);
+
+  expect([whole.bases.map((entry) => [entry.lot_id, entry.base?.kind]), whole.unreadable]).toEqual([[[lot("a"), "known"]], 0]);
+  expect(whole.branches).toMatchObject([
+    {
+      replica_id: R1,
+      mutation_id: body.mutation_id,
+      mutation: { v: 3, project_key: project, meta: [{ op: "rename", name: "mine" }], default_queue: { expected_queue_rev: null } },
+    },
+  ]);
+
+  const [stored] = offlineRows<{ bases: string; branches: string }>(
+    offline,
+    "SELECT bases, branches FROM roadmap_sync_conflicts WHERE conflict_id = ?",
+    sent.body.conflict_id!
+  );
+  const [branch] = JSON.parse(stored!.branches) as Record<string, unknown>[];
+  const [base] = JSON.parse(stored!.bases) as { base: Record<string, unknown> }[];
+  lotSql(
+    offline,
+    "UPDATE roadmap_sync_conflicts SET bases = ?, branches = ? WHERE conflict_id = ?",
+    JSON.stringify([{ ...base, leaked: "stored-secret", base: { ...base!.base, leaked: "stored-secret" } }]),
+    JSON.stringify([
+      { ...branch, leaked: "stored-secret", mutation: { ...(branch!.mutation as object), leaked: "stored-secret" } },
+      { ...branch, mutation: { ...(branch!.mutation as object), meta: [{ op: "rename", leaked: "stored-secret" }] } },
+    ]),
+    sent.body.conflict_id!
+  );
+
+  const rebuilt = await detail(sent.body.conflict_id!);
+
+  expect(JSON.stringify(rebuilt)).not.toContain("stored-secret");
+  expect([rebuilt.bases.length, rebuilt.branches.length, rebuilt.unreadable]).toEqual([0, 1, 2]);
+
+  const held: LotFact = { ...sendFact(project, "detail-fact"), lot_id: lot("a") };
+  await pushFacts(offline, [held]);
+  await pushFacts(offline, [{ ...sendFact(project, "detail-fact", "another-card"), lot_id: lot("a") }]);
+  const facts = await detail("fact:detail-fact");
+  expect([facts.branches.length, facts.unreadable, JSON.stringify(facts).includes("operator_id")]).toEqual([2, 0, false]);
+  expect(facts.branches[1]).toMatchObject({ fact: { kind: "send", payload: { card_id: "another-card" } } });
+}, 30_000);
+
+test("a replayed copy and a copy past a bound are judged without loading the branches of their conflict", async () => {
+  const project = queueProject("fingerprints");
+  const [held, copy] = twice(project, "fingerprint-fact");
+  await pushFacts(offline, [held]);
+  await pushFacts(offline, [copy]);
+  const row = () =>
+    offlineRows<{ fingerprints: string; branches: string }>(
+      offline,
+      "SELECT fingerprints, branches FROM roadmap_sync_conflicts WHERE project_key = ?",
+      project
+    )[0]!;
+  expect(JSON.parse(row().fingerprints)).toEqual(
+    (JSON.parse(row().branches) as { fingerprint: string }[]).map((branch) => branch.fingerprint).sort()
+  );
+  const fresh = { ...sendFact(project, "fingerprint-fact", "third-card"), lot_id: "fact-lot" };
+
+  overwriteBranches(project, "unreadable");
+  const replayed = await pushFacts(offline, [copy]);
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET branch_count = 16 WHERE project_key = ?", project);
+  const crowded = await pushFacts(offline, [fresh]);
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET branch_count = 2, branch_bytes = 1048576 WHERE project_key = ?", project);
+  const heavy = await pushFacts(offline, [fresh]);
+
+  expect([replayed.status, replayed.body.diverged?.length]).toEqual([200, 1]);
+  expect([crowded.status, crowded.body.code, heavy.status, heavy.body.code]).toEqual([
+    409,
+    "lot_conflict_full",
+    409,
+    "lot_conflict_full",
+  ]);
 }, 30_000);
 
 const rawMutation = async (text: string) => {

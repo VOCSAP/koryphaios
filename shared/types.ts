@@ -2,7 +2,7 @@ import type { DelegationPolicy, DelegationTaskAction, DelegationTaskStatus } fro
 import type { PeerTelemetrySnapshot } from "./peer-telemetry.ts";
 import type { LotQueueDeltaOp, LotQueueRev, QueueDeltaOp } from "./roadmap-queue-delta.ts";
 import type { RoadmapLot } from "./roadmap-lot.ts";
-import type { LotConflictReason, LotDeltaEntry, LotDeltaMeta, LotFact, LotSnapshot } from "./roadmap-lot-sync.ts";
+import type { LotBase, LotConflictReason, LotDeltaEntry, LotDeltaMeta, LotFact, LotSnapshot } from "./roadmap-lot-sync.ts";
 
 // Display name for a peer, mutable via set_id, unique per (peer_id, group_id).
 export type PeerId = string;
@@ -744,6 +744,60 @@ export interface RoadmapSyncPullRequest {
   lot_offline_protocol?: 1;
   /** Exclusive lower bound on the upstream's fact cursor; 0 or absent on first sync. */
   facts_since?: number;
+  /** Same, on its conflict change cursor. */
+  conflicts_since?: number;
+  /** Same, on its tombstone cursor. */
+  tombstones_since?: number;
+  /** Same, on its lot state change cursor. */
+  lot_states_since?: number;
+  /** The `lot_states_high_water` of a reading's first page, sent back until it ends; absent to start one. */
+  lot_states_high_water?: number;
+}
+
+/** Revision of a lot's coordination state on the upstream, 0 when never moved. */
+export interface RoadmapLotUpstreamRev {
+  project_key: string;
+  lot_id: string;
+  upstream_rev: number;
+}
+
+export interface RoadmapLotTombstone {
+  project_key: string;
+  lot_id: string;
+  closed_at: string;
+  final_queue_rev: number;
+}
+
+export interface RoadmapLotConflictSummary {
+  conflict_id: string;
+  project_key: string;
+  revision: number;
+  lot_ids: string[];
+  card_ids: string[];
+  reasons: string[];
+  state: "open" | "merged" | "resolved";
+  merged_into: string | null;
+  resolution_id: string | null;
+}
+
+export interface RoadmapLotMutationBranch {
+  replica_id: string;
+  mutation_id: string;
+  /** The canonical form of the mutation. */
+  mutation: object;
+}
+
+export interface RoadmapLotFactBranch {
+  fingerprint: string;
+  /** The copy without any `operator_id`; null when the held fact was not servable. */
+  fact: object | null;
+}
+
+export interface RoadmapLotConflictDetail extends RoadmapLotConflictSummary {
+  bases: { lot_id: string; base: LotBase | null }[];
+  branches: (RoadmapLotMutationBranch | RoadmapLotFactBranch)[];
+  /** How many stored bases and branches are left out because their grammar refuses them. */
+  unreadable: number;
 }
 
 export interface RoadmapSyncPullResponse {
@@ -766,6 +820,21 @@ export interface RoadmapSyncPullResponse {
   /** Present with `facts_next` when the request asked for facts, 500 at most per page. */
   facts?: LotFact[];
   facts_next?: number;
+  /** The fields below come with the facts, to a request that asked for them. */
+  broker_id?: string;
+  /** Named lots changed after `lot_states_since` and not past the high-water mark, oldest change first, 500 at most. */
+  lot_states?: RoadmapLotUpstreamRev[];
+  lot_states_next?: number;
+  /** The change number this reading stops at: a lot moved past it comes in the next one. */
+  lot_states_high_water?: number;
+  /** Conflicts changed after `conflicts_since`, without bases or branches: 64 at most, cut at 4 MiB of lists. */
+  lot_conflicts?: RoadmapLotConflictSummary[];
+  conflicts_next?: number;
+  /** Lots purged after `tombstones_since`, 500 at most. */
+  tombstones?: RoadmapLotTombstone[];
+  tombstones_next?: number;
+  /** True when every page of this answer is the last one: only then are bases and ranks adopted. */
+  snapshot_complete?: boolean;
 }
 
 /** A batch of public observations, sent to /roadmap/sync/push in place of a card. */
@@ -1082,10 +1151,23 @@ export interface RoadmapSyncConflict {
 
 export interface RoadmapSyncConflictsRequest {
   project_key: string;
+  /** Asks an upstream receiving offline lots for its lot conflicts. */
+  lot_offline_protocol?: 1;
+  /** One lot conflict in detail. */
+  conflict_id?: string;
+  /** Exclusive lower bound on the change cursor of the open conflicts listed; 0 or absent for the first page. */
+  conflicts_since?: number;
 }
 
 export interface RoadmapSyncConflictsResponse {
+  /** Card conflicts of a replica; empty from an upstream. */
   items: RoadmapSyncConflict[];
+  broker_id?: string;
+  /** A page of open conflicts in summary, or the one `conflict_id` named, in detail. */
+  lot_conflicts?: (RoadmapLotConflictSummary | RoadmapLotConflictDetail)[];
+  /** With a page of summaries: where the next one starts, and whether this one is the last. */
+  conflicts_next?: number;
+  complete?: boolean;
 }
 
 export type RoadmapSyncResolution = "remote" | "local" | "merge_reopen";

@@ -1799,7 +1799,7 @@ const ROUTES_PROBED_ELSEWHERE: Record<string, string> = {
   "/roadmap/sync/push": "tests/broker-roadmap-sync-routes.test.ts compares it to the refused push reply",
   "/roadmap/sync/lock": "same rowToSyncRow projection as pull and push",
   "/roadmap/sync/queue-delta": "same rowToSyncRow projection as pull and push",
-  "/roadmap/sync/conflicts": "tests/broker-roadmap-replica.test.ts compares it to both sides of a conflict",
+  "/roadmap/sync/conflicts": "tests/broker-roadmap-replica.test.ts compares both sides of a card conflict, the upstream lot reading is probed below",
   "/roadmap/sync/resolve": "tests/broker-roadmap-replica.test.ts compares it to the resolve reply",
 };
 
@@ -1890,6 +1890,68 @@ test("a lock holder's instance_token value appears in no roadmap response, and e
   const leaking = seen.filter((s) => s.text.includes(holder.instance_token)).map((s) => s.route);
   expect(leaking, "responses carrying the holder's instance_token").toEqual([]);
 });
+
+test("no lot conflict an upstream serves carries a peer's instance_token, even one stored inside it", async () => {
+  const LEAK_PK = "github.com/vocsap/conflict-leak-repo";
+  const bearer = crypto.randomUUID();
+  const upstream = await startBroker({
+    CLAUDE_PEERS_BROKER_TOKEN: bearer,
+    CLAUDE_PEERS_SERVE_REPLICAS: "1",
+    CLAUDE_PEERS_LOT_OFFLINE: "1",
+  });
+  try {
+    const call = async <T>(route: string, body: unknown): Promise<{ status: number; body: T }> => {
+      const res = await fetch(`${upstream.url}${route}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, body: (await res.json()) as T };
+    };
+    const holder = await call<{ instance_token: string; peer_id: string }>("/register", {
+      pid: livePid(), cwd: "/tmp/conflict-leak", git_root: null, tty: null,
+      summary: "", host: "h-conflict-leak", client_pid: livePid(), claude_cli_pid: 1,
+      project_key: LEAK_PK, group_id: "conflict-leak-group", group_secret_hash: null,
+    });
+    const held = holder.body.instance_token;
+    const card = await call<UpsertRes>("/roadmap/upsert", {
+      project_key: LEAK_PK, by: holder.body.peer_id, instance_token: held, title: "held while a lot conflicts",
+      status: "in_progress",
+    });
+    const cardId = card.body.item.id;
+    const db = openBrokerDb(upstream.dbPath);
+    const lock = db.query("SELECT locked_by_token FROM roadmap_items WHERE id = ?").get(cardId);
+    expect(lock, "the premise: the stored column holds the token").toEqual({ locked_by_token: held });
+    const mutation = await call<{ conflict_id: string; outcome: string }>("/roadmap/sync/queue-delta", {
+      replica_id: "replica-leak", project_key: LEAK_PK, mutation_id: crypto.randomUUID(), version: 3,
+      lots: [{ lot_id: "leak-lot", base: null, execution_refs: [] }, { lot_id: "default" }],
+      meta: [],
+      ops: [{ op: "move_members", ids: [cardId], from: "default", to: "leak-lot" }],
+    });
+    expect(mutation.body.outcome, JSON.stringify(mutation.body)).toBe("conflict");
+    db.run(
+      `UPDATE roadmap_sync_conflicts SET
+         bases = json_set(bases, '$[0].instance_token', ?1),
+         branches = json_set(branches, '$[0].instance_token', ?1, '$[0].mutation.instance_token', ?1)`,
+      [held]
+    );
+    db.close();
+    const asked = { project_key: LEAK_PK, lot_offline_protocol: 1 };
+
+    const answers = [
+      await call("/roadmap/sync/conflicts", asked),
+      await call("/roadmap/sync/conflicts", { ...asked, conflict_id: mutation.body.conflict_id }),
+      await call("/roadmap/sync/pull", { replica_id: "replica-leak", since_rev: 1_000_000, lot_offline_protocol: 1 }),
+    ];
+
+    for (const answer of answers) {
+      const text = JSON.stringify(answer.body);
+      expect([answer.status, text.includes(cardId), text.includes(held)]).toEqual([200, true, false]);
+    }
+  } finally {
+    await stopBroker(upstream);
+  }
+}, 30_000);
 
 // ----- lot execution guard, ahead of the work-lock -----
 

@@ -22,6 +22,7 @@ import {
 } from "./shared/config.ts";
 import {
   canonicalAutonomousDelta,
+  canonicalLotBase,
   canonicalLotFact,
   compareLot,
   judgeFact,
@@ -436,6 +437,12 @@ import type {
   RoadmapLotMutationRefusalCode,
   RoadmapLotMutationResponse,
   RoadmapLotMutationState,
+  RoadmapLotConflictDetail,
+  RoadmapLotConflictSummary,
+  RoadmapLotFactBranch,
+  RoadmapLotMutationBranch,
+  RoadmapLotTombstone,
+  RoadmapLotUpstreamRev,
   RoadmapSyncFactsRequest,
   RoadmapSyncFactsResponse,
   RoadmapSyncResolveRequest,
@@ -1455,6 +1462,10 @@ for (const ddl of [
   "ALTER TABLE roadmap_sync_conflicts ADD COLUMN branch_count INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE roadmap_sync_conflicts ADD COLUMN branch_bytes INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE roadmap_sync_conflicts ADD COLUMN execution_refs TEXT NOT NULL DEFAULT '[]'",
+  "ALTER TABLE roadmap_sync_conflicts ADD COLUMN fingerprints TEXT NOT NULL DEFAULT '[]'",
+  "ALTER TABLE roadmap_sync_conflicts ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE roadmap_lot_tombstones ADD COLUMN seq INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE roadmap_lot_sync_state ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0",
 ]) {
   try {
     db.run(ddl);
@@ -1490,14 +1501,34 @@ const CONFLICT_BRANCH_BYTES = "length(CAST(branches AS BLOB))";
 const CONFLICT_EXECUTION_REFS = `(SELECT json_group_array(ref) FROM (
   SELECT DISTINCT json_extract(b.value, '$.fact.execution_ref') AS ref
     FROM json_each(roadmap_sync_conflicts.branches) b ORDER BY ref) WHERE ref IS NOT NULL)`;
+// The copies a provenance conflict holds, so that a replayed one is known without loading them.
+const CONFLICT_FINGERPRINTS = `(SELECT json_group_array(fingerprint) FROM (
+  SELECT json_extract(b.value, '$.fingerprint') AS fingerprint
+    FROM json_each(roadmap_sync_conflicts.branches) b ORDER BY fingerprint) WHERE fingerprint IS NOT NULL)`;
 const DERIVE_CONFLICT_COLUMNS = `branch_count = ${CONFLICT_BRANCH_COUNT}, branch_bytes = ${CONFLICT_BRANCH_BYTES},
-  execution_refs = ${CONFLICT_EXECUTION_REFS}`;
+  execution_refs = ${CONFLICT_EXECUTION_REFS}, fingerprints = ${CONFLICT_FINGERPRINTS}`;
 // Recompute derived columns before any reader trusts them.
 db.run(
   `UPDATE roadmap_sync_conflicts SET ${DERIVE_CONFLICT_COLUMNS}
     WHERE branch_count IS NOT ${CONFLICT_BRANCH_COUNT} OR branch_bytes IS NOT ${CONFLICT_BRANCH_BYTES}
-       OR execution_refs IS NOT ${CONFLICT_EXECUTION_REFS}`
+       OR execution_refs IS NOT ${CONFLICT_EXECUTION_REFS} OR fingerprints IS NOT ${CONFLICT_FINGERPRINTS}`
 );
+// The pull cursors. A row written with no trigger to number it takes the next number at start.
+function numberUnsequenced(table: string, column: string, order: string): void {
+  db.transaction(() => {
+    const rows = db.query(`SELECT rowid AS id FROM ${table} WHERE ${column} = 0 ORDER BY ${order}`).all() as { id: number }[];
+    let { last } = db.query(`SELECT COALESCE(MAX(${column}), 0) AS last FROM ${table}`).get() as { last: number };
+    for (const row of rows) db.run(`UPDATE ${table} SET ${column} = ? WHERE rowid = ?`, [++last, row.id]);
+  })();
+}
+numberUnsequenced("roadmap_sync_conflicts", "change_seq", "created_seq, rowid");
+numberUnsequenced("roadmap_lot_tombstones", "seq", "deleted_at, rowid");
+// A pull reads lot states through their change numbers, so a lot with no state row would never be read.
+db.run("INSERT OR IGNORE INTO roadmap_lot_sync_state (project_key, lot_id) SELECT project_key, id FROM roadmap_lots");
+numberUnsequenced("roadmap_lot_sync_state", "change_seq", "project_key, lot_id");
+db.run("CREATE INDEX IF NOT EXISTS idx_roadmap_lot_sync_state_change ON roadmap_lot_sync_state(change_seq)");
+db.run("CREATE INDEX IF NOT EXISTS idx_roadmap_sync_conflicts_change ON roadmap_sync_conflicts(change_seq)");
+db.run("CREATE INDEX IF NOT EXISTS idx_roadmap_lot_tombstones_seq ON roadmap_lot_tombstones(seq)");
 db.run(
   `INSERT OR IGNORE INTO roadmap_sync_conflict_lots (project_key, lot_id, conflict_id)
    SELECT c.project_key, j.value, c.conflict_id FROM roadmap_sync_conflicts c, json_each(c.lot_ids) j WHERE ${OPEN_CONFLICT}`
@@ -1805,6 +1836,8 @@ for (const name of [
   "roadmap_lot_coord_item_ad",
   "roadmap_sync_conflict_derived_ai",
   "roadmap_sync_conflict_derived_au",
+  "roadmap_sync_conflict_change_ai",
+  "roadmap_sync_conflict_change_au",
 ]) {
   db.run(`DROP TRIGGER IF EXISTS ${name}`);
 }
@@ -1933,21 +1966,24 @@ db.run(`
   CREATE TRIGGER roadmap_lot_tombstone_ad AFTER DELETE ON roadmap_lots
   WHEN old.closed_at IS NOT NULL
   BEGIN
-    INSERT INTO roadmap_lot_tombstones (project_key, lot_id, closed_at, final_queue_rev, deleted_at)
+    INSERT INTO roadmap_lot_tombstones (project_key, lot_id, closed_at, final_queue_rev, deleted_at, seq)
     VALUES (old.project_key, old.id, old.closed_at,
       COALESCE((SELECT rev FROM roadmap_queue_state WHERE project_key = old.project_key AND lot_id = old.id), 0),
-      strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+      (SELECT COALESCE(MAX(seq), 0) + 1 FROM roadmap_lot_tombstones))
     ON CONFLICT(project_key, lot_id) DO UPDATE SET closed_at = excluded.closed_at,
-      final_queue_rev = excluded.final_queue_rev, deleted_at = excluded.deleted_at;
+      final_queue_rev = excluded.final_queue_rev, deleted_at = excluded.deleted_at, seq = excluded.seq;
   END
 `);
 
 // The coordination revision orders the states a broker that is not a replica
-// shows of one named lot. In triggers, so that no writer of a lot can skip it.
+// shows of one named lot, and `change_seq` orders those moves across lots. In
+// triggers, so that no writer of a lot can skip them.
 const BUMP_COORDINATION_REV = (projectKey: string, lotId: string, when = "1"): string =>
-  `INSERT INTO roadmap_lot_sync_state (project_key, lot_id, coordination_rev)
-     SELECT ${projectKey}, ${lotId}, 1 WHERE ${lotId} IS NOT NULL AND ${lotId} <> '${DEFAULT_ROADMAP_LOT_ID}' AND ${when}
-     ON CONFLICT(project_key, lot_id) DO UPDATE SET coordination_rev = coordination_rev + 1;`;
+  `INSERT INTO roadmap_lot_sync_state (project_key, lot_id, coordination_rev, change_seq)
+     SELECT ${projectKey}, ${lotId}, 1, (SELECT COALESCE(MAX(change_seq), 0) + 1 FROM roadmap_lot_sync_state)
+      WHERE ${lotId} IS NOT NULL AND ${lotId} <> '${DEFAULT_ROADMAP_LOT_ID}' AND ${when}
+     ON CONFLICT(project_key, lot_id) DO UPDATE SET coordination_rev = coordination_rev + 1, change_seq = excluded.change_seq;`;
 const TERMINAL_CARD = (row: "old" | "new"): string => `(${row}.status IN ('done', 'archived'))`;
 const REPLACED_CARD = (column: string): string => `(SELECT ${column} FROM roadmap_items WHERE id = new.id)`;
 
@@ -2012,6 +2048,23 @@ for (const [name, event] of [
   db.run(
     `CREATE TRIGGER ${name} ${event} ON roadmap_sync_conflicts BEGIN
        UPDATE roadmap_sync_conflicts SET ${DERIVE_CONFLICT_COLUMNS} WHERE conflict_id = new.conflict_id;
+     END`
+  );
+}
+
+// Whatever a pull shows of a conflict moves it past the cursor again.
+for (const [name, event] of [
+  ["roadmap_sync_conflict_change_ai", "AFTER INSERT"],
+  [
+    "roadmap_sync_conflict_change_au",
+    "AFTER UPDATE OF revision, lot_ids, card_ids, branches, reasons, merged_into, resolution_id",
+  ],
+] as const) {
+  db.run(
+    `CREATE TRIGGER ${name} ${event} ON roadmap_sync_conflicts BEGIN
+       UPDATE roadmap_sync_conflicts
+          SET change_seq = (SELECT COALESCE(MAX(change_seq), 0) + 1 FROM roadmap_sync_conflicts)
+        WHERE conflict_id = new.conflict_id;
      END`
   );
 }
@@ -10278,12 +10331,13 @@ function handleRoadmapSyncPull(
     (lot_queue_revs[state.project_key] ??= {})[state.lot_id] = state.rev;
   }
   const lots = shownRoadmapLots();
-  const asksFacts = LOT_OFFLINE_UPSTREAM && body.lot_offline_protocol === 1;
-  let factsSince = 0;
-  if (asksFacts && body.facts_since !== undefined) {
-    const asked = syncInteger(body.facts_since, "facts_since", 0);
+  const asksOffline = LOT_OFFLINE_UPSTREAM && body.lot_offline_protocol === 1;
+  const cursors: LotPageCursors = { facts_since: 0, conflicts_since: 0, tombstones_since: 0, lot_states_since: 0 };
+  for (const name of asksOffline ? LOT_CURSOR_NAMES : []) {
+    if (body[name] === undefined) continue;
+    const asked = syncInteger(body[name], name, 0);
     if (typeof asked !== "number") return asked;
-    factsSince = asked;
+    cursors[name] = asked;
   }
   const rows = db
     .query("SELECT * FROM roadmap_items WHERE rev > ? ORDER BY rev LIMIT ?")
@@ -10300,8 +10354,235 @@ function handleRoadmapSyncPull(
     lot_queue_revs,
     lots,
     ...(LOT_OFFLINE_UPSTREAM ? { lot_offline_protocol: 1 as const } : {}),
-    ...(asksFacts ? lotFactsAfter(factsSince) : {}),
+    // A page filled to its limit may have a successor, so it is not known to be the last.
+    ...(asksOffline ? offlineLotPage(cursors, rows.length < limit) : {}),
   };
+}
+
+const LOT_CURSOR_NAMES = [
+  "facts_since",
+  "conflicts_since",
+  "tombstones_since",
+  "lot_states_since",
+  "lot_states_high_water",
+] as const;
+type LotPageCursors = Required<Pick<RoadmapSyncPullRequest, Exclude<(typeof LOT_CURSOR_NAMES)[number], "lot_states_high_water">>> &
+  Pick<RoadmapSyncPullRequest, "lot_states_high_water">;
+
+/**
+ * What a pull adds for lots processed offline. A caller adopts bases and ranks
+ * only from a pull whose `snapshot_complete` is true: until then a lot revision
+ * may name cards, facts or conflicts it has not received. Lot states stop at the
+ * change number current when their reading started, so that writes cannot keep
+ * it open: a lot moved past it comes in the next reading.
+ */
+function offlineLotPage(cursors: LotPageCursors, itemsFinal: boolean) {
+  const facts = lotFactsAfter(cursors.facts_since);
+  const changed = lotConflictsAfter(cursors.conflicts_since);
+  const tombstones = db
+    .query(
+      `SELECT project_key, lot_id, closed_at, final_queue_rev, seq FROM roadmap_lot_tombstones
+        WHERE seq > ? ORDER BY seq LIMIT ?`
+    )
+    .all(cursors.tombstones_since, LOT_TOMBSTONE_PAGE) as (RoadmapLotTombstone & { seq: number })[];
+  const highWater =
+    cursors.lot_states_high_water ??
+    (db.query("SELECT COALESCE(MAX(change_seq), 0) AS seq FROM roadmap_lot_sync_state").get() as { seq: number }).seq;
+  const states = db
+    .query(
+      `SELECT l.project_key, l.id AS lot_id, s.coordination_rev AS upstream_rev, s.change_seq
+         FROM roadmap_lot_sync_state s JOIN roadmap_lots l ON l.project_key = s.project_key AND l.id = s.lot_id
+        WHERE s.change_seq > ? AND s.change_seq <= ? ORDER BY s.change_seq LIMIT ?`
+    )
+    .all(cursors.lot_states_since, highWater, LOT_STATE_PAGE) as (RoadmapLotUpstreamRev & { change_seq: number })[];
+  const statesFinal = states.length < LOT_STATE_PAGE;
+  return {
+    broker_id: BROKER_ID,
+    lot_states: states.map(({ change_seq: _, ...state }) => state),
+    lot_states_next: statesFinal ? highWater : states.at(-1)!.change_seq,
+    lot_states_high_water: highWater,
+    ...facts.page,
+    lot_conflicts: changed.conflicts.map(lotConflictSummary),
+    conflicts_next: changed.next,
+    tombstones: tombstones.map(({ seq: _, ...tombstone }) => tombstone),
+    tombstones_next: tombstones.at(-1)?.seq ?? cursors.tombstones_since,
+    snapshot_complete:
+      itemsFinal &&
+      facts.final &&
+      changed.final &&
+      statesFinal &&
+      tombstones.length < LOT_TOMBSTONE_PAGE,
+  };
+}
+
+// --- Lot conflicts as read outside this database: rebuilt field by field, never the stored JSON ---
+
+const LOT_CONFLICT_PAGE = 64;
+// A summary can list megabytes of card ids, so a page of them is bounded in bytes as well as in rows.
+const LOT_CONFLICT_PAGE_BYTES = 4_194_304;
+const LOT_TOMBSTONE_PAGE = 500;
+const LOT_STATE_PAGE = 500;
+const LOT_FINGERPRINT_REGEX = /^[0-9a-f]{64}$/;
+const LOT_CONFLICT_SUMMARY_COLUMNS =
+  "c.conflict_id, c.project_key, c.revision, c.lot_ids, c.card_ids, c.reasons, c.merged_into, c.resolution_id, c.change_seq";
+
+interface LotConflictSummaryRow {
+  conflict_id: string;
+  project_key: string;
+  revision: number;
+  lot_ids: string;
+  card_ids: string;
+  reasons: string;
+  merged_into: string | null;
+  resolution_id: string | null;
+  change_seq: number;
+}
+
+const storedStrings = (raw: string): string[] =>
+  (JSON.parse(raw) as unknown[]).filter((value): value is string => typeof value === "string");
+
+function lotConflictSummary(row: LotConflictSummaryRow): RoadmapLotConflictSummary {
+  return {
+    conflict_id: row.conflict_id,
+    project_key: row.project_key,
+    revision: row.revision,
+    lot_ids: storedStrings(row.lot_ids),
+    card_ids: storedStrings(row.card_ids),
+    reasons: storedStrings(row.reasons),
+    state: row.merged_into !== null ? "merged" : row.resolution_id !== null ? "resolved" : "open",
+    merged_into: row.merged_into,
+    resolution_id: row.resolution_id,
+  };
+}
+
+/**
+ * The conflicts changed after `since`, or only the open ones of a project: as many as both bounds of a page
+ * allow, one at least. Their stored lists are measured before any is loaded.
+ */
+function lotConflictsAfter(
+  since: number,
+  openIn?: string
+): { conflicts: LotConflictSummaryRow[]; next: number; final: boolean } {
+  const scope = openIn === undefined ? "" : `AND c.project_key = ? AND ${OPEN_CONFLICT}`;
+  const scoped = openIn === undefined ? [] : [openIn];
+  const sized = db
+    .query(
+      `SELECT c.change_seq,
+              length(CAST(c.lot_ids AS BLOB)) + length(CAST(c.card_ids AS BLOB)) + length(CAST(c.reasons AS BLOB)) AS bytes
+         FROM roadmap_sync_conflicts c WHERE c.change_seq > ? ${scope} ORDER BY c.change_seq LIMIT ?`
+    )
+    .all(since, ...scoped, LOT_CONFLICT_PAGE) as { change_seq: number; bytes: number }[];
+  let taken = 0;
+  let bytes = 0;
+  while (taken < sized.length && (taken === 0 || bytes + sized[taken]!.bytes <= LOT_CONFLICT_PAGE_BYTES)) {
+    bytes += sized[taken]!.bytes;
+    taken += 1;
+  }
+  const next = taken === 0 ? since : sized[taken - 1]!.change_seq;
+  const conflicts = db
+    .query(
+      `SELECT ${LOT_CONFLICT_SUMMARY_COLUMNS} FROM roadmap_sync_conflicts c
+        WHERE c.change_seq > ? AND c.change_seq <= ? ${scope} ORDER BY c.change_seq`
+    )
+    .all(since, next, ...scoped) as LotConflictSummaryRow[];
+  return { conflicts, next, final: taken === sized.length && sized.length < LOT_CONFLICT_PAGE };
+}
+
+/** Null, and traced, for a stored entry its own grammar refuses today. */
+function readStoredEntry<T>(conflictId: string, what: string, read: () => T): T | null {
+  try {
+    return read();
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    log.error(`roadmap sync: a stored ${what} of conflict ${conflictId} is not servable`, error);
+    return null;
+  }
+}
+
+function projectLotBase(raw: unknown): { lot_id: string; base: LotBase | null } {
+  const { lot_id, base } = raw as { lot_id?: unknown; base?: unknown };
+  if (typeof lot_id !== "string" || !ROADMAP_ID_REGEX.test(lot_id)) throw new TypeError("the lot id is malformed");
+  return { lot_id, base: canonicalLotBase(base) };
+}
+
+function projectMutationBranch(projectKey: string, raw: unknown): RoadmapLotMutationBranch {
+  const { replica_id, mutation_id, mutation } = raw as { replica_id?: unknown; mutation_id?: unknown; mutation?: unknown };
+  if (typeof replica_id !== "string" || !REPLICA_ID_REGEX.test(replica_id)) throw new TypeError("the replica id is malformed");
+  if (typeof mutation_id !== "string" || !QUEUE_MUTATION_ID_REGEX.test(mutation_id)) {
+    throw new TypeError("the mutation id is malformed");
+  }
+  const stored = (mutation ?? {}) as Record<string, unknown>;
+  const queue = stored.default_queue as { expected_queue_rev: number | null } | null | undefined;
+  const lots = Array.isArray(stored.lots) ? [...(stored.lots as unknown[])] : stored.lots;
+  if (queue && Array.isArray(lots)) {
+    const rev = queue.expected_queue_rev;
+    lots.push({ lot_id: DEFAULT_ROADMAP_LOT_ID, ...(rev === null ? {} : { expected_queue_rev: rev }) });
+  }
+  const parsed = parseAutonomousDelta(lots, stored.meta, stored.ops);
+  if (!parsed.ok) throw new TypeError(parsed.error);
+  return { replica_id, mutation_id, mutation: JSON.parse(canonicalAutonomousDelta(projectKey, parsed.delta)) as object };
+}
+
+/** `operator_id` is dropped: a conflict shows no operator that the facts themselves do not already serve. */
+function projectFactBranch(raw: unknown): RoadmapLotFactBranch {
+  const { fingerprint, fact } = raw as { fingerprint?: unknown; fact?: unknown };
+  if (typeof fingerprint !== "string" || !LOT_FINGERPRINT_REGEX.test(fingerprint)) {
+    throw new TypeError("the fingerprint is malformed");
+  }
+  if (fact === null) return { fingerprint, fact: null };
+  const text = canonicalLotFact(fact as LotFact);
+  return { fingerprint, fact: JSON.parse(text, (key, value) => (key === "operator_id" ? undefined : value)) as object };
+}
+
+function lotConflictDetail(row: LotConflictSummaryRow & { bases: string; branches: string }): RoadmapLotConflictDetail {
+  const id = row.conflict_id;
+  const storedBases = JSON.parse(row.bases) as unknown[];
+  const storedBranches = JSON.parse(row.branches) as unknown[];
+  const bases = storedBases.flatMap((raw) => readStoredEntry(id, "base", () => projectLotBase(raw)) ?? []);
+  const branches = storedBranches.flatMap(
+    (raw) =>
+      readStoredEntry(id, "branch", () =>
+        id.startsWith("fact:") ? projectFactBranch(raw) : projectMutationBranch(row.project_key, raw)
+      ) ?? []
+  );
+  return {
+    ...lotConflictSummary(row),
+    bases,
+    branches,
+    unreadable: storedBases.length - bases.length + storedBranches.length - branches.length,
+  };
+}
+
+/** The upstream reading of the lot conflicts of a project: the open ones, or one in detail whatever its state. */
+function handleRoadmapSyncLotConflicts(
+  body: RoadmapSyncConflictsRequest
+): RoadmapSyncConflictsResponse | { error: string; status: number } {
+  const route = "/roadmap/sync/conflicts";
+  const refused = refuseWhenReplica(route) ?? requireServeReplicas(route) ?? requireBrokerToken(route);
+  if (refused) return refused;
+  const projectKey = typeof body.project_key === "string" ? body.project_key : "";
+  if (!projectKey) return { error: "project_key is required", status: 400 };
+  if (body.conflict_id === undefined) {
+    const since = syncInteger(body.conflicts_since ?? 0, "conflicts_since", 0);
+    if (typeof since !== "number") return since;
+    const open = lotConflictsAfter(since, projectKey);
+    return {
+      items: [],
+      broker_id: BROKER_ID,
+      lot_conflicts: open.conflicts.map(lotConflictSummary),
+      conflicts_next: open.next,
+      complete: open.final,
+    };
+  }
+  if (typeof body.conflict_id !== "string") return { error: "conflict_id must be a string", status: 400 };
+  const row = db
+    .query(
+      `SELECT ${LOT_CONFLICT_SUMMARY_COLUMNS}, c.bases, c.branches FROM roadmap_sync_conflicts c
+        WHERE c.conflict_id = ? AND c.project_key = ?`
+    )
+    .get(body.conflict_id, projectKey) as (LotConflictSummaryRow & { bases: string; branches: string }) | null;
+  if (!row) return { error: "unknown lot conflict", status: 404 };
+  return { items: [], broker_id: BROKER_ID, lot_conflicts: [lotConflictDetail(row)] };
 }
 
 // --- Facts of lots processed offline: observations, which grant nothing here ---
@@ -10374,9 +10655,9 @@ function openShapeRefusal(projectKey: string, replicaId: string): string | null 
     : null;
 }
 
-/** What an upstream receiving offline lots shows the operator; nothing with the flag off. */
+/** What an upstream receiving offline lots shows the operator; nothing with the flag off or no broker_token. */
 function lotConflictStatus(): Pick<RoadmapSyncStatus, "lot_conflicts"> {
-  if (!LOT_OFFLINE_UPSTREAM) return {};
+  if (!LOT_OFFLINE_UPSTREAM || !BROKER_TOKEN) return {};
   const open = db
     .query(
       `SELECT COALESCE(SUM(c.conflict_id NOT LIKE 'fact:%'), 0) AS shape, COALESCE(SUM(c.conflict_id LIKE 'fact:%'), 0) AS fact
@@ -10422,13 +10703,16 @@ function storedLotFact(row: LotFactRow): LotFact | null {
   }
 }
 
-function lotFactsAfter(since: number): { facts: LotFact[]; facts_next: number } {
+function lotFactsAfter(since: number): { page: { facts: LotFact[]; facts_next: number }; final: boolean } {
   const rows = db
     .query("SELECT * FROM roadmap_lot_facts WHERE seq > ? ORDER BY seq LIMIT ?")
     .all(since, LOT_FACT_PAGE) as LotFactRow[];
   return {
-    facts: rows.flatMap((row) => storedLotFact(row) ?? []),
-    facts_next: rows.length > 0 ? rows[rows.length - 1]!.seq : since,
+    page: {
+      facts: rows.flatMap((row) => storedLotFact(row) ?? []),
+      facts_next: rows.length > 0 ? rows[rows.length - 1]!.seq : since,
+    },
+    final: rows.length < LOT_FACT_PAGE,
   };
 }
 
@@ -10478,6 +10762,25 @@ function readSyncFact(raw: unknown): { fact: LotFact; text: string } | { error: 
  */
 function recordFactDivergence(held: LotFactRow, fact: LotFact, fingerprint: string, factIndex: number): string | null {
   const conflictId = `fact:${held.fact_id}`;
+  const known = db
+    .query(
+      `SELECT 1 FROM roadmap_sync_conflicts c, json_each(c.fingerprints) f
+        WHERE c.conflict_id = ? AND f.value = ? LIMIT 1`
+    )
+    .get(conflictId, fingerprint);
+  if (known !== null) return conflictId;
+  // A copy the conflict has no room for is refused on its stored sizes, its branches left unread.
+  const sizes = db
+    .query("SELECT branch_count, branch_bytes FROM roadmap_sync_conflicts WHERE conflict_id = ?")
+    .get(conflictId) as { branch_count: number; branch_bytes: number } | null;
+  const added = { fingerprint, fact };
+  if (
+    sizes &&
+    (sizes.branch_count + 1 > LOT_FACT_CONFLICT_BRANCH_MAX ||
+      sizes.branch_bytes + 1 + Buffer.byteLength(JSON.stringify(added), "utf8") > LOT_FACT_CONFLICT_BYTES_MAX)
+  ) {
+    return null;
+  }
   const stored = db
     .query("SELECT lot_ids, branches, resolution_id FROM roadmap_sync_conflicts WHERE conflict_id = ?")
     .get(conflictId) as { lot_ids: string; branches: string; resolution_id: string | null } | null;
@@ -12330,6 +12633,7 @@ function handleRoadmapSyncStatus(): RoadmapSyncStatus {
 function handleRoadmapSyncConflicts(
   body: RoadmapSyncConflictsRequest
 ): RoadmapSyncConflictsResponse | { error: string; status: number } {
+  if (LOT_OFFLINE_UPSTREAM && body.lot_offline_protocol === 1) return handleRoadmapSyncLotConflicts(body);
   const refused = requireReplica("/roadmap/sync/conflicts");
   if (refused) return refused;
   const projectKey = typeof body.project_key === "string" ? body.project_key : "";

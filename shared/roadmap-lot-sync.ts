@@ -670,6 +670,11 @@ function canonicalBase(base: LotBase | null): LotBase | null {
   return { kind: "known", upstream_rev: base.upstream_rev, snapshot: canonicalSnapshot(base.snapshot) };
 }
 
+/** A base judged again by the grammar it came in through, then rebuilt from the listed keys. Throws TypeError. */
+export function canonicalLotBase(raw: unknown): LotBase | null {
+  return canonicalBase(readBase(raw));
+}
+
 /** The text a version 3 envelope is hashed over: bases and executions included, the order of sets ignored. */
 export function canonicalAutonomousDelta(projectKey: string, delta: AutonomousDelta): string {
   const { ops } = JSON.parse(canonicalLotQueueDelta(projectKey, [], delta.ops)) as { ops: unknown[] };
