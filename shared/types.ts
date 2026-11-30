@@ -887,6 +887,8 @@ export interface RoadmapQueueOutboxRefusal {
   message: string;
   /** The card the upstream named, when it did. */
   item_id?: string;
+  /** Set when the upstream refused a directive in a named lot; no other upstream code is kept. */
+  code?: "lot_directive";
   /** ISO timestamp. */
   at: string;
 }

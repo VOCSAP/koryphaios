@@ -6104,6 +6104,54 @@ test("a refused lot mutation gives its cards back their lot and rank, drops what
   }
 }, 90_000);
 
+test("a lot mutation moving a directive is refused under its code, and no other code the upstream sends is kept", async () => {
+  const lot = await upstreamLot();
+  const directive = await createOn(upstream, {
+    by: "agent-upstream",
+    title: "directive a lot mutation moves",
+    kind: "directive",
+    directive: "clear",
+  });
+  await waitForItem("the replica holds the directive", replica, directive.id, (i) => i.kind === "directive");
+  await waitPasses(2);
+  const move = () =>
+    lotEntry([lot], [{ op: "move_members", ids: [directive.id], from: null, to: lot }], {
+      [directive.id]: { lot: null, queue: null },
+    });
+  const settled = async (entry: LotEntry) => {
+    const refusedBefore = await refusedMutationIds();
+    seedLotEntries([entry], [[directive, lot, null]]);
+    await journalEmpties();
+    await waitPasses(2);
+    expect(await newRefusals(refusedBefore)).toEqual([entry.id]);
+    return (await syncStatus()).queue_outbox!.refused.at(-1)!;
+  };
+  try {
+    const refused = move();
+    const logStart = replicaLog().length;
+    expect(await settled(refused)).toMatchObject({
+      reason: "invalid",
+      status: 400,
+      code: "lot_directive",
+      item_id: directive.id,
+    });
+    expect([replica, upstream].map((broker) => storedPlaceOn(broker, directive.id))).toEqual([
+      [null, null],
+      [null, null],
+    ]);
+    const traces = replicaLog().slice(logStart).split("\n").filter((line) => line.includes(refused.id));
+    expect(traces.filter((line) => line.includes("lot_directive"))).toHaveLength(1);
+
+    for (const code of ["lot_closed", ["lot_directive"], 7]) {
+      queueDeltaOverride = { status: 400, body: { error: "refused for a test", code, item_id: directive.id } };
+      expect(await settled(move()), JSON.stringify(code)).not.toHaveProperty("code");
+    }
+  } finally {
+    queueDeltaOverride = null;
+    clearOutbox();
+  }
+}, 90_000);
+
 test("a refused chain of both queue versions puts each card where the upstream holds it", async () => {
   const lot = await upstreamLot();
   await waitPasses(2);

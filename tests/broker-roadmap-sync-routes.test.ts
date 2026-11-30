@@ -3139,7 +3139,7 @@ test("a pull announces every project's lots and lot revisions, and a rank travel
 // ----- /roadmap/sync/queue-delta, version 2 -----
 
 type LotDeltaBody = Partial<RoadmapLotQueueDeltaResponse> &
-  Partial<RoadmapLotQueueDeltaConflict> & { error?: string; op_index?: number };
+  Partial<RoadmapLotQueueDeltaConflict> & { error?: string; op_index?: number; code?: string };
 type Places = Array<[string, string | null, number | null]>;
 
 async function lotProject(name: string, cards: Array<[string, "a" | "b" | "default" | null, number | null]>) {
@@ -3457,6 +3457,63 @@ test("queue-delta v2: card rules hold inside a named lot, and a refusal writes a
   expect(placesOf(b, project)).toContainEqual([card("done"), lot.b, 9]);
 }, 30_000);
 
+test("queue-delta v2: no directive enters or is queued in a named lot, and one stored there can still leave it", async () => {
+  const { b, project, lot, card } = await lotProject("directive", [
+    ["x", "a", 1], ["stuck", "a", 2], ["idle", "a", null],
+    ["free", "default", 1], ["dir", "default", 2], ["loose", null, null],
+  ]);
+  for (const n of ["stuck", "idle", "dir", "loose"]) {
+    lotSql(b, "UPDATE roadmap_items SET kind = 'directive', directive = 'clear' WHERE id = ?", card(n));
+  }
+  const before = placesOf(b, project);
+  const revs = () => ["default", lot.a, lot.b].map((id) => lotRev(b, project, id));
+  const revsBefore = revs();
+  const send = (ids: string[], ops: unknown, over: Record<string, unknown> = {}) =>
+    sendLotDelta(b, project, currentLots(b, project, ids), ops, over);
+  const move = (n: string, from: string | null, to: string | null) => ({ op: "move_members", ids: [card(n)], from, to });
+
+  const batch = await send(["default", lot.a], [move("free", "default", lot.a), move("dir", "default", lot.a)]);
+  const alone = await send(["default", lot.b], [move("dir", "default", lot.b)]);
+  const fromNoLot = await send([lot.b], [move("loose", null, lot.b)]);
+  const across = await send([lot.a, lot.b], [move("stuck", lot.a, lot.b)]);
+  const queued = await send([lot.a], [{ op: "place", lot_id: lot.a, ids: [card("idle")], at: "end" }]);
+  const reranked = await send([lot.a], [{ op: "place", lot_id: lot.a, ids: [card("stuck")], at: "start" }]);
+  const joined = await send([lot.a], [{ op: "join", lot_id: lot.a, ids: [card("idle")], anchor: card("x") }]);
+
+  expect(
+    [batch, alone, fromNoLot, across, queued, reranked, joined].map((res) => [
+      res.status, res.body.code, res.body.item_id, res.body.op_index,
+    ])
+  ).toEqual(
+    [["dir", 1], ["dir", 0], ["loose", 0], ["stuck", 0], ["idle", 0], ["stuck", 0], ["idle", 0]].map(
+      ([n, index]) => [400, "lot_directive", card(n as string), index]
+    )
+  );
+  expect(placesOf(b, project)).toEqual(before);
+  expect(revs()).toEqual(revsBefore);
+  expect(receiptCount(b, project)).toBe(0);
+
+  const legitimate = [{ op: "place", lot_id: lot.a, ids: [card("x")], after: card("stuck") }];
+  const writtenOn = currentLots(b, project, [lot.a]);
+  const mutation_id = crypto.randomUUID();
+  const anchored = await sendLotDelta(b, project, writtenOn, legitimate, { mutation_id });
+  expect(anchored.status, JSON.stringify(anchored.body)).toBe(200);
+  lotSql(b, "UPDATE roadmap_items SET kind = 'directive', directive = 'clear' WHERE id = ?", card("x"));
+  const replayed = await sendLotDelta(b, project, writtenOn, legitimate, { mutation_id });
+  expect([replayed.status, replayed.body.replayed]).toEqual([200, true]);
+
+  const cleared = await send([lot.a], [{ op: "clear", lot_id: lot.a }]);
+  lotSql(b, "UPDATE roadmap_items SET queue = 1 WHERE id = ?", card("stuck"));
+  const removed = await send([lot.a], [{ op: "remove", lot_id: lot.a, ids: [card("stuck")] }]);
+  const toDefault = await send(["default", lot.a], [move("stuck", lot.a, "default")]);
+  const toNoLot = await send([lot.a], [move("idle", lot.a, null)]);
+  expect([cleared, removed, toDefault, toNoLot].map((res) => [res.status, res.body.code])).toEqual(
+    Array(4).fill([200, undefined])
+  );
+  expect(placesOf(b, project)).toContainEqual([card("stuck"), "default", null]);
+  expect(placesOf(b, project)).toContainEqual([card("idle"), null, null]);
+}, 30_000);
+
 test("queue-delta v2: a card another relay holds is neither moved nor unqueued, one that only takes a new number is", async () => {
   const { b, project, lot, card } = await lotProject("lock", [["x", "a", 1], ["held", null, null], ["idle", null, null]]);
   // A relay takes a card only outside a named lot; the card joins the lot with its lock.
@@ -3642,6 +3699,47 @@ test("push: a card of a lot under execution takes text from a replica, and no ch
   const taken = await push(prepared, { status: "in_progress" });
   expect([taken.status, taken.body.reason]).toEqual([409, "locked_upstream"]);
   expect((await push(prepared, { status: "done" })).status).toBe(200);
+}, 30_000);
+
+test("push: a card of a named lot never becomes a directive, and one already stored as a directive keeps flowing", async () => {
+  const b = shared;
+  const project = queueProject("directive-push");
+  const [member, held, stored, loose, ranked] = ["dp-member", "dp-held", "dp-stored", "dp-loose", "dp-default"];
+  await seedQueue(b, project, [[member, null], [held, null], [stored, null], [loose, null], [ranked, 1]]);
+  lotSql(b, "UPDATE roadmap_items SET lot_id = 'dp-lot' WHERE id = ?", member);
+  lotSql(b, "UPDATE roadmap_items SET lot_id = 'dp-held-lot' WHERE id = ?", held);
+  lotSql(b, "UPDATE roadmap_items SET lot_id = 'dp-lot', kind = 'directive', directive = 'clear' WHERE id = ?", stored);
+  holdLot(b, project, "dp-held-lot");
+  const rowOf = (id: string) => {
+    const db = openBrokerDb(b.dbPath, { readonly: true });
+    try {
+      return db.query("SELECT * FROM roadmap_items WHERE id = ?").get(id) as { content_rev: number };
+    } finally {
+      db.close();
+    }
+  };
+  const directive: Partial<RoadmapSyncPushItem> = { kind: "directive", directive: "clear" };
+  const push = (id: string, fields: Partial<RoadmapSyncPushItem>, behind = 0) =>
+    post<Partial<RoadmapSyncPushConflict> & { error?: string; code?: string }>(`${b.url}/roadmap/sync/push`, {
+      replica_id: R1,
+      item: pushItem({ id, project_key: project, ...fields }),
+      expected_content_rev: rowOf(id).content_rev - behind,
+    });
+
+  for (const id of [member, held]) {
+    const before = rowOf(id);
+    const refused = await push(id, { ...directive, title: "turned into a directive" });
+    expect([id, refused.status, refused.body.code]).toEqual([id, 400, "lot_directive"]);
+    expect(refused.body.error).toContain(id);
+    expect(rowOf(id)).toEqual(before);
+  }
+  const stale = await push(member, directive, 1);
+  expect([stale.status, stale.body.reason]).toEqual([409, "content"]);
+
+  expect((await push(stored, { ...directive, title: "stored directive retitled" })).status).toBe(200);
+  expect(placeIn(b, stored)).toMatchObject({ title: "stored directive retitled", lot_id: "dp-lot" });
+  expect((await push(loose, directive)).status).toBe(200);
+  expect((await push(ranked, { ...directive, queue: 1 })).status).toBe(200);
 }, 30_000);
 
 test("lock relay: no replica takes a card of a named lot or re-asserts on a held one, and still gives its lock back", async () => {

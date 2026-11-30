@@ -9995,7 +9995,7 @@ function handleRoadmapSyncPull(
 type SyncPushResult =
   | { ok: true; response: RoadmapSyncPushResponse }
   | { ok: false; conflict: RoadmapSyncPushConflict }
-  | { error: string; status: number };
+  | { error: string; status: number; code?: "lot_directive" };
 
 /**
  * Validates the pushed card the way /roadmap/upsert validates a body: the
@@ -10486,6 +10486,14 @@ function handleRoadmapSyncPush(body: RoadmapSyncPushRequest): SyncPushResult {
         conflict: { error: "conflict", reason: "content", item: rowToSyncRow(existing) },
       };
     }
+    if (isNamedRoadmapLot(existing.lot_id) && item.kind === "directive" && existing.kind !== "directive") {
+      log.warn(`/roadmap/sync/push: refused turning card ${item.id} of a named lot into a directive (lot_directive)`);
+      return {
+        error: `item '${item.id}' belongs to a named lot -- it cannot become a directive`,
+        status: 400,
+        code: "lot_directive",
+      };
+    }
     // A replica proves no execution holder: on a lot under execution it may only edit text.
     const held = rowToRoadmapItem(existing);
     const changesWork =
@@ -10793,7 +10801,7 @@ function handleRoadmapQueueDelta(body: RoadmapQueueDeltaRequest): QueueDeltaResu
 type LotQueueDeltaResult =
   | { ok: true; response: RoadmapLotQueueDeltaResponse }
   | { ok: false; conflict: RoadmapLotQueueDeltaConflict }
-  | { error: string; status: number; op_index?: number; item_id?: string; lot_id?: string };
+  | { error: string; status: number; op_index?: number; item_id?: string; lot_id?: string; code?: "lot_directive" };
 
 /** Stored beside v1 receipts; the two are told apart by their payload hash before either is parsed. */
 interface LotQueueDeltaReceipt {
@@ -10912,6 +10920,21 @@ function judgeLotQueueMutation(
         return { error: `unknown roadmap item '${id}' in this project`, status: 404, item_id: id };
       }
       cards.set(id, row);
+    }
+    // Only the cards an operation brings or queues: a directive serving as anchor, or leaving a lot, passes.
+    for (const [op_index, op] of ops.entries()) {
+      if (op.op !== "move_members" && op.op !== "place" && op.op !== "join") continue;
+      if (!isNamedRoadmapLot(op.op === "move_members" ? op.to : op.lot_id)) continue;
+      const directive = op.ids.find((id) => cards.get(id)!.kind === "directive");
+      if (directive !== undefined) {
+        return {
+          error: `directive item '${directive}' cannot join a named lot`,
+          status: 400,
+          code: "lot_directive",
+          item_id: directive,
+          op_index,
+        };
+      }
     }
     for (const op of ops) {
       if (op.op !== "place" && op.op !== "join") continue;
@@ -12695,7 +12718,7 @@ function applyQueueDeltaAck(entry: QueueOutboxRow, response: RoadmapQueueDeltaRe
 /** The upstream refused the mutation: its cards go back to the upstream's places, the entry goes, the refusal stays visible. */
 function applyQueueDeltaRefusal(
   entry: QueueOutboxRow,
-  refusal: Pick<RoadmapQueueOutboxRefusal, "reason" | "status" | "message" | "item_id">
+  refusal: Pick<RoadmapQueueOutboxRefusal, "reason" | "status" | "message" | "item_id" | "code">
 ): void {
   let restored = 0;
   let dropped = 0;
@@ -12727,7 +12750,7 @@ function applyQueueDeltaRefusal(
   });
   if (syncQueueRefusals.length > QUEUE_REFUSALS_KEPT) syncQueueRefusals.shift();
   log.error(
-    `roadmap sync: queue mutation ${entry.mutation_id} of ${entry.project_key} refused (${refusal.status} ${refusal.reason}): ${refusal.message} -- ${restored} rank(s) restored to the upstream's, ${dropped} later mutation(s) of the project dropped, the local order is gone`
+    `roadmap sync: queue mutation ${entry.mutation_id} of ${entry.project_key} refused (${refusal.status} ${refusal.reason}${refusal.code ? ` ${refusal.code}` : ""}): ${refusal.message} -- ${restored} rank(s) restored to the upstream's, ${dropped} later mutation(s) of the project dropped, the local order is gone`
   );
 }
 
@@ -12894,7 +12917,9 @@ async function sendQueueMutation(head: QueueOutboxRow): Promise<void> {
     applyQueueDeltaAck(entry, answer);
     return;
   }
-  const failure = res.body as { error?: string; reason?: string; item_id?: string; op_index?: number } | null;
+  const failure = res.body as
+    | { error?: string; reason?: string; item_id?: string; op_index?: number; code?: unknown }
+    | null;
   const itemId = typeof failure?.item_id === "string" ? failure.item_id : undefined;
   const message = `queue-delta refused (${res.status}) for mutation ${entry.mutation_id}: ${upstreamErrorText(res.body)}`;
   if (
@@ -12927,6 +12952,7 @@ async function sendQueueMutation(head: QueueOutboxRow): Promise<void> {
     status: res.status,
     message: upstreamErrorText(res.body),
     ...(itemId === undefined ? {} : { item_id: itemId }),
+    ...(failure?.code === "lot_directive" ? { code: failure.code } : {}),
   });
 }
 
@@ -18028,7 +18054,7 @@ const server = Bun.serve<WsData>({
         case "/roadmap/sync/push": {
           const result = handleRoadmapSyncPush(body as RoadmapSyncPushRequest);
           if ("error" in result) {
-            return Response.json({ error: result.error }, { status: result.status });
+            return Response.json({ error: result.error, code: result.code }, { status: result.status });
           }
           // A refused push is not a request error: the body carries the
           // upstream row the replica needs to arbitrate against.
