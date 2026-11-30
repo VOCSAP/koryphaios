@@ -146,8 +146,28 @@ describe("lot entries of an export file", () => {
     });
   });
 
+  test("a date is read in any readable form and kept as the ISO text of its instant", () => {
+    // Every input names its offset: a form without one is read in the local zone.
+    const written = entry({
+      created_at: "2026-01-01T01:00:00+01:00",
+      closed_at: "Fri, 02 Jan 2026 00:00:00 GMT (by hand)",
+      color: null,
+    });
+
+    expect(readRoadmapLotEntries([written])).toEqual({
+      lots: [entry({ created_at: "2026-01-01T00:00:00.000Z", closed_at: "2026-01-02T00:00:00.000Z", color: null })],
+    });
+  });
+
+  test("an author is taken up to 128 characters, whole", () => {
+    expect(readRoadmapLotEntries([entry({ created_by: "a".repeat(128) })])).toEqual({
+      lots: [entry({ created_by: "a".repeat(128) })],
+    });
+  });
+
   test.each([
     ["a list that is no array", { lots: [] }],
+    ["an author too long", [entry({ created_by: "a".repeat(129) })]],
     ["an entry that is no object", ["lot-a"]],
     ["the default lot", [entry({ id: "default" })]],
     ["an id outside the id shape", [entry({ id: "lot a" })]],

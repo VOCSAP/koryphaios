@@ -363,6 +363,48 @@ function isLotEnd(value: unknown): value is string | null {
   return value === null || isId(value);
 }
 
+const refuseLotDelta = (
+  error: string,
+  op_index?: number,
+  code: LotQueueDeltaParseError["code"] = "malformed"
+): LotQueueDeltaParseError => ({ ok: false, code, error, ...(op_index === undefined ? {} : { op_index }) });
+
+/** Wire shape of multi-lot operations, an empty list included. */
+export function parseLotQueueOps(
+  rawOps: readonly unknown[]
+): { ok: true; ops: LotQueueDeltaOp[] } | LotQueueDeltaParseError {
+  const ops: LotQueueDeltaOp[] = [];
+  let totalIds = 0;
+  for (let i = 0; i < rawOps.length; i++) {
+    const entry: unknown = rawOps[i];
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      return refuseLotDelta("an operation must be an object", i);
+    }
+    const o = entry as Record<string, unknown>;
+    let op: LotQueueDeltaOp;
+    if (o.op === "move_members") {
+      const ids = idList(o.ids);
+      const known = Object.keys(o).every((k) => ["op", "ids", "from", "to"].includes(k));
+      if (!known || ids === null || !isLotEnd(o.from) || !isLotEnd(o.to) || o.from === o.to) {
+        return refuseLotDelta("move_members takes distinct card ids, and a from and a to that differ, each a lot id or null", i);
+      }
+      op = { op: "move_members", ids, from: o.from, to: o.to };
+    } else {
+      const { lot_id, ...queueOp } = o;
+      if (!isId(lot_id)) return refuseLotDelta("an operation must name its lot_id", i);
+      const parsed = parseQueueDeltaOps([queueOp]);
+      if (!parsed.ok) return refuseLotDelta(parsed.error, i, parsed.code === "too_large" ? "too_large" : "malformed");
+      op = { ...parsed.ops[0]!, lot_id };
+    }
+    if (op.op !== "clear") totalIds += op.ids.length;
+    if (totalIds > QUEUE_DELTA_MAX_IDS) {
+      return refuseLotDelta(`the operations name more than ${QUEUE_DELTA_MAX_IDS} cards`, i, "too_large");
+    }
+    ops.push(op);
+  }
+  return { ok: true, ops };
+}
+
 /**
  * Wire shape of a v2 envelope's `lots` and `ops`. The lots listed are exactly
  * the lots the operations touch: one more would refuse the envelope on a
@@ -372,43 +414,14 @@ export function parseLotQueueDelta(
   rawLots: unknown,
   rawOps: unknown
 ): { ok: true; lots: LotQueueRev[]; ops: LotQueueDeltaOp[] } | LotQueueDeltaParseError {
-  const refuse = (error: string, op_index?: number, code: LotQueueDeltaParseError["code"] = "malformed"): LotQueueDeltaParseError => ({
-    ok: false,
-    code,
-    error,
-    ...(op_index === undefined ? {} : { op_index }),
-  });
+  const refuse = refuseLotDelta;
   if (!Array.isArray(rawOps) || rawOps.length === 0) return refuse("ops must be a non-empty array", 0);
   if (rawOps.length > QUEUE_DELTA_MAX_OPS) {
     return refuse(`ops exceeds the ${QUEUE_DELTA_MAX_OPS}-operation limit`, QUEUE_DELTA_MAX_OPS, "too_large");
   }
-  const ops: LotQueueDeltaOp[] = [];
-  let totalIds = 0;
-  for (let i = 0; i < rawOps.length; i++) {
-    const entry: unknown = rawOps[i];
-    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return refuse("an operation must be an object", i);
-    const o = entry as Record<string, unknown>;
-    let op: LotQueueDeltaOp;
-    if (o.op === "move_members") {
-      const ids = idList(o.ids);
-      const known = Object.keys(o).every((k) => ["op", "ids", "from", "to"].includes(k));
-      if (!known || ids === null || !isLotEnd(o.from) || !isLotEnd(o.to) || o.from === o.to) {
-        return refuse("move_members takes distinct card ids, and a from and a to that differ, each a lot id or null", i);
-      }
-      op = { op: "move_members", ids, from: o.from, to: o.to };
-    } else {
-      const { lot_id, ...queueOp } = o;
-      if (!isId(lot_id)) return refuse("an operation must name its lot_id", i);
-      const parsed = parseQueueDeltaOps([queueOp]);
-      if (!parsed.ok) return refuse(parsed.error, i, parsed.code === "too_large" ? "too_large" : "malformed");
-      op = { ...parsed.ops[0]!, lot_id };
-    }
-    if (op.op !== "clear") totalIds += op.ids.length;
-    if (totalIds > QUEUE_DELTA_MAX_IDS) {
-      return refuse(`the operations name more than ${QUEUE_DELTA_MAX_IDS} cards`, i, "too_large");
-    }
-    ops.push(op);
-  }
+  const parsed = parseLotQueueOps(rawOps);
+  if (!parsed.ok) return parsed;
+  const { ops } = parsed;
   if (!Array.isArray(rawLots)) return refuse("lots must be an array");
   const lots: LotQueueRev[] = [];
   for (const entry of rawLots as unknown[]) {

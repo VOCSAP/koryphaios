@@ -12,6 +12,8 @@ export const ROADMAP_LOT_COLOR_COUNT = 8;
 export const ROADMAP_LOT_NAME_MAX = 120;
 /** A card or lot id: what randomUUID produces, plus the dashed-hex tolerance. */
 export const ROADMAP_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+/** Who created a lot: a peer id, a relayed or command line author, never free text. */
+export const ROADMAP_LOT_AUTHOR_REGEX = /^[a-z0-9:_-]{1,128}$/;
 /** `format` of an export carrying its lots; /roadmap/import-lots takes no other. */
 export const ROADMAP_FILE_FORMAT = "koryphaios-roadmap/2";
 
@@ -356,7 +358,7 @@ function readLotEntry(raw: unknown): RoadmapLotFileEntry | string {
   const { id, name, created_by, created_at, closed_at, color, members } = raw;
   if (typeof id !== "string" || !ROADMAP_ID_REGEX.test(id) || id === DEFAULT_ROADMAP_LOT_ID) return "id";
   if (typeof name !== "string" || !name || name !== name.trim() || name.length > ROADMAP_LOT_NAME_MAX) return "name";
-  if (typeof created_by !== "string" || !/^[a-z0-9:_-]+$/.test(created_by)) return "created_by";
+  if (typeof created_by !== "string" || !ROADMAP_LOT_AUTHOR_REGEX.test(created_by)) return "created_by";
   if (!isDate(created_at)) return "created_at";
   if (closed_at !== null && !isDate(closed_at)) return "closed_at";
   const slot = color ?? null;
@@ -369,7 +371,15 @@ function readLotEntry(raw: unknown): RoadmapLotFileEntry | string {
   if (!Array.isArray(members)) return "members";
   const read = members.map(readLotMember);
   if (!read.every((member): member is RoadmapLotMember => member !== null)) return "members";
-  return { id, name, created_by, created_at, closed_at, color: closed_at === null ? slot : null, members: read };
+  return {
+    id,
+    name,
+    created_by,
+    created_at: new Date(created_at).toISOString(),
+    closed_at: closed_at === null ? null : new Date(closed_at).toISOString(),
+    color: closed_at === null ? slot : null,
+    members: read,
+  };
 }
 
 /** The `lots` of an export file, refused whole on any fault. */

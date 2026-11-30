@@ -237,6 +237,10 @@ test("the v2 parser bounds the whole envelope, by operations and by cards named 
   expect(parseLotQueueDelta([at("A")], split)).toMatchObject({ ok: false, code: "too_large", op_index: 1 });
 });
 
+test("a v2 envelope without operations is refused", () => {
+  expect(parseLotQueueDelta([], [])).toMatchObject({ ok: false, code: "malformed" });
+});
+
 test("the v2 canonical text keeps its bytes, whatever the order of the lots and of the keys", () => {
   const raw = [{ ids: ["x"], at: "end", lot_id: "B", op: "place" }, { to: "B", from: "A", ids: ["y"], op: "move_members" }];
   const parsed = lotOps(raw, ["A", "B"]);

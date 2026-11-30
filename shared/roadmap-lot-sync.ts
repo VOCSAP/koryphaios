@@ -1,7 +1,28 @@
 // Pure model of named lots processed on brokers that cannot reach each other:
-// identities, frozen bases and how two branches compare. No I/O, no authority.
+// identities, frozen bases, how two branches compare and what a mutation written
+// over those bases would change. No I/O, no authority.
 
-import { isNamedRoadmapLot, type RoadmapLot } from "./roadmap-lot.ts";
+import {
+  DEFAULT_ROADMAP_LOT_ID,
+  ROADMAP_ID_REGEX,
+  ROADMAP_LOT_AUTHOR_REGEX,
+  ROADMAP_LOT_COLOR_COUNT,
+  ROADMAP_LOT_NAME_MAX,
+  isNamedRoadmapLot,
+  type RoadmapLot,
+} from "./roadmap-lot.ts";
+import {
+  QUEUE_DELTA_MAX_IDS,
+  QUEUE_DELTA_MAX_OPS,
+  applyLotQueueDelta,
+  canonicalLotQueueDelta,
+  lotQueueDeltaCardIds,
+  lotQueueDeltaLots,
+  lotQueueDeltaMovedIds,
+  parseLotQueueOps,
+  wavesToRanks,
+  type LotQueueDeltaOp,
+} from "./roadmap-queue-delta.ts";
 
 /** Two creations are two lots, whatever their names. */
 export interface LotRef {
@@ -86,7 +107,7 @@ function exactly(value: unknown, keys: readonly string[], where: string): Record
     throw new TypeError(`${where} must be an object`);
   }
   const extra = Object.keys(value).find((key) => !keys.includes(key));
-  if (extra !== undefined) throw new TypeError(`${where} takes no key '${extra}'`);
+  if (extra !== undefined) throw new TypeError(`${where} takes no key '${extra.slice(0, 64)}'`);
   return value as Record<string, unknown>;
 }
 
@@ -249,7 +270,14 @@ export type LotConflictReason =
   | "color"
   | "closure"
   | "membership"
-  | "waves";
+  | "waves"
+  | "purged"
+  | "open_execution"
+  | "open_send"
+  | "locked"
+  | "card_state"
+  | "source"
+  | "default_queue";
 
 /** `merged` takes changes from both sides, so neither side holds it yet. */
 export type LotComparison =
@@ -294,8 +322,9 @@ function settle(result: LotSnapshot, local: LotSnapshot, remote: LotSnapshot): L
 /**
  * Three-way: name and colour merge field by field, members and waves as one
  * block, executions accumulate, and a closure facing any change of the other
- * side conflicts. The caller still checks open executions and sends before
- * applying a closure.
+ * side conflicts. A reference the closed side lists is no new work, yet may name
+ * a run it only observed: the caller still judges the causality of starts, and
+ * checks open executions and sends before applying a closure.
  */
 export function compareLot(base: LotBase | null, local: LotSnapshot, remote: LotSnapshot | null): LotComparison {
   const conflict = (...reasons: LotConflictReason[]): LotComparison => ({ outcome: "conflict", reasons });
@@ -313,9 +342,11 @@ export function compareLot(base: LotBase | null, local: LotSnapshot, remote: Lot
   const remoteClosed = remote.closed_at !== null;
   if (seen.closed_at !== null && !(localClosed && remoteClosed)) return conflict("closure");
   if (localClosed !== remoteClosed) {
-    const open = localClosed ? remote : local;
-    const worked = open.execution_refs.some((ref) => !seen.execution_refs.includes(ref));
-    if (!worked && differences(seen, open).length === 0) return settle(localClosed ? local : remote, local, remote);
+    const [shut, open] = localClosed ? [local, remote] : [remote, local];
+    const worked = open.execution_refs.some(
+      (ref) => !seen.execution_refs.includes(ref) && !shut.execution_refs.includes(ref)
+    );
+    if (!worked && differences(seen, open).length === 0) return settle(shut, local, remote);
     return worked ? conflict("closed_vs_work", ...apart) : conflict(...apart);
   }
   const named = threeWay(seen, local, remote, (a, b) => a.name === b.name);
@@ -392,4 +423,515 @@ export function relateStarts(a: LotStartFact, b: LotStartFact, facts: ReadonlyMa
   if (!beforeA.complete || !beforeB.complete) return "awaiting_parents";
   if (beforeA.executions.has(b.execution_ref)) return "a_after_b";
   return beforeB.executions.has(a.execution_ref) ? "b_after_a" : "concurrent";
+}
+
+// --- Autonomous mutation: version 3 of the queue delta, carrying the bases it was written over ---
+
+export type LotDeltaMeta =
+  | { op: "create"; lot_id: string; name: string; color: number | null; created_by: string; created_at: string }
+  | { op: "rename"; lot_id: string; name: string }
+  | { op: "close"; lot_id: string; closed_at: string };
+
+export interface LotDeltaEntry {
+  lot_id: string;
+  base: LotBase | null;
+  /** Executions the proposal knows beyond its base. */
+  execution_refs: string[];
+}
+
+export interface AutonomousDelta {
+  /** The named lots the mutation touches. */
+  lots: LotDeltaEntry[];
+  /** Null when the default queue is untouched; the revision is given when one of its ranks may change. */
+  default_queue: { expected_queue_rev?: number } | null;
+  meta: LotDeltaMeta[];
+  ops: LotQueueDeltaOp[];
+}
+
+export interface AutonomousDeltaParseError {
+  ok: false;
+  code: "malformed" | "too_large";
+  error: string;
+  op_index?: number;
+  meta_index?: number;
+}
+
+const META_KEYS: Record<LotDeltaMeta["op"], readonly string[]> = {
+  create: ["op", "lot_id", "name", "color", "created_by", "created_at"],
+  rename: ["op", "lot_id", "name"],
+  close: ["op", "lot_id", "closed_at"],
+};
+const SNAPSHOT_KEYS = ["name", "color", "closed_at", "created_by", "created_at", "members", "waves", "execution_refs"];
+const ISO_INSTANT_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+/** Executions one lot of an envelope lists, its base and its own together. */
+const LOT_DELTA_EXECUTIONS_MAX = 500;
+
+const isCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+function readId(value: unknown, where: string): string {
+  const id = text(value, where);
+  if (!ROADMAP_ID_REGEX.test(id)) throw new TypeError(`${where} is malformed`);
+  return id;
+}
+
+function distinctIds(value: unknown, where: string): string[] {
+  const ids = list(value, where).map((id) => readId(id, where));
+  if (new Set(ids).size !== ids.length) throw new TypeError(`${where} names an id twice`);
+  return ids;
+}
+
+function readName(value: unknown): string {
+  const name = text(value, "name");
+  if (!name || name !== name.trim() || name.length > ROADMAP_LOT_NAME_MAX) {
+    throw new TypeError(`name must be 1 to ${ROADMAP_LOT_NAME_MAX} trimmed characters`);
+  }
+  return name;
+}
+
+function readColor(value: unknown): number | null {
+  if (value === null) return null;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value >= ROADMAP_LOT_COLOR_COUNT) {
+    throw new TypeError("color is outside the palette");
+  }
+  return value;
+}
+
+/** Only the text `toISOString` writes, so that one instant has one text. */
+function readDate(value: unknown, where: string): string {
+  const date = text(value, where);
+  const instant = ISO_INSTANT_REGEX.test(date) ? Date.parse(date) : Number.NaN;
+  // A day its month lacks parses, then comes back as another date.
+  if (Number.isNaN(instant) || new Date(instant).toISOString() !== date) {
+    throw new TypeError(`${where} must be an ISO date as toISOString writes it`);
+  }
+  return date;
+}
+
+function readAuthor(value: unknown): string {
+  const author = text(value, "created_by");
+  if (!ROADMAP_LOT_AUTHOR_REGEX.test(author)) throw new TypeError("created_by is malformed");
+  return author;
+}
+
+function readSnapshot(raw: unknown): LotSnapshot {
+  const o = exactly(raw, SNAPSHOT_KEYS, "snapshot");
+  const members = distinctIds(o.members, "members");
+  const rawWaves = list(o.waves, "waves");
+  if (rawWaves.length > members.length) throw new TypeError("a snapshot holds more waves than members");
+  const waves = rawWaves.map((wave) => distinctIds(wave, "wave"));
+  // The canonical text drops an empty wave, so it would travel unhashed.
+  if (waves.some((wave) => wave.length === 0)) throw new TypeError("a wave holds a card");
+  const unranked = new Set(members);
+  // Deleting as it goes refuses both a stranger and a card ranked twice.
+  if (!waves.flat().every((id) => unranked.delete(id))) throw new TypeError("waves name members, each once");
+  return {
+    name: readName(o.name),
+    color: readColor(o.color),
+    closed_at: o.closed_at === null ? null : readDate(o.closed_at, "closed_at"),
+    created_by: readAuthor(o.created_by),
+    created_at: readDate(o.created_at, "created_at"),
+    members,
+    waves,
+    execution_refs: distinctIds(o.execution_refs, "execution_refs"),
+  };
+}
+
+function readBase(raw: unknown): LotBase | null {
+  if (raw === null) return null;
+  if ((raw as { kind?: unknown } | undefined)?.kind === "new") {
+    exactly(raw, ["kind"], "base");
+    return { kind: "new" };
+  }
+  const o = exactly(raw, ["kind", "upstream_rev", "snapshot"], "base");
+  if (o.kind !== "known" || !isCount(o.upstream_rev)) {
+    throw new TypeError("base must be null, new, or known at an upstream revision");
+  }
+  return { kind: "known", upstream_rev: o.upstream_rev, snapshot: readSnapshot(o.snapshot) };
+}
+
+function readMeta(raw: unknown): LotDeltaMeta {
+  const op = (raw as { op?: unknown } | null)?.op;
+  if (op !== "create" && op !== "rename" && op !== "close") throw new TypeError("meta takes create, rename or close");
+  const o = exactly(raw, META_KEYS[op], op);
+  const lot_id = readId(o.lot_id, "lot_id");
+  if (!isNamedRoadmapLot(lot_id)) throw new TypeError("the default queue has no metadata");
+  if (op === "rename") return { op, lot_id, name: readName(o.name) };
+  if (op === "close") return { op, lot_id, closed_at: readDate(o.closed_at, "closed_at") };
+  return {
+    op,
+    lot_id,
+    name: readName(o.name),
+    color: readColor(o.color),
+    created_by: readAuthor(o.created_by),
+    created_at: readDate(o.created_at, "created_at"),
+  };
+}
+
+/**
+ * Wire shape of a version 3 envelope. `lots` lists exactly what the operations
+ * and the metadata touch, the default queue included; nothing is repaired.
+ */
+export function parseAutonomousDelta(
+  rawLots: unknown,
+  rawMeta: unknown,
+  rawOps: unknown
+): { ok: true; delta: AutonomousDelta } | AutonomousDeltaParseError {
+  const refuse = (
+    error: string,
+    code: AutonomousDeltaParseError["code"] = "malformed",
+    meta_index?: number
+  ): AutonomousDeltaParseError => ({ ok: false, code, error, ...(meta_index === undefined ? {} : { meta_index }) });
+  if (!Array.isArray(rawLots) || !Array.isArray(rawMeta) || !Array.isArray(rawOps)) {
+    return refuse("lots, meta and ops must be arrays");
+  }
+  const changes = rawMeta.length + rawOps.length;
+  if (changes === 0) return refuse("a mutation carries at least one operation or change");
+  // One change touches two lots at most.
+  if (changes > QUEUE_DELTA_MAX_OPS || rawLots.length > 2 * QUEUE_DELTA_MAX_OPS) {
+    return refuse(`the mutation exceeds ${QUEUE_DELTA_MAX_OPS} operations and changes`, "too_large");
+  }
+  const parsed = parseLotQueueOps(rawOps);
+  if (!parsed.ok) return parsed;
+  const { ops } = parsed;
+  let metaIndex: number | undefined;
+  try {
+    if (!lotQueueDeltaCardIds(ops).every((id) => ROADMAP_ID_REGEX.test(id))) {
+      throw new TypeError("a card id is malformed");
+    }
+    const meta = rawMeta.map((raw, index) => {
+      metaIndex = index;
+      return readMeta(raw);
+    });
+    metaIndex = undefined;
+    const lots: LotDeltaEntry[] = [];
+    let defaultQueue: AutonomousDelta["default_queue"] = null;
+    let listed = 0;
+    for (const raw of rawLots as unknown[]) {
+      if ((raw as { lot_id?: unknown } | null)?.lot_id === DEFAULT_ROADMAP_LOT_ID) {
+        if (defaultQueue) throw new TypeError("the default queue is listed twice");
+        const rev = exactly(raw, ["lot_id", "expected_queue_rev"], "default queue").expected_queue_rev;
+        if (rev !== undefined && !isCount(rev)) throw new TypeError("expected_queue_rev must be a non-negative integer");
+        defaultQueue = rev === undefined ? {} : { expected_queue_rev: rev };
+        continue;
+      }
+      const o = exactly(raw, ["lot_id", "base", "execution_refs"], "lot");
+      const lot_id = readId(o.lot_id, "lot_id");
+      if (lots.some((lot) => lot.lot_id === lot_id)) throw new TypeError(`lot '${lot_id}' is listed twice`);
+      const entry = { lot_id, base: readBase(o.base), execution_refs: distinctIds(o.execution_refs, "execution_refs") };
+      const seen = entry.base?.kind === "known" ? entry.base.snapshot : null;
+      if (sortedSet([...entry.execution_refs, ...(seen?.execution_refs ?? [])]).length > LOT_DELTA_EXECUTIONS_MAX) {
+        return refuse(`lot '${lot_id}' lists more than ${LOT_DELTA_EXECUTIONS_MAX} executions`, "too_large");
+      }
+      listed += entry.execution_refs.length + (seen ? seen.members.length + seen.execution_refs.length : 0);
+      lots.push(entry);
+    }
+    if (listed > QUEUE_DELTA_MAX_IDS) {
+      return refuse(`the lots list more than ${QUEUE_DELTA_MAX_IDS} cards and executions`, "too_large");
+    }
+    const touched = sortedSet([...lotQueueDeltaLots(ops), ...meta.map((change) => change.lot_id)]);
+    const named = [...lots.map((lot) => lot.lot_id), ...(defaultQueue ? [DEFAULT_ROADMAP_LOT_ID] : [])].sort();
+    if (JSON.stringify(named) !== JSON.stringify(touched)) {
+      throw new TypeError(`lots must list exactly the lots the mutation touches: ${touched.join(", ")}`);
+    }
+    for (const { lot_id, base } of lots) {
+      const own = meta.filter((change) => change.lot_id === lot_id).map((change) => change.op);
+      const creations = own.filter((op) => op === "create").length;
+      if (creations !== (base?.kind === "new" ? 1 : 0) || (creations === 1 && own[0] !== "create")) {
+        throw new TypeError(`lot '${lot_id}': a new base goes with one creation, written first`);
+      }
+      const closure = own.indexOf("close");
+      if (closure !== -1 && closure !== own.length - 1) throw new TypeError(`lot '${lot_id}': nothing follows a closure`);
+    }
+    const reordersDefault = ops.some((op) => op.op !== "move_members" && op.lot_id === DEFAULT_ROADMAP_LOT_ID);
+    if (reordersDefault && defaultQueue?.expected_queue_rev === undefined) {
+      throw new TypeError("an operation on the default queue needs its expected_queue_rev");
+    }
+    return { ok: true, delta: { lots, default_queue: defaultQueue, meta, ops } };
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return refuse(error.message, "malformed", metaIndex);
+  }
+}
+
+const canonicalSnapshot = (snapshot: LotSnapshot): LotSnapshot => ({
+  name: snapshot.name,
+  color: snapshot.color,
+  closed_at: snapshot.closed_at,
+  created_by: snapshot.created_by,
+  created_at: snapshot.created_at,
+  members: sortedSet(snapshot.members),
+  waves: normalizeWaves(snapshot.waves),
+  execution_refs: sortedSet(snapshot.execution_refs),
+});
+
+function canonicalBase(base: LotBase | null): LotBase | null {
+  if (base?.kind !== "known") return base && { kind: base.kind };
+  return { kind: "known", upstream_rev: base.upstream_rev, snapshot: canonicalSnapshot(base.snapshot) };
+}
+
+/** The text a version 3 envelope is hashed over: bases and executions included, the order of sets ignored. */
+export function canonicalAutonomousDelta(projectKey: string, delta: AutonomousDelta): string {
+  const { ops } = JSON.parse(canonicalLotQueueDelta(projectKey, [], delta.ops)) as { ops: unknown[] };
+  return JSON.stringify({
+    v: 3,
+    project_key: projectKey,
+    lots: [...delta.lots]
+      .sort((a, b) => (a.lot_id < b.lot_id ? -1 : 1))
+      .map((lot) => ({
+        lot_id: lot.lot_id,
+        base: canonicalBase(lot.base),
+        execution_refs: sortedSet(lot.execution_refs),
+      })),
+    default_queue: delta.default_queue && { expected_queue_rev: delta.default_queue.expected_queue_rev ?? null },
+    meta: delta.meta.map((change) =>
+      Object.fromEntries(META_KEYS[change.op].map((key) => [key, (change as unknown as Record<string, unknown>)[key]]))
+    ),
+    ops,
+  });
+}
+
+export type LotProposal =
+  | {
+      ok: true;
+      /** What each named lot would be if the mutation alone had written it. */
+      lots: Map<string, LotSnapshot>;
+      membership: Map<string, string | null>;
+      /** Where each moved card was before its first move. */
+      origins: Map<string, string | null>;
+      /** Null when the current default queue was not given. */
+      default_waves: string[][] | null;
+    }
+  | { ok: false; code: "unknown_base"; lot_ids: string[] }
+  | { ok: false; code: "invalid"; error: string; lot_id?: string; item_id?: string; op_index?: number };
+
+/**
+ * Replays a mutation over its own bases. The default queue has none: give its
+ * current waves only when the expected revision still holds, else null, which
+ * leaves its queue operations out.
+ */
+export function proposeLots(delta: AutonomousDelta, defaultQueue: readonly (readonly string[])[] | null): LotProposal {
+  const unknown = delta.lots.filter((lot) => lot.base === null).map((lot) => lot.lot_id);
+  if (unknown.length > 0) return { ok: false, code: "unknown_base", lot_ids: unknown.sort() };
+  const invalid = (error: string, named: { lot_id?: string; item_id?: string; op_index?: number } = {}): LotProposal => ({
+    ok: false,
+    code: "invalid",
+    error,
+    ...named,
+  });
+  const seen = new Map<string, LotSnapshot>();
+  for (const { lot_id, base } of delta.lots) {
+    if (base!.kind === "known") {
+      seen.set(lot_id, base!.snapshot);
+      continue;
+    }
+    const made = delta.meta.find(
+      (change): change is Extract<LotDeltaMeta, { op: "create" }> => change.lot_id === lot_id && change.op === "create"
+    )!;
+    const { name, color, created_by, created_at } = made;
+    seen.set(lot_id, { name, color, closed_at: null, created_by, created_at, members: [], waves: [], execution_refs: [] });
+  }
+  const shut = (lot: string | null): boolean => lot !== null && (seen.get(lot)?.closed_at ?? null) !== null;
+  const late = delta.meta.find((change) => shut(change.lot_id));
+  if (late) return invalid(`lot '${late.lot_id}' was seen closed and takes no change`, { lot_id: late.lot_id });
+
+  const membership = new Map<string, string | null>();
+  for (const [lot_id, snapshot] of seen) {
+    for (const id of snapshot.members) {
+      if (membership.has(id)) return invalid(`card '${id}' is held by two bases`, { item_id: id });
+      membership.set(id, lot_id);
+    }
+  }
+  const origins = new Map<string, string | null>();
+  const replayed: { op: LotQueueDeltaOp; op_index: number }[] = [];
+  for (const [op_index, op] of delta.ops.entries()) {
+    const destination = op.op === "move_members" ? op.to : op.op === "place" || op.op === "join" ? op.lot_id : null;
+    if (destination !== null && shut(destination)) {
+      return invalid(`lot '${destination}' was seen closed and takes no card`, { lot_id: destination, op_index });
+    }
+    if (op.op === "move_members") {
+      for (const id of op.ids) {
+        if (!origins.has(id)) origins.set(id, op.from);
+        // A named source answers from its base alone.
+        if (!membership.has(id) && !isNamedRoadmapLot(op.from)) membership.set(id, op.from);
+      }
+    } else if (op.lot_id === DEFAULT_ROADMAP_LOT_ID) {
+      if (defaultQueue === null) continue;
+      if (op.op !== "clear") {
+        for (const id of op.ids) if (!membership.has(id)) membership.set(id, DEFAULT_ROADMAP_LOT_ID);
+      }
+    }
+    replayed.push({ op, op_index });
+  }
+  const waves = new Map<string, readonly (readonly string[])[]>([...seen].map(([id, snapshot]) => [id, snapshot.waves]));
+  if (defaultQueue) waves.set(DEFAULT_ROADMAP_LOT_ID, defaultQueue);
+  const applied = applyLotQueueDelta({ membership, waves }, replayed.map((step) => step.op));
+  if (!applied.ok) {
+    return invalid(applied.error, { op_index: replayed[applied.op_index]!.op_index, item_id: applied.item_id });
+  }
+  const lots = new Map<string, LotSnapshot>();
+  for (const { lot_id, execution_refs } of delta.lots) {
+    const base = seen.get(lot_id)!;
+    let snapshot: LotSnapshot = {
+      ...base,
+      members: sortedSet([...applied.membership].filter(([, lot]) => lot === lot_id).map(([id]) => id)),
+      waves: applied.waves.get(lot_id) ?? [],
+      execution_refs: sortedSet([...base.execution_refs, ...execution_refs]),
+    };
+    for (const change of delta.meta) {
+      if (change.lot_id !== lot_id) continue;
+      if (change.op === "rename") snapshot = { ...snapshot, name: change.name };
+      if (change.op === "close") snapshot = { ...snapshot, closed_at: change.closed_at, color: null };
+    }
+    lots.set(lot_id, snapshot);
+  }
+  return {
+    ok: true,
+    lots,
+    membership: applied.membership,
+    origins,
+    default_waves: defaultQueue ? applied.waves.get(DEFAULT_ROADMAP_LOT_ID) ?? [] : null,
+  };
+}
+
+/** One card as the receiver stores it. */
+export interface LotPlanCard {
+  lot_id: string | null;
+  queue: number | null;
+  terminal: boolean;
+  inactive: boolean;
+  directive: boolean;
+}
+
+export type LotApplyPlan =
+  | { ok: true; moves: { id: string; lot_id: string | null; queue: number | null }[] }
+  | { ok: false; code: "conflict"; reasons: LotConflictReason[]; lot_ids: string[] }
+  | { ok: false; code: "invalid"; reason: "unknown_card" | "lot_directive" | "directive_wave"; item_id: string };
+
+/**
+ * The card writes that leave every card where the proposal puts it, or none.
+ * `writes` holds the result of each lot to write. `cards` holds every card of
+ * those lots, every card the operations name and, when a default revision is
+ * expected, every ranked card of the default queue.
+ */
+export function planApply(
+  delta: AutonomousDelta,
+  proposal: Extract<LotProposal, { ok: true }>,
+  writes: ReadonlyMap<string, LotSnapshot>,
+  cards: ReadonlyMap<string, LotPlanCard>,
+  defaultRev: number
+): LotApplyPlan {
+  const invalid = (reason: Extract<LotApplyPlan, { code: "invalid" }>["reason"], item_id: string): LotApplyPlan => ({
+    ok: false,
+    code: "invalid",
+    reason,
+    item_id,
+  });
+  const missing = [...lotQueueDeltaCardIds(delta.ops), ...[...writes.values()].flatMap((lot) => lot.members)].find(
+    (id) => !cards.has(id)
+  );
+  if (missing !== undefined) return invalid("unknown_card", missing);
+  for (const op of delta.ops) {
+    if (op.op !== "move_members" && op.op !== "place" && op.op !== "join") continue;
+    if (!isNamedRoadmapLot(op.op === "move_members" ? op.to : op.lot_id)) continue;
+    const directive = op.ids.find((id) => cards.get(id)!.directive);
+    if (directive !== undefined) return invalid("lot_directive", directive);
+  }
+
+  const reasons = new Set<LotConflictReason>();
+  const linked = new Set(delta.lots.map((lot) => lot.lot_id));
+  const conflict = (reason: LotConflictReason, lot?: string | null): void => {
+    reasons.add(reason);
+    if (lot != null && isNamedRoadmapLot(lot)) linked.add(lot);
+  };
+  const next = new Map([...cards].map(([id, card]) => [id, { lot_id: card.lot_id, queue: card.queue }]));
+  for (const [lotId, result] of writes) {
+    const members = new Set(result.members);
+    for (const [id, card] of cards) {
+      if (card.lot_id !== lotId || members.has(id)) continue;
+      const destination = proposal.membership.get(id);
+      if (destination === undefined) conflict("source", lotId);
+      else next.set(id, { lot_id: destination, queue: null });
+    }
+  }
+  for (const [id, origin] of proposal.origins) {
+    const target = proposal.membership.get(id)!;
+    const current = cards.get(id)!.lot_id;
+    if (current === target) continue;
+    if (current !== origin) conflict("source", current);
+    if (!isNamedRoadmapLot(target)) next.set(id, { lot_id: target, queue: null });
+  }
+  for (const [lotId, result] of writes) {
+    const ranks = wavesToRanks(result.waves);
+    for (const id of result.members) {
+      const card = cards.get(id)!;
+      if (card.lot_id !== lotId && !proposal.origins.has(id)) conflict("source", card.lot_id);
+      const kept = card.terminal && card.lot_id === lotId;
+      next.set(id, { lot_id: lotId, queue: kept ? card.queue : ranks.get(id) ?? null });
+    }
+  }
+  const expected = delta.default_queue?.expected_queue_rev;
+  if (expected !== undefined && expected !== defaultRev) conflict("default_queue");
+  else if (proposal.default_waves) {
+    const ranks = wavesToRanks(proposal.default_waves);
+    for (const [id, place] of next) {
+      if (place.lot_id === DEFAULT_ROADMAP_LOT_ID && !cards.get(id)!.terminal) place.queue = ranks.get(id) ?? null;
+    }
+  }
+
+  // A lot a card leaves or enters is written with it, or the transfer would be halved.
+  for (const [id, place] of next) {
+    const card = cards.get(id)!;
+    if (proposal.origins.has(id) && place.lot_id !== proposal.membership.get(id)) conflict("source", card.lot_id);
+    if (place.lot_id !== card.lot_id) {
+      for (const lot of [card.lot_id, place.lot_id]) {
+        if (lot !== null && isNamedRoadmapLot(lot) && !writes.has(lot)) conflict("source", lot);
+      }
+    }
+    const rankChanged = place.lot_id !== card.lot_id || place.queue !== card.queue;
+    const defaultRank = [card, place].some((at) => at.lot_id === DEFAULT_ROADMAP_LOT_ID && at.queue !== null);
+    if (expected === undefined && rankChanged && defaultRank) conflict("default_queue");
+  }
+  // The default queue has no base to show which cards it holds.
+  for (const op of delta.ops) {
+    if (op.op === "move_members" || op.op === "clear" || op.lot_id !== DEFAULT_ROADMAP_LOT_ID) continue;
+    for (const id of op.ids) {
+      const current = cards.get(id)!.lot_id;
+      if (!proposal.origins.has(id) && current !== DEFAULT_ROADMAP_LOT_ID) conflict("source", current);
+    }
+  }
+  for (const op of delta.ops) {
+    if (op.op !== "place" && op.op !== "join") continue;
+    const refused = op.ids.some((id) => cards.get(id)!.terminal || cards.get(id)!.inactive);
+    if (refused) conflict("card_state", op.lot_id);
+  }
+  for (const change of delta.meta) {
+    if (change.op !== "close") continue;
+    const open = writes.get(change.lot_id)?.members.some((id) => !cards.get(id)!.terminal);
+    if (open) conflict("card_state", change.lot_id);
+  }
+  const moved = new Set(lotQueueDeltaMovedIds(delta.ops));
+  const queues = [...(proposal.default_waves ?? []), ...[...writes.values()].flatMap((lot) => lot.waves)];
+  for (const wave of queues) {
+    const directive = wave.find((id) => cards.get(id)?.directive);
+    if (directive !== undefined && wave.length > 1 && wave.some((id) => moved.has(id))) {
+      return invalid("directive_wave", directive);
+    }
+  }
+
+  if (reasons.size > 0) return { ok: false, code: "conflict", reasons: [...reasons].sort(), lot_ids: [...linked].sort() };
+  return {
+    ok: true,
+    moves: [...next]
+      .filter(([id, place]) => place.lot_id !== cards.get(id)!.lot_id || place.queue !== cards.get(id)!.queue)
+      .map(([id, place]) => ({ id, ...place })),
+  };
+}
+
+/**
+ * A tombstoned lot conflicts with any mutation, a plain closure included: only
+ * an arbitrated restoration that brought it back closed lets it through.
+ */
+export function judgeTombstone(tombstoned: boolean, restored: UpstreamLotSnapshot | null): "purged" | null {
+  return tombstoned && !restored?.snapshot.closed_at ? "purged" : null;
 }

@@ -3,17 +3,24 @@ import type { RoadmapLot } from "../shared/roadmap-lot.ts";
 import {
   adoptAck,
   adoptPull,
+  canonicalAutonomousDelta,
   canonicalLotFact,
   compareLot,
   freezeBase,
   judgeFact,
+  judgeTombstone,
   linkedLots,
   lotKey,
+  parseAutonomousDelta,
+  planApply,
+  proposeLots,
   relateStarts,
   samePlan,
   unionLots,
+  type AutonomousDelta,
   type LotBase,
   type LotFact,
+  type LotPlanCard,
   type LotSnapshot,
   type LotStartFact,
   type LotSyncState,
@@ -390,6 +397,19 @@ describe("lot comparison", () => {
     expect(compareLot(known(working), closed({ execution_refs: ["run-b"] }), working).outcome).toBe("local");
   });
 
+  test("a closure listing the execution the open side shows is no work against it", () => {
+    const shut = closed({ execution_refs: ["run-a"] });
+
+    expect([compareLot(known(snap()), shut, ran("run-a")), compareLot(known(snap()), ran("run-a"), shut)]).toEqual([
+      { outcome: "local" },
+      { outcome: "remote" },
+    ]);
+    expect(compareLot(known(snap()), shut, ran("run-a", "run-b"))).toMatchObject({
+      outcome: "conflict",
+      reasons: expect.arrayContaining(["closed_vs_work"]),
+    });
+  });
+
   test("an unknown base is never read as an empty or unchanged one", () => {
     expect(compareLot(null, renamed, snap())).toEqual({ outcome: "conflict", reasons: ["unknown_base", "name"] });
     expect(compareLot(null, renamed, null)).toEqual({ outcome: "conflict", reasons: ["unknown_base"] });
@@ -403,6 +423,468 @@ describe("lot comparison", () => {
     expect(compareLot({ kind: "new" }, renamed, snap())).toEqual({ outcome: "conflict", reasons: ["identity", "name"] });
     expect(compareLot(known(snap()), snap(), null)).toEqual({ outcome: "conflict", reasons: ["remote_absent"] });
     expect(compareLot(known(snap()), snap(), reborn)).toEqual({ outcome: "conflict", reasons: ["identity"] });
+  });
+});
+
+const entry = (lot_id: string, from: unknown = known(snap()), execution_refs: string[] = []) => ({
+  lot_id,
+  base: from,
+  execution_refs,
+});
+const create = (lot_id: string) => ({
+  op: "create",
+  lot_id,
+  name: "made offline",
+  color: 3,
+  created_by: "deck",
+  created_at: "2026-01-05T00:00:00.000Z",
+});
+const rename = (lot_id: string) => ({ op: "rename", lot_id, name: "renamed" });
+const close = (lot_id: string) => ({ op: "close", lot_id, closed_at: "2026-02-01T00:00:00.000Z" });
+const move = (ids: string[], from: string | null, to: string | null) => ({ op: "move_members", ids, from, to });
+
+function delta(lots: unknown[], meta: unknown[], ops: unknown[]): AutonomousDelta {
+  const parsed = parseAutonomousDelta(lots, meta, ops);
+  if (!parsed.ok) throw new Error(parsed.error);
+  return parsed.delta;
+}
+
+/** A transfer of x from lot A, holding x and y, to lot B, holding z. */
+const lotA = () => snap();
+const lotB = () => snap({ name: "other lot", members: ["z"], waves: [["z"]] });
+const transfer = (extra: unknown[] = [], lots: unknown[] = []) =>
+  delta(
+    [entry("A", known(lotA())), entry("B", known(lotB())), ...lots],
+    [],
+    [move(["x"], "A", "B"), { op: "place", lot_id: "B", ids: ["x"], at: "end" }, ...extra]
+  );
+
+describe("autonomous mutation: wire form", () => {
+  test("a metadata-only mutation is read with no operation", () => {
+    expect(delta([entry("new-lot", { kind: "new" })], [create("new-lot")], []).ops).toEqual([]);
+  });
+
+  const good = () => entry("A");
+  test.each([
+    ["nothing at all", [], [], []],
+    ["a recolor", [good()], [{ op: "recolor", lot_id: "A", color: 2 }], []],
+    ["an unlisted key on a lot", [{ ...good(), run_ref: "x" }], [rename("A")], []],
+    ["an unlisted key in a base snapshot", [entry("A", known({ ...snap(), run_ref: "x" } as LotSnapshot))], [rename("A")], []],
+    ["a lot without a base key", [{ lot_id: "A", execution_refs: [] }], [rename("A")], []],
+    ["a lot the mutation does not touch", [good(), entry("B")], [rename("A")], []],
+    ["a touched lot left out", [good()], [], [move(["x"], "A", "B")]],
+    ["a new base without its creation", [entry("A", { kind: "new" })], [rename("A")], []],
+    ["a creation over a known base", [good()], [create("A")], []],
+    ["a change after the closure", [good()], [close("A"), rename("A")], []],
+    ["a metadata change of the default queue", [{ lot_id: "default" }], [rename("default")], []],
+    ["a default queue operation without its revision", [{ lot_id: "default" }], [], [{ op: "clear", lot_id: "default" }]],
+    ["a base wave holding a card outside the lot", [entry("A", known(snap({ waves: [["elsewhere"]] })))], [rename("A")], []],
+    ["a malformed card id", [good()], [], [{ op: "remove", lot_id: "A", ids: ["no spaces"] }]],
+    ["an untrimmed name", [good()], [{ op: "rename", lot_id: "A", name: " padded " }], []],
+  ])("%s is refused", (_, lots, meta, ops) => {
+    expect(parseAutonomousDelta(lots, meta, ops)).toMatchObject({ ok: false, code: "malformed" });
+  });
+
+  test("an author is read up to 128 characters and no further, in a creation and in a base", () => {
+    const written = (length: number) => {
+      const created_by = "a".repeat(length);
+      return [
+        parseAutonomousDelta([entry("N", { kind: "new" })], [{ ...create("N"), created_by }], []).ok,
+        parseAutonomousDelta([entry("A", known(snap({ created_by })))], [rename("A")], []).ok,
+      ];
+    };
+
+    expect([written(128), written(129)]).toEqual([
+      [true, true],
+      [false, false],
+    ]);
+  });
+
+  test.each([
+    ["the exact ISO form", "2026-01-05T00:00:00.000Z", true],
+    ["a shortened form", "2026-01-05", false],
+    ["a form without milliseconds", "2026-01-05T00:00:00Z", false],
+    ["an offset", "2026-01-05T01:00:00.000+01:00", false],
+    ["trailing blanks", "2026-01-05T00:00:00.000Z ", false],
+    ["a parenthesised tail", "Jan 5 2026 (later)", false],
+    ["a month that does not exist", "2026-13-05T00:00:00.000Z", false],
+    ["a day its month lacks", "2026-02-30T00:00:00.000Z", false],
+    ["a six-digit year", "+010000-01-01T00:00:00.000Z", false],
+  ])("a date written as %s is read or refused", (_, date, read) => {
+    const snapshots = [snap({ created_at: date }), closed({ closed_at: date })];
+    const outcomes = [
+      parseAutonomousDelta([entry("N", { kind: "new" })], [{ ...create("N"), created_at: date }], []),
+      parseAutonomousDelta([entry("A")], [{ ...close("A"), closed_at: date }], []),
+      ...snapshots.map((seen) => parseAutonomousDelta([entry("A", known(seen))], [rename("A")], [])),
+    ];
+
+    expect(outcomes.map((outcome) => outcome.ok)).toEqual([read, read, read, read]);
+  });
+
+  test("more operations and metadata than one envelope carries are refused", () => {
+    const meta = Array.from({ length: 501 }, () => rename("A"));
+
+    expect(parseAutonomousDelta([good()], meta, [])).toMatchObject({ ok: false, code: "too_large" });
+  });
+
+  test("two envelopes differing only by a base or an execution have two texts", () => {
+    const text = (lots: unknown[]) => canonicalAutonomousDelta(PROJECT, delta(lots, [rename("A")], []));
+    const first = text([entry("A")]);
+
+    expect(text([entry("A", known(snap(), 2))])).not.toBe(first);
+    expect(text([entry("A", known(snap({ name: "seen" })))])).not.toBe(first);
+    expect(text([entry("A", known(snap()), ["run-a"])])).not.toBe(first);
+    expect(first).toStartWith('{"v":3,');
+  });
+
+  test("the order of lots, members and executions never changes the text", () => {
+    const text = (members: string[], refs: string[], flip: boolean) => {
+      const lots = [entry("A", known(snap({ members, waves: [members] })), refs), entry("B", known(lotB()))];
+      return canonicalAutonomousDelta(PROJECT, delta(flip ? [...lots].reverse() : lots, [rename("A"), rename("B")], []));
+    };
+
+    expect(text(["y", "x"], ["r2", "r1"], true)).toBe(text(["x", "y"], ["r1", "r2"], false));
+  });
+});
+
+describe("autonomous mutation: every collection and number is bounded", () => {
+  const ids = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `${prefix}-${i}`);
+  const accepted = (lots: unknown[], meta: unknown[], ops: unknown[]) => parseAutonomousDelta(lots, meta, ops).ok;
+  const seen = (over: Partial<LotSnapshot>) => accepted([entry("A", known(snap(over)))], [rename("A")], []);
+
+  test("a snapshot holds one wave per member at most, and no empty wave", () => {
+    expect(seen({ members: ["x", "y"], waves: [["x"], ["y"]] })).toBe(true);
+    expect(seen({ members: ["x", "y"], waves: [["x"], []] })).toBe(false);
+    expect(
+      parseAutonomousDelta([entry("A", known(snap({ members: ["x"], waves: [["x"], []] })))], [rename("A")], [])
+    ).toMatchObject({ ok: false, error: "a snapshot holds more waves than members" });
+  });
+
+  test("one lot lists 500 executions at most, its base and its own together", () => {
+    const listed = (own: number) =>
+      parseAutonomousDelta([entry("A", known(snap({ execution_refs: ids("seen", 250) })), ids("own", own))], [rename("A")], []);
+
+    expect(listed(250).ok).toBe(true);
+    expect(listed(251)).toMatchObject({ ok: false, code: "too_large" });
+    expect(accepted([entry("A", known(snap({ execution_refs: ids("run", 250) })), ids("run", 251))], [rename("A")], [])).toBe(true);
+  });
+
+  test("the lots of one mutation list 5000 cards and executions at most", () => {
+    const listed = (extra: number) => {
+      const lots = ids("lot", 10).map((lot_id, i) =>
+        entry(lot_id, known(snap({ members: ids(lot_id, i === 0 ? extra : 0), waves: [] })), ids(`run-${i}`, 500))
+      );
+      return parseAutonomousDelta(lots, ids("lot", 10).map(rename), []);
+    };
+
+    expect(listed(0).ok).toBe(true);
+    expect(listed(1)).toMatchObject({ ok: false, code: "too_large" });
+  });
+
+  test("a mutation lists 1000 lots at most", () => {
+    const empty = () => known(snap({ members: [], waves: [] }));
+    const ops = ids("card", 500).map((card, i) => move([card], `from-${i}`, `to-${i}`));
+    const lots = [...ids("from", 500), ...ids("to", 500)].map((lot_id) => entry(lot_id, empty()));
+
+    expect(parseAutonomousDelta(lots, [], ops).ok).toBe(true);
+    expect(parseAutonomousDelta([...lots, entry("one-more", empty())], [], ops)).toMatchObject({ ok: false, code: "too_large" });
+  });
+
+  test("operations and metadata count 500 together, and operations name 5000 cards", () => {
+    const renames = (count: number) => Array.from({ length: count }, () => rename("A"));
+    const named = (count: number) => parseAutonomousDelta([entry("A")], [], [move(ids("c", count), "A", null)]);
+
+    expect([accepted([entry("A")], renames(500), []), accepted([entry("A")], renames(501), [])]).toEqual([true, false]);
+    expect(named(5000).ok).toBe(true);
+    expect(named(5001)).toMatchObject({ ok: false, code: "too_large" });
+  });
+
+  test.each([
+    ["a lot id", (length: number) => accepted([entry("a".repeat(length))], [rename("a".repeat(length))], []), 64],
+    ["a member", (length: number) => seen({ members: ["m".repeat(length)], waves: [] }), 64],
+    ["an execution", (length: number) => accepted([entry("A", known(snap()), ["r".repeat(length)])], [rename("A")], []), 64],
+    ["a card of an operation", (length: number) => accepted([entry("A")], [], [{ op: "remove", lot_id: "A", ids: ["c".repeat(length)] }]), 64],
+    ["an anchor", (length: number) => accepted([entry("A")], [], [{ op: "join", lot_id: "A", ids: ["x"], anchor: "k".repeat(length) }]), 64],
+    ["a new name", (length: number) => accepted([entry("A")], [{ ...rename("A"), name: "n".repeat(length) }], []), 120],
+    ["a seen name", (length: number) => seen({ name: "n".repeat(length) }), 120],
+  ])("%s is read at its longest and no longer", (_, read, longest) => {
+    expect([read(longest), read(longest + 1)]).toEqual([true, false]);
+  });
+
+  test.each([
+    ["an upstream revision", (rev: number) => accepted([entry("A", { kind: "known", upstream_rev: rev, snapshot: snap() })], [rename("A")], [])],
+    ["a default queue revision", (rev: number) => accepted([{ lot_id: "default", expected_queue_rev: rev }], [], [{ op: "clear", lot_id: "default" }])],
+  ])("%s is a non-negative safe integer", (_, read) => {
+    expect([0, Number.MAX_SAFE_INTEGER, -1, Number.MAX_SAFE_INTEGER + 1, 1.5].map(read)).toEqual([true, true, false, false, false]);
+  });
+
+  test.each([
+    ["a created lot", (color: number) => accepted([entry("N", { kind: "new" })], [{ ...create("N"), color }], [])],
+    ["a seen lot", (color: number) => seen({ color })],
+  ])("the colour of %s stays inside the palette", (_, read) => {
+    expect([0, 7, -1, 8, 1.5].map(read)).toEqual([true, true, false, false, false]);
+  });
+
+  test("a refusal quotes an unlisted key up to 64 characters", () => {
+    const refused = parseAutonomousDelta([{ ...entry("A"), ["k".repeat(10_000)]: 1 }], [rename("A")], []);
+
+    expect(refused).toMatchObject({ ok: false, error: `lot takes no key '${"k".repeat(64)}'` });
+  });
+});
+
+const proposed = (mutation: AutonomousDelta, queue: string[][] | null = null) => {
+  const proposal = proposeLots(mutation, queue);
+  if (!proposal.ok) throw new Error(proposal.code);
+  return proposal;
+};
+
+describe("autonomous mutation: proposal", () => {
+  test("a transfer moves the card between the two base snapshots", () => {
+    const { lots } = proposed(transfer());
+
+    expect([lots.get("A"), lots.get("B")]).toEqual([
+      snap({ members: ["y"], waves: [["y"]] }),
+      { ...lotB(), members: ["x", "z"], waves: [["z"], ["x"]] },
+    ]);
+  });
+
+  test("a creation keeps the author and date it was written with, and a closure drops the colour", () => {
+    const made = proposed(delta([entry("N", { kind: "new" }, ["run-a"])], [create("N"), rename("N"), close("N")], []));
+
+    expect(made.lots.get("N")).toEqual({
+      name: "renamed",
+      color: null,
+      closed_at: "2026-02-01T00:00:00.000Z",
+      created_by: "deck",
+      created_at: "2026-01-05T00:00:00.000Z",
+      members: [],
+      waves: [],
+      execution_refs: ["run-a"],
+    });
+  });
+
+  test("an unknown base on one lot derives no proposal at all", () => {
+    const mutation = delta([entry("A"), entry("B", null)], [], [move(["x"], "A", "B")]);
+
+    expect(proposeLots(mutation, null)).toEqual({ ok: false, code: "unknown_base", lot_ids: ["B"] });
+  });
+
+  test.each([
+    ["a source the base does not show", [entry("A"), entry("B", known(lotB()))], [], [move(["z"], "A", "B")]],
+    [
+      "a card entering a lot seen closed",
+      [entry("A"), entry("B", known(closed({ members: ["z"], waves: [["z"]] })))],
+      [],
+      [move(["x"], "A", "B")],
+    ],
+    ["a rename of a lot seen closed", [entry("A", known(closed()))], [rename("A")], []],
+    ["a card held by two bases", [entry("A"), entry("B")], [rename("A"), rename("B")], []],
+    ["a card no base holds leaving a named lot", [entry("A")], [], [move(["stranger"], "A", null)]],
+  ])("%s is invalid", (_, lots, meta, ops) => {
+    expect(proposeLots(delta(lots, meta, ops), null)).toMatchObject({ ok: false, code: "invalid" });
+  });
+
+  test("default queue operations apply to the current queue, and are left out when it is not given", () => {
+    const mutation = delta(
+      [entry("A"), { lot_id: "default", expected_queue_rev: 4 }],
+      [],
+      [move(["x"], "A", "default"), { op: "place", lot_id: "default", ids: ["x"], before: "d1" }]
+    );
+
+    expect(proposed(mutation, [["d1"]]).default_waves).toEqual([["x"], ["d1"]]);
+    expect([proposed(mutation).default_waves, proposed(mutation).membership.get("x")]).toEqual([null, "default"]);
+  });
+});
+
+const card = (lot_id: string | null, queue: number | null, over: Partial<LotPlanCard> = {}): LotPlanCard => ({
+  lot_id,
+  queue,
+  terminal: false,
+  inactive: false,
+  directive: false,
+  ...over,
+});
+const upstreamCards = (over: Record<string, LotPlanCard> = {}) =>
+  new Map(Object.entries({ x: card("A", 1), y: card("A", 2), z: card("B", 1), ...over }));
+
+/** The plan of writing `written` of the proposal, by default every lot of it. */
+function plan(mutation: AutonomousDelta, cards = upstreamCards(), written?: string[], rev = 4, queue: string[][] | null = null) {
+  const proposal = proposed(mutation, queue);
+  const writes = new Map([...proposal.lots].filter(([id]) => !written || written.includes(id)));
+  return planApply(mutation, proposal, writes, cards, rev);
+}
+
+describe("autonomous mutation: apply plan", () => {
+  test("a transfer writes each changed card once, with its lot and rank", () => {
+    expect(plan(transfer())).toEqual({
+      ok: true,
+      moves: [
+        { id: "x", lot_id: "B", queue: 2 },
+        { id: "y", lot_id: "A", queue: 1 },
+      ],
+    });
+  });
+
+  test("a card moved upstream into an unlisted lot is not taken back", () => {
+    const stolen = upstreamCards({ x: card("C", 1) });
+
+    expect(plan(transfer(), stolen)).toEqual({ ok: false, code: "conflict", reasons: ["source"], lot_ids: ["A", "B", "C"] });
+  });
+
+  test("a card the upstream took out of its source is not moved", () => {
+    const released = upstreamCards({ x: card(null, null) });
+
+    expect(plan(transfer(), released)).toEqual({ ok: false, code: "conflict", reasons: ["source"], lot_ids: ["A", "B"] });
+  });
+
+  test.each(["A", "B"])("writing only lot %s of a transfer is refused as a conflict", (only) => {
+    expect(plan(transfer(), upstreamCards(), [only])).toMatchObject({ ok: false, code: "conflict", reasons: ["source"] });
+  });
+
+  test("a lot already holding the result needs no write", () => {
+    const settled = upstreamCards({ x: card("B", 2), y: card("A", 1) });
+
+    expect(plan(transfer(), settled, [])).toEqual({ ok: true, moves: [] });
+  });
+
+  test("a card the upstream added to a written lot is not dropped", () => {
+    const added = upstreamCards({ w: card("A", 3) });
+
+    expect(plan(transfer(), added)).toMatchObject({ ok: false, code: "conflict", reasons: ["source"] });
+  });
+
+  test("a terminal card of a written lot keeps the rank it holds", () => {
+    const base = snap({ members: ["x", "y", "old"] });
+    const mutation = delta([entry("A", known(base))], [], [{ op: "place", lot_id: "A", ids: ["y"], at: "start" }]);
+    const cards = upstreamCards({ old: card("A", 9, { terminal: true }) });
+
+    expect(plan(mutation, cards)).toEqual({
+      ok: true,
+      moves: [
+        { id: "x", lot_id: "A", queue: 2 },
+        { id: "y", lot_id: "A", queue: 1 },
+      ],
+    });
+  });
+
+  const leaving = (expected_queue_rev?: number) =>
+    delta(
+      [entry("B", known(lotB())), { lot_id: "default", ...(expected_queue_rev === undefined ? {} : { expected_queue_rev }) }],
+      [],
+      [move(["d1"], "default", "B")]
+    );
+
+  test("an unranked card leaves the default queue without its revision, a ranked one does not", () => {
+    expect(plan(leaving(), upstreamCards({ d1: card("default", null) }))).toEqual({
+      ok: true,
+      moves: [{ id: "d1", lot_id: "B", queue: null }],
+    });
+    expect(plan(leaving(), upstreamCards({ d1: card("default", 1) }))).toMatchObject({
+      ok: false,
+      code: "conflict",
+      reasons: ["default_queue"],
+    });
+  });
+
+  test("a ranked card leaves the default queue under its current revision, which renumbers the rest", () => {
+    const cards = upstreamCards({ d1: card("default", 1), d2: card("default", 2) });
+
+    expect(plan(leaving(4), cards, undefined, 4, [["d1"], ["d2"]])).toEqual({
+      ok: true,
+      moves: [
+        { id: "d1", lot_id: "B", queue: null },
+        { id: "d2", lot_id: "default", queue: 1 },
+      ],
+    });
+    expect(plan(leaving(3), cards)).toMatchObject({ ok: false, code: "conflict", reasons: ["default_queue"] });
+  });
+
+  test("a stale default revision stays a conflict when the anchor it named left the queue", () => {
+    const mutation = delta(
+      [entry("A"), { lot_id: "default", expected_queue_rev: 3 }],
+      [],
+      [move(["x"], "A", "default"), { op: "place", lot_id: "default", ids: ["x"], before: "gone" }]
+    );
+
+    expect(plan(mutation, upstreamCards({ gone: card(null, null) }))).toMatchObject({
+      ok: false,
+      code: "conflict",
+      reasons: ["default_queue"],
+    });
+  });
+
+  test("a default queue operation on a card the receiver holds elsewhere is a conflict", () => {
+    const mutation = delta([{ lot_id: "default", expected_queue_rev: 4 }], [], [
+      { op: "place", lot_id: "default", ids: ["d1"], at: "end" },
+    ]);
+
+    expect(plan(mutation, upstreamCards({ d1: card("B", null) }), undefined, 4, [])).toEqual({
+      ok: false,
+      code: "conflict",
+      reasons: ["source"],
+      lot_ids: ["B"],
+    });
+  });
+
+  test.each([
+    ["terminal", { terminal: true }],
+    ["inactive", { inactive: true }],
+  ])("ranking a card the upstream made %s is a conflict", (_, state) => {
+    const cards = upstreamCards({ x: card("A", null, state) });
+
+    expect(plan(transfer(), cards)).toMatchObject({ ok: false, code: "conflict", reasons: ["card_state"] });
+  });
+
+  test("a closure moves the open cards out in the same plan, and conflicts on one left behind", () => {
+    const emptied = delta([entry("A")], [close("A")], [move(["x", "y"], "A", null)]);
+    const leftBehind = delta([entry("A")], [close("A")], [move(["x"], "A", null)]);
+
+    expect(plan(emptied)).toEqual({
+      ok: true,
+      moves: [
+        { id: "x", lot_id: null, queue: null },
+        { id: "y", lot_id: null, queue: null },
+      ],
+    });
+    expect(plan(leftBehind)).toMatchObject({ ok: false, code: "conflict", reasons: ["card_state"] });
+    expect(plan(leftBehind, upstreamCards({ y: card("A", null, { terminal: true }) })).ok).toBe(true);
+  });
+
+  test("an unknown card and a directive entering a named lot are invalid, never conflicts", () => {
+    const missing = upstreamCards();
+    missing.delete("x");
+
+    expect(plan(transfer(), missing)).toMatchObject({ ok: false, code: "invalid", reason: "unknown_card", item_id: "x" });
+    expect(plan(transfer(), upstreamCards({ x: card("A", 1, { directive: true }) }))).toMatchObject({
+      ok: false,
+      code: "invalid",
+      reason: "lot_directive",
+      item_id: "x",
+    });
+  });
+
+  test("a directive moved into the default queue stays alone in its wave", () => {
+    const mutation = delta(
+      [entry("A"), { lot_id: "default", expected_queue_rev: 4 }],
+      [],
+      [move(["x"], "A", "default"), { op: "join", lot_id: "default", ids: ["x"], anchor: "d1" }]
+    );
+    const cards = upstreamCards({ x: card("A", 1, { directive: true }), d1: card("default", 1) });
+
+    expect(plan(mutation, cards, undefined, 4, [["d1"]])).toMatchObject({ ok: false, code: "invalid", reason: "directive_wave" });
+  });
+});
+
+describe("tombstone", () => {
+  test("a purged lot conflicts, unless an arbitrated restoration brought it back closed", () => {
+    const restored = (snapshot: LotSnapshot) => ({ upstream_rev: 7, snapshot });
+
+    expect([
+      judgeTombstone(false, null),
+      judgeTombstone(true, null),
+      judgeTombstone(true, restored(snap())),
+      judgeTombstone(true, restored(closed())),
+    ]).toEqual([null, "purged", "purged", null]);
   });
 });
 
