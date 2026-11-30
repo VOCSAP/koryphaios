@@ -159,6 +159,70 @@ test("the sender context columns extend an older messages table twice over and l
   });
 });
 
+test("the offline lot tables, columns and index are added to an older database, twice over", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cp-legacy-lot-sync-"));
+  seededDirs.push(dir);
+  const dbPath = join(dir, "peers.db");
+  const first = await startBroker({ CLAUDE_PEERS_DB: dbPath });
+  brokers.push(first);
+  first.proc.kill();
+  await first.proc.exited;
+
+  const added = ["roadmap_lot_sync_state", "roadmap_lot_facts", "roadmap_sync_conflicts", "roadmap_lot_tombstones"];
+  const downgrade = openBrokerDb(dbPath);
+  downgrade.run("DROP TRIGGER IF EXISTS roadmap_lot_tombstone_ad");
+  for (const table of added) downgrade.run(`DROP TABLE ${table}`);
+  downgrade.run("DROP INDEX idx_roadmap_lot_executions_ref");
+  downgrade.run("ALTER TABLE roadmap_lot_executions DROP COLUMN execution_ref");
+  downgrade.run("ALTER TABLE roadmap_queue_outbox DROP COLUMN bases");
+  downgrade.run(
+    `INSERT INTO roadmap_lot_executions
+       (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id, started_at)
+     VALUES ('github.com/test/legacy', 'lot', 1, 'closed', 'op', 'g', 'run', 'ref', 'peer', 'then')`
+  );
+  downgrade.close();
+
+  const b1 = await startBroker({ CLAUDE_PEERS_DB: dbPath });
+  const b2 = await startBroker({ CLAUDE_PEERS_DB: dbPath });
+  brokers.push(b2, b1);
+
+  const db = openBrokerDb(dbPath);
+  try {
+    const columns = (table: string) =>
+      (db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((column) => column.name);
+    expect(added.filter((table) => columns(table).length === 0)).toEqual([]);
+    expect(db.query("SELECT tbl_name FROM sqlite_master WHERE type = 'trigger' AND name = 'roadmap_lot_tombstone_ad'").all()).toEqual([
+      { tbl_name: "roadmap_lots" },
+    ]);
+    expect(columns("roadmap_queue_outbox")).toContain("bases");
+    expect(db.query("SELECT epoch, execution_ref FROM roadmap_lot_executions").all()).toEqual([
+      { epoch: 1, execution_ref: null },
+    ]);
+
+    const execution = (epoch: number, ref: string | null) =>
+      db.run(
+        `INSERT INTO roadmap_lot_executions
+           (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id, started_at, execution_ref)
+         VALUES ('github.com/test/legacy', 'lot', ?, 'closed', 'op', 'g', 'run', 'ref', 'peer', 'then', ?)`,
+        [epoch, ref]
+      );
+    execution(2, null);
+    execution(3, "execution-a");
+    expect(() => execution(4, "execution-a")).toThrow("UNIQUE");
+
+    const fact = (fingerprint: string) =>
+      db.run(
+        `INSERT INTO roadmap_lot_facts (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload)
+         VALUES ('fact', ?, 'broker', 'github.com/test/legacy', 'lot', 'execution-a', 'close', '[]', '{}')`,
+        [fingerprint]
+      );
+    fact("first");
+    expect(() => fact("second")).toThrow("UNIQUE");
+  } finally {
+    db.close();
+  }
+}, 30_000);
+
 test("migration adds claude_cli_pid column to peers", async () => {
   const b = await startBroker();
   brokers.push(b);

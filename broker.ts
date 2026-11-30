@@ -1348,6 +1348,72 @@ db.run(`
   )
 `);
 
+try {
+  db.run("ALTER TABLE roadmap_lot_executions ADD COLUMN execution_ref TEXT");
+} catch (e) {
+  const msg = e instanceof Error ? e.message : String(e);
+  if (!msg.includes("duplicate column name")) log.error(`migration: ${msg}`);
+}
+db.run(
+  "CREATE UNIQUE INDEX IF NOT EXISTS idx_roadmap_lot_executions_ref ON roadmap_lot_executions(execution_ref) WHERE execution_ref IS NOT NULL"
+);
+
+// Reconciliation of a named lot processed apart from the upstream. A null base
+// is an unknown one, never an empty lot.
+db.run(`
+  CREATE TABLE IF NOT EXISTS roadmap_lot_sync_state (
+    project_key TEXT NOT NULL,
+    lot_id TEXT NOT NULL,
+    coordination_rev INTEGER NOT NULL DEFAULT 0,
+    upstream_rev INTEGER,
+    base TEXT,
+    local_state TEXT,
+    remote_state TEXT,
+    PRIMARY KEY (project_key, lot_id)
+  )
+`);
+// Public observations of executions: they grant nothing here. `seq` is this
+// database's own cursor, `fact_id` the identity shared between brokers.
+db.run(`
+  CREATE TABLE IF NOT EXISTS roadmap_lot_facts (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    fact_id TEXT NOT NULL UNIQUE,
+    fingerprint TEXT NOT NULL,
+    origin_broker_id TEXT NOT NULL,
+    project_key TEXT NOT NULL,
+    lot_id TEXT NOT NULL,
+    execution_ref TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    parents TEXT NOT NULL,
+    frontier TEXT,
+    payload TEXT NOT NULL
+  )
+`);
+db.run(`
+  CREATE TABLE IF NOT EXISTS roadmap_sync_conflicts (
+    conflict_id TEXT PRIMARY KEY,
+    project_key TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    lot_ids TEXT NOT NULL,
+    card_ids TEXT NOT NULL,
+    bases TEXT NOT NULL,
+    branches TEXT NOT NULL,
+    reasons TEXT NOT NULL
+  )
+`);
+// Written by a delete trigger and purged by nothing: it tells a purged lot apart
+// from one never seen, and decides nothing.
+db.run(`
+  CREATE TABLE IF NOT EXISTS roadmap_lot_tombstones (
+    project_key TEXT NOT NULL,
+    lot_id TEXT NOT NULL,
+    closed_at TEXT NOT NULL,
+    final_queue_rev INTEGER NOT NULL,
+    deleted_at TEXT NOT NULL,
+    PRIMARY KEY (project_key, lot_id)
+  )
+`);
+
 // Replication columns (DESIGN-OFFLINE-REPLICA §3.1). `rev` is the pull cursor
 // (bumped by ANY tracked write), `content_rev` versions the fifteen content
 // columns alone, and the sync_* group is the replica's reconciliation state
@@ -1582,7 +1648,7 @@ db.run(`
 `);
 // Added to a journal that may hold entries: those read as version 1, on the
 // default lot (a null `lots`).
-for (const column of ["version INTEGER NOT NULL DEFAULT 1", "lots TEXT", "expected_lot_revs TEXT"]) {
+for (const column of ["version INTEGER NOT NULL DEFAULT 1", "lots TEXT", "expected_lot_revs TEXT", "bases TEXT"]) {
   try {
     db.run(`ALTER TABLE roadmap_queue_outbox ADD COLUMN ${column}`);
   } catch (e) {
@@ -1640,6 +1706,7 @@ for (const name of [
   "roadmap_fts_ai",
   "roadmap_fts_ad",
   "roadmap_fts_au",
+  "roadmap_lot_tombstone_ad",
 ]) {
   db.run(`DROP TRIGGER IF EXISTS ${name}`);
 }
@@ -1761,6 +1828,21 @@ const REFUSE_RANK_WITHOUT_LOT = `
   END`;
 db.run(`CREATE TRIGGER roadmap_lot_guard_bi BEFORE INSERT ON roadmap_items ${REFUSE_RANK_WITHOUT_LOT}`);
 db.run(`CREATE TRIGGER roadmap_lot_guard_bu BEFORE UPDATE OF queue, lot_id ON roadmap_items ${REFUSE_RANK_WITHOUT_LOT}`);
+
+// In the database so that a broker which knows nothing of the tombstone still
+// leaves one. A purged id can be imported and purged again: the latest wins.
+db.run(`
+  CREATE TRIGGER roadmap_lot_tombstone_ad AFTER DELETE ON roadmap_lots
+  WHEN old.closed_at IS NOT NULL
+  BEGIN
+    INSERT INTO roadmap_lot_tombstones (project_key, lot_id, closed_at, final_queue_rev, deleted_at)
+    VALUES (old.project_key, old.id, old.closed_at,
+      COALESCE((SELECT rev FROM roadmap_queue_state WHERE project_key = old.project_key AND lot_id = old.id), 0),
+      strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ON CONFLICT(project_key, lot_id) DO UPDATE SET closed_at = excluded.closed_at,
+      final_queue_rev = excluded.final_queue_rev, deleted_at = excluded.deleted_at;
+  END
+`);
 
 // Lock scope is replica-only state, so all three lock triggers are gated on
 // the mode AND on the applying flag: a scope the replication pass itself wrote

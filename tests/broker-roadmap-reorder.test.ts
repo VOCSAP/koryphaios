@@ -1334,7 +1334,72 @@ test.each([
   }
 
   expect(stored()).toEqual(before);
+  expect(tombstonesOf(old.lot)).toEqual([]);
   expect((await purge()).purged_lots).toBe(1);
+});
+
+const tombstonesOf = (lot: string, dbPath?: string) =>
+  rowsOn(
+    "SELECT project_key, lot_id, closed_at, final_queue_rev FROM roadmap_lot_tombstones WHERE lot_id = ?",
+    [lot],
+    dbPath
+  );
+
+test("a purged lot leaves its closing date and its queue revision once the cards left, replaced by a later purge of the id", async () => {
+  const project = "github.com/test/lot-expiry-tombstone";
+  await purge();
+  const old = await closedLot(project, 31);
+  const rev = () =>
+    (rowsOn("SELECT rev FROM roadmap_queue_state WHERE project_key = ? AND lot_id = ?", [project, old.lot])[0] as { rev: number }).rev;
+  const closedAt = () => (rowsOn("SELECT closed_at FROM roadmap_lots WHERE id = ?", [old.lot])[0] as { closed_at: string }).closed_at;
+  const [revBefore, firstClosing] = [rev(), closedAt()];
+
+  expect((await purge()).purged_lots).toBe(1);
+
+  expect(rev()).toBeGreaterThan(revBefore);
+  expect(tombstonesOf(old.lot)).toEqual([
+    { project_key: project, lot_id: old.lot, closed_at: firstClosing, final_queue_rev: rev() },
+  ]);
+
+  const secondClosing = daysAgo(40);
+  seedClosedLot(broker.dbPath, project, old.lot, secondClosing);
+  seedClosedLot(broker.dbPath, project, "never-held-a-card", secondClosing);
+
+  expect((await purge()).purged_lots).toBe(2);
+  expect(tombstonesOf(old.lot)).toEqual([
+    { project_key: project, lot_id: old.lot, closed_at: secondClosing, final_queue_rev: rev() },
+  ]);
+  expect(tombstonesOf("never-held-a-card")).toEqual([
+    { project_key: project, lot_id: "never-held-a-card", closed_at: secondClosing, final_queue_rev: 0 },
+  ]);
+});
+
+test("the database marks a closed lot any writer deletes, never an open one, and nothing for a delete rolled back", () => {
+  const project = "github.com/test/lot-tombstone-trigger";
+  const closedAt = daysAgo(2);
+  seedClosedLot(broker.dbPath, project, "deleted-by-hand", closedAt);
+  seedClosedLot(broker.dbPath, project, "delete-undone", closedAt);
+  seedClosedLot(broker.dbPath, project, "open-one", closedAt);
+  sqlOnBroker("UPDATE roadmap_lots SET closed_at = NULL WHERE id = 'open-one'");
+
+  sqlOnBroker("DELETE FROM roadmap_lots WHERE id IN ('deleted-by-hand', 'open-one')");
+  const db = openBrokerDb(broker.dbPath);
+  try {
+    expect(() =>
+      db.transaction(() => {
+        db.run("DELETE FROM roadmap_lots WHERE id = 'delete-undone'");
+        expect(db.query("SELECT 1 FROM roadmap_lot_tombstones WHERE lot_id = 'delete-undone'").all()).toHaveLength(1);
+        throw new Error("undo");
+      })()
+    ).toThrow("undo");
+  } finally {
+    db.close();
+  }
+
+  expect(tombstonesOf("deleted-by-hand")).toEqual([
+    { project_key: project, lot_id: "deleted-by-hand", closed_at: closedAt, final_queue_rev: 0 },
+  ]);
+  expect([tombstonesOf("open-one"), tombstonesOf("delete-undone")]).toEqual([[], []]);
 });
 
 test("a broker starts even when the closed lot sweep cannot read the lots", async () => {
@@ -1375,6 +1440,7 @@ test("a broker starts over a lot it cannot purge, and purges the rest", async ()
     second = await startBroker({ CLAUDE_PEERS_DB: first.dbPath });
 
     expect(rowsOn("SELECT id FROM roadmap_lots", [], first.dbPath)).toEqual([{ id: "stuck-lot" }]);
+    expect(rowsOn("SELECT lot_id FROM roadmap_lot_tombstones", [], first.dbPath)).toEqual([{ lot_id: "other-lot" }]);
     expect(brokerLog(second).filter((line) => line.includes("stuck-lot") && line.includes("injected"))).toHaveLength(1);
   } finally {
     if (second) await stopBroker(second);

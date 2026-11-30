@@ -100,12 +100,16 @@ const EXPECTED_PROJECT_KEY_TABLES = [
   "roadmap_items",
   "roadmap_lot_dispatched",
   "roadmap_lot_executions",
+  "roadmap_lot_facts",
   "roadmap_lot_participants",
+  "roadmap_lot_sync_state",
+  "roadmap_lot_tombstones",
   "roadmap_lots",
   "roadmap_queue_outbox",
   "roadmap_queue_receipts",
   "roadmap_queue_state",
   "roadmap_queue_upstream",
+  "roadmap_sync_conflicts",
 ];
 
 function insertRoadmapItem(db: Database, id: string, projectKey: string): void {
@@ -192,6 +196,32 @@ test("an instance binding is lowered together with the run credential it is comp
   const token = db.query<{ project_key: string }, []>("SELECT project_key FROM approval_session_tokens WHERE token_id = 'run-token'").get();
   expect(binding?.project_key).toBe("github.com/vocsap/koryphaios");
   expect(binding?.project_key, "the binding and its credential still compare equal").toBe(token?.project_key);
+});
+
+test("the offline lot tables are lowered with the others", () => {
+  const db = seededDb();
+  const mixed = "github.com/VOCSAP/koryphaios";
+  db.run("INSERT INTO roadmap_lot_sync_state (project_key, lot_id) VALUES (?, 'lot')", [mixed]);
+  db.run(
+    `INSERT INTO roadmap_lot_facts (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload)
+     VALUES ('fact', 'print', 'broker', ?, 'lot', 'run', 'close', '[]', '{}')`,
+    [mixed]
+  );
+  db.run(
+    "INSERT INTO roadmap_lot_tombstones (project_key, lot_id, closed_at, final_queue_rev, deleted_at) VALUES (?, 'lot', 'then', 0, 'now')",
+    [mixed]
+  );
+  db.run(
+    `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
+     VALUES ('conflict', ?, 1, '[]', '[]', '[]', '[]', '[]')`,
+    [mixed]
+  );
+
+  expect(migrateAll(db, true).status).toBe("written");
+
+  for (const table of ["roadmap_lot_sync_state", "roadmap_lot_facts", "roadmap_lot_tombstones", "roadmap_sync_conflicts"]) {
+    expect(db.query(`SELECT project_key FROM ${table}`).all(), table).toEqual([{ project_key: mixed.toLowerCase() }]);
+  }
 });
 
 test("discovery finds every real project_key-bearing table in broker.ts's schema, none else", () => {
