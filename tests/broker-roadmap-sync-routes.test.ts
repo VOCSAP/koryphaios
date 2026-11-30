@@ -18,6 +18,7 @@ import {
   openBrokerDb,
   seedLotExecution,
 } from "./_helper.ts";
+import { COUNT_QUERIES_HEADER, QUERY_COUNT_HEADER } from "./_query-count.ts";
 import { buildRoadmapAppendHeader } from "../shared/roadmap-append.ts";
 import { ROADMAP_TITLE_MAX } from "../shared/roadmap-title.ts";
 import {
@@ -192,7 +193,10 @@ beforeAll(async () => {
       CLAUDE_PEERS_OFFLINE_REPLICA: "1",
       CLAUDE_PEERS_SYNC_TICK_MS: "60000",
     }),
-    startBroker({ CLAUDE_PEERS_LOT_OFFLINE: "1" }),
+    startPlainBroker(
+      { CLAUDE_PEERS_BROKER_TOKEN: TOKEN, CLAUDE_PEERS_SERVE_REPLICAS: "1", CLAUDE_PEERS_LOT_OFFLINE: "1" },
+      { command: ["bun", "--preload", "./tests/_query-count.ts", "broker.ts"] }
+    ),
     startPlainBroker({ CLAUDE_PEERS_SERVE_REPLICAS: "1", CLAUDE_PEERS_LOT_OFFLINE: "1" }),
   ]);
 }, 30_000);
@@ -5548,4 +5552,328 @@ test("a conflict holds 4 MiB of branches at most, reached before its branch boun
   expect(answers.at(-1)).toEqual([409, "lot_conflict_full"]);
   expect(answers.length).toBeLessThan(16);
   expect(conflictsOf(project)[0]!.branches).toBe(answers.length - 1);
+}, 30_000);
+
+// ----- what a resolution of a lot conflict is written over, and the lot it keeps -----
+
+const purgeLot = (project: string, lotId: string, closed_at: string) => {
+  lotSql(offline, "UPDATE roadmap_items SET lot_id = NULL, queue = NULL WHERE project_key = ? AND lot_id = ?", project, lotId);
+  lotSql(offline, "UPDATE roadmap_lots SET closed_at = ?, color = NULL WHERE project_key = ? AND id = ?", closed_at, project, lotId);
+  lotSql(offline, "DELETE FROM roadmap_lots WHERE project_key = ? AND id = ?", project, lotId);
+};
+
+const remakeClosedLot = (project: string, lotId: string, closed_at: string) =>
+  lotSql(
+    offline,
+    `INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at, color)
+     VALUES (?, ?, 'lot', 'deck', '2026-01-01T00:00:00.000Z', ?, NULL)`,
+    project,
+    lotId,
+    closed_at
+  );
+
+const keepLot = (project: string, lotId: string, kept_at: string | null) =>
+  lotSql(offline, "UPDATE roadmap_lot_sync_state SET kept_at = ? WHERE project_key = ? AND lot_id = ?", kept_at, project, lotId);
+
+test("a conflict in detail shows where each of its lots stands, a purged or never held one included", async () => {
+  const { project, lot, card } = await offlineProject(
+    "current",
+    ["live", "gone", "again", "other"],
+    [
+      ["x", "live", 1],
+      ["y", "other", 1],
+      ["z", "other", 2],
+      ["d", "default", 1],
+    ]
+  );
+  const ran = (lotId: string, execution_ref: string) =>
+    lotSql(
+      offline,
+      `INSERT INTO roadmap_lot_facts (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload)
+       VALUES (?, 'print', 'replica-broker-one', ?, ?, ?, 'start', '[]', '{"epoch":1}')`,
+      `current-${execution_ref}`,
+      project,
+      lotId,
+      execution_ref
+    );
+  ran(lot("live"), "run-live");
+  ran(lot("other"), "run-other");
+  const closedAt = "2026-03-01T00:00:00.000Z";
+  purgeLot(project, lot("gone"), closedAt);
+  keepLot(project, lot("again"), closedAt);
+  purgeLot(project, lot("again"), closedAt);
+  const revise = (lotId: string, rev: number) =>
+    lotSql(
+      offline,
+      "UPDATE roadmap_lot_sync_state SET coordination_rev = ?, relayed_created_by = 'via:abcd1234:deck' WHERE project_key = ? AND lot_id = ?",
+      rev,
+      project,
+      lotId
+    );
+  revise(lot("live"), 41);
+  revise(lot("gone"), 42);
+  revise(lot("again"), 43);
+  const lotIds = [lot("live"), lot("gone"), lot("again"), lot("never"), lot("other")];
+  lotSql(
+    offline,
+    `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
+     VALUES ('current-conflict', ?, 1, ?, '[]', '[]', '[]', '[]')`,
+    project,
+    JSON.stringify(lotIds)
+  );
+  const queueRevOf = (lotId: string) =>
+    offlineRows<{ rev: number }>(offline, "SELECT rev FROM roadmap_queue_state WHERE project_key = ? AND lot_id = ?", project, lotId)[0]
+      ?.rev ?? 0;
+
+  const read = await readConflicts(offline, { project_key: project, lot_offline_protocol: 1, conflict_id: "current-conflict" });
+  const detail = read.body.lot_conflicts![0] as RoadmapLotConflictDetail;
+
+  const absent = (lotId: string, upstream_rev: number, purged: { closed_at: string } | null) => ({
+    lot_id: lotId,
+    upstream_rev,
+    queue_rev: queueRevOf(lotId),
+    snapshot: null,
+    purged,
+  });
+  expect(detail.current).toEqual([
+    {
+      lot_id: lot("live"),
+      upstream_rev: 41,
+      queue_rev: queueRevOf(lot("live")),
+      snapshot: {
+        name: "lot",
+        color: 0,
+        closed_at: null,
+        created_by: "via:abcd1234:deck",
+        created_at: "2026-01-01T00:00:00.000Z",
+        members: [card("x")],
+        waves: [[card("x")]],
+        execution_refs: ["run-live"],
+      },
+      purged: null,
+    },
+    absent(lot("gone"), 42, { closed_at: closedAt }),
+    absent(lot("again"), 43, { closed_at: closedAt }),
+    absent(lot("never"), 0, null),
+    expect.objectContaining({
+      lot_id: lot("other"),
+      queue_rev: queueRevOf(lot("other")),
+      snapshot: expect.objectContaining({
+        created_by: "deck",
+        members: [card("y"), card("z")],
+        waves: [[card("y")], [card("z")]],
+        execution_refs: ["run-other"],
+      }),
+    }),
+  ]);
+  expect(queueRevOf(lot("other"))).not.toBe(queueRevOf(lot("live")));
+  expect(queueRevOf(lot("live"))).toBeGreaterThan(0);
+  expect([detail.default_queue_rev, detail.default_queue_rev > 0]).toEqual([queueRevOf("default"), true]);
+}, 30_000);
+
+test("a mutation on a lot kept after its purge is judged on the lot, not on the tombstone", async () => {
+  const { project, lot, card } = await offlineProject(
+    "kept",
+    ["bare", "bare-to", "held", "held-to"],
+    [
+      ["a", null, null],
+      ["b", null, null],
+    ]
+  );
+  const closedAt = "2026-03-01T00:00:00.000Z";
+  const takeOut = async (from: string, name: string, kept: boolean) => {
+    purgeLot(project, lot(from), closedAt);
+    remakeClosedLot(project, lot(from), closedAt);
+    if (kept) keepLot(project, lot(from), new Date().toISOString());
+    lotSql(offline, "UPDATE roadmap_items SET status = 'done', lot_id = ? WHERE id = ?", lot(from), card(name));
+    const to = lot(`${from}-to`);
+    const ops = [moveCards([card(name)], lot(from), to)];
+    return mutate(envelope(project, [lotEntry(project, lot(from)), lotEntry(project, to)], [], ops));
+  };
+
+  const unkept = await takeOut("bare", "a", false);
+  const kept = await takeOut("held", "b", true);
+
+  expect([unkept.body.outcome, unkept.body.reasons]).toEqual(["conflict", ["purged"]]);
+  expect([kept.body.outcome, kept.body.reasons]).toEqual(["applied", undefined]);
+}, 30_000);
+
+/**
+ * A mutation whose conflict names `lots` lots: it moves from `src` to `dst` cards
+ * its base shows in `src`, each of them held here by a lot of its own.
+ */
+function wideMutation(project: string, prefix: string, lots: number) {
+  const cards = lots - 2;
+  const [src, dst] = [`${prefix}-src`, `${prefix}-dst`];
+  for (const id of [src, dst]) {
+    lotSql(
+      offline,
+      "INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at) VALUES (?, ?, 'wide', 'deck', '2026-01-01T00:00:00.000Z')",
+      project,
+      id
+    );
+  }
+  const numbered = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)";
+  lotSql(
+    offline,
+    `${numbered} INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at)
+     SELECT ?, ? || '-lot-' || i, 'wide', 'deck', '2026-01-01T00:00:00.000Z' FROM n`,
+    cards,
+    project,
+    prefix
+  );
+  lotSql(
+    offline,
+    `${numbered} INSERT INTO roadmap_items (id, project_key, kind, title, created_at, updated_at, lot_id)
+     SELECT ? || '-card-' || i, ?, 'feature', 'wide', datetime('now'), datetime('now'), ? || '-lot-' || i FROM n`,
+    cards,
+    prefix,
+    project,
+    prefix
+  );
+  const ids = Array.from({ length: cards }, (_, i) => `${prefix}-card-${i + 1}`);
+  const seen = seenLot(project, src);
+  const base = { ...seen, snapshot: { ...seen.snapshot, members: ids } };
+  return envelope(project, [lotEntry(project, src, base), lotEntry(project, dst)], [], [moveCards(ids, src, dst)]);
+}
+
+test("a mutation opens a conflict of 1000 lots, and one lot more is refused with nothing recorded", async () => {
+  const [fits, wider] = [queueProject("wide-fits"), queueProject("wide-over")];
+  const over = wideMutation(wider, "wider", 1001);
+  const lotsOfCards = () =>
+    offlineRows(offline, "SELECT id, lot_id FROM roadmap_items WHERE project_key = ? ORDER BY id", wider);
+  const [cardsBefore, refusedBefore] = [lotsOfCards(), (await conflictCounts()).refused];
+
+  const accepted = await mutate(wideMutation(fits, "fits", 1000));
+  const refused = await mutate(over);
+  const again = await mutate(over);
+
+  expect([accepted.status, accepted.body.outcome, conflictsOf(fits).map((c) => c.lots.length)]).toEqual([200, "conflict", [1000]]);
+  expect([refused.status, refused.body.code, again.status, again.body.code]).toEqual([
+    400,
+    "lot_conflict_too_wide",
+    400,
+    "lot_conflict_too_wide",
+  ]);
+  expect([conflictsOf(wider), receiptCount(offline, wider), lotsOfCards()]).toEqual([[], 0, cardsBefore]);
+  expect((await conflictCounts()).refused).toBe(refusedBefore + 2);
+  const detail = (
+    await readConflicts(offline, { project_key: fits, lot_offline_protocol: 1, conflict_id: conflictsOf(fits)[0]!.id })
+  ).body.lot_conflicts![0] as RoadmapLotConflictDetail;
+  expect([detail.current.length, detail.current.filter((c) => c.snapshot?.members.length === 1).length]).toEqual([1000, 998]);
+}, 30_000);
+
+test("a mutation joining conflicts is refused when their lots together pass 1000, and leaves them as they were", async () => {
+  const project = queueProject("wide-merge");
+  for (const prefix of ["first", "second", "third"]) {
+    expect((await mutate(wideMutation(project, prefix, prefix === "third" ? 300 : 600))).body.outcome).toBe("conflict");
+  }
+  const before = conflictsOf(project);
+  const receipts = receiptCount(offline, project);
+
+  const past = await unseen(project, ["first-src", "second-src"]);
+
+  expect([past.status, past.body.code]).toEqual([400, "lot_conflict_too_wide"]);
+  expect([conflictsOf(project), receiptCount(offline, project)]).toEqual([before, receipts]);
+  const within = await unseen(project, ["first-src", "third-src"]);
+  expect([within.body.outcome, conflictsOf(project).filter((c) => c.merged_into === null).map((c) => c.lots.length)]).toEqual([
+    "conflict",
+    [900, 600],
+  ]);
+}, 30_000);
+
+/** The answer of the offline broker to one request, with the number of statements it asked its database for. */
+async function counted(route: string, body: unknown) {
+  const res = await fetch(`${offline.url}${route}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}`, [COUNT_QUERIES_HEADER]: "1" },
+    body: JSON.stringify(body),
+  });
+  const queries = Number(res.headers.get(QUERY_COUNT_HEADER) ?? Number.NaN);
+  return { status: res.status, queries, body: (await res.json()) as MutationBody };
+}
+
+test("a conflict stored past 1000 lots is refused in detail before any of its lots is read", async () => {
+  const project = queueProject("stored-wide");
+  lotSql(
+    offline,
+    `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
+     SELECT 'stored-wide', ?, 1, json_group_array('stored-' || value), '[]', '[]', '[]', '[]'
+       FROM json_each(?)`,
+    project,
+    JSON.stringify(Array.from({ length: 1001 }, (_, i) => i))
+  );
+  const detail = (conflict_id: string) =>
+    counted("/roadmap/sync/conflicts", { project_key: project, lot_offline_protocol: 1, conflict_id });
+
+  const absent = await detail("no-such-conflict");
+  const wide = await detail("stored-wide");
+
+  expect([wide.status, wide.body.code, "lot_conflicts" in wide.body]).toEqual([409, "lot_conflict_too_wide", false]);
+  expect([absent.status, absent.queries > 0, wide.queries]).toEqual([404, true, absent.queries]);
+}, 30_000);
+
+test("a mutation is judged in as many reads for 1000 lots as for one", async () => {
+  /** `lots` lots, one base unknown so that nothing is replayed, and one card in no lot passing through them. */
+  const unreplayed = async (lots: number) => {
+    const { project, lot, card } = await offlineProject(`reads-${lots}`, [], [["x", null, null]]);
+    const ids = Array.from({ length: lots }, (_, i) => lot(`${i}`));
+    const seen = { name: "lot", color: 0, closed_at: null, created_by: "deck", created_at: "2026-01-01T00:00:00.000Z" };
+    const base = { kind: "known", upstream_rev: 1, snapshot: { ...seen, members: [], waves: [], execution_refs: [] } };
+    const entries = ids.map((id, i) => ({ lot_id: id, base: i === 0 ? null : base, execution_refs: [] }));
+    const ops =
+      lots === 1
+        ? [moveCards([card("x")], null, ids[0]!)]
+        : Array.from({ length: lots / 2 }, (_, i) => moveCards([card("x")], ids[2 * i]!, ids[2 * i + 1]!));
+    return counted("/roadmap/sync/queue-delta", envelope(project, entries, [], ops));
+  };
+  /** A card walked from lot to lot over known bases, replayed and compared against lots this broker never held. */
+  const replayed = async (lots: number) => {
+    const { project, lot, card } = await offlineProject(`walk-${lots}`, [], [["x", null, null]]);
+    const ids = Array.from({ length: lots }, (_, i) => lot(`${i}`));
+    const seen = { name: "lot", color: 0, closed_at: null, created_by: "deck", created_at: "2026-01-01T00:00:00.000Z" };
+    const entries = ids.map((id, i) => ({
+      lot_id: id,
+      base: { kind: "known", upstream_rev: 1, snapshot: { ...seen, members: i === 0 ? [card("x")] : [], waves: [], execution_refs: [] } },
+      execution_refs: [],
+    }));
+    const ops =
+      lots === 1
+        ? [moveCards([card("x")], ids[0]!, null)]
+        : Array.from({ length: lots - 1 }, (_, i) => moveCards([card("x")], ids[i]!, ids[i + 1]!));
+    return counted("/roadmap/sync/queue-delta", envelope(project, entries, [], ops));
+  };
+
+  const [one, thousand] = [await unreplayed(1), await unreplayed(1000)];
+  const [short, long] = [await replayed(1), await replayed(501)];
+
+  expect([one.body.reasons, thousand.body.reasons]).toEqual([["unknown_base"], ["unknown_base"]]);
+  expect([short.body.reasons, long.body.reasons]).toEqual([["remote_absent"], ["remote_absent"]]);
+  expect([one.queries > 0, thousand.queries]).toEqual([true, one.queries]);
+  expect([short.queries > 0, long.queries]).toEqual([true, short.queries]);
+}, 30_000);
+
+test("the closed lot sweep counts retention from the later of closure and keeping, which a new insert forgets", async () => {
+  const project = queueProject("kept-sweep");
+  const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+  for (const [lotId, closed_at, kept_at] of [
+    ["sweep-kept", ago(40), ago(1)],
+    ["sweep-kept-long-ago", ago(40), ago(31)],
+    ["sweep-closed-lately", ago(1), ago(31)],
+    ["sweep-never-kept", ago(40), null],
+    ["sweep-unreadable", ago(40), "some day"],
+  ] as const) {
+    remakeClosedLot(project, lotId, closed_at);
+    keepLot(project, lotId, kept_at);
+  }
+  const left = () =>
+    offlineRows<{ id: string }>(offline, "SELECT id FROM roadmap_lots WHERE project_key = ? ORDER BY id", project).map((row) => row.id);
+
+  const swept = await fetch(`${offline.url}/admin/purge-messages`, { headers: { authorization: `Bearer ${TOKEN}` } });
+
+  expect([swept.status, left()]).toEqual([200, ["sweep-closed-lately", "sweep-kept", "sweep-unreadable"]]);
+  remakeClosedLot(project, "sweep-kept-long-ago", ago(40));
+  expect(
+    offlineRows(offline, "SELECT kept_at FROM roadmap_lot_sync_state WHERE project_key = ? AND lot_id = 'sweep-kept-long-ago'", project)
+  ).toEqual([{ kept_at: null }]);
 }, 30_000);

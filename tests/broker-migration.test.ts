@@ -174,6 +174,7 @@ test("the offline lot tables, columns and index are added to an older database, 
     "roadmap_sync_conflicts",
     "roadmap_sync_conflict_lots",
     "roadmap_lot_tombstones",
+    "roadmap_lot_resolutions",
   ];
   const downgrade = openBrokerDb(dbPath);
   downgrade.run("DROP TRIGGER IF EXISTS roadmap_lot_tombstone_ad");
@@ -206,6 +207,7 @@ test("the offline lot tables, columns and index are added to an older database, 
       { tbl_name: "roadmap_lots" },
     ]);
     expect(columns("roadmap_queue_outbox")).toContain("bases");
+    expect(columns("roadmap_lot_sync_state")).toContain("kept_at");
     expect(columns("roadmap_lot_facts")).toContain("replica_id");
     expect(columns("roadmap_sync_conflicts").filter((column) => column === "created_seq" || column === "merged_into")).toEqual([
       "created_seq",
@@ -375,6 +377,7 @@ test("every lot of an older database gets a state row and a change number, twice
   }
   downgrade.run("DROP INDEX idx_roadmap_lot_sync_state_change");
   downgrade.run("ALTER TABLE roadmap_lot_sync_state DROP COLUMN change_seq");
+  downgrade.run("ALTER TABLE roadmap_lot_sync_state DROP COLUMN kept_at");
   for (const lot of ["b-moved", "a-unmoved"]) {
     downgrade.run(
       `INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at)
@@ -403,6 +406,7 @@ test("every lot of an older database gets a state row and a change number, twice
       { lot_id: "b-moved", coordination_rev: 7, change_seq: 2 },
       { lot_id: "c-without-a-lot", coordination_rev: 2, change_seq: 3 },
     ]);
+    expect(db.query("SELECT COUNT(*) AS n FROM roadmap_lot_sync_state WHERE kept_at IS NULL").get()).toEqual({ n: 3 });
   } finally {
     db.close();
   }

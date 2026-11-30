@@ -675,6 +675,9 @@ export function canonicalLotBase(raw: unknown): LotBase | null {
   return canonicalBase(readBase(raw));
 }
 
+const canonicalMeta = (change: LotDeltaMeta) =>
+  Object.fromEntries(META_KEYS[change.op].map((key) => [key, (change as unknown as Record<string, unknown>)[key]]));
+
 /** The text a version 3 envelope is hashed over: bases and executions included, the order of sets ignored. */
 export function canonicalAutonomousDelta(projectKey: string, delta: AutonomousDelta): string {
   const { ops } = JSON.parse(canonicalLotQueueDelta(projectKey, [], delta.ops)) as { ops: unknown[] };
@@ -689,9 +692,7 @@ export function canonicalAutonomousDelta(projectKey: string, delta: AutonomousDe
         execution_refs: sortedSet(lot.execution_refs),
       })),
     default_queue: delta.default_queue && { expected_queue_rev: delta.default_queue.expected_queue_rev ?? null },
-    meta: delta.meta.map((change) =>
-      Object.fromEntries(META_KEYS[change.op].map((key) => [key, (change as unknown as Record<string, unknown>)[key]]))
-    ),
+    meta: delta.meta.map(canonicalMeta),
     ops,
   });
 }
@@ -961,8 +962,8 @@ export interface LotResolutionState {
   };
   lot: (lot_id: string) => LotResolutionHeld;
   default_queue: { rev: number; waves: readonly (readonly string[])[] };
-  /** Every card of those lots, every card the resolution names and every ranked card of the default queue. */
-  cards: ReadonlyMap<string, LotPlanCard>;
+  /** Every card of those lots, every ranked card of the default queue and every card of `named`, which the resolution names. */
+  cards: (named: readonly string[]) => ReadonlyMap<string, LotPlanCard>;
 }
 
 export type LotResolutionOutcome =
@@ -998,6 +999,35 @@ function readResolution(raw: unknown) {
     if (new Set(named.map((entry) => entry.lot_id)).size !== named.length) throw new TypeError("a lot is listed twice");
   }
   return { lots, restore, meta: list(o.meta, "meta").map(readMeta), ops: list(o.ops, "ops") };
+}
+
+/**
+ * The text a resolution is digested from: what it decides, on which revision of
+ * which conflict. Who signs it and when play no part, nor does the order of the
+ * listed lots, of the restorations and of the cards they put back. Throws
+ * TypeError on a resolution outside its wire shape.
+ */
+export function canonicalLotResolution(request: {
+  project_key: string;
+  conflict_id: string;
+  revision: number;
+  resolution: unknown;
+}): string {
+  const { project_key, conflict_id, revision } = request;
+  const { lots, restore, meta, ops } = readResolution(request.resolution);
+  const parsed = parseLotQueueOps(ops);
+  if (!parsed.ok) throw new TypeError(parsed.error);
+  const byLot = <T extends { lot_id: string }>(entries: T[]): T[] => [...entries].sort((a, b) => (a.lot_id < b.lot_id ? -1 : 1));
+  return JSON.stringify({
+    v: 1,
+    project_key,
+    conflict_id,
+    revision,
+    lots: byLot(lots),
+    restore: byLot(restore).map(({ lot_id, members }) => ({ lot_id, members: sortedSet(members) })),
+    meta: meta.map(canonicalMeta),
+    ops: (JSON.parse(canonicalLotQueueDelta(project_key, [], parsed.ops)) as { ops: unknown[] }).ops,
+  });
 }
 
 /**
@@ -1129,7 +1159,8 @@ export function validateResolution(raw: unknown, state: LotResolutionState): Lot
   // A new lot exists to take offline work, so the cards of the conflict bound how many there are.
   const hollow = made.find((id) => proposal.lots.get(id)!.members.length === 0);
   if (hollow !== undefined) return refuse("invalid", `new lot '${hollow}' holds no card`, { lot_id: hollow });
-  const plan = planApply(delta, proposal, proposal.lots, state.cards, state.default_queue.rev);
+  const cards = state.cards(sortedSet([...operated, ...returned]));
+  const plan = planApply(delta, proposal, proposal.lots, cards, state.default_queue.rev);
   if (!plan.ok) {
     if (plan.code === "conflict") {
       const { reasons } = plan;

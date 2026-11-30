@@ -798,6 +798,12 @@ export interface RoadmapLotConflictDetail extends RoadmapLotConflictSummary {
   branches: (RoadmapLotMutationBranch | RoadmapLotFactBranch)[];
   /** How many stored bases and branches are left out because their grammar refuses them. */
   unreadable: number;
+  /**
+   * Where each lot of the conflict stands now, a purged or never held one included: `upstream_rev` is what a
+   * resolution sends back as `expected_upstream_rev`.
+   */
+  current: (RoadmapLotMutationState & { purged: { closed_at: string } | null })[];
+  default_queue_rev: number;
 }
 
 export interface RoadmapSyncPullResponse {
@@ -1027,7 +1033,8 @@ export type RoadmapLotMutationRefusalCode =
   | "lot_delta_too_large"
   | "lot_directive"
   | "lot_unknown_card"
-  | "lot_conflict_full";
+  | "lot_conflict_full"
+  | "lot_conflict_too_wide";
 
 /** A queue mutation the upstream refused: its cards were restored to the upstream's places and the entry is gone. */
 export interface RoadmapQueueOutboxRefusal {

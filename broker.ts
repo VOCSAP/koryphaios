@@ -1466,6 +1466,7 @@ for (const ddl of [
   "ALTER TABLE roadmap_sync_conflicts ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE roadmap_lot_tombstones ADD COLUMN seq INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE roadmap_lot_sync_state ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE roadmap_lot_sync_state ADD COLUMN kept_at TEXT",
 ]) {
   try {
     db.run(ddl);
@@ -1474,6 +1475,19 @@ for (const ddl of [
     if (!msg.includes("duplicate column name")) log.error(`migration: ${msg}`);
   }
 }
+
+// One row per resolution applied, kept for good: the retry of a lost answer reads it back.
+db.run(`
+  CREATE TABLE IF NOT EXISTS roadmap_lot_resolutions (
+    resolution_id TEXT PRIMARY KEY,
+    project_key TEXT NOT NULL,
+    conflict_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    response TEXT NOT NULL,
+    resolved_by TEXT NOT NULL,
+    resolved_at TEXT NOT NULL
+  )
+`);
 
 /** A conflict is open until it is merged into another one or resolved. The row must be aliased `c`. */
 const OPEN_CONFLICT = "c.merged_into IS NULL AND c.resolution_id IS NULL";
@@ -1992,9 +2006,9 @@ for (const [name, event, when, body] of [
     "roadmap_lot_coord_ai",
     "AFTER INSERT ON roadmap_lots",
     "1",
-    // A purged id inserted again is another row: it inherits no relayed creator.
+    // A purged id inserted again is another row: it inherits no relayed creator and no kept retention.
     `${BUMP_COORDINATION_REV("new.project_key", "new.id")}
-     UPDATE roadmap_lot_sync_state SET relayed_created_by = NULL
+     UPDATE roadmap_lot_sync_state SET relayed_created_by = NULL, kept_at = NULL
       WHERE project_key = new.project_key AND lot_id = new.id;`,
   ],
   [
@@ -3265,9 +3279,19 @@ function sweepClosedLots(nowMs: number = Date.now()): { purged: number; failures
   const swept = { purged: 0, failures: 0 };
   if (BROKER_MODE === "replica") return swept;
   const closed = db
-    .query(`SELECT project_key, id, closed_at FROM roadmap_lots WHERE ${IDLE_CLOSED_LOT}`)
-    .all() as Pick<RoadmapLot, "project_key" | "id" | "closed_at">[];
-  const expired = closed.filter((lot) => closedLotExpired(lot.closed_at, nowMs, CLOSED_LOT_TTL_DAYS));
+    .query(
+      `SELECT project_key, id, closed_at,
+          (SELECT s.kept_at FROM roadmap_lot_sync_state s
+            WHERE s.project_key = roadmap_lots.project_key AND s.lot_id = roadmap_lots.id) AS kept_at
+         FROM roadmap_lots WHERE ${IDLE_CLOSED_LOT}`
+    )
+    .all() as (Pick<RoadmapLot, "project_key" | "id" | "closed_at"> & { kept_at: string | null })[];
+  // Keeping a lot starts its retention again, so it expires once both dates have.
+  const expired = closed.filter(
+    (lot) =>
+      closedLotExpired(lot.closed_at, nowMs, CLOSED_LOT_TTL_DAYS) &&
+      (lot.kept_at === null || closedLotExpired(lot.kept_at, nowMs, CLOSED_LOT_TTL_DAYS))
+  );
   const drop = db.transaction((projectKey: string, lotId: string): void => {
     // updated_at stays: leaving an expired lot says nothing new about a card.
     db.run("UPDATE roadmap_items SET lot_id = NULL, queue = NULL WHERE project_key = ? AND lot_id = ?", [
@@ -10545,18 +10569,26 @@ function lotConflictDetail(row: LotConflictSummaryRow & { bases: string; branche
         id.startsWith("fact:") ? projectFactBranch(raw) : projectMutationBranch(row.project_key, raw)
       ) ?? []
   );
+  const summary = lotConflictSummary(row);
+  const snapshots = storedLotSnapshots(row.project_key, summary.lot_ids);
+  const purged = standingTombstones(row.project_key, summary.lot_ids, snapshots);
   return {
-    ...lotConflictSummary(row),
+    ...summary,
     bases,
     branches,
     unreadable: storedBases.length - bases.length + storedBranches.length - branches.length,
+    current: lotMutationStates(row.project_key, summary.lot_ids, snapshots).map((state) => ({
+      ...state,
+      purged: purged.get(state.lot_id) ?? null,
+    })),
+    default_queue_rev: queueRev(row.project_key),
   };
 }
 
+type SyncConflictsRefusal = { error: string; status: number; code?: RoadmapLotMutationRefusalCode };
+
 /** The upstream reading of the lot conflicts of a project: the open ones, or one in detail whatever its state. */
-function handleRoadmapSyncLotConflicts(
-  body: RoadmapSyncConflictsRequest
-): RoadmapSyncConflictsResponse | { error: string; status: number } {
+function handleRoadmapSyncLotConflicts(body: RoadmapSyncConflictsRequest): RoadmapSyncConflictsResponse | SyncConflictsRefusal {
   const route = "/roadmap/sync/conflicts";
   const refused = refuseWhenReplica(route) ?? requireServeReplicas(route) ?? requireBrokerToken(route);
   if (refused) return refused;
@@ -10582,6 +10614,13 @@ function handleRoadmapSyncLotConflicts(
     )
     .get(body.conflict_id, projectKey) as (LotConflictSummaryRow & { bases: string; branches: string }) | null;
   if (!row) return { error: "unknown lot conflict", status: 404 };
+  // A conflict stored before the bound held, judged before any lot of it is read.
+  const width = storedStrings(row.lot_ids).length;
+  if (width > LOT_CONFLICT_LOTS_MAX) {
+    const error = `lot conflict ${row.conflict_id} names ${width} lots, ${LOT_CONFLICT_LOTS_MAX} at most are shown`;
+    log.warn(`${route}: ${error}`);
+    return { error, status: 409, code: "lot_conflict_too_wide" };
+  }
   return { items: [], broker_id: BROKER_ID, lot_conflicts: [lotConflictDetail(row)] };
 }
 
@@ -10600,7 +10639,7 @@ const LOT_SHAPE_OPEN_PER_PROJECT = 64;
 const LOT_SHAPE_OPEN_PER_REPLICA = 32;
 const LOT_FACT_OPEN_PER_LOT = 16;
 const LOT_FACT_OPEN_PER_PROJECT = 256;
-/** Refusals for a full conflict or a full bound since this broker started. */
+/** Refusals for a full conflict, a full bound or a conflict too wide since this broker started. */
 let lotConflictRefusals = 0;
 
 /** Thrown inside the ingestion so that a batch overflowing a conflict, or opening one too many, writes nothing. */
@@ -11939,6 +11978,8 @@ const LOT_DELTA_BODY_MAX = 2_097_152;
 const LOT_DELTA_TEXT_MAX = 1_048_576;
 const LOT_CONFLICT_BRANCH_MAX = 16;
 const LOT_CONFLICT_BYTES_MAX = 4_194_304;
+// A resolution lists every lot of its conflict and a detail shows each: as many as one envelope lists at most.
+const LOT_CONFLICT_LOTS_MAX = 1000;
 const LOT_MUTATION_KEYS = ["replica_id", "project_key", "mutation_id", "version", "lots", "meta", "ops"];
 
 type LotMutationRefusal = {
@@ -11964,64 +12005,148 @@ class LotMutationConflictFull extends Error {
   }
 }
 
-/** The lot as this broker compares it: its canonical creator, every card of it and every execution it has heard of. */
-function storedLotSnapshot(projectKey: string, lotId: string): LotSnapshot | null {
-  const lot = db
-    .query("SELECT * FROM roadmap_lots WHERE project_key = ? AND id = ?")
-    .get(projectKey, lotId) as RoadmapLot | null;
-  if (!lot) return null;
-  const cards = db
-    .query("SELECT id, queue, status FROM roadmap_items WHERE project_key = ? AND lot_id = ? ORDER BY id")
-    .all(projectKey, lotId) as Pick<RoadmapRow, "id" | "queue" | "status">[];
-  const queued = cards.filter(
-    (card): card is typeof card & { queue: number } => card.queue !== null && !isTerminalStatus(card.status)
-  );
-  const executions = db
-    .query(
-      `SELECT execution_ref FROM roadmap_lot_executions WHERE project_key = ?1 AND lot_id = ?2 AND execution_ref IS NOT NULL
-       UNION SELECT execution_ref FROM roadmap_lot_facts WHERE project_key = ?1 AND lot_id = ?2 AND kind = 'start'
-       ORDER BY execution_ref`
-    )
-    .all(projectKey, lotId) as { execution_ref: string }[];
-  return {
-    name: lot.name,
-    color: lot.color,
-    closed_at: lot.closed_at,
-    created_by: lot.created_by,
-    created_at: lot.created_at,
-    members: cards.map((card) => card.id),
-    waves: queueToWaves(queued),
-    execution_refs: executions.map((row) => row.execution_ref),
-  };
+/** Thrown the same way when the conflict would name more lots than one resolution can carry. */
+class LotMutationConflictTooWide extends Error {
+  constructor(lots: number) {
+    super(`the conflict of this mutation would name ${lots} lots, ${LOT_CONFLICT_LOTS_MAX} at most`);
+  }
 }
 
-function lotMutationState(projectKey: string, lotId: string): RoadmapLotMutationState {
-  const state = db
-    .query("SELECT coordination_rev, relayed_created_by FROM roadmap_lot_sync_state WHERE project_key = ? AND lot_id = ?")
-    .get(projectKey, lotId) as { coordination_rev: number; relayed_created_by: string | null } | null;
-  const snapshot = storedLotSnapshot(projectKey, lotId);
-  return {
-    lot_id: lotId,
-    upstream_rev: state?.coordination_rev ?? 0,
-    queue_rev: lotQueueRev(projectKey, lotId),
-    snapshot: snapshot && { ...snapshot, created_by: state?.relayed_created_by ?? snapshot.created_by },
-  };
+function byLotId<T extends { lot_id: string }>(rows: readonly T[]): Map<string, T[]> {
+  const grouped = new Map<string, T[]>();
+  for (const row of rows) {
+    const held = grouped.get(row.lot_id);
+    if (held) held.push(row);
+    else grouped.set(row.lot_id, [row]);
+  }
+  return grouped;
+}
+
+/** Condition on `lot_id`: one of the lots bound as a JSON list. */
+const AMONG_LOTS = "IN (SELECT value FROM json_each(?2))";
+
+/**
+ * Each of these lots as this broker compares it, those it holds no row of left
+ * out: canonical creator, every card and every execution it has heard of. A
+ * fixed number of reads, however many lots are asked for.
+ */
+function storedLotSnapshots(projectKey: string, lotIds: readonly string[]): Map<string, LotSnapshot> {
+  const asked = JSON.stringify(lotIds);
+  const lots = db
+    .query(`SELECT * FROM roadmap_lots WHERE project_key = ?1 AND id ${AMONG_LOTS}`)
+    .all(projectKey, asked) as RoadmapLot[];
+  const cards = byLotId(
+    db
+      .query(`SELECT id, lot_id, queue, status FROM roadmap_items WHERE project_key = ?1 AND lot_id ${AMONG_LOTS} ORDER BY id`)
+      .all(projectKey, asked) as (Pick<RoadmapRow, "id" | "queue" | "status"> & { lot_id: string })[]
+  );
+  const executions = byLotId(
+    db
+      .query(
+        `SELECT lot_id, execution_ref FROM roadmap_lot_executions
+          WHERE project_key = ?1 AND lot_id ${AMONG_LOTS} AND execution_ref IS NOT NULL
+         UNION SELECT lot_id, execution_ref FROM roadmap_lot_facts
+          WHERE project_key = ?1 AND lot_id ${AMONG_LOTS} AND kind = 'start'
+         ORDER BY execution_ref`
+      )
+      .all(projectKey, asked) as { lot_id: string; execution_ref: string }[]
+  );
+  return new Map(
+    lots.map((lot) => {
+      const held = cards.get(lot.id) ?? [];
+      const queued = held.filter(
+        (card): card is typeof card & { queue: number } => card.queue !== null && !isTerminalStatus(card.status)
+      );
+      const snapshot: LotSnapshot = {
+        name: lot.name,
+        color: lot.color,
+        closed_at: lot.closed_at,
+        created_by: lot.created_by,
+        created_at: lot.created_at,
+        members: held.map((card) => card.id),
+        waves: queueToWaves(queued),
+        execution_refs: (executions.get(lot.id) ?? []).map((row) => row.execution_ref),
+      };
+      return [lot.id, snapshot];
+    })
+  );
+}
+
+/** The state of each of these lots as shown outside this database, in the order asked. */
+function lotMutationStates(
+  projectKey: string,
+  lotIds: readonly string[],
+  snapshots = storedLotSnapshots(projectKey, lotIds)
+): RoadmapLotMutationState[] {
+  const asked = JSON.stringify(lotIds);
+  const states = byLotId(
+    db
+      .query(
+        `SELECT lot_id, coordination_rev, relayed_created_by FROM roadmap_lot_sync_state
+          WHERE project_key = ?1 AND lot_id ${AMONG_LOTS}`
+      )
+      .all(projectKey, asked) as { lot_id: string; coordination_rev: number; relayed_created_by: string | null }[]
+  );
+  const queues = byLotId(
+    db
+      .query(`SELECT lot_id, rev FROM roadmap_queue_state WHERE project_key = ?1 AND lot_id ${AMONG_LOTS}`)
+      .all(projectKey, asked) as { lot_id: string; rev: number }[]
+  );
+  return lotIds.map((lotId) => {
+    const state = states.get(lotId)?.[0];
+    const snapshot = snapshots.get(lotId);
+    return {
+      lot_id: lotId,
+      upstream_rev: state?.coordination_rev ?? 0,
+      queue_rev: queues.get(lotId)?.[0]?.rev ?? 0,
+      snapshot: snapshot ? { ...snapshot, created_by: state?.relayed_created_by ?? snapshot.created_by } : null,
+    };
+  });
+}
+
+/** The tombstones still standing over these lot ids: a kept lot holding its id again, closed, has none. */
+function standingTombstones(
+  projectKey: string,
+  lotIds: readonly string[],
+  snapshots?: ReadonlyMap<string, LotSnapshot>
+): Map<string, { closed_at: string }> {
+  const rows = db
+    .query(
+      `SELECT t.lot_id, t.closed_at, s.coordination_rev AS kept_rev
+         FROM roadmap_lot_tombstones t LEFT JOIN roadmap_lot_sync_state s
+           ON s.project_key = t.project_key AND s.lot_id = t.lot_id AND s.kept_at IS NOT NULL
+        WHERE t.project_key = ?1 AND t.lot_id ${AMONG_LOTS}`
+    )
+    .all(projectKey, JSON.stringify(lotIds)) as { lot_id: string; closed_at: string; kept_rev: number | null }[];
+  const held =
+    snapshots ?? storedLotSnapshots(projectKey, rows.filter((row) => row.kept_rev !== null).map((row) => row.lot_id));
+  const standing = new Map<string, { closed_at: string }>();
+  for (const { lot_id, closed_at, kept_rev } of rows) {
+    const snapshot = held.get(lot_id);
+    const restored = kept_rev === null || !snapshot ? null : { upstream_rev: kept_rev, snapshot };
+    if (judgeTombstone(true, restored)) standing.set(lot_id, { closed_at });
+  }
+  return standing;
 }
 
 /** A base built from what this broker shows names the relayed creator: it is read back as the canonical one. */
 function withCanonicalCreators(projectKey: string, delta: AutonomousDelta): AutonomousDelta {
+  const seen = delta.lots.flatMap(({ lot_id, base }) => (base?.kind === "known" ? [[lot_id, base.snapshot.created_by]] : []));
+  const rows = db
+    .query(
+      `SELECT l.id AS lot_id, l.created_by FROM json_each(?2) seen
+         JOIN roadmap_lots l ON l.project_key = ?1 AND l.id = json_extract(seen.value, '$[0]')
+         JOIN roadmap_lot_sync_state s ON s.project_key = l.project_key AND s.lot_id = l.id
+        WHERE s.relayed_created_by = json_extract(seen.value, '$[1]')`
+    )
+    .all(projectKey, JSON.stringify(seen)) as { lot_id: string; created_by: string }[];
+  const canonical = new Map(rows.map((row) => [row.lot_id, row.created_by]));
   return {
     ...delta,
     lots: delta.lots.map((entry) => {
-      if (entry.base?.kind !== "known") return entry;
-      const held = db
-        .query(
-          `SELECT l.created_by FROM roadmap_lots l JOIN roadmap_lot_sync_state s ON s.project_key = l.project_key AND s.lot_id = l.id
-            WHERE l.project_key = ? AND l.id = ? AND s.relayed_created_by = ?`
-        )
-        .get(projectKey, entry.lot_id, entry.base.snapshot.created_by) as { created_by: string } | null;
-      if (!held) return entry;
-      return { ...entry, base: { ...entry.base, snapshot: { ...entry.base.snapshot, created_by: held.created_by } } };
+      const created_by = canonical.get(entry.lot_id);
+      if (entry.base?.kind !== "known" || created_by === undefined) return entry;
+      return { ...entry, base: { ...entry.base, snapshot: { ...entry.base.snapshot, created_by } } };
     }),
   };
 }
@@ -12132,6 +12257,7 @@ function recordLotConflict(
     [...tied.map((row) => ({ lot_ids: lists<string>([row], "lot_ids") })), { lot_ids: mutation.lot_ids }],
     mutation.lot_ids
   );
+  if (linked.length > LOT_CONFLICT_LOTS_MAX) throw new LotMutationConflictTooWide(linked.length);
   const branches = [...lists<object>(tied, "branches"), branch];
   const kept = JSON.stringify(branches);
   // The first base each lot was seen at stays: later gestures depend on it.
@@ -12254,16 +12380,14 @@ function settleAutonomousMutation(
 
   const reasons = new Set<RoadmapLotMutationReason>(proposal.ok ? [] : ["unknown_base"]);
   const writes = new Map<string, LotSnapshot>();
-  const stored = new Map(namedLots.map((id) => [id, storedLotSnapshot(projectKey, id)]));
+  const snapshots = storedLotSnapshots(projectKey, namedLots);
+  const stored = new Map(namedLots.map((id) => [id, snapshots.get(id) ?? null]));
   let merged = false;
   if (proposal.ok) {
+    const purged = standingTombstones(projectKey, namedLots, snapshots);
     for (const { lot_id, base } of delta.lots) {
-      const tombstoned = db
-        .query("SELECT 1 FROM roadmap_lot_tombstones WHERE project_key = ? AND lot_id = ?")
-        .get(projectKey, lot_id);
-      const purged = judgeTombstone(tombstoned !== null, null);
-      if (purged) {
-        reasons.add(purged);
+      if (purged.has(lot_id)) {
+        reasons.add("purged");
         continue;
       }
       const local = proposal.lots.get(lot_id)!;
@@ -12377,7 +12501,7 @@ function settleAutonomousMutation(
     payload_hash: payloadHash,
     outcome: conflicted ? "conflict" : merged ? "merged" : "applied",
     ...(conflictId === undefined ? {} : { conflict_id: conflictId, reasons: [...reasons].sort() }),
-    lots: namedLots.map((id) => lotMutationState(projectKey, id)),
+    lots: lotMutationStates(projectKey, namedLots),
     ...(delta.default_queue ? { default_queue_rev: queueRev(projectKey) } : {}),
     items: conflicted ? [] : moves.map((move) => rowToSyncRow(getRoadmapRow(move.id)!)),
     replayed: false,
@@ -12433,6 +12557,11 @@ function applyAutonomousLotMutation(
     if (error instanceof LotMutationConflictFull) {
       lotConflictRefusals += 1;
       return refused({ error: error.message, status: 409, code: "lot_conflict_full" });
+    }
+    // An integrity refusal, not a full bound to retry against: the same envelope stays too wide.
+    if (error instanceof LotMutationConflictTooWide) {
+      lotConflictRefusals += 1;
+      return refused({ error: error.message, status: 400, code: "lot_conflict_too_wide" });
     }
     log.error(`${route}: v3 lot mutation write failed`, error);
     return { error: "queue delta write failed", status: 500 };
@@ -12632,7 +12761,7 @@ function handleRoadmapSyncStatus(): RoadmapSyncStatus {
  */
 function handleRoadmapSyncConflicts(
   body: RoadmapSyncConflictsRequest
-): RoadmapSyncConflictsResponse | { error: string; status: number } {
+): RoadmapSyncConflictsResponse | SyncConflictsRefusal {
   if (LOT_OFFLINE_UPSTREAM && body.lot_offline_protocol === 1) return handleRoadmapSyncLotConflicts(body);
   const refused = requireReplica("/roadmap/sync/conflicts");
   if (refused) return refused;
@@ -19526,7 +19655,7 @@ const server = Bun.serve<WsData>({
         case "/roadmap/sync/conflicts": {
           const result = handleRoadmapSyncConflicts(body as RoadmapSyncConflictsRequest);
           if ("error" in result) {
-            return Response.json({ error: result.error }, { status: result.status });
+            return Response.json({ error: result.error, code: result.code }, { status: result.status });
           }
           return Response.json(result);
         }

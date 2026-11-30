@@ -5,6 +5,7 @@ import {
   adoptPull,
   canonicalAutonomousDelta,
   canonicalLotFact,
+  canonicalLotResolution,
   compareLot,
   freezeBase,
   judgeFact,
@@ -935,7 +936,9 @@ function resolving(
     },
     lot: (id) => lots[id] ?? NEVER_HELD,
     default_queue: { rev: 4, waves: over.waves ?? [] },
-    cards: upstreamCards(over.cards),
+    // A card in no lot reaches the module only when the resolution names it.
+    cards: (named) =>
+      new Map([...upstreamCards(over.cards)].filter(([id, held]) => held.lot_id !== null || named.includes(id))),
   };
 }
 
@@ -1292,6 +1295,96 @@ describe("conflict resolution", () => {
     ["no object", null],
   ])("a resolution carrying %s is refused", (_, raw) => {
     expect(refusal(raw, resolving())).toBe("invalid");
+  });
+});
+
+describe("resolution cards and digest text", () => {
+  test("the cards are loaded after parsing, for every card the operations and restorations name", () => {
+    const base = purgedConflict();
+    const asked: string[][] = [];
+    const state: LotResolutionState = {
+      ...base,
+      cards: (named) => {
+        asked.push([...named]);
+        return base.cards(named);
+      },
+    };
+    const raw = keeping(["done"], { meta: [create("N")], ops: [move(["late"], null, "N")] });
+
+    accepted(raw, state);
+    expect(refusal(decision({ run_ref: "x" }), state)).toBe("invalid");
+
+    expect(asked).toEqual([["done", "late"]]);
+  });
+
+  const request = (over: Record<string, unknown> = {}) => ({
+    project_key: PROJECT,
+    conflict_id: "conflict-1",
+    revision: 2,
+    resolution: {
+      lots: listedAt({ A: 5, P: 9 }),
+      restore: [
+        { lot_id: "P", members: ["done", "late"] },
+        { lot_id: "Q", members: [] },
+      ],
+      meta: [rename("A")],
+      ops: [move(["x"], "A", null)],
+    },
+    ...over,
+  });
+  const text = (over: Record<string, unknown> = {}) => canonicalLotResolution(request(over));
+  const decided = (over: Record<string, unknown>) => text({ resolution: { ...request().resolution, ...over } });
+
+  test("who signs a resolution, and when, never changes its text", () => {
+    const signed = { by: "deck", auth: { kind: "operator", signature: "s" }, nonce: "n", timestamp: 1, resolution_id: "r" };
+
+    expect(text(signed)).toBe(text());
+  });
+
+  test("the order of listed lots, restorations and restored cards never changes the text", () => {
+    expect(
+      decided({
+        lots: listedAt({ P: 9, A: 5 }),
+        restore: [
+          { lot_id: "Q", members: [] },
+          { lot_id: "P", members: ["late", "done"] },
+        ],
+      })
+    ).toBe(text());
+  });
+
+  test.each([
+    ["another project", () => text({ project_key: "github.com/test/other" })],
+    ["another conflict", () => text({ conflict_id: "conflict-2" })],
+    ["another conflict revision", () => text({ revision: 3 })],
+    ["another lot revision", () => decided({ lots: listedAt({ A: 6, P: 9 }) })],
+    ["another restored card", () => decided({ restore: [{ lot_id: "P", members: ["done"] }, { lot_id: "Q", members: [] }] })],
+    ["another change", () => decided({ meta: [{ ...rename("A"), name: "else" }] })],
+    ["another destination", () => decided({ ops: [move(["x"], "A", "B")] })],
+    ["another card moved", () => decided({ ops: [move(["y"], "A", null)] })],
+  ])("%s gives another text", (_, other) => {
+    expect(other()).not.toBe(text());
+  });
+
+  test.each([
+    ["the cards of a move", { ops: [move(["x", "y"], "A", null)] }, { ops: [move(["y", "x"], "A", null)] }],
+    ["two changes", { meta: [rename("A"), close("A")] }, { meta: [close("A"), rename("A")] }],
+    [
+      "two operations",
+      { ops: [move(["x"], "A", null), move(["y"], "A", null)] },
+      { ops: [move(["y"], "A", null), move(["x"], "A", null)] },
+    ],
+  ])("%s in another order give another text", (_, written, reordered) => {
+    expect(decided(reordered)).not.toBe(decided(written));
+  });
+
+  test("a restoration putting no card back is part of the text", () => {
+    expect(decided({ restore: [{ lot_id: "P", members: ["done", "late"] }] })).not.toBe(text());
+  });
+
+  test("a resolution outside its wire shape has no text", () => {
+    expect(() => decided({ run_ref: "x" })).toThrow(TypeError);
+    expect(() => decided({ ops: [{ op: "recolor", lot_id: "A" }] })).toThrow(TypeError);
   });
 });
 

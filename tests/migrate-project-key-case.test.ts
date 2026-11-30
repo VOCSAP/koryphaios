@@ -102,6 +102,7 @@ const EXPECTED_PROJECT_KEY_TABLES = [
   "roadmap_lot_executions",
   "roadmap_lot_facts",
   "roadmap_lot_participants",
+  "roadmap_lot_resolutions",
   "roadmap_lot_sync_state",
   "roadmap_lot_tombstones",
   "roadmap_lots",
@@ -218,10 +219,16 @@ test("the offline lot tables are lowered with the others", () => {
     [mixed]
   );
   db.run("INSERT INTO roadmap_sync_conflict_lots (project_key, lot_id, conflict_id) VALUES (?, 'lot', 'conflict')", [mixed]);
+  db.run(
+    `INSERT INTO roadmap_lot_resolutions (resolution_id, project_key, conflict_id, digest, response, resolved_by, resolved_at)
+     VALUES ('resolution', ?, 'conflict', 'digest', '{}', 'deck', 'then')`,
+    [mixed]
+  );
 
   expect(migrateAll(db, true).status).toBe("written");
 
   for (const table of [
+    "roadmap_lot_resolutions",
     "roadmap_lot_sync_state",
     "roadmap_lot_facts",
     "roadmap_lot_tombstones",
