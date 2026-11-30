@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
+import { launcherPayloads } from './ttsr-launchers'
 import {
   TTSR_EVENTS,
   TTSR_FIELDS,
@@ -634,6 +635,23 @@ export function extractField(payload: unknown, field: TtsrField): string[] {
 }
 
 /**
+ * The texts each rule of one call judges: the field's strings, followed for a
+ * built-in command rule by the scripts the command hands to a shell launcher.
+ * A user or repo rule was approved on the command as written. The command is
+ * scanned once per call, when the first rule needs it; a scan that throws does
+ * so for each rule that asks.
+ */
+export function ruleTexts(payload: unknown): (rule: TtsrEffectiveRule) => string[] {
+  let launched: string[] | undefined
+  return (rule) => {
+    const texts = extractField(payload, rule.field)
+    if (rule.source !== 'kory' || rule.field !== 'command') return texts
+    launched ??= texts.flatMap((text) => launcherPayloads(text))
+    return [...texts, ...launched]
+  }
+}
+
+/**
  * Realpath of `p`, or of its longest existing ancestor with the missing tail
  * re-appended (a Write target usually does not exist yet). Throws on any error
  * other than a missing component.
@@ -855,6 +873,7 @@ export function evaluate(
     if ('error' in target) throw target.error
     return target.value
   }
+  const textsOf = ruleTexts(payload)
   let existing: { value: string | null } | undefined
   const existingContent = (read: (p: string) => string | null): string | null => {
     if (existing === undefined) {
@@ -871,7 +890,7 @@ export function evaluate(
     // first, so the root lookup only runs for a rule that matched.
     const pathsFirst = hasPaths && (root !== null || typeof projectDir === 'string')
     if (pathsFirst && !pathsAllowTarget(c, resolveTarget())) return false
-    const texts = extractField(payload, rule.field)
+    const texts = textsOf(rule)
     let matched = false
     for (const s of texts) {
       if (pastDeadline(rule, s.length)) return false

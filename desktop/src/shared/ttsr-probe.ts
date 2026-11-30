@@ -14,7 +14,7 @@
 
 import { spawn } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
-import { TTSR_REGEX_BUDGET_MS, extractField, fieldCap, hookEvaluationOrder } from './ttsr-rules'
+import { TTSR_REGEX_BUDGET_MS, fieldCap, hookEvaluationOrder, ruleTexts } from './ttsr-rules'
 import type { TtsrEffectiveRule, TtsrRule } from './ttsr-types'
 
 /** Hard deadline of one isolated match, compile included. */
@@ -587,12 +587,19 @@ export async function evaluateIsolated(
   )
   const unevaluated = applicable.filter((r) => (r.paths?.length ?? 0) > 0).map((r) => r.qualifiedId)
   const judged = applicable.filter((r) => (r.paths?.length ?? 0) === 0)
-  const jobs = judged.map((r, index) => ({
-    index,
-    pattern: r.pattern,
-    flags: r.flags ?? '',
-    texts: extractField(payload, r.field)
-  }))
+  const textsOf = ruleTexts(payload)
+  let jobs: Array<{ index: number; pattern: string; flags: string; texts: string[] }>
+  try {
+    jobs = judged.map((r, index) => ({
+      index,
+      pattern: r.pattern,
+      flags: r.flags ?? '',
+      texts: textsOf(r)
+    }))
+  } catch (e) {
+    onError('the texts the guard rules judge could not be read', e)
+    return { matched: [], unevaluated: [...unevaluated, ...judged.map((r) => r.qualifiedId)] }
+  }
   const hits = new Set<number>()
   const settledJobs = new Set<number>()
   let pending = jobs.filter((j) => j.texts.length > 0)

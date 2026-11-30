@@ -715,6 +715,108 @@ describe("built-in Kory rules", () => {
     expect(firesKory("dd-to-device", bash(`cmd /c "dd if=x of=/dev/null"`))).toBe(false);
   });
 
+  test("the git deny rules see their command behind a Windows shell launcher, and only a command", () => {
+    const denied: Array<[string, string]> = [
+      ["git-force-push", `cmd //c "git push --force"`],
+      ["git-no-verify", `cmd /c "git commit --no-verify"`],
+      ["git-add-all", `powershell -c "git add -A"`],
+      ["git-force-push", `cmd /k "git push -f"`],
+      ["git-force-push", `cmd.exe /s /c "git push -f"`],
+      ["git-force-push", `powershell "git push --force"`],
+      ["git-force-push", `powershell git push -f`],
+      ["git-force-push", `PowerShell.EXE -c git push --force`],
+      ["git-force-push", `cmd /c "git -C \\"my repo\\" push --force"`],
+      ["git-no-verify", `pwsh -Command "git commit -an"`],
+      ["git-add-all", `cmd${" ".repeat(17)}/c "git add -A"`],
+      ["git-add-all", `powershell -c "Write-Host \\"hi\\"; git add -A"`],
+      ["git-add-all", `powershell -a "1" -b "2" -c "git add -A"`],
+      ["git-add-all", `powershell -ExecutionPolicy "Bypass" -WindowStyle "Hidden" -Version "5" -InputFormat "Text" -OutputFormat "Text" -c "git add -A"`],
+      ["git-add-all", `cmd /c "echo ${"x".repeat(2100)} && git add -A"`],
+      ["git-add-all", `cmd /c "echo x; git add -A"`],
+      ["git-add-all", `cmd /c "cd repo && git add -A"`],
+      ["git-add-all", `cmd /c "powershell -c 'git add .'"`],
+      ["git-add-all", `cmd //c powershell -c "git add ."`],
+      ["git-add-all", `cmd /c cmd /c cmd /c "git add -A"`],
+      ["git-add-all", `pwsh -c 'git add .'`],
+      ["git-add-all", `cmd /c "git add -A">log.txt`],
+      ["git-add-all", `cmd /c "git add -A" 2>&1`],
+      ["git-add-all", `cmd /c ^g^i^t add -A`],
+      ["git-add-all", `git log # it's done\ncmd /c "git add -A"`],
+      ["git-add-all", `cat <<EOF\nit's done\nEOF\ncmd /c "git add -A"`],
+    ];
+    for (const [id, command] of denied) expect({ id, command, fired: firesKory(id, bash(command)) }).toMatchObject({ fired: true });
+    const allowed: Array<[string, string]> = [
+      ["git-force-push", `cmd /c "echo git push --force"`],
+      ["git-force-push", `cmd /c cmd /c cmd /c "echo git push --force"`],
+      ["git-force-push", `echo "cmd /c git push --force"`],
+      ["git-force-push", `cmd /c "git push --force-with-lease"`],
+      ["git-force-push", `powershell -File x.ps1 git push --force`],
+      ["git-force-push", `powershell -EncodedCommand ZwBpAHQA`],
+      ["git-add-all", `powershell -c "echo git add -A"`],
+      ["git-add-all", `git add ."github"/workflows`],
+      ["git-add-all", `git add ." foo"`],
+      ["git-add-all", `cmd /c "git add .' foo'"`],
+      ["git-add-all", `cmd /c git add ." foo"`],
+      ["git-add-all", `cmd /c "git add a.ts" && echo "see . now"`],
+      ["git-add-all", `cmd /c "git add a.ts" && echo "done ."`],
+      ["git-add-all", `cmd /c "git status" && git add ." foo"`],
+      ["git-add-all", `echo "cmd /c" && git add ." foo"`],
+      ["git-no-verify", `cmd /c "git commit -m \\"docs: --no-verify\\""`],
+      ["git-no-verify", `powershell -c "git commit -m 'why --no-verify is banned'"`],
+      ["git-no-verify", `git commit -an" x"`],
+      ["git-no-verify", `git commit --no-verify" x"`],
+      ["git-force-push", `git push -f" x"`],
+    ];
+    for (const [id, command] of allowed) expect({ id, command, fired: firesKory(id, bash(command)) }).toMatchObject({ fired: false });
+  });
+
+  test("a user or repo rule judges the command as written, not the script a launcher runs", () => {
+    const anchored: TtsrRule = {
+      id: "no-npm",
+      event: "PreToolUse",
+      tools: ["Bash"],
+      field: "command",
+      pattern: "^npm\\b",
+      mode: "deny",
+      message: "use bun",
+    };
+    for (const source of ["user", "repo"] as const) {
+      const rules = [qualifyRule(source, anchored)];
+      expect(evaluate(rules, bash(`cmd /c "npm i"`), process.cwd()).denies, source).toEqual([]);
+      expect(evaluate(rules, bash("npm i"), process.cwd()).denies, source).toHaveLength(1);
+    }
+    expect(evaluate([qualifyRule("kory", anchored)], bash(`cmd /c "npm i"`), process.cwd()).denies).toHaveLength(1);
+  });
+
+  test("the isolated re-evaluation confirms a warn raised behind a launcher", async () => {
+    const { evaluateIsolated } = await import("../desktop/src/shared/ttsr-probe");
+    const errors: string[] = [];
+    const res = await evaluateIsolated(
+      KORY_EFFECTIVE_RULES,
+      { tool_name: "Bash", tool_input: { command: `cmd /c "git reset --hard"` } },
+      (message) => errors.push(message),
+    );
+    expect(errors).toEqual([]);
+    expect(res).toEqual({ matched: ["kory/git-reset-hard"], unevaluated: [] });
+  });
+
+  test("the isolated re-evaluation resolves, every rule unevaluated, when the texts cannot be read", async () => {
+    const { evaluateIsolated } = await import("../desktop/src/shared/ttsr-probe");
+    const rules = KORY_EFFECTIVE_RULES.filter((r) => r.id === "git-reset-hard" || r.id === "mkfs");
+    const unreadable = {
+      get command(): string {
+        throw new Error("scanner-boom");
+      },
+    };
+    const errors: string[] = [];
+    const res = await evaluateIsolated(rules, { tool_name: "Bash", tool_input: unreadable }, (message, e) =>
+      errors.push(`${message}: ${(e as Error).message}`),
+    );
+    expect(res).toEqual({ matched: [], unevaluated: rules.map((r) => r.qualifiedId) });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("scanner-boom");
+  });
+
   test("one recursive rm raises exactly one warn signal, and a forced one raises none", () => {
     const warnIds = (command: string) => evaluate(KORY_EFFECTIVE_RULES, bash(command), process.cwd()).warns.map((m) => m.qualifiedId);
     for (const command of ["rm -r x", "rm -Recurse x", `powershell -c "rm -r x"`]) {
@@ -723,8 +825,8 @@ describe("built-in Kory rules", () => {
     expect(warnIds("rm -Force x")).toEqual([]);
   });
 
-  test("the option scan before a launcher flag does not multiply with the argument scan over many launchers", () => {
-    for (const unit of ["{cmd rm ", "{cmd rd ", `(cmd "del `, "{cmd git clean "]) {
+  test("a command holding many launchers stays within the regex budget", () => {
+    for (const unit of ["{cmd rm ", "{cmd rd ", `(cmd "del `, "{cmd git clean ", `cmd /c "rm x" ; `]) {
       const res = evaluate(KORY_EFFECTIVE_RULES, bash(unit.repeat(Math.ceil(4096 / unit.length))), process.cwd());
       expect({ unit, overBudget: res.overBudget }).toEqual({ unit, overBudget: [] });
     }

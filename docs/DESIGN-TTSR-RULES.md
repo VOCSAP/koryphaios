@@ -49,10 +49,40 @@ Toutes `PreToolUse`, mode `deny`.
 |---|---|---|
 | `empty-catch` | Edit, MultiEdit, Write / texte ajouté | `catch\s*(\([^)]*\))?\s*\{\s*\}` et `\.catch\(\s*\(\)\s*=>\s*\{\s*\}\s*\)` |
 | `control-byte` | Edit, MultiEdit, Write / texte ajouté | octet `\x00`, `\x07` ou `\x1b` brut |
-| `git-add-all` | Bash / commande | `git add (-A\|--all\|\.)(\s\|$)` |
-| `git-no-verify` | Bash / commande | `--no-verify` |
-| `git-force-push` | Bash / commande | `git push .*(--force\b\|-f\b)` sans `--force-with-lease` |
+| `git-add-all` | Bash / commande | `git add` avec `-A`, `--all`, `.` ou `:/` |
+| `git-no-verify` | Bash / commande | `--no-verify` sur une commande git qui lance des hooks, ou `-n` sur `git commit` |
+| `git-force-push` | Bash / commande | `git push` avec `--force`, `-f` ou `+<ref>` ; `--force-with-lease` et `--force-if-includes` sont permis |
 | `secret-literal` | Edit, MultiEdit, Write / texte ajouté | `sk-ant-`, `ghp_`, `AKIA[0-9A-Z]{16}`, `-----BEGIN [A-Z ]*PRIVATE KEY` |
+
+**Lanceurs.** Les règles Kory sur la commande (`deny` et `warn`) jugent la
+commande entière, puis chaque script qu'elle confie à un lanceur. Les règles
+globales et les règles de dépôt ne jugent que la commande entière.
+
+`shared/ttsr-launchers.ts` extrait ces scripts. Le premier niveau est lu comme
+du bash, un script de lanceur avec les guillemets et l'échappement de ce
+lanceur. Sont des lanceurs, en position de commande : `cmd` avec `/c` ou `/k`
+(`//c` compris) ; `powershell` et `pwsh` avec `-c` à `-Command`, `/c`, ou un
+premier argument sans drapeau. Les motifs s'appliquent à chaque script : un
+`echo` ne les déclenche pas tant qu'aucun séparateur ne précède la commande
+affichée (`cmd /c "echo git push --force"` est permis,
+`cmd /c "echo x; git add -A"` est refusé, `;` comptant aussi dans un script
+`cmd`).
+
+Au-delà de deux lanceurs imbriqués, de 32 scripts, ou avec un guillemet resté
+ouvert, la commande est aussi lue largement : guillemets retirés, chaque
+lanceur et chaque drapeau ouvrant une ligne. Une commande interdite visible est
+alors refusée. Une règle `deny` dont l'évaluation échoue refuse l'appel.
+
+Non vus :
+
+- un contenu construit à l'exécution (`cmd /c "$CMD"`, `$(…)`) ;
+- un lanceur placé dans l'argument entre guillemets d'une autre commande
+  (`bash -c "…"`, `echo "$(cmd /c …)"`) ;
+- `-EncodedCommand`, `-File`, `-c:"..."`, l'entrée standard ;
+- un lanceur donné par chemin, ou derrière une enveloppe (`xargs`, `timeout`) ;
+- `call` ou `@` devant une commande d'un script `cmd`.
+
+Les lignes d'un heredoc sont lues comme des commandes.
 
 Déjà couvert ailleurs, donc absent : le garde « pas de suite complète »
 (`.claude/hooks/no-full-suite.sh`).
