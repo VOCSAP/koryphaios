@@ -26,6 +26,7 @@ import {
   type QueueDeltaOp,
 } from "./roadmap-queue-delta.ts";
 import { projectKeyCaseRefusal, validateProjectKey } from "./project-key-rules.ts";
+import type { LotInterruptionReason } from "./roadmap-execution.ts";
 import type {
   RoadmapLotConflictSummary,
   RoadmapLotMutationResponse,
@@ -94,7 +95,10 @@ export type LotFact =
   | LotStartFact
   | (LotFactBase & { kind: "send"; payload: { operator_id: string; operation_id: string; card_id: string } })
   | (LotFactBase & { kind: "settle"; payload: { sends: readonly SendKey[] } })
-  | (LotFactBase & { kind: "interrupt" | "close" | "claim"; payload: Record<string, never> });
+  /** The send whose card was taken. */
+  | (LotFactBase & { kind: "claim"; payload: SendKey })
+  | (LotFactBase & { kind: "interrupt"; payload: { reason: LotInterruptionReason } })
+  | (LotFactBase & { kind: "close"; payload: Record<string, never> });
 
 const sortedSet = (ids: readonly string[]): string[] => [...new Set(ids)].sort();
 
@@ -108,15 +112,20 @@ const FACT_KEYS = [
   "parents",
   "payload",
 ];
+const SEND_KEYS = ["origin_broker_id", "operator_id", "operation_id", "card_id"];
 const PAYLOAD_KEYS: Record<LotFact["kind"], readonly string[]> = {
   start: ["epoch"],
-  interrupt: [],
+  interrupt: ["reason"],
   close: [],
   send: ["operator_id", "operation_id", "card_id"],
-  claim: [],
+  claim: SEND_KEYS,
   settle: ["sends"],
 };
-const SEND_KEYS = ["origin_broker_id", "operator_id", "operation_id", "card_id"];
+const INTERRUPTION_REASONS: Record<LotInterruptionReason, true> = {
+  "run-ended": true,
+  "controller-gone": true,
+  "controller-silent": true,
+};
 
 /** An unlisted key is where a credential would travel, so it refuses the fact. */
 function exactly(value: unknown, keys: readonly string[], where: string): Record<string, unknown> {
@@ -153,6 +162,12 @@ function canonicalPayload(kind: LotFact["kind"], raw: unknown): object {
       operation_id: text(payload.operation_id, "operation_id"),
       card_id: text(payload.card_id, "card_id"),
     };
+  }
+  if (kind === "claim") return Object.fromEntries(SEND_KEYS.map((key) => [key, text(payload[key], key)]));
+  if (kind === "interrupt") {
+    const reason = text(payload.reason, "reason");
+    if (!Object.hasOwn(INTERRUPTION_REASONS, reason)) throw new TypeError("an interruption takes a listed reason");
+    return { reason };
   }
   if (kind !== "settle") return {};
   const sends = list(payload.sends, "sends").map((entry) => {
@@ -481,6 +496,114 @@ export function relateStarts(a: LotStartFact, b: LotStartFact, facts: ReadonlyMa
   if (!beforeA.complete || !beforeB.complete) return "awaiting_parents";
   if (beforeA.executions.has(b.execution_ref)) return "a_after_b";
   return beforeB.executions.has(a.execution_ref) ? "b_after_a" : "concurrent";
+}
+
+const isStart = (fact: LotFact): fact is LotStartFact => fact.kind === "start";
+
+export interface LotBranches {
+  /** The executions that neither follow nor precede some other one, sorted. */
+  executions: string[];
+  /** Those resting on a fact not held, of which nothing is concluded, sorted. */
+  awaiting: string[];
+  /** The text a digest of the concurrent executions is taken over. */
+  digest_text: string;
+}
+
+/** The concurrent executions of one lot, from the facts held of it. */
+export function concurrentLotBranches(facts: ReadonlyMap<string, LotFact>): LotBranches {
+  const lineages = [...facts.values()]
+    .filter(isStart)
+    .map((start) => ({ ref: start.execution_ref, ...predecessorsOf(start, facts) }));
+  const whole = lineages.filter((lineage) => lineage.complete);
+  const apart = whole.filter((a) =>
+    whole.some((b) => a.ref !== b.ref && !a.executions.has(b.ref) && !b.executions.has(a.ref))
+  );
+  const executions = sortedSet(apart.map((lineage) => lineage.ref));
+  const awaiting = sortedSet(lineages.filter((lineage) => !lineage.complete).map((lineage) => lineage.ref));
+  return { executions, awaiting, digest_text: JSON.stringify(executions) };
+}
+
+// --- Writing facts: what a new one cites, and the ones made from stored rows ---
+
+/** The most facts one list of a new fact cites: a start this wide in all three lists stays under a fact's text. */
+export const LOT_FRONTIER_MAX = 256;
+
+export type LotCitation = { ok: true; ids: string[] } | { ok: false; code: "frontier_too_wide"; count: number };
+
+/** A list past the bound is refused whole: cut, it would say less than its writer saw. */
+const citation = (ids: readonly string[]): LotCitation =>
+  ids.length > LOT_FRONTIER_MAX
+    ? { ok: false, code: "frontier_too_wide", count: ids.length }
+    : { ok: true, ids: sortedSet(ids) };
+
+const citedBy = (fact: LotFact): readonly string[] =>
+  isStart(fact)
+    ? [...fact.parents, ...fact.frontier.seen_facts, ...fact.frontier.accepted_closed_predecessors]
+    : fact.parents;
+
+/** The facts of these that none of the others cites: what a fact written over them cites in turn. */
+export function lotFactHeads(facts: readonly LotFact[]): LotCitation {
+  const cited = new Set(facts.flatMap(citedBy));
+  return citation(facts.map((fact) => fact.fact_id).filter((id) => !cited.has(id)));
+}
+
+/**
+ * What a new start cites over the facts held of its lot. `accepted` names the closures it takes as
+ * predecessors, which having seen them does not do; one an other accepted closure already follows is left
+ * out. Throws TypeError on a name that is no held closure.
+ */
+export function lotStartFrontier(
+  facts: ReadonlyMap<string, LotFact>,
+  accepted: readonly string[]
+): { ok: true; parents: string[]; frontier: StartFrontier } | Extract<LotCitation, { ok: false }> {
+  const heads = lotFactHeads([...facts.values()]);
+  if (!heads.ok) return heads;
+  const closures = sortedSet(accepted).map((id) => {
+    const closure = facts.get(id);
+    if (closure?.kind !== "close") throw new TypeError(`'${id}' is no held closure`);
+    return closure;
+  });
+  const closed = new Set(closures.map((closure) => closure.execution_ref));
+  const followed = new Set(
+    [...facts.values()]
+      .filter(isStart)
+      .filter((start) => closed.has(start.execution_ref))
+      .flatMap((start) => [...predecessorsOf(start, facts).executions])
+  );
+  const latest = citation(closures.filter((c) => !followed.has(c.execution_ref)).map((c) => c.fact_id));
+  if (!latest.ok) return latest;
+  return {
+    ok: true,
+    parents: heads.ids,
+    frontier: { seen_facts: heads.ids, accepted_closed_predecessors: latest.ids },
+  };
+}
+
+/** One settlement waiting to become a fact, joined to the execution of its send. */
+export interface PendingLotSettlement extends LotRef {
+  execution_ref: string;
+  operator_id: string;
+  operation_id: string;
+  card_id: string;
+}
+
+/** `writer` is the broker that settled the send, which is also the one that made it. */
+export function settleFactFromRow(
+  row: PendingLotSettlement,
+  writer: { fact_id: string; origin_broker_id: string; parents: readonly string[] }
+): LotFact {
+  const { project_key, lot_id, execution_ref, operator_id, operation_id, card_id } = row;
+  const { fact_id, origin_broker_id, parents } = writer;
+  return {
+    fact_id,
+    origin_broker_id,
+    project_key,
+    lot_id,
+    execution_ref,
+    kind: "settle",
+    parents,
+    payload: { sends: [{ origin_broker_id, operator_id, operation_id, card_id }] },
+  };
 }
 
 // --- Autonomous mutation: version 3 of the queue delta, carrying the bases it was written over ---

@@ -4321,19 +4321,27 @@ test("receiving facts writes no card, no execution, no participant and no send",
   const facts: LotFact[] = [
     { ...identity("auth-start"), kind: "start", frontier: { seen_facts: [], accepted_closed_predecessors: [] }, payload: { epoch: 7 } },
     sendFact(project, "auth-send"),
-    { ...identity("auth-claim"), kind: "claim", payload: {} },
+    {
+      ...identity("auth-claim"),
+      kind: "claim",
+      payload: { origin_broker_id: "replica-broker-one", operator_id: "operator", operation_id: "operation", card_id: "fact-card" },
+    },
     {
       ...identity("auth-settle"),
       kind: "settle",
       payload: { sends: [{ origin_broker_id: "replica-broker-one", operator_id: "operator", operation_id: "operation", card_id: "fact-card" }] },
     },
-    { ...identity("auth-interrupt"), kind: "interrupt", payload: {} },
+    { ...identity("auth-interrupt"), kind: "interrupt", payload: { reason: "run-ended" } },
     { ...identity("auth-close"), kind: "close", payload: {} },
   ];
 
   const res = await pushFacts(offline, facts);
 
   expect([res.status, res.body.accepted?.length]).toEqual([200, 6]);
+  for (const kind of ["claim", "interrupt"] as const) {
+    const empty = await pushFacts(offline, [{ ...identity(`auth-empty-${kind}`), kind, payload: {} }]);
+    expect([kind, empty.status, empty.body.code]).toEqual([kind, 400, "lot_fact_invalid"]);
+  }
   expect(authority()).toEqual(before);
 }, 30_000);
 

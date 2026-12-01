@@ -40,6 +40,7 @@
     "../shared/types.ts",
     "../shared/roadmap-queue-delta.ts",
     "../shared/roadmap-lot.ts",
+    "../shared/roadmap-execution.ts",
     "../shared/roadmap-lot-sync.ts",
     "../shared/delegated-task.ts",
     "../shared/project-key.ts",

@@ -34,6 +34,12 @@ import {
   readLotPullPage,
   rebaseLotDeltas,
   relateStarts,
+  readWireLotFact,
+  settleFactFromRow,
+  lotFactHeads,
+  lotStartFrontier,
+  concurrentLotBranches,
+  LOT_FRONTIER_MAX,
   samePlan,
   takeLotPage,
   unionLots,
@@ -160,7 +166,7 @@ describe("fact identity", () => {
     const others: LotFact[] = [
       { ...fact, parents: ["p1"] },
       { ...fact, origin_broker_id: "broker-b" },
-      { ...identity, kind: "claim", payload: {} },
+      { ...identity, kind: "claim", payload: sent("x") },
       { ...identity, kind: "send", payload: { ...payload, card_id: "y" } },
     ];
     for (const other of others) expect(judgeFact(text, canonicalLotFact(other)), JSON.stringify(other)).toBe("diverged");
@@ -178,7 +184,13 @@ describe("fact identity", () => {
     ["a run reference in a payload", { ...fact, payload: { ...payload, run_ref: "dummy" } }],
     ["a PID in a payload", { ...fact, payload: { ...payload, pid: 123 } }],
     ["a mandate in a closure", { ...identity, kind: "close", payload: { mandate: "live" } }],
-    ["a payload key of another kind", { ...identity, kind: "claim", payload: { card_id: "x" } }],
+    ["a payload key of another kind", { ...identity, kind: "interrupt", payload: { reason: "run-ended", card_id: "x" } }],
+    ["a claim naming no card", { ...identity, kind: "claim", payload: { origin_broker_id: "broker-a", operator_id: "operator", operation_id: "operation" } }],
+    ["a claim with an empty payload", { ...identity, kind: "claim", payload: {} }],
+    ["an interruption giving no reason", { ...identity, kind: "interrupt", payload: {} }],
+    ["an interruption for an unlisted reason", { ...identity, kind: "interrupt", payload: { reason: "operator-asked" } }],
+    ["an interruption whose reason is a prototype name", { ...identity, kind: "interrupt", payload: { reason: "toString" } }],
+    ["a reason on a closure", { ...identity, kind: "close", payload: { reason: "run-ended" } }],
     ["a key beside the fact's own", { ...fact, instance_token: "dummy" }],
     ["a frontier on a fact that is no start", { ...fact, frontier: opened.frontier }],
     ["a key in a frontier", { ...opened, frontier: { ...opened.frontier, run_ref: "dummy" } }],
@@ -195,6 +207,176 @@ describe("fact identity", () => {
 
   test("an unheld fact is new and the same content is a replay", () => {
     expect([judgeFact(null, "a"), judgeFact("a", "a")]).toEqual(["new", "replay"]);
+  });
+
+  test("a claim names the whole key of the send it takes, and an interruption each of its three reasons", () => {
+    const claim = (card_id: string): LotFact => ({ ...identity, kind: "claim", payload: sent(card_id) });
+    const interrupted = (["run-ended", "controller-gone", "controller-silent"] as const).map(
+      (reason) => (JSON.parse(canonicalLotFact({ ...identity, kind: "interrupt", payload: { reason } })) as LotFact).payload
+    );
+
+    expect((JSON.parse(canonicalLotFact(claim("x"))) as LotFact).payload).toEqual(sent("x"));
+    expect(judgeFact(canonicalLotFact(claim("x")), canonicalLotFact(claim("y")))).toBe("diverged");
+    expect(interrupted).toEqual([{ reason: "run-ended" }, { reason: "controller-gone" }, { reason: "controller-silent" }]);
+  });
+
+  test("one card sent under two keys stays two settled sends", () => {
+    const twice: LotFact = { ...identity, kind: "settle", payload: { sends: [sent("x"), { ...sent("x"), operation_id: "again" }] } };
+
+    expect((JSON.parse(canonicalLotFact(twice)) as { payload: { sends: unknown[] } }).payload.sends).toHaveLength(2);
+    expect(judgeFact(canonicalLotFact(settle("x")), canonicalLotFact(twice))).toBe("diverged");
+  });
+
+  test("a waiting settlement becomes the fact of its one send, under the broker that writes it, other columns left behind", () => {
+    const row = {
+      project_key: PROJECT,
+      lot_id: "one",
+      execution_ref: "run",
+      operator_id: "operator",
+      operation_id: "operation",
+      card_id: "x",
+      run_ref: "dummy",
+      instance_token: "dummy",
+    };
+    const written = settleFactFromRow(row, { fact_id: "settled", origin_broker_id: "broker-here", parents: ["sent"] });
+
+    expect(written).toEqual({
+      fact_id: "settled",
+      origin_broker_id: "broker-here",
+      project_key: PROJECT,
+      lot_id: "one",
+      execution_ref: "run",
+      kind: "settle",
+      parents: ["sent"],
+      payload: { sends: [{ origin_broker_id: "broker-here", operator_id: "operator", operation_id: "operation", card_id: "x" }] },
+    });
+    expect(readWireLotFact(written).fact).toEqual(written);
+  });
+});
+
+describe("heads and branches of a lot's facts", () => {
+  const send = (id: string, execution_ref: string, parents: string[]): LotFact => ({
+    ...base,
+    fact_id: id,
+    execution_ref,
+    parents,
+    kind: "send",
+    payload: { operator_id: "operator", operation_id: id, card_id: "x" },
+  });
+  const a = start("start-a", "run-a");
+  const closedA = closure("close-a", "run-a", ["start-a"]);
+  const b = start("start-b", "run-b", { seen_facts: ["close-a"], accepted_closed_predecessors: ["close-a"] }, ["close-a"]);
+  const closedB = closure("close-b", "run-b", ["start-b"]);
+  const blind = start("start-c", "run-c");
+
+  test("the heads are the facts no other one cites, as parent, as seen or as accepted", () => {
+    const cites = (frontier: Partial<StartFrontier>) => start("later", "run-later", frontier);
+
+    expect(lotFactHeads([a, send("sent", "run-a", ["start-a"]), blind])).toEqual({ ok: true, ids: ["sent", "start-c"] });
+    expect(lotFactHeads([closedA, a])).toEqual({ ok: true, ids: ["close-a"] });
+    expect(lotFactHeads([a, cites({ seen_facts: ["start-a"] })])).toEqual({ ok: true, ids: ["later"] });
+    expect(lotFactHeads([closedA, cites({ accepted_closed_predecessors: ["close-a"] })])).toEqual({ ok: true, ids: ["later"] });
+  });
+
+  test("a start cites the heads as parents and seen, and takes as predecessor only what it is told to", () => {
+    const facts = held(a, closedA, blind);
+    const unaccepting = lotStartFrontier(facts, []);
+    const accepting = lotStartFrontier(facts, ["close-a"]);
+
+    expect(unaccepting).toEqual({
+      ok: true,
+      parents: ["close-a", "start-c"],
+      frontier: { seen_facts: ["close-a", "start-c"], accepted_closed_predecessors: [] },
+    });
+    expect(accepting).toMatchObject({ frontier: { accepted_closed_predecessors: ["close-a"] } });
+    if (!unaccepting.ok) throw new Error("the frontier is within its bound");
+    const next = start("next", "run-next", unaccepting.frontier, unaccepting.parents);
+    expect(relateStarts(next, a, held(a, closedA, blind, next))).toBe("concurrent");
+  });
+
+  test("a closure another accepted one already follows is not cited again, two parallel ones both are", () => {
+    const closedBlind = closure("close-c", "run-c", ["start-c"]);
+    const facts = held(a, closedA, b, closedB, blind, closedBlind);
+
+    expect(lotStartFrontier(facts, ["close-a", "close-b"])).toMatchObject({
+      frontier: { accepted_closed_predecessors: ["close-b"] },
+    });
+    expect(lotStartFrontier(facts, ["close-c", "close-b"])).toMatchObject({
+      frontier: { accepted_closed_predecessors: ["close-b", "close-c"] },
+    });
+  });
+
+  test("only a held closure is taken as a predecessor", () => {
+    for (const named of ["start-a", "gone"]) {
+      expect(() => lotStartFrontier(held(a, closedA), [named]), named).toThrow(TypeError);
+    }
+  });
+
+  test("a start at the widest frontier travels with the longest identifiers, and one head more is refused, never cut", () => {
+    const long = (prefix: string, n: number) => `${prefix}${n}`.padEnd(64, "x");
+    const wide = (count: number) => {
+      const facts: LotFact[] = [];
+      for (let n = 0; n < count; n++) {
+        facts.push(start(long("s", n), long("r", n)), closure(long("c", n), long("r", n), [long("s", n)]));
+      }
+      return facts;
+    };
+    const full = wide(LOT_FRONTIER_MAX);
+    const accepted = full.filter((fact) => fact.kind === "close").map((fact) => fact.fact_id);
+    const frontier = lotStartFrontier(held(...full), accepted);
+    if (!frontier.ok) throw new Error("the widest frontier is within its bound");
+    const widest: LotFact = {
+      ...start(long("next", 0), long("run", 0), frontier.frontier, frontier.parents, Number.MAX_SAFE_INTEGER),
+      origin_broker_id: "b".repeat(64),
+      project_key: "p".repeat(256),
+      lot_id: "l".repeat(64),
+    };
+    const over = wide(LOT_FRONTIER_MAX + 1);
+
+    expect([frontier.parents.length, frontier.frontier.accepted_closed_predecessors.length]).toEqual([
+      LOT_FRONTIER_MAX,
+      LOT_FRONTIER_MAX,
+    ]);
+    expect(Buffer.byteLength(readWireLotFact(widest).text, "utf8")).toBeLessThan(65_536 - 8_192);
+    expect(lotFactHeads(over)).toEqual({ ok: false, code: "frontier_too_wide", count: LOT_FRONTIER_MAX + 1 });
+    expect(lotStartFrontier(held(...over), [])).toEqual({
+      ok: false,
+      code: "frontier_too_wide",
+      count: LOT_FRONTIER_MAX + 1,
+    });
+    // One head, yet more parallel closures to take than a list cites.
+    const closures = over.filter((fact) => fact.kind === "close").map((fact) => fact.fact_id);
+    expect(lotStartFrontier(held(...over, closure("gathers", "run-gathers", closures)), closures)).toEqual({
+      ok: false,
+      code: "frontier_too_wide",
+      count: LOT_FRONTIER_MAX + 1,
+    });
+  });
+
+  test("the concurrent executions of a lot are those two of whose starts follow neither", () => {
+    expect(concurrentLotBranches(held(a, closedA, b)).executions).toEqual([]);
+    expect(concurrentLotBranches(held(a, closedA, b, blind)).executions).toEqual(["run-a", "run-b", "run-c"]);
+    expect(concurrentLotBranches(held(a))).toEqual({ executions: [], awaiting: [], digest_text: "[]" });
+    expect(concurrentLotBranches(held())).toEqual({ executions: [], awaiting: [], digest_text: "[]" });
+  });
+
+  test("a start whose predecessors are not all held is reported apart and makes nothing concurrent", () => {
+    const orphan = start("start-d", "run-d", { accepted_closed_predecessors: ["close-gone"] });
+
+    expect(concurrentLotBranches(held(a, orphan))).toMatchObject({ executions: [], awaiting: ["run-d"] });
+    expect(concurrentLotBranches(held(a, blind, orphan))).toMatchObject({
+      executions: ["run-a", "run-c"],
+      awaiting: ["run-d"],
+    });
+  });
+
+  test("the branches and their digest text are the same whatever the order of the facts, and move with a new branch", () => {
+    const facts = [a, closedA, b, blind];
+    const forward = concurrentLotBranches(held(...facts));
+
+    expect(concurrentLotBranches(held(...[...facts].reverse()))).toEqual(forward);
+    expect(forward.digest_text).toBe(JSON.stringify(["run-a", "run-b", "run-c"]));
+    expect(concurrentLotBranches(held(...facts, start("start-d", "run-d"))).digest_text).not.toBe(forward.digest_text);
   });
 });
 
