@@ -3,7 +3,7 @@
 // answer; a third replica with the flag off witnesses what stays unchanged.
 // Every wait is on a condition of one of the brokers, never on a duration.
 
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
@@ -265,6 +265,21 @@ beforeAll(async () => {
   plain = await startBroker(replicaEnv);
 }, SLOW);
 
+/** Every way the proxy departs from forwarding, undone so that a failed test does not reach the next. */
+afterEach(() => {
+  rewrite = null;
+  beforePull = null;
+  queueDeltaAnswer = null;
+  lockAnswer = null;
+  beforeQueueDelta = null;
+  lostAnswers = 0;
+  relayAnswer = null;
+  conflictAnswer = null;
+  plainAnswer = null;
+  cutOff = false;
+  refusedPushes.clear();
+});
+
 afterAll(async () => {
   proxy?.stop(true);
   await Promise.all([plain, replica, upstream].filter(Boolean).map(stopBroker));
@@ -354,19 +369,23 @@ test(
       `CREATE TRIGGER refuse_one_fact BEFORE INSERT ON roadmap_lot_facts WHEN new.fact_id = '${fact.fact_id}'
        BEGIN SELECT RAISE(ABORT, 'refused for a test'); END`
     );
-    await furtherPulls(1);
-    const cursors = () => [...lotCursors(), meta(replica, "upstream_cursor")];
-    const before = cursors();
-    // The fact goes first, so that no page holds what follows without it.
-    await upstreamFact(fact);
-    const card = await upstreamCard("behind a failed write");
-    const conflict = upstreamConflict(heldLot, card);
-    await furtherPulls(3);
+    try {
+      await furtherPulls(1);
+      const cursors = () => [...lotCursors(), meta(replica, "upstream_cursor")];
+      const before = cursors();
+      // The fact goes first, so that no page holds what follows without it.
+      await upstreamFact(fact);
+      const card = await upstreamCard("behind a failed write");
+      const conflict = upstreamConflict(heldLot, card);
+      await furtherPulls(3);
 
-    expect([cursors(), replicaHasCard(card), replicaHasConflict(conflict)]).toEqual([before, false, false]);
+      expect([cursors(), replicaHasCard(card), replicaHasConflict(conflict)]).toEqual([before, false, false]);
 
-    sql(replica, "DROP TRIGGER refuse_one_fact");
-    await until("the page applies once storable", () => replicaHasCard(card) && replicaHasFact(fact.fact_id));
+      sql(replica, "DROP TRIGGER refuse_one_fact");
+      await until("the page applies once storable", () => replicaHasCard(card) && replicaHasFact(fact.fact_id));
+    } finally {
+      sql(replica, "DROP TRIGGER IF EXISTS refuse_one_fact");
+    }
   },
   SLOW
 );
@@ -754,27 +773,31 @@ test(
 test(
   "before any upstream is bound, a page announcing no offline lots places lots as any replica does",
   async () => {
+    let card = "";
     rewrite = withoutOfflineLots;
-    await furtherPulls(1);
-    sql(replica, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
-    const lot = upstreamLot();
+    try {
+      await furtherPulls(1);
+      sql(replica, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
+      const lot = upstreamLot();
 
-    await until("the lot is adopted", () => replicaHasLot(lot));
-    const card = await upstreamCard("locked before any binding");
-    await until("the card arrives", () => replicaHasCard(card));
-    lockAnswer = () => Response.json({ scope: "global" });
-    sql(
-      replica,
-      "UPDATE roadmap_items SET locked = 1, locked_by = 'deck', locked_at = datetime('now'), lock_scope = 'local' WHERE id = ?",
-      card
-    );
-    await until("an answer naming none is taken", () =>
-      rows(replica, "SELECT 1 FROM roadmap_items WHERE id = ? AND lock_scope = 'global'", card).length === 1
-    );
-    expect(lockBodies(card)).toContain(claimBody(replicaId, card));
-    sql(replica, "UPDATE roadmap_items SET locked = 0, locked_by = NULL, locked_at = NULL, lock_scope = NULL WHERE id = ?", card);
-    lockAnswer = null;
-    rewrite = null;
+      await until("the lot is adopted", () => replicaHasLot(lot));
+      card = await upstreamCard("locked before any binding");
+      await until("the card arrives", () => replicaHasCard(card));
+      lockAnswer = () => Response.json({ scope: "global" });
+      sql(
+        replica,
+        "UPDATE roadmap_items SET locked = 1, locked_by = 'deck', locked_at = datetime('now'), lock_scope = 'local' WHERE id = ?",
+        card
+      );
+      await until("an answer naming none is taken", () =>
+        rows(replica, "SELECT 1 FROM roadmap_items WHERE id = ? AND lock_scope = 'global'", card).length === 1
+      );
+      expect(lockBodies(card)).toContain(claimBody(replicaId, card));
+    } finally {
+      sql(replica, "UPDATE roadmap_items SET locked = 0, locked_by = NULL, locked_at = NULL, lock_scope = NULL WHERE id = ?", card);
+      lockAnswer = null;
+      rewrite = null;
+    }
     await until("an upstream is bound again", () => meta(replica, "lot_upstream_broker_id") === upstreamBrokerId);
   },
   SLOW
@@ -907,67 +930,71 @@ test.each<[string, "local_state" | "conflict_id"]>([
     await caughtUp(held, clean);
     await until("the cards are placed", () => placed(queued)?.queue === 5 && placed(enters)?.lot_id === clean);
     const base = stateOf(held)!.base!;
-    sql(
-      replica,
-      `UPDATE roadmap_lot_sync_state SET ${column} = ? WHERE lot_id = ?`,
-      column === "local_state" ? JSON.stringify({ ...base.snapshot, name: "proposed" }) : "conflict-1",
-      held
-    );
-    sql(replica, "UPDATE roadmap_lots SET name = 'proposed' WHERE id = ?", held);
-    move(replica, stays, held, 2);
-    move(replica, leaves, held, 1);
-    // The sequence also counts an entry that was written and has already left.
-    const journalWrites = () =>
-      rows(replica, "SELECT seq FROM sqlite_sequence WHERE name = 'roadmap_queue_outbox'");
-    const journal = journalWrites();
+    try {
+      sql(
+        replica,
+        `UPDATE roadmap_lot_sync_state SET ${column} = ? WHERE lot_id = ?`,
+        column === "local_state" ? JSON.stringify({ ...base.snapshot, name: "proposed" }) : "conflict-1",
+        held
+      );
+      sql(replica, "UPDATE roadmap_lots SET name = 'proposed' WHERE id = ?", held);
+      move(replica, stays, held, 2);
+      move(replica, leaves, held, 1);
+      // The sequence also counts an entry that was written and has already left.
+      const journalWrites = () =>
+        rows(replica, "SELECT seq FROM sqlite_sequence WHERE name = 'roadmap_queue_outbox'");
+      const journal = journalWrites();
 
-    sql(upstream, "UPDATE roadmap_lots SET name = 'theirs', color = 3, closed_at = ? WHERE id = ?", CLOSED_AT, held);
-    sql(upstream, "UPDATE roadmap_lots SET name = 'neighbour renamed' WHERE id = ?", clean);
-    move(upstream, stays, held, 7);
-    move(upstream, leaves, clean, 2);
-    move(upstream, enters, held, 1);
-    move(upstream, queued, held, 4);
-    const born = await upstreamMember("born in the held lot", held, 3);
-    const joins = await upstreamMember("joins the neighbour", clean, 3);
-    await caughtUp(held, clean);
+      sql(upstream, "UPDATE roadmap_lots SET name = 'theirs', color = 3, closed_at = ? WHERE id = ?", CLOSED_AT, held);
+      sql(upstream, "UPDATE roadmap_lots SET name = 'neighbour renamed' WHERE id = ?", clean);
+      move(upstream, stays, held, 7);
+      move(upstream, leaves, clean, 2);
+      move(upstream, enters, held, 1);
+      move(upstream, queued, held, 4);
+      const born = await upstreamMember("born in the held lot", held, 3);
+      const joins = await upstreamMember("joins the neighbour", clean, 3);
+      await caughtUp(held, clean);
 
-    expect(lotRow(replica, held)).toEqual({ name: "proposed", color: null, closed_at: null });
-    expect(places(stays, leaves, enters, queued, born, joins)).toEqual([
-      [held, 2],
-      [held, 1],
-      [null, null],
-      [null, null],
-      [null, null],
-      [clean, 3],
-    ]);
-    expect(stateOf(held)).toEqual({
-      upstream_rev: upstreamRev(held),
-      base,
-      remote: {
+      expect(lotRow(replica, held)).toEqual({ name: "proposed", color: null, closed_at: null });
+      expect(places(stays, leaves, enters, queued, born, joins)).toEqual([
+        [held, 2],
+        [held, 1],
+        [null, null],
+        [null, null],
+        [null, null],
+        [clean, 3],
+      ]);
+      expect(stateOf(held)).toEqual({
         upstream_rev: upstreamRev(held),
-        snapshot: {
-          ...base.snapshot,
-          name: "theirs",
-          color: 3,
-          closed_at: CLOSED_AT,
-          members: [stays, enters, queued, born].sort(),
-          waves: [[enters], [born], [queued], [stays]],
+        base,
+        remote: {
+          upstream_rev: upstreamRev(held),
+          snapshot: {
+            ...base.snapshot,
+            name: "theirs",
+            color: 3,
+            closed_at: CLOSED_AT,
+            members: [stays, enters, queued, born].sort(),
+            waves: [[enters], [born], [queued], [stays]],
+          },
         },
-      },
-    });
-    expect(lotRow(replica, clean)).toMatchObject({ name: "neighbour renamed" });
-    expect([stateOf(clean)!.base!.snapshot.members, stateOf(clean)!.remote]).toEqual([[leaves, joins].sort(), null]);
-    expect(journalWrites()).toEqual(journal);
+      });
+      expect(lotRow(replica, clean)).toMatchObject({ name: "neighbour renamed" });
+      expect([stateOf(clean)!.base!.snapshot.members, stateOf(clean)!.remote]).toEqual([[leaves, joins].sort(), null]);
+      expect(journalWrites()).toEqual(journal);
 
-    sql(replica, `UPDATE roadmap_lot_sync_state SET ${column} = NULL WHERE lot_id = ?`, held);
-    moveUpstreamCursor();
-    await until("a pull starting over places the released cards", () => placed(enters)?.lot_id === held);
-    expect(places(stays, leaves, queued, born)).toEqual([
-      [held, 7],
-      [clean, 2],
-      [held, 4],
-      [held, 3],
-    ]);
+      sql(replica, `UPDATE roadmap_lot_sync_state SET ${column} = NULL WHERE lot_id = ?`, held);
+      moveUpstreamCursor();
+      await until("a pull starting over places the released cards", () => placed(enters)?.lot_id === held);
+      expect(places(stays, leaves, queued, born)).toEqual([
+        [held, 7],
+        [clean, 2],
+        [held, 4],
+        [held, 3],
+      ]);
+    } finally {
+      sql(replica, `UPDATE roadmap_lot_sync_state SET ${column} = NULL WHERE lot_id = ?`, held);
+    }
   },
   SLOW
 );
@@ -1389,27 +1416,30 @@ test(
     await caughtUp(lot);
     await gesture("rename", { lot_id: lot, name: "first" });
     // Once marked sent the entry travels: an outage keeps it in the journal.
-    queueDeltaAnswer = () => Response.json({ error: "later" }, { status: 503 });
-    sendLots();
-    await until("the first entry is sent", () => journal()[0]!.sent_at !== null);
-    holdLots();
-    await gesture("rename", { lot_id: lot, name: "after the send" });
-    const [sent, next] = journal();
-    expect([sent!.meta.map((change) => change.name), next!.meta.map((change) => change.name)]).toEqual([
-      ["first"],
-      ["after the send"],
-    ]);
-    expect(next!.bases[0]!.base).toMatchObject({ kind: "known", snapshot: { name: "first" } });
+    try {
+      queueDeltaAnswer = () => Response.json({ error: "later" }, { status: 503 });
+      sendLots();
+      await until("the first entry is sent", () => journal()[0]!.sent_at !== null);
+      holdLots();
+      await gesture("rename", { lot_id: lot, name: "after the send" });
+      const [sent, next] = journal();
+      expect([sent!.meta.map((change) => change.name), next!.meta.map((change) => change.name)]).toEqual([
+        ["first"],
+        ["after the send"],
+      ]);
+      expect(next!.bases[0]!.base).toMatchObject({ kind: "known", snapshot: { name: "first" } });
 
-    const full = Array.from({ length: 500 }, () => ({ op: "rename", lot_id: lot, name: "after the send" }));
-    sql(replica, "UPDATE roadmap_queue_outbox SET meta = ? WHERE mutation_id = ?", JSON.stringify(full), next!.mutation_id);
-    await gesture("rename", { lot_id: lot, name: "past the bound" });
-    await gesture("rename", { lot_id: lot, name: "joins the newest" });
+      const full = Array.from({ length: 500 }, () => ({ op: "rename", lot_id: lot, name: "after the send" }));
+      sql(replica, "UPDATE roadmap_queue_outbox SET meta = ? WHERE mutation_id = ?", JSON.stringify(full), next!.mutation_id);
+      await gesture("rename", { lot_id: lot, name: "past the bound" });
+      await gesture("rename", { lot_id: lot, name: "joins the newest" });
 
-    expect(journal().map((entry) => entry.meta.length)).toEqual([1, 500, 2]);
-    expect(journal()[2]!.bases[0]!.base).toMatchObject({ kind: "known", snapshot: { name: "after the send" } });
-    queueDeltaAnswer = null;
-    forgetGestures();
+      expect(journal().map((entry) => entry.meta.length)).toEqual([1, 500, 2]);
+      expect(journal()[2]!.bases[0]!.base).toMatchObject({ kind: "known", snapshot: { name: "after the send" } });
+    } finally {
+      queueDeltaAnswer = null;
+      forgetGestures();
+    }
   },
   SLOW
 );
@@ -1491,21 +1521,25 @@ test(
       replica,
       "CREATE TRIGGER refuse_entry BEFORE INSERT ON roadmap_queue_outbox BEGIN SELECT RAISE(ABORT, 'refused for a test'); END"
     );
-    const failed = await refusedGesture(replica, "rename", { lot_id: lot, name: "undone" });
-    sql(replica, "DROP TRIGGER refuse_entry");
-    expect([failed[0] === 200, lotRow(replica, lot), proposalOf(lot)]).toEqual([
-      false,
-      { name: "lot", color: null, closed_at: null },
-      null,
-    ]);
+    try {
+      const failed = await refusedGesture(replica, "rename", { lot_id: lot, name: "undone" });
+      sql(replica, "DROP TRIGGER refuse_entry");
+      expect([failed[0] === 200, lotRow(replica, lot), proposalOf(lot)]).toEqual([
+        false,
+        { name: "lot", color: null, closed_at: null },
+        null,
+      ]);
 
-    sql(replica, "UPDATE roadmap_lot_sync_state SET conflict_id = 'conflict-4' WHERE lot_id = ?", lot);
-    await gesture("rename", { lot_id: lot, name: "joins the conflict" });
-    expect([journal()[0]!.bases[0]!.base, stateOf(lot)!.base, proposalOf(lot)!.name]).toEqual([
-      base,
-      base,
-      "joins the conflict",
-    ]);
+      sql(replica, "UPDATE roadmap_lot_sync_state SET conflict_id = 'conflict-4' WHERE lot_id = ?", lot);
+      await gesture("rename", { lot_id: lot, name: "joins the conflict" });
+      expect([journal()[0]!.bases[0]!.base, stateOf(lot)!.base, proposalOf(lot)!.name]).toEqual([
+        base,
+        base,
+        "joins the conflict",
+      ]);
+    } finally {
+      sql(replica, "DROP TRIGGER IF EXISTS refuse_entry");
+    }
   },
   SLOW
 );
@@ -1712,23 +1746,26 @@ test(
     // As on a replica whose flag was on once: the stored binding alone names nobody.
     sql(plain, "INSERT INTO roadmap_sync_meta (key, value) VALUES ('lot_upstream_broker_id', ?)", OTHER_BROKER);
 
-    await post(plain, "/roadmap/upsert", { project_key: PK, id: card, queue: 1, by: "offline-seeder" });
-    await until("the move is taken", () => rows(plain, "SELECT 1 FROM roadmap_queue_outbox").length === 0);
-    localLock(plain, card);
-    await until("the claim is taken", () => scopeOf(plain, card) === "global");
-    await answeredAgain("/roadmap/sync/lock", card, undefined, plainId!);
-    awaitRelease(plain, card);
-    await until("the release is taken", () => scopeOf(plain, card) === null);
+    try {
+      await post(plain, "/roadmap/upsert", { project_key: PK, id: card, queue: 1, by: "offline-seeder" });
+      await until("the move is taken", () => rows(plain, "SELECT 1 FROM roadmap_queue_outbox").length === 0);
+      localLock(plain, card);
+      await until("the claim is taken", () => scopeOf(plain, card) === "global");
+      await answeredAgain("/roadmap/sync/lock", card, undefined, plainId!);
+      awaitRelease(plain, card);
+      await until("the release is taken", () => scopeOf(plain, card) === null);
 
-    expect(Object.keys(relayedOf("/roadmap/sync/queue-delta", plainId, card)[0]!)).toEqual([
-      "replica_id",
-      "project_key",
-      "mutation_id",
-      "expected_queue_rev",
-      "ops",
-    ]);
-    expect(lockBodies(card)).toContain(claimBody(plainId, card));
-    sql(plain, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
+      expect(Object.keys(relayedOf("/roadmap/sync/queue-delta", plainId, card)[0]!)).toEqual([
+        "replica_id",
+        "project_key",
+        "mutation_id",
+        "expected_queue_rev",
+        "ops",
+      ]);
+      expect(lockBodies(card)).toContain(claimBody(plainId, card));
+    } finally {
+      sql(plain, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
+    }
   },
   SLOW
 );
@@ -1753,44 +1790,50 @@ test(
         card
       )[0]!;
     const storedLock = () => (JSON.parse(stored().sync_remote ?? "null") as Answer | null)?.locked;
-    upstreamLock(1);
-    await until("the replica mirrors the lock", () => scopeOf(replica, card) === "remote");
-    sql(replica, "UPDATE roadmap_items SET title = 'edited behind the upstream lock' WHERE id = ?", card);
-    await until("the push is refused", () => stored().sync_state === "conflict");
-    const base = stored().sync_base_rev;
-    // A push the real upstream would refuse again must not hide a conflict resolved in the meantime.
-    refusedPushes.add(card);
+    try {
+      upstreamLock(1);
+      await until("the replica mirrors the lock", () => scopeOf(replica, card) === "remote");
+      sql(replica, "UPDATE roadmap_items SET title = 'edited behind the upstream lock' WHERE id = ?", card);
+      await until("the push is refused", () => stored().sync_state === "conflict");
+      const base = stored().sync_base_rev;
+      // A push the real upstream would refuse again must not hide a conflict resolved in the meantime.
+      refusedPushes.add(card);
 
-    rewrite = (answer) => {
-      answer.broker_id = OTHER_BROKER;
-      for (const item of answer.items as Answer[]) {
-        if (item.id === card) Object.assign(item, { locked: false, locked_by: null, content_rev: base });
-      }
-    };
-    await furtherPulls(1);
-    // A rank move serves the card again without touching its content.
-    move(upstream, card, "default", 9);
-    await until("the foreign row is parked", () => storedLock() === false || stored().sync_state === "clean");
-    await furtherPulls(2);
-    expect(stored().sync_state).toBe("conflict");
+      rewrite = (answer) => {
+        answer.broker_id = OTHER_BROKER;
+        for (const item of answer.items as Answer[]) {
+          if (item.id === card) Object.assign(item, { locked: false, locked_by: null, content_rev: base });
+        }
+      };
+      await furtherPulls(1);
+      // A rank move serves the card again without touching its content.
+      move(upstream, card, "default", 9);
+      await until("the foreign row is parked", () => storedLock() === false || stored().sync_state === "clean");
+      await furtherPulls(2);
+      expect(stored().sync_state).toBe("conflict");
 
-    // The bound upstream is back, its reading from the first card not past its first page yet.
-    const cappedPasses = () =>
-      readFileSync(join(replica.env.CLAUDE_PEERS_LOG_DIR!, "broker.log"), "utf8").split("pull stopped at the page cap").length;
-    const capped = cappedPasses();
-    rewrite = (answer) => {
-      Object.assign(answer, { items: [], next_rev: 0, snapshot_complete: false });
-    };
-    // A second capped pull: the whole pass of the first one has run behind it.
-    await until("two passes stop at the page cap", () => cappedPasses() >= capped + 2);
-    expect([stored().sync_state, storedLock()]).toEqual(["conflict", false]);
+      // The bound upstream is back, its reading from the first card not past its first page yet.
+      const cappedPasses = () =>
+        readFileSync(join(replica.env.CLAUDE_PEERS_LOG_DIR!, "broker.log"), "utf8").split("pull stopped at the page cap").length;
+      const capped = cappedPasses();
+      rewrite = (answer) => {
+        Object.assign(answer, { items: [], next_rev: 0, snapshot_complete: false });
+      };
+      // A second capped pull: the whole pass of the first one has run behind it.
+      await until("two passes stop at the page cap", () => cappedPasses() >= capped + 2);
+      expect([stored().sync_state, storedLock()]).toEqual(["conflict", false]);
 
-    rewrite = null;
-    await until("the bound row is stored again", () => storedLock() === true);
-    expect(stored().sync_state).toBe("conflict");
-    refusedPushes.clear();
-    upstreamLock(0);
-    await until("the bound upstream frees the card", () => stored().sync_state === "clean");
+      rewrite = null;
+      await until("the bound row is stored again", () => storedLock() === true);
+      expect(stored().sync_state).toBe("conflict");
+      refusedPushes.clear();
+      upstreamLock(0);
+      await until("the bound upstream frees the card", () => stored().sync_state === "clean");
+    } finally {
+      rewrite = null;
+      refusedPushes.clear();
+      upstreamLock(0);
+    }
   },
   SLOW
 );
@@ -2121,28 +2164,31 @@ test.each<[string, number, Answer, string | null, boolean]>([
     forgetGestures();
     const lot = await createLot("refused lot");
     const { mutation_id } = journal()[0]!;
-    queueDeltaAnswer = () =>
-      Response.json(
-        { error: OTHER_TEXT, mutation_id, ...body, ...(named ? { broker_id: upstreamBrokerId } : {}) },
-        { status }
-      );
+    try {
+      queueDeltaAnswer = () =>
+        Response.json(
+          { error: OTHER_TEXT, mutation_id, ...body, ...(named ? { broker_id: upstreamBrokerId } : {}) },
+          { status }
+        );
 
-    sendLots();
-    await until("the answer is dealt with", () => blockedEntries()[0]?.[1] != null || sentBodies(mutation_id).length >= 3);
-    await furtherPulls(2);
+      sendLots();
+      await until("the answer is dealt with", () => blockedEntries()[0]?.[1] != null || sentBodies(mutation_id).length >= 3);
+      await furtherPulls(2);
 
-    const bodies = sentBodies(mutation_id);
-    expect([blockedEntries(), proposalOf(lot)?.name, lotRow(replica, lot)?.name, conflictOf(lot)]).toEqual([
-      [[mutation_id, code]],
-      "refused lot",
-      "refused lot",
-      null,
-    ]);
-    expect(code === null ? bodies.length > 1 : bodies.length === 1).toBe(true);
-    expect(new Set(bodies).size).toBe(1);
-    expect(JSON.stringify(await syncStatus())).not.toContain(OTHER_TEXT);
-    queueDeltaAnswer = null;
-    forgetGestures();
+      const bodies = sentBodies(mutation_id);
+      expect([blockedEntries(), proposalOf(lot)?.name, lotRow(replica, lot)?.name, conflictOf(lot)]).toEqual([
+        [[mutation_id, code]],
+        "refused lot",
+        "refused lot",
+        null,
+      ]);
+      expect(code === null ? bodies.length > 1 : bodies.length === 1).toBe(true);
+      expect(new Set(bodies).size).toBe(1);
+      expect(JSON.stringify(await syncStatus())).not.toContain(OTHER_TEXT);
+    } finally {
+      queueDeltaAnswer = null;
+      forgetGestures();
+    }
   },
   SLOW
 );
@@ -2173,40 +2219,43 @@ test(
     expect(Buffer.byteLength(canonicalAutonomousDelta(PK, parsed.delta), "utf8")).toBeGreaterThan(1_048_576);
     expect(Buffer.byteLength(JSON.stringify({ lots: bases, meta }), "utf8")).toBeLessThan(2_097_152);
     const [wide, huge] = [randomUUID(), randomUUID()];
-    sql(
-      replica,
-      `INSERT INTO roadmap_queue_outbox (project_key, mutation_id, version, lots, bases, meta, ops)
+    try {
+      sql(
+        replica,
+        `INSERT INTO roadmap_queue_outbox (project_key, mutation_id, version, lots, bases, meta, ops)
        VALUES (?, ?, 3, ?, ?, ?, '[]')`,
-      PK,
-      wide,
-      JSON.stringify(bases.map((lot) => lot.lot_id)),
-      JSON.stringify(bases),
-      JSON.stringify(meta)
-    );
-    sql(
-      replica,
-      "INSERT INTO roadmap_queue_outbox (project_key, mutation_id, ops) VALUES (?, ?, ?)",
-      PK,
-      huge,
-      JSON.stringify([{ op: "remove", ids: Array.from({ length: 33_000 }, (_, n) => cardId(n)) }])
-    );
+        PK,
+        wide,
+        JSON.stringify(bases.map((lot) => lot.lot_id)),
+        JSON.stringify(bases),
+        JSON.stringify(meta)
+      );
+      sql(
+        replica,
+        "INSERT INTO roadmap_queue_outbox (project_key, mutation_id, ops) VALUES (?, ?, ?)",
+        PK,
+        huge,
+        JSON.stringify([{ op: "remove", ids: Array.from({ length: 33_000 }, (_, n) => cardId(n)) }])
+      );
 
-    sendLots();
-    await until("both entries are blocked", () => blockedEntries().every(([, code]) => code !== null));
+      sendLots();
+      await until("both entries are blocked", () => blockedEntries().every(([, code]) => code !== null));
 
-    expect(blockedEntries()).toEqual([
-      [wide, "lot_delta_too_large"],
-      [huge, "lot_delta_too_large"],
-    ]);
-    expect([sentBodies(wide), sentBodies(huge)]).toEqual([[], []]);
-    const [later] = (await pulledCards("ranked behind a blocked default entry")) as [string];
-    await post(replica, "/roadmap/upsert", { project_key: PK, id: later, queue: 1, by: "offline-seeder" });
-    expect(journal().map((entry) => [entry.version, entry.ops.length])).toEqual([
-      [3, 0],
-      [1, 1],
-      [1, 1],
-    ]);
-    forgetGestures();
+      expect(blockedEntries()).toEqual([
+        [wide, "lot_delta_too_large"],
+        [huge, "lot_delta_too_large"],
+      ]);
+      expect([sentBodies(wide), sentBodies(huge)]).toEqual([[], []]);
+      const [later] = (await pulledCards("ranked behind a blocked default entry")) as [string];
+      await post(replica, "/roadmap/upsert", { project_key: PK, id: later, queue: 1, by: "offline-seeder" });
+      expect(journal().map((entry) => [entry.version, entry.ops.length])).toEqual([
+        [3, 0],
+        [1, 1],
+        [1, 1],
+      ]);
+    } finally {
+      forgetGestures();
+    }
   },
   SLOW
 );
@@ -2214,28 +2263,32 @@ test(
 test(
   "a lot entry waits for an upstream that announces offline lots, bound or never bound, and says sharing is unsupported",
   async () => {
-    for (const unbind of [false, true]) {
-      forgetGestures();
-      rewrite = withoutOfflineLots;
-      await furtherPulls(1);
-      if (unbind) sql(replica, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
-      await furtherPulls(2);
-      const lot = await createLot("waits for the capability");
-      const { mutation_id } = journal()[0]!;
+    try {
+      for (const unbind of [false, true]) {
+        forgetGestures();
+        rewrite = withoutOfflineLots;
+        await furtherPulls(1);
+        if (unbind) sql(replica, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
+        await furtherPulls(2);
+        const lot = await createLot("waits for the capability");
+        const { mutation_id } = journal()[0]!;
 
-      sendLots();
-      await furtherPulls(3);
+        sendLots();
+        await furtherPulls(3);
 
-      expect([unbind, sentBodies(mutation_id), journal()[0]!.sent_at, blockedEntries()]).toEqual([
-        unbind,
-        [],
-        null,
-        [[mutation_id, null]],
-      ]);
-      expect((await syncStatus()).lot_offline.sharing).toBe("unsupported");
+        expect([unbind, sentBodies(mutation_id), journal()[0]!.sent_at, blockedEntries()]).toEqual([
+          unbind,
+          [],
+          null,
+          [[mutation_id, null]],
+        ]);
+        expect((await syncStatus()).lot_offline.sharing).toBe("unsupported");
+        rewrite = null;
+        await drained();
+        expect([proposalOf(lot), (await syncStatus()).lot_offline.sharing]).toEqual([null, "supported"]);
+      }
+    } finally {
       rewrite = null;
-      await drained();
-      expect([proposalOf(lot), (await syncStatus()).lot_offline.sharing]).toEqual([null, "supported"]);
     }
   },
   SLOW
@@ -2316,15 +2369,18 @@ test(
     forgetGestures();
     const { lot } = await adoptedLot();
     await gesture("rename", { lot_id: lot, name: "held back" });
-    sql(replica, "UPDATE roadmap_queue_outbox SET blocked = 'lot_delta_too_large'");
+    try {
+      sql(replica, "UPDATE roadmap_queue_outbox SET blocked = 'lot_delta_too_large'");
 
-    await gesture("rename", { lot_id: lot, name: "written behind it" });
+      await gesture("rename", { lot_id: lot, name: "written behind it" });
 
-    expect(journal().map((entry) => entry.meta.map((change) => change.name))).toEqual([
-      ["held back"],
-      ["written behind it"],
-    ]);
-    forgetGestures();
+      expect(journal().map((entry) => entry.meta.map((change) => change.name))).toEqual([
+        ["held back"],
+        ["written behind it"],
+      ]);
+    } finally {
+      forgetGestures();
+    }
   },
   SLOW
 );
@@ -2337,23 +2393,27 @@ test(
     const [turned] = (await pulledCards("turns directive while proposed")) as [string];
     await gesture("rename", { lot_id: lot, name: "renamed before the directive" });
     const first = journal()[0]!.mutation_id;
-    beforeQueueDelta = async () => {
+    try {
+      beforeQueueDelta = async () => {
+        beforeQueueDelta = null;
+        await gesture("move", { ids: [turned], from: null, to: lot });
+        holdLots();
+        // As the pull leaves a card the upstream turned into a directive.
+        sql(
+          replica,
+          "UPDATE roadmap_items SET kind = 'directive', directive = 'clear', lot_id = NULL WHERE id = ?",
+          turned
+        );
+      };
+
+      sendLots();
+      await until("the first entry is acknowledged", () => left(first));
+
+      expect([proposalOf(lot)?.members, places(turned)]).toEqual([[turned], [[null, null]]]);
+    } finally {
+      forgetGestures();
       beforeQueueDelta = null;
-      await gesture("move", { ids: [turned], from: null, to: lot });
-      holdLots();
-      // As the pull leaves a card the upstream turned into a directive.
-      sql(
-        replica,
-        "UPDATE roadmap_items SET kind = 'directive', directive = 'clear', lot_id = NULL WHERE id = ?",
-        turned
-      );
-    };
-
-    sendLots();
-    await until("the first entry is acknowledged", () => left(first));
-
-    expect([proposalOf(lot)?.members, places(turned)]).toEqual([[turned], [[null, null]]]);
-    forgetGestures();
+    }
   },
   SLOW
 );
@@ -2365,33 +2425,37 @@ test(
     const { lot, cards } = await adoptedLot("taken away upstream", "stays");
     const [taken, stays] = cards as [string, string];
     await gesture("rename", { lot_id: lot, name: "renamed before the replay" });
-    move(upstream, taken, null, null);
-    const first = journal()[0]!.mutation_id;
-    beforeQueueDelta = async () => {
+    try {
+      move(upstream, taken, null, null);
+      const first = journal()[0]!.mutation_id;
+      beforeQueueDelta = async () => {
+        beforeQueueDelta = null;
+        await order(lot, [[taken]]);
+      };
+
+      sendLots();
+      await until("the later entry is blocked", () => left(first) && blockedEntries()[0]?.[1] != null);
+      await furtherPulls(2);
+
+      const [later] = journal();
+      expect([blockedEntries(), later!.ops, sentBodies(later!.mutation_id)]).toEqual([
+        [[later!.mutation_id, "replay_failed"]],
+        [expect.objectContaining({ op: "place", ids: [taken], lot_id: lot })],
+        [],
+      ]);
+      expect([proposalOf(lot)?.members, proposalOf(lot)?.waves, places(taken, stays)]).toEqual([
+        sortedIds(taken, stays),
+        [[taken]],
+        [
+          [lot, 1],
+          [lot, null],
+        ],
+      ]);
+      expect(stateOf(lot)!.base!.snapshot.members).toEqual([stays]);
+    } finally {
+      forgetGestures();
       beforeQueueDelta = null;
-      await order(lot, [[taken]]);
-    };
-
-    sendLots();
-    await until("the later entry is blocked", () => left(first) && blockedEntries()[0]?.[1] != null);
-    await furtherPulls(2);
-
-    const [later] = journal();
-    expect([blockedEntries(), later!.ops, sentBodies(later!.mutation_id)]).toEqual([
-      [[later!.mutation_id, "replay_failed"]],
-      [expect.objectContaining({ op: "place", ids: [taken], lot_id: lot })],
-      [],
-    ]);
-    expect([proposalOf(lot)?.members, proposalOf(lot)?.waves, places(taken, stays)]).toEqual([
-      sortedIds(taken, stays),
-      [[taken]],
-      [
-        [lot, 1],
-        [lot, null],
-      ],
-    ]);
-    expect(stateOf(lot)!.base!.snapshot.members).toEqual([stays]);
-    forgetGestures();
+    }
   },
   SLOW
 );
@@ -2451,9 +2515,12 @@ async function rankedLot(...titles: string[]): Promise<{ lot: string; cards: str
 async function whileCutOff(act: () => Promise<unknown>): Promise<void> {
   const seen = requestsCutOff;
   cutOff = true;
-  await until("two passes meet the outage", () => requestsCutOff >= seen + 2);
-  await act();
-  cutOff = false;
+  try {
+    await until("two passes meet the outage", () => requestsCutOff >= seen + 2);
+    await act();
+  } finally {
+    cutOff = false;
+  }
 }
 
 const finish = (cardId: string) =>
@@ -2561,23 +2628,26 @@ test.each<[string, ((request: Answer) => Response) | null, number]>([
     sendLots();
     const { lot, cards } = await rankedLot("closed behind", "ordered behind");
     const [done, other] = cards as [string, string];
-    queueDeltaAnswer = answering(503, {});
+    try {
+      queueDeltaAnswer = answering(503, {});
 
-    await whileCutOff(async () => {
-      await finish(done);
-      await order(lot, [[other]]);
-      await gesture("rename", { lot_id: lot, name: "renamed behind" });
-    });
-    await until("the entry is sent", () => journal()[0]?.sent_at != null);
-    await furtherPulls(3);
-    expect([closedUpstream(done), journal().length]).toEqual([false, 1]);
+      await whileCutOff(async () => {
+        await finish(done);
+        await order(lot, [[other]]);
+        await gesture("rename", { lot_id: lot, name: "renamed behind" });
+      });
+      await until("the entry is sent", () => journal()[0]?.sent_at != null);
+      await furtherPulls(3);
+      expect([closedUpstream(done), journal().length]).toEqual([false, 1]);
 
-    queueDeltaAnswer = answer;
-    await until("the closure leaves", () => closedUpstream(done));
+      queueDeltaAnswer = answer;
+      await until("the closure leaves", () => closedUpstream(done));
 
-    expect(journal().length).toBe(entriesLeft);
-    queueDeltaAnswer = null;
-    forgetGestures();
+      expect(journal().length).toBe(entriesLeft);
+    } finally {
+      queueDeltaAnswer = null;
+      forgetGestures();
+    }
   },
   SLOW
 );
@@ -2590,18 +2660,21 @@ test(
     const { lot, cards } = await rankedLot("behind the block", "beside it");
     const [done, other] = cards as [string, string];
 
-    await whileCutOff(async () => {
-      holdLots();
-      await gesture("rename", { lot_id: lot, name: "blocked rename" });
-      sql(replica, "UPDATE roadmap_queue_outbox SET blocked = 'lot_delta_invalid'");
-      await order(lot, [[other], [done]]);
-      await finish(done);
-    });
-    await until("the closure leaves", () => closedUpstream(done));
+    try {
+      await whileCutOff(async () => {
+        holdLots();
+        await gesture("rename", { lot_id: lot, name: "blocked rename" });
+        sql(replica, "UPDATE roadmap_queue_outbox SET blocked = 'lot_delta_invalid'");
+        await order(lot, [[other], [done]]);
+        await finish(done);
+      });
+      await until("the closure leaves", () => closedUpstream(done));
 
-    expect(blockedEntries().map(([, code]) => code)).toEqual(["lot_delta_invalid", null]);
-    forgetGestures();
-    sendLots();
+      expect(blockedEntries().map(([, code]) => code)).toEqual(["lot_delta_invalid", null]);
+    } finally {
+      forgetGestures();
+      sendLots();
+    }
   },
   SLOW
 );
@@ -2619,28 +2692,31 @@ test.each<[string, boolean, boolean]>([
     sendLots();
     const { lot, cards } = await rankedLot("closed in the pause", "ordered in the pause");
     const [done, other] = cards as [string, string];
-    if (sent) queueDeltaAnswer = answering(503, {});
+    try {
+      if (sent) queueDeltaAnswer = answering(503, {});
 
-    await whileCutOff(async () => {
-      if (!sent) holdLots();
-      await order(lot, [[other], [done]]);
-      await finish(done);
-    });
-    await until("the entry is where the case wants it", () => !sent || journal()[0]?.sent_at != null);
-    await furtherPulls(2);
-    expect(closedUpstream(done)).toBe(false);
-    // Both change between two passes: unbound, the replica must never have read the upstream as a foreign one.
-    await whileCutOff(async () => {
-      rewrite = withoutOfflineLots;
-      if (unbound) sql(replica, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
-    });
-    await until("the closure leaves", () => closedUpstream(done));
+      await whileCutOff(async () => {
+        if (!sent) holdLots();
+        await order(lot, [[other], [done]]);
+        await finish(done);
+      });
+      await until("the entry is where the case wants it", () => !sent || journal()[0]?.sent_at != null);
+      await furtherPulls(2);
+      expect(closedUpstream(done)).toBe(false);
+      // Both change between two passes: unbound, the replica must never have read the upstream as a foreign one.
+      await whileCutOff(async () => {
+        rewrite = withoutOfflineLots;
+        if (unbound) sql(replica, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
+      });
+      await until("the closure leaves", () => closedUpstream(done));
 
-    expect(journal().map((entry) => entry.sent_at !== null)).toEqual([sent]);
-    queueDeltaAnswer = null;
-    forgetGestures();
-    sendLots();
-    rewrite = null;
+      expect(journal().map((entry) => entry.sent_at !== null)).toEqual([sent]);
+    } finally {
+      queueDeltaAnswer = null;
+      forgetGestures();
+      sendLots();
+      rewrite = null;
+    }
     await furtherPulls(2);
   },
   SLOW
@@ -2703,30 +2779,32 @@ test(
     const held = 20 * 50 + 1;
     let reconnected = 0;
 
-    await whileCutOff(async () => {
-      holdLots();
-      await gesture("move", { ids: [leaving], from: "default", to: await createLot("quotes the default revision") });
-      closedCrowd(held);
-      for (const id of free) await finish(id);
-      const pending =
-        "SELECT COUNT(*) AS n FROM roadmap_items WHERE sync_state = 'clean' AND (sync_dirty = 1 OR sync_base_rev IS NULL)";
-      expect(rows(replica, pending)).toEqual([{ n: held + free.length }]);
-      reconnected = exchanges.length;
-    });
-    await until("the cards nothing holds leave", () => free.every(closedUpstream));
+    try {
+      await whileCutOff(async () => {
+        holdLots();
+        await gesture("move", { ids: [leaving], from: "default", to: await createLot("quotes the default revision") });
+        closedCrowd(held);
+        for (const id of free) await finish(id);
+        const pending =
+          "SELECT COUNT(*) AS n FROM roadmap_items WHERE sync_state = 'clean' AND (sync_dirty = 1 OR sync_base_rev IS NULL)";
+        expect(rows(replica, pending)).toEqual([{ n: held + free.length }]);
+        reconnected = exchanges.length;
+      });
+      await until("the cards nothing holds leave", () => free.every(closedUpstream));
 
-    // One whole reading per pass: the first stops at its ceiling, the second goes on from there and fills
-    // its batch, the third goes on past it.
-    const passOf = (card: string) =>
-      exchanges
-        .slice(reconnected, contentPushed.find(([id, status]) => id === card && status === "done")![2])
-        .filter(({ answer }) => answer.snapshot_complete).length;
-    expect([free[0]!, free.at(-1)!].map(passOf)).toEqual([2, 3]);
-    expect(rows(upstream, "SELECT COUNT(*) AS n FROM roadmap_items WHERE id LIKE 'crowd-%'")).toEqual([{ n: 0 }]);
-
-    dropCrowd();
-    forgetGestures();
-    sendLots();
+      // One whole reading per pass: the first stops at its ceiling, the second goes on from there and fills
+      // its batch, the third goes on past it.
+      const passOf = (card: string) =>
+        exchanges
+          .slice(reconnected, contentPushed.find(([id, status]) => id === card && status === "done")![2])
+          .filter(({ answer }) => answer.snapshot_complete).length;
+      expect([free[0]!, free.at(-1)!].map(passOf)).toEqual([2, 3]);
+      expect(rows(upstream, "SELECT COUNT(*) AS n FROM roadmap_items WHERE id LIKE 'crowd-%'")).toEqual([{ n: 0 }]);
+    } finally {
+      dropCrowd();
+      forgetGestures();
+      sendLots();
+    }
   },
   SLOW
 );
@@ -2742,35 +2820,38 @@ test(
       string,
     ];
     const [held] = (await pulledCards("refused, then held")) as [string];
-    for (const id of [early, late, held]) refusedPushes.add(id);
-    const tried = (card: string) => contentPushed.some(([id, status]) => id === card && status === "done");
-    await finish(held);
-    await until("the card to be held is refused", () => tried(held));
+    try {
+      for (const id of [early, late, held]) refusedPushes.add(id);
+      const tried = (card: string) => contentPushed.some(([id, status]) => id === card && status === "done");
+      await finish(held);
+      await until("the card to be held is refused", () => tried(held));
 
-    await whileCutOff(async () => {
-      holdLots();
-      await gesture("move", { ids: [leaving], from: "default", to: await createLot("holds a crowd of closures") });
-      await finish(early);
-      // More than one pass reads: the two refused cards stand on either side of its ceiling.
-      closedCrowd(20 * 50 + 100);
-      await finish(late);
-    });
-    await until("both are refused", () => tried(early) && tried(late));
-    const lifted = exchanges.length;
-    refusedPushes.clear();
-    await until("both are retried", () => closedUpstream(early) && closedUpstream(late));
+      await whileCutOff(async () => {
+        holdLots();
+        await gesture("move", { ids: [leaving], from: "default", to: await createLot("holds a crowd of closures") });
+        await finish(early);
+        // More than one pass reads: the two refused cards stand on either side of its ceiling.
+        closedCrowd(20 * 50 + 100);
+        await finish(late);
+      });
+      await until("both are refused", () => tried(early) && tried(late));
+      const lifted = exchanges.length;
+      refusedPushes.clear();
+      await until("both are retried", () => closedUpstream(early) && closedUpstream(late));
 
-    // A refused card is offered again every twentieth pass.
-    const waited = (card: string) =>
-      exchanges
-        .slice(lifted, contentPushed.findLast(([id]) => id === card)![2])
-        .filter(({ answer }) => answer.snapshot_complete).length;
-    expect(Math.max(waited(early), waited(late))).toBeLessThanOrEqual(20);
-    expect(closedUpstream(held)).toBe(false);
-
-    dropCrowd();
-    forgetGestures();
-    sendLots();
+      // A refused card is offered again every twentieth pass.
+      const waited = (card: string) =>
+        exchanges
+          .slice(lifted, contentPushed.findLast(([id]) => id === card)![2])
+          .filter(({ answer }) => answer.snapshot_complete).length;
+      expect(Math.max(waited(early), waited(late))).toBeLessThanOrEqual(20);
+      expect(closedUpstream(held)).toBe(false);
+    } finally {
+      dropCrowd();
+      forgetGestures();
+      sendLots();
+      refusedPushes.clear();
+    }
   },
   SLOW
 );
@@ -2781,20 +2862,22 @@ test(
     forgetGestures();
     sendLots();
     const cards: string[] = [];
-    await whileCutOff(async () => {
-      for (let n = 0; n < 51; n++) {
-        const born = await post(replica, "/roadmap/upsert", { project_key: PK, title: `refused ${n}`, by: "offline-seeder" });
-        cards.push(born.item.id as string);
-        refusedPushes.add(born.item.id as string);
-      }
-    });
-    await until("every card is refused", () => cards.every((card) => contentPushed.some(([id]) => id === card)));
+    try {
+      await whileCutOff(async () => {
+        for (let n = 0; n < 51; n++) {
+          const born = await post(replica, "/roadmap/upsert", { project_key: PK, title: `refused ${n}`, by: "offline-seeder" });
+          cards.push(born.item.id as string);
+          refusedPushes.add(born.item.id as string);
+        }
+      });
+      await until("every card is refused", () => cards.every((card) => contentPushed.some(([id]) => id === card)));
 
-    refusedPushes.delete(cards.at(-1)!);
-    await until("the last of them is retried", () => holds(upstream, "roadmap_items", "id", cards.at(-1)!));
-
-    sql(replica, "DELETE FROM roadmap_items WHERE title LIKE 'refused %' AND sync_base_rev IS NULL");
-    refusedPushes.clear();
+      refusedPushes.delete(cards.at(-1)!);
+      await until("the last of them is retried", () => holds(upstream, "roadmap_items", "id", cards.at(-1)!));
+    } finally {
+      sql(replica, "DELETE FROM roadmap_items WHERE title LIKE 'refused %' AND sync_base_rev IS NULL");
+      refusedPushes.clear();
+    }
   },
   SLOW
 );
@@ -2807,17 +2890,20 @@ test(
     const cards = await pulledCards(...Array.from({ length: 52 }, (_, n) => `closed in a burst ${n}`));
     const [held, ...free] = cards as [string, ...string[]];
 
-    await whileCutOff(async () => {
-      holdLots();
-      await gesture("move", { ids: [held], from: null, to: await createLot("holds the first of the burst") });
-      for (const id of cards) await finish(id);
-    });
-    await until("the free closures leave", () => free.every(closedUpstream));
+    try {
+      await whileCutOff(async () => {
+        holdLots();
+        await gesture("move", { ids: [held], from: null, to: await createLot("holds the first of the burst") });
+        for (const id of cards) await finish(id);
+      });
+      await until("the free closures leave", () => free.every(closedUpstream));
 
-    const passes = contentPushed.filter(([id, status]) => status === "done" && free.includes(id)).map((push) => push[2]);
-    expect(Math.max(...[...new Set(passes)].map((pass) => passes.filter((other) => other === pass).length))).toBe(50);
-    forgetGestures();
-    sendLots();
+      const passes = contentPushed.filter(([id, status]) => status === "done" && free.includes(id)).map((push) => push[2]);
+      expect(Math.max(...[...new Set(passes)].map((pass) => passes.filter((other) => other === pass).length))).toBe(50);
+    } finally {
+      forgetGestures();
+      sendLots();
+    }
   },
   SLOW
 );
@@ -2830,29 +2916,31 @@ test(
     const sends: [string, number][] = [];
     let other = "";
 
-    await whileCutOff(async () => {
-      for (let n = 0; n < 51; n++) await createLot(`chain ${n} of the burst`);
-      await gesture("create", { project_key: "burst-of-another-project", name: "the chain of another project" });
-      other = journal().at(-1)!.mutation_id;
-      queueDeltaAnswer = (request) => {
-        sends.push([request.mutation_id, exchanges.length]);
-        return answering(503, {})(request);
-      };
-    });
-    const passes = () =>
-      [...new Set(sends.map(([, pass]) => pass))].map((pass) =>
-        sends.filter(([, at]) => at === pass).map(([id]) => id)
-      );
-    await until("two passes have sent", () => passes().length >= 3);
+    try {
+      await whileCutOff(async () => {
+        for (let n = 0; n < 51; n++) await createLot(`chain ${n} of the burst`);
+        await gesture("create", { project_key: "burst-of-another-project", name: "the chain of another project" });
+        other = journal().at(-1)!.mutation_id;
+        queueDeltaAnswer = (request) => {
+          sends.push([request.mutation_id, exchanges.length]);
+          return answering(503, {})(request);
+        };
+      });
+      const passes = () =>
+        [...new Set(sends.map(([, pass]) => pass))].map((pass) =>
+          sends.filter(([, at]) => at === pass).map(([id]) => id)
+        );
+      await until("two passes have sent", () => passes().length >= 3);
 
-    const [first, second] = passes() as [string[], string[]];
-    expect([first.length, second.length]).toEqual([50, 50]);
-    expect(first).toContain(other);
-    expect(new Set([...first, ...second]).size).toBe(52);
-
-    queueDeltaAnswer = null;
-    forgetGestures();
-    sendLots();
+      const [first, second] = passes() as [string[], string[]];
+      expect([first.length, second.length]).toEqual([50, 50]);
+      expect(first).toContain(other);
+      expect(new Set([...first, ...second]).size).toBe(52);
+    } finally {
+      queueDeltaAnswer = null;
+      forgetGestures();
+      sendLots();
+    }
   },
   SLOW
 );
@@ -2914,16 +3002,19 @@ test(
          BEGIN INSERT INTO closed_ranks VALUES (new.id, (SELECT COUNT(*) FROM roadmap_queue_outbox)); END`
     );
 
-    await whileCutOff(async () => {
-      await order(lot, [[other], [done]]);
-      await finish(done);
-      refusedPushes.add(done);
-    });
-    await drained();
+    try {
+      await whileCutOff(async () => {
+        await order(lot, [[other], [done]]);
+        await finish(done);
+        refusedPushes.add(done);
+      });
+      await drained();
 
-    expect([places(done), rows(replica, "SELECT * FROM closed_ranks WHERE id = ?", done)]).toEqual([[[lot, null]], []]);
-    refusedPushes.clear();
-    sql(replica, "DROP TRIGGER closed_takes_rank");
+      expect([places(done), rows(replica, "SELECT * FROM closed_ranks WHERE id = ?", done)]).toEqual([[[lot, null]], []]);
+    } finally {
+      refusedPushes.clear();
+      sql(replica, "DROP TRIGGER closed_takes_rank");
+    }
   },
   SLOW
 );
@@ -2945,26 +3036,29 @@ test(
     };
     const gaps = () => sends.slice(1).map((pulls, index) => pulls - sends[index]!);
 
-    sendLots();
-    await nextSends(4);
-    expect(gaps().map((gap, index) => gap >= 2 ** index)).toEqual([true, true, true]);
-
-    answer = answering(503, {});
-    await nextSends(1);
-    answer = answering(400, {});
-    await nextSends(2);
-    expect(gaps().at(-1)).toBeLessThanOrEqual(2);
-
-    for (const unpaced of [answering(409, { code: "lot_conflict_full" }), answering(409, { code: "lot_broker_mismatch" })]) {
-      answer = unpaced;
-      await nextSends(1);
-      const from = sends.length - 1;
+    try {
+      sendLots();
       await nextSends(4);
-      expect(Math.max(...gaps().slice(from))).toBeLessThanOrEqual(2);
+      expect(gaps().map((gap, index) => gap >= 2 ** index)).toEqual([true, true, true]);
+
+      answer = answering(503, {});
+      await nextSends(1);
+      answer = answering(400, {});
+      await nextSends(2);
+      expect(gaps().at(-1)).toBeLessThanOrEqual(2);
+
+      for (const unpaced of [answering(409, { code: "lot_conflict_full" }), answering(409, { code: "lot_broker_mismatch" })]) {
+        answer = unpaced;
+        await nextSends(1);
+        const from = sends.length - 1;
+        await nextSends(4);
+        expect(Math.max(...gaps().slice(from))).toBeLessThanOrEqual(2);
+      }
+    } finally {
+      queueDeltaAnswer = null;
+      forgetGestures();
+      sendLots();
     }
-    queueDeltaAnswer = null;
-    forgetGestures();
-    sendLots();
   },
   SLOW
 );
@@ -3021,28 +3115,31 @@ test(
     const open = fileLot([[queued, 1], [fresh.id, 2]], { name: "imported open" });
     const shut = fileLot([[done.id, null]], { name: "imported closed", closed_at: CLOSED_AT });
 
-    const answer = await gesture("import-lots", importing([fresh, done], [open, shut]));
+    try {
+      const answer = await gesture("import-lots", importing([fresh, done], [open, shut]));
 
-    expect([answer.lots_created, answer.cards_placed]).toEqual([[open.id, shut.id], [queued, fresh.id, done.id]]);
-    const [entry, ...others] = journal();
-    expect([others, entry!.version, entry!.sent_at, entry!.rev]).toEqual([[], 3, null, adoptedDefaultRev()]);
-    expect([...entry!.lots].sort()).toEqual(sortedIds("default", open.id, shut.id));
-    expect(entry!.bases.map((lot) => lot.base)).toEqual([{ kind: "new" }, { kind: "new" }]);
-    expect(entry!.meta.map((change) => change.op).sort()).toEqual(["close", "create", "create"]);
-    expect([proposalOf(open.id)!.waves, proposalOf(shut.id)!.members]).toEqual([[[queued], [fresh.id]], [done.id]]);
+      expect([answer.lots_created, answer.cards_placed]).toEqual([[open.id, shut.id], [queued, fresh.id, done.id]]);
+      const [entry, ...others] = journal();
+      expect([others, entry!.version, entry!.sent_at, entry!.rev]).toEqual([[], 3, null, adoptedDefaultRev()]);
+      expect([...entry!.lots].sort()).toEqual(sortedIds("default", open.id, shut.id));
+      expect(entry!.bases.map((lot) => lot.base)).toEqual([{ kind: "new" }, { kind: "new" }]);
+      expect(entry!.meta.map((change) => change.op).sort()).toEqual(["close", "create", "create"]);
+      expect([proposalOf(open.id)!.waves, proposalOf(shut.id)!.members]).toEqual([[[queued], [fresh.id]], [done.id]]);
 
-    sendLots();
-    await drained();
+      sendLots();
+      await drained();
 
-    expect([conflictOf(open.id), conflictOf(shut.id)]).toEqual([null, null]);
-    expect(upstreamCards(queued, fresh.id, done.id)).toEqual([
-      { status: "idea", lot_id: open.id, queue: 1 },
-      { status: "idea", lot_id: open.id, queue: 2 },
-      { status: "done", lot_id: shut.id, queue: null },
-    ]);
-    expect(rows(upstream, "SELECT closed_at FROM roadmap_lots WHERE id = ?", shut.id)).toEqual([{ closed_at: CLOSED_AT }]);
-    forgetGestures();
-    sendLots();
+      expect([conflictOf(open.id), conflictOf(shut.id)]).toEqual([null, null]);
+      expect(upstreamCards(queued, fresh.id, done.id)).toEqual([
+        { status: "idea", lot_id: open.id, queue: 1 },
+        { status: "idea", lot_id: open.id, queue: 2 },
+        { status: "done", lot_id: shut.id, queue: null },
+      ]);
+      expect(rows(upstream, "SELECT closed_at FROM roadmap_lots WHERE id = ?", shut.id)).toEqual([{ closed_at: CLOSED_AT }]);
+    } finally {
+      forgetGestures();
+      sendLots();
+    }
   },
   SLOW
 );
@@ -3056,20 +3153,23 @@ test(
     const base = stateOf(lot)!.base;
     const file = importing([], [fileLot([[cards[0]!, null], [added, null]], { id: lot })]);
 
-    await gesture("import-lots", file);
-    sql(upstream, "UPDATE roadmap_lots SET name = 'theirs' WHERE id = ?", lot);
-    await caughtUp(lot);
-    await gesture("import-lots", file);
+    try {
+      await gesture("import-lots", file);
+      sql(upstream, "UPDATE roadmap_lots SET name = 'theirs' WHERE id = ?", lot);
+      await caughtUp(lot);
+      await gesture("import-lots", file);
 
-    expect(journal().map((entry) => [entry.bases, entry.meta, entry.ops])).toEqual([
-      [
-        [{ lot_id: lot, base, execution_refs: [] } as never],
-        [],
-        [{ op: "move_members", ids: [added], from: null, to: lot }],
-      ],
-    ]);
-    forgetGestures();
-    sendLots();
+      expect(journal().map((entry) => [entry.bases, entry.meta, entry.ops])).toEqual([
+        [
+          [{ lot_id: lot, base, execution_refs: [] } as never],
+          [],
+          [{ op: "move_members", ids: [added], from: null, to: lot }],
+        ],
+      ]);
+    } finally {
+      forgetGestures();
+      sendLots();
+    }
   },
   SLOW
 );
@@ -3081,17 +3181,20 @@ test(
     const { lot, cards } = await rankedLot("finished then listed", "listed with its rank");
     const [done, ranked] = cards as [string, string];
 
-    await whileCutOff(async () => {
-      holdLots();
-      await finish(done);
-      await gesture("import-lots", importing([], [fileLot([[done, null], [ranked, 2]], { id: lot })]));
+    try {
+      await whileCutOff(async () => {
+        holdLots();
+        await finish(done);
+        await gesture("import-lots", importing([], [fileLot([[done, null], [ranked, 2]], { id: lot })]));
 
-      expect(journal()).toEqual([]);
-      sql(replica, "DELETE FROM roadmap_queue_outbox");
-    });
-    await until("the closure reaches the upstream", () => closedUpstream(done));
-    forgetGestures();
-    sendLots();
+        expect(journal()).toEqual([]);
+        sql(replica, "DELETE FROM roadmap_queue_outbox");
+      });
+      await until("the closure reaches the upstream", () => closedUpstream(done));
+    } finally {
+      forgetGestures();
+      sendLots();
+    }
   },
   SLOW
 );
@@ -3103,13 +3206,16 @@ test(
     const card = await queuedUpstream(43);
     const shut = fileLot([[card, null]], { closed_at: CLOSED_AT });
 
-    await gesture("import-lots", importing([{ id: card, kind: "chore", title: "finished by the file", status: "done" }], [shut]));
+    try {
+      await gesture("import-lots", importing([{ id: card, kind: "chore", title: "finished by the file", status: "done" }], [shut]));
 
-    expect(journal().map((entry) => [entry.ops, entry.rev])).toEqual([
-      [[{ op: "move_members", ids: [card], from: "default", to: shut.id }], adoptedDefaultRev()],
-    ]);
-    forgetGestures();
-    sendLots();
+      expect(journal().map((entry) => [entry.ops, entry.rev])).toEqual([
+        [[{ op: "move_members", ids: [card], from: "default", to: shut.id }], adoptedDefaultRev()],
+      ]);
+    } finally {
+      forgetGestures();
+      sendLots();
+    }
   },
   SLOW
 );
@@ -3150,9 +3256,12 @@ test.each<[string, () => { items: Answer[]; lots: Answer[] }, [number, string]]>
     forgetGestures();
     const { items, lots } = file();
 
-    expect(await refusedGesture(replica, "import-lots", importing(items, lots))).toEqual(refusal);
-    expect([written(items, lots), journal()]).toEqual([[], []]);
-    sendLots();
+    try {
+      expect(await refusedGesture(replica, "import-lots", importing(items, lots))).toEqual(refusal);
+      expect([written(items, lots), journal()]).toEqual([[], []]);
+    } finally {
+      sendLots();
+    }
   },
   SLOW
 );
@@ -3163,27 +3272,29 @@ test(
     forgetGestures();
     // A pending proposal of this size makes the base of the next entry on its lot.
     const lot = randomUUID();
-    sql(replica, INSERT_LOT, PK, lot, null);
-    sql(
-      replica,
-      "INSERT INTO roadmap_lot_sync_state (project_key, lot_id, local_state) VALUES (?, ?, ?)",
-      PK,
-      lot,
-      JSON.stringify(largeSnapshot(3500))
-    );
-    const card = importCard("added to the large lot");
-    const created = wideLots(450);
+    try {
+      sql(replica, INSERT_LOT, PK, lot, null);
+      sql(
+        replica,
+        "INSERT INTO roadmap_lot_sync_state (project_key, lot_id, local_state) VALUES (?, ?, ?)",
+        PK,
+        lot,
+        JSON.stringify(largeSnapshot(3500))
+      );
+      const card = importCard("added to the large lot");
+      const created = wideLots(450);
 
-    expect(
-      await refusedGesture(replica, "import-lots", importing([card], [...created, fileLot([[card.id, null]], { id: lot })]))
-    ).toEqual([413, "lot_delta_too_large"]);
-    expect([written([card], created), journal(), proposalOf(lot)!.members.length]).toEqual([[], [], 3500]);
-
-    sql(replica, "DELETE FROM roadmap_lots WHERE id = ?", lot);
-    sql(replica, "DELETE FROM roadmap_lot_sync_state WHERE lot_id = ?", lot);
-    sql(replica, "DELETE FROM roadmap_lot_tombstones WHERE lot_id = ?", lot);
-    forgetGestures();
-    sendLots();
+      expect(
+        await refusedGesture(replica, "import-lots", importing([card], [...created, fileLot([[card.id, null]], { id: lot })]))
+      ).toEqual([413, "lot_delta_too_large"]);
+      expect([written([card], created), journal(), proposalOf(lot)!.members.length]).toEqual([[], [], 3500]);
+    } finally {
+      sql(replica, "DELETE FROM roadmap_lots WHERE id = ?", lot);
+      sql(replica, "DELETE FROM roadmap_lot_sync_state WHERE lot_id = ?", lot);
+      sql(replica, "DELETE FROM roadmap_lot_tombstones WHERE lot_id = ?", lot);
+      forgetGestures();
+      sendLots();
+    }
   },
   SLOW
 );
@@ -3195,26 +3306,29 @@ test(
     const { lot } = await adoptedLot();
     await gesture("rename", { lot_id: lot, name: "written before the import" });
     const [older] = journal();
-    sql(
-      replica,
-      "UPDATE roadmap_queue_outbox SET bases = ? WHERE mutation_id = ?",
-      JSON.stringify([{ lot_id: lot, base: { kind: "known", upstream_rev: 1, snapshot: largeSnapshot(5000) }, execution_refs: [] }]),
-      older!.mutation_id
-    );
-    const card = importCard("added behind the large entry");
     const created = wideLots(480);
+    try {
+      sql(
+        replica,
+        "UPDATE roadmap_queue_outbox SET bases = ? WHERE mutation_id = ?",
+        JSON.stringify([{ lot_id: lot, base: { kind: "known", upstream_rev: 1, snapshot: largeSnapshot(5000) }, execution_refs: [] }]),
+        older!.mutation_id
+      );
+      const card = importCard("added behind the large entry");
 
-    await gesture("import-lots", importing([card], [...created, fileLot([[card.id, null]], { id: lot })]));
+      await gesture("import-lots", importing([card], [...created, fileLot([[card.id, null]], { id: lot })]));
 
-    const entries = journal();
-    expect(entries.map((entry) => [entry.mutation_id === older!.mutation_id, entry.meta.length])).toEqual([
-      [true, 1],
-      [false, 480],
-    ]);
-    forgetGestures();
-    sql(replica, "DELETE FROM roadmap_lot_sync_state WHERE lot_id IN (SELECT value FROM json_each(?))", JSON.stringify(created.map((made) => made.id)));
-    sql(replica, "DELETE FROM roadmap_lots WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(created.map((made) => made.id)));
-    sendLots();
+      const entries = journal();
+      expect(entries.map((entry) => [entry.mutation_id === older!.mutation_id, entry.meta.length])).toEqual([
+        [true, 1],
+        [false, 480],
+      ]);
+    } finally {
+      forgetGestures();
+      sql(replica, "DELETE FROM roadmap_lot_sync_state WHERE lot_id IN (SELECT value FROM json_each(?))", JSON.stringify(created.map((made) => made.id)));
+      sql(replica, "DELETE FROM roadmap_lots WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(created.map((made) => made.id)));
+      sendLots();
+    }
   },
   SLOW
 );
@@ -3228,33 +3342,36 @@ test(
       await call("/roadmap/upsert", { project_key: elsewhere, title: "held upstream elsewhere", by: "offline-seeder" })
     ).item.id as string;
     const marker = `never-pushed-${randomUUID()}`;
-    refusedPushes.add(marker);
-    const unpushed = (await post(replica, "/roadmap/upsert", { project_key: elsewhere, title: marker, by: "offline-seeder" }))
-      .item.id as string;
-    await until("the upstream card arrives", () => replicaHasCard(known));
-    const beside = importCard("beside a card of another project");
-    const lot = fileLot([[known, null]]);
+    try {
+      refusedPushes.add(marker);
+      const unpushed = (await post(replica, "/roadmap/upsert", { project_key: elsewhere, title: marker, by: "offline-seeder" }))
+        .item.id as string;
+      await until("the upstream card arrives", () => replicaHasCard(known));
+      const beside = importCard("beside a card of another project");
+      const lot = fileLot([[known, null]]);
 
-    expect(
-      await refusedGesture(
-        replica,
-        "import-lots",
-        importing([beside, { id: known, kind: "chore", title: "brought over" }], [lot])
-      )
-    ).toEqual([404, "lot_unknown_card"]);
-    expect([
-      written([beside], [lot]),
-      journal(),
-      rows(replica, "SELECT project_key, title FROM roadmap_items WHERE id = ?", known),
-    ]).toEqual([[], [], [{ project_key: elsewhere, title: "held upstream elsewhere" }]]);
+      expect(
+        await refusedGesture(
+          replica,
+          "import-lots",
+          importing([beside, { id: known, kind: "chore", title: "brought over" }], [lot])
+        )
+      ).toEqual([404, "lot_unknown_card"]);
+      expect([
+        written([beside], [lot]),
+        journal(),
+        rows(replica, "SELECT project_key, title FROM roadmap_items WHERE id = ?", known),
+      ]).toEqual([[], [], [{ project_key: elsewhere, title: "held upstream elsewhere" }]]);
 
-    const taken = fileLot([[unpushed, null]]);
-    await gesture("import-lots", importing([{ id: unpushed, kind: "chore", title: marker }], [taken]));
+      const taken = fileLot([[unpushed, null]]);
+      await gesture("import-lots", importing([{ id: unpushed, kind: "chore", title: marker }], [taken]));
 
-    expect(journal().map((entry) => entry.lots)).toEqual([[taken.id]]);
-    refusedPushes.clear();
-    forgetGestures();
-    sendLots();
+      expect(journal().map((entry) => entry.lots)).toEqual([[taken.id]]);
+    } finally {
+      refusedPushes.clear();
+      forgetGestures();
+      sendLots();
+    }
   },
   SLOW
 );
@@ -3269,20 +3386,23 @@ test(
     const elsewhere = "github.com/vocsap/replica-offline-rekeyed";
     const kept = fileLot([[card, 1]], { id: lot, name: "lot" });
 
-    expect(
-      await refusedGesture(replica, "import-lots", {
-        project_key: elsewhere,
-        ...importing([{ id: card, kind: "chore", title: "re-keyed" }], [kept]),
-      })
-    ).toEqual([404, "lot_unknown_card"]);
+    try {
+      expect(
+        await refusedGesture(replica, "import-lots", {
+          project_key: elsewhere,
+          ...importing([{ id: card, kind: "chore", title: "re-keyed" }], [kept]),
+        })
+      ).toEqual([404, "lot_unknown_card"]);
 
-    expect([
-      rows(replica, "SELECT project_key, title, lot_id, queue FROM roadmap_items WHERE id = ?", card),
-      rows(replica, "SELECT 1 FROM roadmap_lots WHERE project_key = ?", elsewhere),
-      journal(),
-    ]).toEqual([[{ project_key: PK, title: "synced under its project", lot_id: lot, queue: 1 }], [], []]);
-    forgetGestures();
-    sendLots();
+      expect([
+        rows(replica, "SELECT project_key, title, lot_id, queue FROM roadmap_items WHERE id = ?", card),
+        rows(replica, "SELECT 1 FROM roadmap_lots WHERE project_key = ?", elsewhere),
+        journal(),
+      ]).toEqual([[{ project_key: PK, title: "synced under its project", lot_id: lot, queue: 1 }], [], []]);
+    } finally {
+      forgetGestures();
+      sendLots();
+    }
   },
   SLOW
 );
@@ -3333,22 +3453,25 @@ test(
     forgetGestures();
     const over = paddedImport(33_554_433);
 
-    const answer = await chunkedImport(replica, over.body);
+    try {
+      const answer = await chunkedImport(replica, over.body);
 
-    expect([
-      /^HTTP\/1\.1 (\d{3})/.exec(answer)?.[1],
-      /"code":"([a-z_]+)"/.exec(answer)?.[1],
-      /^connection: close\r$/im.test(answer),
-    ]).toEqual(["413", "lot_delta_too_large", true]);
-    expect([written([over.card], [over.lot]), journal()]).toEqual([[], []]);
+      expect([
+        /^HTTP\/1\.1 (\d{3})/.exec(answer)?.[1],
+        /"code":"([a-z_]+)"/.exec(answer)?.[1],
+        /^connection: close\r$/im.test(answer),
+      ]).toEqual(["413", "lot_delta_too_large", true]);
+      expect([written([over.card], [over.lot]), journal()]).toEqual([[], []]);
 
-    const full = paddedImport(33_554_432);
-    expect((await postImport(replica, full.body)).status).toBe(200);
-    expect(written([full.card], [full.lot])).toEqual([full.card.id, full.lot.id]);
-    const past = paddedImport(33_554_433, "github.com/vocsap/replica-offline-principal");
-    expect((await postImport(upstream, past.body)).status).toBe(200);
-    forgetGestures();
-    sendLots();
+      const full = paddedImport(33_554_432);
+      expect((await postImport(replica, full.body)).status).toBe(200);
+      expect(written([full.card], [full.lot])).toEqual([full.card.id, full.lot.id]);
+      const past = paddedImport(33_554_433, "github.com/vocsap/replica-offline-principal");
+      expect((await postImport(upstream, past.body)).status).toBe(200);
+    } finally {
+      forgetGestures();
+      sendLots();
+    }
   },
   SLOW
 );
@@ -3361,18 +3484,21 @@ test(
     await until("the tombstone arrives", () => replicaHasTombstone(purged));
     const card = importCard("brought back with a purged lot");
 
-    await gesture("import-lots", importing([card], [fileLot([[card.id, null]], { id: purged })]));
-    expect(journal().map((entry) => entry.bases.map((lot) => lot.base))).toEqual([[{ kind: "new" }]]);
-    sendLots();
-    await drained();
+    try {
+      await gesture("import-lots", importing([card], [fileLot([[card.id, null]], { id: purged })]));
+      expect(journal().map((entry) => entry.bases.map((lot) => lot.base))).toEqual([[{ kind: "new" }]]);
+      sendLots();
+      await drained();
 
-    expect(rows(upstream, "SELECT 1 FROM roadmap_lots WHERE id = ?", purged)).toEqual([]);
-    expect(rows(upstream, "SELECT reasons FROM roadmap_sync_conflicts WHERE conflict_id = ?", conflictOf(purged))).toEqual([
-      { reasons: '["purged"]' },
-    ]);
-    expect(replicaHasLot(purged)).toBe(true);
-    forgetGestures();
-    sendLots();
+      expect(rows(upstream, "SELECT 1 FROM roadmap_lots WHERE id = ?", purged)).toEqual([]);
+      expect(rows(upstream, "SELECT reasons FROM roadmap_sync_conflicts WHERE conflict_id = ?", conflictOf(purged))).toEqual([
+        { reasons: '["purged"]' },
+      ]);
+      expect(replicaHasLot(purged)).toBe(true);
+    } finally {
+      forgetGestures();
+      sendLots();
+    }
   },
   SLOW
 );
@@ -3485,11 +3611,13 @@ test(
       JSON.stringify([{ op: "move_members", ids: [card], from: null, to: "named-left" }])
     );
 
-    await post(plain, "/roadmap/upsert", { project_key: PK, id: card, status: "done", by: "offline-seeder" });
-    await until("the closure reaches the upstream", () => closedUpstream(card));
-
-    sql(plain, "DELETE FROM roadmap_queue_outbox");
-    sql(plain, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
+    try {
+      await post(plain, "/roadmap/upsert", { project_key: PK, id: card, status: "done", by: "offline-seeder" });
+      await until("the closure reaches the upstream", () => closedUpstream(card));
+    } finally {
+      sql(plain, "DELETE FROM roadmap_queue_outbox");
+      sql(plain, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
+    }
   },
   SLOW
 );
@@ -3774,30 +3902,33 @@ test(
   async () => {
     const { lot, conflict } = await conflicted();
     const body = await decided(conflict);
-    relayAnswer = () =>
-      Response.json({
-        resolution_id: body.resolution_id,
-        conflict_id: conflict,
-        outcome: "resolved",
-        broker_id: upstreamBrokerId,
-        lots: [],
-        items: [],
-        replayed: false,
-      });
+    try {
+      relayAnswer = () =>
+        Response.json({
+          resolution_id: body.resolution_id,
+          conflict_id: conflict,
+          outcome: "resolved",
+          broker_id: upstreamBrokerId,
+          lots: [],
+          items: [],
+          replayed: false,
+        });
 
-    await resolveAt(replica, body);
-    await until("the decision is settled", () => resolutionBodies(body.resolution_id).length === 1);
-    await furtherPulls(3);
+      await resolveAt(replica, body);
+      await until("the decision is settled", () => resolutionBodies(body.resolution_id).length === 1);
+      await furtherPulls(3);
 
-    expect([await waiting(), conflictOf(lot), proposalOf(lot)?.name, lotRow(replica, lot)?.name]).toEqual([
-      [],
-      conflict,
-      "ours",
-      "ours",
-    ]);
-    expect((await conflictsHere()).lot_conflicts).toContainEqual(expect.objectContaining({ conflict_id: conflict, state: "open" }));
-    expect(resolutionBodies(body.resolution_id).length).toBe(1);
-    forgetResolutions();
+      expect([await waiting(), conflictOf(lot), proposalOf(lot)?.name, lotRow(replica, lot)?.name]).toEqual([
+        [],
+        conflict,
+        "ours",
+        "ours",
+      ]);
+      expect((await conflictsHere()).lot_conflicts).toContainEqual(expect.objectContaining({ conflict_id: conflict, state: "open" }));
+      expect(resolutionBodies(body.resolution_id).length).toBe(1);
+    } finally {
+      forgetResolutions();
+    }
   },
   SLOW
 );
@@ -3809,31 +3940,34 @@ test(
     const body = await decided(conflict);
     const resolved = { resolution_id: body.resolution_id, conflict_id: conflict, outcome: "resolved", lots: [], items: [] };
     const bound = () => ({ broker_id: upstreamBrokerId });
-    for (const [what, status, answer] of [
-      ["a failure", 500, bound()],
-      ["a success of another broker", 200, { ...resolved, broker_id: "broker-somebody-else" }],
-      ["a success naming no broker", 200, resolved],
-      ["a success for another resolution", 200, { ...resolved, ...bound(), resolution_id: randomUUID() }],
-      ["a refusal of another broker", 409, { code: "lot_conflict_stale", broker_id: "broker-somebody-else" }],
-      ["a mismatch", 409, { code: "lot_broker_mismatch", broker_id: "broker-somebody-else" }],
-      ["an upstream with offline lots off", 400, { code: "lot_offline_unsupported", ...bound() }],
-      ["a refused credential", 401, { error: "unauthorized" }],
-      ["a refusal with no code", 404, bound()],
-    ] as [string, number, Answer][]) {
-      sql(replica, "DELETE FROM roadmap_lot_pending_resolutions");
-      const sent = { ...body, resolution_id: randomUUID() };
-      relayAnswer = (request) =>
-        Response.json(
-          "resolution_id" in answer && what !== "a success for another resolution"
-            ? { ...answer, resolution_id: request.lot_resolution.resolution_id }
-            : answer,
-          { status }
-        );
-      await resolveAt(replica, sent);
-      await sentTimes(sent.resolution_id, 2);
-      expect([what, await waiting()]).toEqual([what, [waitingEntry(sent, "pending", null)]]);
+    try {
+      for (const [what, status, answer] of [
+        ["a failure", 500, bound()],
+        ["a success of another broker", 200, { ...resolved, broker_id: "broker-somebody-else" }],
+        ["a success naming no broker", 200, resolved],
+        ["a success for another resolution", 200, { ...resolved, ...bound(), resolution_id: randomUUID() }],
+        ["a refusal of another broker", 409, { code: "lot_conflict_stale", broker_id: "broker-somebody-else" }],
+        ["a mismatch", 409, { code: "lot_broker_mismatch", broker_id: "broker-somebody-else" }],
+        ["an upstream with offline lots off", 400, { code: "lot_offline_unsupported", ...bound() }],
+        ["a refused credential", 401, { error: "unauthorized" }],
+        ["a refusal with no code", 404, bound()],
+      ] as [string, number, Answer][]) {
+        sql(replica, "DELETE FROM roadmap_lot_pending_resolutions");
+        const sent = { ...body, resolution_id: randomUUID() };
+        relayAnswer = (request) =>
+          Response.json(
+            "resolution_id" in answer && what !== "a success for another resolution"
+              ? { ...answer, resolution_id: request.lot_resolution.resolution_id }
+              : answer,
+            { status }
+          );
+        await resolveAt(replica, sent);
+        await sentTimes(sent.resolution_id, 2);
+        expect([what, await waiting()]).toEqual([what, [waitingEntry(sent, "pending", null)]]);
+      }
+    } finally {
+      forgetResolutions();
     }
-    forgetResolutions();
   },
   SLOW
 );
@@ -3878,22 +4012,25 @@ test(
   async () => {
     const { lot, conflict } = await conflicted();
     const body = await decided(conflict);
-    relayAnswer = later;
-    await resolveAt(replica, body);
+    try {
+      relayAnswer = later;
+      await resolveAt(replica, body);
 
-    expect((await resolveAt(upstream, await decided(conflict, upstream)))[0]).toBe(200);
-    await until("the lot leaves its conflict", () => conflictOf(lot) === null);
-    await caughtUp(lot);
-    expect([proposalOf(lot), lotRow(replica, lot)?.name, await waiting()]).toEqual([
-      null,
-      "settled",
-      [waitingEntry(body, "pending", null)],
-    ]);
+      expect((await resolveAt(upstream, await decided(conflict, upstream)))[0]).toBe(200);
+      await until("the lot leaves its conflict", () => conflictOf(lot) === null);
+      await caughtUp(lot);
+      expect([proposalOf(lot), lotRow(replica, lot)?.name, await waiting()]).toEqual([
+        null,
+        "settled",
+        [waitingEntry(body, "pending", null)],
+      ]);
 
-    relayAnswer = null;
-    await until("the refusal is shown", () => holds(replica, "roadmap_lot_pending_resolutions", "refused IS NOT NULL AND conflict_id", conflict));
-    expect(await waiting()).toEqual([waitingEntry(body, "refused", "lot_conflict_stale")]);
-    forgetResolutions();
+      relayAnswer = null;
+      await until("the refusal is shown", () => holds(replica, "roadmap_lot_pending_resolutions", "refused IS NOT NULL AND conflict_id", conflict));
+      expect(await waiting()).toEqual([waitingEntry(body, "refused", "lot_conflict_stale")]);
+    } finally {
+      forgetResolutions();
+    }
   },
   SLOW
 );
@@ -3950,22 +4087,25 @@ test(
     await until("the lot follows the merge", () => conflictOf(lot) === survivor);
     expect(proposalOf(lot)?.name).toBe("ours");
 
-    holdLots();
-    await gesture("rename", { lot_id: lot, name: "made while held" });
-    const base = stateOf(lot)!.base;
-    sql(upstream, "UPDATE roadmap_sync_conflicts SET resolution_id = 'resolved-elsewhere' WHERE conflict_id = ?", survivor);
-    await until("the lot leaves its conflict", () => conflictOf(lot) === null);
-    await furtherPulls(2);
+    try {
+      holdLots();
+      await gesture("rename", { lot_id: lot, name: "made while held" });
+      const base = stateOf(lot)!.base;
+      sql(upstream, "UPDATE roadmap_sync_conflicts SET resolution_id = 'resolved-elsewhere' WHERE conflict_id = ?", survivor);
+      await until("the lot leaves its conflict", () => conflictOf(lot) === null);
+      await furtherPulls(2);
 
-    expect([proposalOf(lot)?.name, stateOf(lot)!.base, lotRow(replica, lot)?.name, journal().length]).toEqual([
-      "made while held",
-      base,
-      "made while held",
-      1,
-    ]);
-    forgetGestures();
-    sql(replica, "UPDATE roadmap_lot_sync_state SET local_state = NULL WHERE lot_id = ?", lot);
-    sendLots();
+      expect([proposalOf(lot)?.name, stateOf(lot)!.base, lotRow(replica, lot)?.name, journal().length]).toEqual([
+        "made while held",
+        base,
+        "made while held",
+        1,
+      ]);
+    } finally {
+      forgetGestures();
+      sql(replica, "UPDATE roadmap_lot_sync_state SET local_state = NULL WHERE lot_id = ?", lot);
+      sendLots();
+    }
   },
   SLOW
 );
@@ -4058,14 +4198,17 @@ test(
 
     const card = await upstreamCard("arbitrated with the flag off");
     await until("the card reaches the unflagged replica", () => holds(plain, "roadmap_items", "id", card));
-    sql(plain, "UPDATE roadmap_items SET sync_state = 'conflict', sync_remote = NULL WHERE id = ?", card);
-    sql(plain, "INSERT INTO roadmap_sync_meta (key, value) VALUES ('lot_foreign_rows', '1')");
-    expect(await resolveAt(plain, { id: card, choice: "remote" })).toEqual([
-      409,
-      { error: "the stored upstream row is unreadable, cannot resolve" },
-    ]);
-    sql(plain, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_foreign_rows'");
-    sql(plain, "UPDATE roadmap_items SET sync_state = 'clean' WHERE id = ?", card);
+    try {
+      sql(plain, "UPDATE roadmap_items SET sync_state = 'conflict', sync_remote = NULL WHERE id = ?", card);
+      sql(plain, "INSERT INTO roadmap_sync_meta (key, value) VALUES ('lot_foreign_rows', '1')");
+      expect(await resolveAt(plain, { id: card, choice: "remote" })).toEqual([
+        409,
+        { error: "the stored upstream row is unreadable, cannot resolve" },
+      ]);
+    } finally {
+      sql(plain, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_foreign_rows'");
+      sql(plain, "UPDATE roadmap_items SET sync_state = 'clean' WHERE id = ?", card);
+    }
     expect(rows(plain, "SELECT COUNT(*) AS n FROM roadmap_lot_pending_resolutions")).toEqual([{ n: 0 }]);
   },
   SLOW
