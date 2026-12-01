@@ -61,6 +61,11 @@ let beforeQueueDelta: (() => Promise<void>) | null = null;
 let lostAnswers = 0;
 /** Answers the queue mutations of the unflagged replica in place of the upstream. */
 let plainAnswer: (() => Response) | null = null;
+/** Cuts the flagged replica off: every request it sends meets an outage. */
+let cutOff = false;
+let requestsCutOff = 0;
+/** The cards whose content the flagged replica pushed, with the status each carried and the pulls answered by then. */
+const contentPushed: [string, string, number][] = [];
 /** Where the flagged replica logs the rows it reads from the upstream card places and the lot facts. */
 const rowLogDir = mkdtempSync(join(tmpdir(), "lot-rows-"));
 const rowLog = join(rowLogDir, "rows.log");
@@ -189,7 +194,15 @@ beforeAll(async () => {
     async fetch(req) {
       const url = new URL(req.url);
       const body = req.method === "POST" ? await req.text() : undefined;
-      if (url.pathname === "/roadmap/sync/push" && [...refusedPushes].some((id) => body?.includes(id))) {
+      if (cutOff && body?.includes(replicaId)) {
+        requestsCutOff += 1;
+        return Response.json({ error: "cut off for a test" }, { status: 503 });
+      }
+      if (url.pathname === "/roadmap/sync/push" && body?.includes(replicaId)) {
+        const { item } = JSON.parse(body) as Answer;
+        if (item) contentPushed.push([item.id, item.status, exchanges.length]);
+      }
+      if (url.pathname === "/roadmap/sync/push" &&[...refusedPushes].some((id) => body?.includes(id))) {
         return Response.json({ error: "refused for a test" }, { status: 400 });
       }
       if (url.pathname === "/roadmap/sync/pull" && body?.includes(replicaId)) await beforePull?.();
@@ -2086,8 +2099,10 @@ test.each<[string, number, Answer, string | null, boolean]>([
   ["a full conflict", 409, { code: "lot_conflict_full" }, null, true],
   ["a refusal without a code", 400, {}, null, true],
   ["an outage", 503, {}, null, true],
-  ["a receipt of an unknown outcome", 200, { outcome: "elsewhere" }, null, true],
-  ["a receipt listing no lot", 200, { outcome: "applied", lots: [], items: [] }, null, true],
+  ["a receipt of an unknown outcome", 200, { outcome: "elsewhere" }, "receipt_unreadable", true],
+  ["a receipt listing no lot", 200, { outcome: "applied", lots: [], items: [] }, "receipt_unreadable", true],
+  ["a receipt of another mutation", 200, { outcome: "applied", mutation_id: "another" }, null, true],
+  ["an unreadable receipt naming no broker", 200, { outcome: "elsewhere" }, null, false],
 ])(
   "%s keeps the gesture and its proposal, blocked or sent again unchanged",
   async (_, status, body, code, named) => {
@@ -2407,6 +2422,541 @@ test(
   SLOW
 );
 
+// --- Closing cards while lot entries wait ---
+
+/** A lot of the upstream the replica holds a base of, each card in a wave of its own. */
+async function rankedLot(...titles: string[]): Promise<{ lot: string; cards: string[] }> {
+  const lot = upstreamLot();
+  const cards: string[] = [];
+  for (const [index, title] of titles.entries()) cards.push(await upstreamMember(title, lot, index + 1));
+  await caughtUp(lot);
+  await until("the lot arrives ranked", () => cards.every((id, index) => placed(id)?.queue === index + 1));
+  await until("its base lists its waves", () => stateOf(lot)!.base!.snapshot.waves.length === cards.length);
+  return { lot, cards };
+}
+
+/** Runs `act` with the replica cut off, from the moment no pass of its own is still on its way. */
+async function whileCutOff(act: () => Promise<unknown>): Promise<void> {
+  const seen = requestsCutOff;
+  cutOff = true;
+  await until("two passes meet the outage", () => requestsCutOff >= seen + 2);
+  await act();
+  cutOff = false;
+}
+
+const finish = (cardId: string) =>
+  post(replica, "/roadmap/upsert", { project_key: PK, id: cardId, status: "done", by: "offline-seeder" });
+const upstreamCards = (...cardIds: string[]) =>
+  cardIds.map(
+    (id) => rows(upstream, "SELECT status, lot_id, queue FROM roadmap_items WHERE id = ?", id)[0]
+  );
+const closedUpstream = (cardId: string) => holds(upstream, "roadmap_items", "status = 'done' AND id", cardId);
+
+test(
+  "a card finished and its lot reordered while cut off reach the upstream without a conflict",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const { lot, cards } = await rankedLot("finished away", "kept second", "kept third");
+    const [done, second, third] = cards as [string, string, string];
+
+    await whileCutOff(async () => {
+      await finish(done);
+      await order(lot, [[third], [second]]);
+    });
+    await drained();
+    await until("the closure reaches the upstream", () => closedUpstream(done));
+
+    expect([conflictOf(lot), upstreamCards(done, third, second)]).toEqual([
+      null,
+      [
+        { status: "done", lot_id: lot, queue: null },
+        { status: "idea", lot_id: lot, queue: 1 },
+        { status: "idea", lot_id: lot, queue: 2 },
+      ],
+    ]);
+  },
+  SLOW
+);
+
+test(
+  "while lot entries are unsent, the closures they depend on wait for them and every other one leaves",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const ranked = await rankedLot("moved behind", "moved up", "left where it was");
+    const [first, second, untouched] = ranked.cards as [string, string, string];
+    const [newlyRanked, newlyKept, shut, apart] = (await pulledCards(
+      "ranked in a new lot",
+      "kept in it",
+      "closed with its lot",
+      "in no lot"
+    )) as [string, string, string, string];
+
+    let made = "";
+    let closing = "";
+    await whileCutOff(async () => {
+      holdLots();
+      await order(ranked.lot, [[second], [first], [untouched]]);
+      await finish(untouched);
+      made = await createLot("made while cut off");
+      await gesture("move", { ids: [newlyRanked, newlyKept], from: null, to: made });
+      await order(made, [[newlyRanked], [newlyKept]]);
+      await finish(newlyRanked);
+      closing = await createLot("made and closed while cut off");
+      await gesture("move", { ids: [shut], from: null, to: closing });
+      await finish(shut);
+      await gesture("close", { lot_id: closing });
+      await finish(apart);
+    });
+    await until("the free closures leave", () => closedUpstream(shut) && closedUpstream(apart));
+    await furtherPulls(3);
+    // No operation of the reorder refers to the card it left in place: its base alone ties it to the entry.
+    expect(JSON.stringify(journal()[0]!.ops)).not.toContain(untouched);
+    expect([closedUpstream(untouched), closedUpstream(newlyRanked), journal().length]).toEqual([false, false, 3]);
+
+    sendLots();
+    await drained();
+    await until("the held closures leave", () => closedUpstream(untouched) && closedUpstream(newlyRanked));
+
+    expect([ranked.lot, made, closing].map(conflictOf)).toEqual([null, null, null]);
+    expect(upstreamCards(untouched, second, newlyRanked, newlyKept)).toEqual([
+      { status: "done", lot_id: ranked.lot, queue: null },
+      { status: "idea", lot_id: ranked.lot, queue: 1 },
+      { status: "done", lot_id: made, queue: null },
+      { status: "idea", lot_id: made, queue: 2 },
+    ]);
+    expect(rows(upstream, "SELECT closed_at IS NOT NULL AS closed FROM roadmap_lots WHERE id = ?", closing)).toEqual([
+      { closed: 1 },
+    ]);
+  },
+  SLOW
+);
+
+/** What the principal answers to a queue mutation, in its name. */
+const answering = (status: number, body: Answer) => (request: Answer) =>
+  Response.json({ mutation_id: request.mutation_id, broker_id: upstreamBrokerId, ...body }, { status });
+
+test.each<[string, ((request: Answer) => Response) | null, number]>([
+  ["acknowledged", null, 0],
+  ["taken into a conflict", answering(200, { outcome: "conflict", conflict_id: "conflict-taken", lots: [], items: [] }), 0],
+  ["refused by a full conflict, and kept", answering(409, { code: "lot_conflict_full" }), 1],
+  ["blocked", answering(400, { code: "lot_delta_invalid" }), 1],
+])(
+  "a closure behind a sent lot entry waits until the entry is %s",
+  async (_, answer, entriesLeft) => {
+    forgetGestures();
+    sendLots();
+    const { lot, cards } = await rankedLot("closed behind", "ordered behind");
+    const [done, other] = cards as [string, string];
+    queueDeltaAnswer = answering(503, {});
+
+    await whileCutOff(async () => {
+      await finish(done);
+      await order(lot, [[other]]);
+      await gesture("rename", { lot_id: lot, name: "renamed behind" });
+    });
+    await until("the entry is sent", () => journal()[0]?.sent_at != null);
+    await furtherPulls(3);
+    expect([closedUpstream(done), journal().length]).toEqual([false, 1]);
+
+    queueDeltaAnswer = answer;
+    await until("the closure leaves", () => closedUpstream(done));
+
+    expect(journal().length).toBe(entriesLeft);
+    queueDeltaAnswer = null;
+    forgetGestures();
+  },
+  SLOW
+);
+
+test(
+  "a lot entry waiting behind a blocked one holds no closure back",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const { lot, cards } = await rankedLot("behind the block", "beside it");
+    const [done, other] = cards as [string, string];
+
+    await whileCutOff(async () => {
+      holdLots();
+      await gesture("rename", { lot_id: lot, name: "blocked rename" });
+      sql(replica, "UPDATE roadmap_queue_outbox SET blocked = 'lot_delta_invalid'");
+      await order(lot, [[other], [done]]);
+      await finish(done);
+    });
+    await until("the closure leaves", () => closedUpstream(done));
+
+    expect(blockedEntries().map(([, code]) => code)).toEqual(["lot_delta_invalid", null]);
+    forgetGestures();
+    sendLots();
+  },
+  SLOW
+);
+
+// Every row gives all three values: a missing one would be filled with the runner's `done`.
+test.each<[string, boolean, boolean]>([
+  ["unsent leaves when the upstream stops announcing offline lots", false, false],
+  ["unsent leaves when no upstream was ever bound", true, false],
+  ["sent leaves when the upstream stops announcing offline lots", false, true],
+  ["sent leaves when no upstream was ever bound", true, true],
+])(
+  "a closure named by a lot entry %s",
+  async (_, unbound, sent) => {
+    forgetGestures();
+    sendLots();
+    const { lot, cards } = await rankedLot("closed in the pause", "ordered in the pause");
+    const [done, other] = cards as [string, string];
+    if (sent) queueDeltaAnswer = answering(503, {});
+
+    await whileCutOff(async () => {
+      if (!sent) holdLots();
+      await order(lot, [[other], [done]]);
+      await finish(done);
+    });
+    await until("the entry is where the case wants it", () => !sent || journal()[0]?.sent_at != null);
+    await furtherPulls(2);
+    expect(closedUpstream(done)).toBe(false);
+    // Both change between two passes: unbound, the replica must never have read the upstream as a foreign one.
+    await whileCutOff(async () => {
+      rewrite = withoutOfflineLots;
+      if (unbound) sql(replica, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
+    });
+    await until("the closure leaves", () => closedUpstream(done));
+
+    expect(journal().map((entry) => entry.sent_at !== null)).toEqual([sent]);
+    queueDeltaAnswer = null;
+    forgetGestures();
+    sendLots();
+    rewrite = null;
+    await furtherPulls(2);
+  },
+  SLOW
+);
+
+test(
+  "a closure behind a sent default queue entry waits through the pause of the lots",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const [card] = (await pulledCards("ranked, then closed in the pause")) as [string];
+    queueDeltaAnswer = answering(503, {});
+    await post(replica, "/roadmap/upsert", { project_key: PK, id: card, queue: 1, by: "offline-seeder" });
+    await until("the entry is sent", () => journal()[0]?.sent_at != null);
+
+    await whileCutOff(async () => {
+      await finish(card);
+      rewrite = withoutOfflineLots;
+    });
+    await furtherPulls(4);
+    expect([journal().map((entry) => entry.version), closedUpstream(card)]).toEqual([[1], false]);
+
+    rewrite = null;
+    queueDeltaAnswer = null;
+    await drained();
+    await until("the closure leaves", () => closedUpstream(card));
+  },
+  SLOW
+);
+
+/** An upstream card of the default queue, which a move made on the replica quotes the revision of. */
+async function queuedUpstream(rank: number): Promise<string> {
+  const card = await upstreamCard(`queued upstream at ${rank}`);
+  await call("/roadmap/upsert", { project_key: PK, id: card, queue: rank, by: "offline-seeder" });
+  await until("the card arrives queued", () => placed(card)?.queue === rank);
+  await until("its revision is adopted", () => adoptedDefaultRev() === upstreamDefaultRev());
+  return card;
+}
+
+/** Closed cards of the replica still to be pushed, written straight to its database. */
+const closedCrowd = (count: number) =>
+  sql(
+    replica,
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+     INSERT INTO roadmap_items (id, project_key, kind, title, status, created_at, updated_at, sync_base_rev, sync_dirty)
+     SELECT 'crowd-' || i, ?, 'chore', 'held in a crowd', 'done', datetime('now'), datetime('now'), 1, 1 FROM n`,
+    count,
+    PK
+  );
+const dropCrowd = () => sql(replica, "DELETE FROM roadmap_items WHERE id LIKE 'crowd-%'");
+
+test(
+  "cards behind more held closures than a pass reads leave with the passes that follow",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const leaving = await queuedUpstream(31);
+    const free = (await adoptedLot(...Array.from({ length: 51 }, (_, n) => `closed behind the crowd ${n}`))).cards;
+    // Twenty pages of fifty candidates, and one more held card in the page the second pass starts with.
+    const held = 20 * 50 + 1;
+    let reconnected = 0;
+
+    await whileCutOff(async () => {
+      holdLots();
+      await gesture("move", { ids: [leaving], from: "default", to: await createLot("quotes the default revision") });
+      closedCrowd(held);
+      for (const id of free) await finish(id);
+      const pending =
+        "SELECT COUNT(*) AS n FROM roadmap_items WHERE sync_state = 'clean' AND (sync_dirty = 1 OR sync_base_rev IS NULL)";
+      expect(rows(replica, pending)).toEqual([{ n: held + free.length }]);
+      reconnected = exchanges.length;
+    });
+    await until("the cards nothing holds leave", () => free.every(closedUpstream));
+
+    // One whole reading per pass: the first stops at its ceiling, the second goes on from there and fills
+    // its batch, the third goes on past it.
+    const passOf = (card: string) =>
+      exchanges
+        .slice(reconnected, contentPushed.find(([id, status]) => id === card && status === "done")![2])
+        .filter(({ answer }) => answer.snapshot_complete).length;
+    expect([free[0]!, free.at(-1)!].map(passOf)).toEqual([2, 3]);
+    expect(rows(upstream, "SELECT COUNT(*) AS n FROM roadmap_items WHERE id LIKE 'crowd-%'")).toEqual([{ n: 0 }]);
+
+    dropCrowd();
+    forgetGestures();
+    sendLots();
+  },
+  SLOW
+);
+
+test(
+  "a refused card is retried wherever it stands in a reading of several passes, once its cause is gone",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const leaving = await queuedUpstream(41);
+    const [early, late] = (await adoptedLot("refused ahead of the crowd", "refused behind the crowd")).cards as [
+      string,
+      string,
+    ];
+    const [held] = (await pulledCards("refused, then held")) as [string];
+    for (const id of [early, late, held]) refusedPushes.add(id);
+    const tried = (card: string) => contentPushed.some(([id, status]) => id === card && status === "done");
+    await finish(held);
+    await until("the card to be held is refused", () => tried(held));
+
+    await whileCutOff(async () => {
+      holdLots();
+      await gesture("move", { ids: [leaving], from: "default", to: await createLot("holds a crowd of closures") });
+      await finish(early);
+      // More than one pass reads: the two refused cards stand on either side of its ceiling.
+      closedCrowd(20 * 50 + 100);
+      await finish(late);
+    });
+    await until("both are refused", () => tried(early) && tried(late));
+    const lifted = exchanges.length;
+    refusedPushes.clear();
+    await until("both are retried", () => closedUpstream(early) && closedUpstream(late));
+
+    // A refused card is offered again every twentieth pass.
+    const waited = (card: string) =>
+      exchanges
+        .slice(lifted, contentPushed.findLast(([id]) => id === card)![2])
+        .filter(({ answer }) => answer.snapshot_complete).length;
+    expect(Math.max(waited(early), waited(late))).toBeLessThanOrEqual(20);
+    expect(closedUpstream(held)).toBe(false);
+
+    dropCrowd();
+    forgetGestures();
+    sendLots();
+  },
+  SLOW
+);
+
+test(
+  "more refused cards than a batch holds take their turns at the retry",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const cards: string[] = [];
+    await whileCutOff(async () => {
+      for (let n = 0; n < 51; n++) {
+        const born = await post(replica, "/roadmap/upsert", { project_key: PK, title: `refused ${n}`, by: "offline-seeder" });
+        cards.push(born.item.id as string);
+        refusedPushes.add(born.item.id as string);
+      }
+    });
+    await until("every card is refused", () => cards.every((card) => contentPushed.some(([id]) => id === card)));
+
+    refusedPushes.delete(cards.at(-1)!);
+    await until("the last of them is retried", () => holds(upstream, "roadmap_items", "id", cards.at(-1)!));
+
+    sql(replica, "DELETE FROM roadmap_items WHERE title LIKE 'refused %' AND sync_base_rev IS NULL");
+    refusedPushes.clear();
+  },
+  SLOW
+);
+
+test(
+  "a pass pushes at most one batch, however many pages it read",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const cards = await pulledCards(...Array.from({ length: 52 }, (_, n) => `closed in a burst ${n}`));
+    const [held, ...free] = cards as [string, ...string[]];
+
+    await whileCutOff(async () => {
+      holdLots();
+      await gesture("move", { ids: [held], from: null, to: await createLot("holds the first of the burst") });
+      for (const id of cards) await finish(id);
+    });
+    await until("the free closures leave", () => free.every(closedUpstream));
+
+    const passes = contentPushed.filter(([id, status]) => status === "done" && free.includes(id)).map((push) => push[2]);
+    expect(Math.max(...[...new Set(passes)].map((pass) => passes.filter((other) => other === pass).length))).toBe(50);
+    forgetGestures();
+    sendLots();
+  },
+  SLOW
+);
+
+test(
+  "a pass sends a bounded number of queue mutations, each project and chain taking its turn",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const sends: [string, number][] = [];
+    let other = "";
+
+    await whileCutOff(async () => {
+      for (let n = 0; n < 51; n++) await createLot(`chain ${n} of the burst`);
+      await gesture("create", { project_key: "burst-of-another-project", name: "the chain of another project" });
+      other = journal().at(-1)!.mutation_id;
+      queueDeltaAnswer = (request) => {
+        sends.push([request.mutation_id, exchanges.length]);
+        return answering(503, {})(request);
+      };
+    });
+    const passes = () =>
+      [...new Set(sends.map(([, pass]) => pass))].map((pass) =>
+        sends.filter(([, at]) => at === pass).map(([id]) => id)
+      );
+    await until("two passes have sent", () => passes().length >= 3);
+
+    const [first, second] = passes() as [string[], string[]];
+    expect([first.length, second.length]).toEqual([50, 50]);
+    expect(first).toContain(other);
+    expect(new Set([...first, ...second]).size).toBe(52);
+
+    queueDeltaAnswer = null;
+    forgetGestures();
+    sendLots();
+  },
+  SLOW
+);
+
+test(
+  "an entry quoting the default revision holds the closure of every card outside a named lot, until the next pass",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const leaving = await upstreamCard("leaves the default queue away");
+    const bystander = await upstreamCard("closed in the default queue away");
+    await call("/roadmap/upsert", { project_key: PK, id: leaving, queue: 21, by: "offline-seeder" });
+    await call("/roadmap/upsert", { project_key: PK, id: bystander, queue: 22, by: "offline-seeder" });
+    await until("both arrive queued", () => placed(leaving)?.queue === 21 && placed(bystander)?.queue === 22);
+    await until("their revision is adopted", () => adoptedDefaultRev() === upstreamDefaultRev());
+    const elsewhere = (await adoptedLot("closed in a lot of its own")).cards[0]!;
+
+    let made = "";
+    queueDeltaAnswer = answering(503, {});
+    await whileCutOff(async () => {
+      made = await createLot("takes a default card");
+      await gesture("move", { ids: [leaving], from: "default", to: made });
+      await finish(bystander);
+      await finish(elsewhere);
+    });
+    expect(journal().map((entry) => entry.rev)).toEqual([upstreamDefaultRev()]);
+    await until("the card of a named lot leaves", () => closedUpstream(elsewhere));
+    await until("the entry is sent", () => journal()[0]?.sent_at != null);
+    await furtherPulls(3);
+    expect(closedUpstream(bystander)).toBe(false);
+
+    let sentAt = -1;
+    beforeQueueDelta = async () => void (sentAt = exchanges.length);
+    queueDeltaAnswer = null;
+    await drained();
+    await until("the held closure leaves", () => closedUpstream(bystander));
+    beforeQueueDelta = null;
+
+    expect(conflictOf(made)).toBeNull();
+    // One whole reading between the two: the closure leaves with the pass after the one that sent the entry.
+    const between = exchanges.slice(sentAt, contentPushed.find(([id]) => id === bystander)![2]);
+    expect(between.filter(({ answer }) => answer.snapshot_complete)).toHaveLength(1);
+  },
+  SLOW
+);
+
+test(
+  "a card closed here takes no rank back from the acknowledgement of the entry that ranked it",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const { lot, cards } = await rankedLot("ranked then closed", "ranked beside it");
+    const [done, other] = cards as [string, string];
+    sql(replica, "CREATE TABLE IF NOT EXISTS closed_ranks (id TEXT, entries INTEGER)");
+    sql(
+      replica,
+      `CREATE TRIGGER IF NOT EXISTS closed_takes_rank AFTER UPDATE OF queue ON roadmap_items
+         WHEN new.queue IS NOT NULL AND new.status = 'done'
+         BEGIN INSERT INTO closed_ranks VALUES (new.id, (SELECT COUNT(*) FROM roadmap_queue_outbox)); END`
+    );
+
+    await whileCutOff(async () => {
+      await order(lot, [[other], [done]]);
+      await finish(done);
+      refusedPushes.add(done);
+    });
+    await drained();
+
+    expect([places(done), rows(replica, "SELECT * FROM closed_ranks WHERE id = ?", done)]).toEqual([[[lot, null]], []]);
+    refusedPushes.clear();
+    sql(replica, "DROP TRIGGER closed_takes_rank");
+  },
+  SLOW
+);
+
+test(
+  "a refusal of unknown meaning is sent again after a delay that doubles, which another answer starts over",
+  async () => {
+    forgetGestures();
+    await createLot("refused for no known reason");
+    const sends: number[] = [];
+    let answer = answering(400, {});
+    queueDeltaAnswer = (request) => {
+      sends.push(exchanges.length);
+      return answer(request);
+    };
+    const nextSends = (count: number) => {
+      const upTo = sends.length + count;
+      return until("the entry is sent again", () => sends.length >= upTo);
+    };
+    const gaps = () => sends.slice(1).map((pulls, index) => pulls - sends[index]!);
+
+    sendLots();
+    await nextSends(4);
+    expect(gaps().map((gap, index) => gap >= 2 ** index)).toEqual([true, true, true]);
+
+    answer = answering(503, {});
+    await nextSends(1);
+    answer = answering(400, {});
+    await nextSends(2);
+    expect(gaps().at(-1)).toBeLessThanOrEqual(2);
+
+    for (const unpaced of [answering(409, { code: "lot_conflict_full" }), answering(409, { code: "lot_broker_mismatch" })]) {
+      answer = unpaced;
+      await nextSends(1);
+      const from = sends.length - 1;
+      await nextSends(4);
+      expect(Math.max(...gaps().slice(from))).toBeLessThanOrEqual(2);
+    }
+    queueDeltaAnswer = null;
+    forgetGestures();
+    sendLots();
+  },
+  SLOW
+);
+
 test(
   "with the flag off an oversize answer still restores and drops the entry, and the status says nothing of offline lots",
   async () => {
@@ -2482,6 +3032,30 @@ test(
       { base: null, upstream_rev: null },
     ]);
     expect(rows(plain, "SELECT COUNT(*) AS n FROM roadmap_lot_upstream_places")).toEqual([{ n: 0 }]);
+  },
+  SLOW
+);
+
+test(
+  "with the flag off a lot entry left in the journal holds no closure back",
+  async () => {
+    const card = await upstreamCard("closed with the flag off");
+    await until("the card reaches the unflagged replica", () => holds(plain, "roadmap_items", "id", card));
+    sql(plain, "INSERT INTO roadmap_sync_meta (key, value) VALUES ('lot_upstream_broker_id', ?)", upstreamBrokerId);
+    sql(
+      plain,
+      `INSERT INTO roadmap_queue_outbox (project_key, mutation_id, version, lots, bases, meta, ops)
+       VALUES (?, ?, 3, '["named-left"]', '[]', '[]', ?)`,
+      PK,
+      randomUUID(),
+      JSON.stringify([{ op: "move_members", ids: [card], from: null, to: "named-left" }])
+    );
+
+    await post(plain, "/roadmap/upsert", { project_key: PK, id: card, status: "done", by: "offline-seeder" });
+    await until("the closure reaches the upstream", () => closedUpstream(card));
+
+    sql(plain, "DELETE FROM roadmap_queue_outbox");
+    sql(plain, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
   },
   SLOW
 );

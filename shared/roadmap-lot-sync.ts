@@ -983,13 +983,15 @@ export interface LotMutationReceipt {
 }
 
 /**
- * Reads the receipt of the mutation `mutationId`, which wrote the named lots `lotIds`, or says why it
- * cannot be acted on. The cards it lists are left to the caller, which judges every upstream card alike.
+ * Reads the receipt of the mutation `mutationId`, which wrote the named lots `lotIds` and, with
+ * `writesDefault`, the default queue, or says why it cannot be acted on. The cards it lists are left to
+ * the caller, which judges every upstream card alike.
  */
 export function readLotMutationReceipt(
   raw: unknown,
   mutationId: string,
-  lotIds: readonly string[]
+  lotIds: readonly string[],
+  writesDefault: boolean
 ): { ok: true; receipt: LotMutationReceipt } | { ok: false; error: string } {
   try {
     const o = Object(raw) as Record<string, unknown>;
@@ -999,7 +1001,9 @@ export function readLotMutationReceipt(
       throw new TypeError("its outcome is unknown");
     }
     const rev = o.default_queue_rev;
-    if (rev !== undefined && !isCount(rev)) throw new TypeError("default_queue_rev must be a non-negative integer");
+    if (writesDefault ? !isCount(rev) : rev !== undefined) {
+      throw new TypeError("default_queue_rev, a non-negative integer, comes with the default queue alone");
+    }
     const accepted = new Map<string, UpstreamLotSnapshot>();
     if (outcome !== "conflict") {
       for (const entry of list(o.lots, "lots")) {
@@ -1017,7 +1021,7 @@ export function readLotMutationReceipt(
         outcome,
         conflict_id: outcome === "conflict" ? readConflictId(o.conflict_id, "conflict_id") : null,
         accepted,
-        default_queue_rev: rev ?? null,
+        default_queue_rev: isCount(rev) ? rev : null,
         items: list(o.items, "items") as RoadmapSyncRow[],
       },
     };
@@ -1026,6 +1030,12 @@ export function readLotMutationReceipt(
     return { ok: false, error: error.message };
   }
 }
+
+const LOT_SEND_DELAY_MAX_PASSES = 64;
+
+/** Passes a mutation waits before it is sent again, after `refusals` answers in a row that say nothing usable. */
+export const lotSendDelayPasses = (refusals: number): number =>
+  Math.min(2 ** (refusals - 1), LOT_SEND_DELAY_MAX_PASSES);
 
 /**
  * Rewrites the mutations written on top of an acknowledged one, oldest first, over what the upstream

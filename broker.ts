@@ -44,6 +44,7 @@ import {
   linkedLots,
   lotGestureDelta,
   lotResolutionSizeRefusal,
+  lotSendDelayPasses,
   mergeLotDeltas,
   parseAutonomousDelta,
   planApply,
@@ -652,6 +653,11 @@ const SYNC_PULL_LIMIT_MAX = 500;
 // Rows pushed per pass: an offline burst is drained over several passes rather
 // than in one long series of round-trips that would delay the next pull.
 const SYNC_PUSH_BATCH = 50;
+// With offline lots a pass reads its push candidates by pages, past the cards held back, up to this many pages.
+const SYNC_PUSH_PAGE = SYNC_PUSH_BATCH;
+const SYNC_PUSH_PAGES_MAX = 20;
+// With offline lots, the queue mutations a pass sends at most: each lot born offline is a chain of its own.
+const SYNC_QUEUE_DELTAS_MAX = 50;
 // Failure backoff ceiling, and the number of consecutive failures that flips
 // the online state to offline (one success flips it back).
 const SYNC_BACKOFF_MAX_MS = 60_000;
@@ -14866,13 +14872,29 @@ function queueCoveredCards(): Set<string> {
   return covered;
 }
 
+/**
+ * Whether the pause of the lots frees the cards of an entry, on the conditions its send waits on. Only a
+ * version 3 one: at worst it ends in a conflict that keeps its gestures, where an earlier one, refused on a
+ * revision a closure moved, would lose them.
+ */
+const pausedLotEntry = (entry: QueueOutboxRow): boolean =>
+  LOT_OFFLINE_REPLICA &&
+  entry.version === 3 &&
+  (lotPlacesWithheld() || syncMetaGet("lot_upstream_broker_id") === null);
+
+/**
+ * An entry that holds no card back: a blocked one waits for no answer, one in a full conflict has its lots
+ * in conflict already, where one more difference costs nothing, and card content goes on during a pause.
+ */
+const letsCardsGo = (entry: QueueOutboxRow): boolean =>
+  entry.blocked !== null || fullConflictEntries.has(entry.mutation_id) || pausedLotEntry(entry);
+
 /** Cards covered by an entry writing to a lot a sent and unanswered mutation of the project writes to. */
 function cardsBehindSentMutations(): Set<string> {
   const entries = allQueueEntries();
   const sent = new Map<string, Set<string>>();
   for (const entry of entries) {
-    // A blocked entry waits for no answer, so it holds no card back.
-    if (entry.sent_at === null || entry.blocked !== null) continue;
+    if (entry.sent_at === null || letsCardsGo(entry)) continue;
     sent.set(entry.project_key, new Set([...(sent.get(entry.project_key) ?? []), ...entryLots(entry)]));
   }
   return new Set(
@@ -14880,6 +14902,63 @@ function cardsBehindSentMutations(): Set<string> {
       .filter((entry) => sharesLot(entry, sent.get(entry.project_key) ?? new Set()))
       .flatMap((entry) => [...readPlaces(entry).keys()])
   );
+}
+
+/** What decides whether a pending card takes its place in the content push of a pass. */
+type PushCandidate = Pick<RoadmapRow, "id" | "project_key" | "status" | "lot_id" | "sync_base_rev" | "content_rev">;
+
+/** The reading position of the push candidates that precedes every card. */
+const PUSH_START = { content_rev: -1, id: "" };
+/** With offline lots, where the next pass goes on reading its candidates, until they run out. */
+let pushCursor: Pick<PushCandidate, "content_rev" | "id"> = PUSH_START;
+/** The same for the refused cards, which retry passes read. */
+let refusedCursor = pushCursor;
+
+/** What one version 3 entry the upstream has yet to take asks of the terminal cards of its project. */
+interface LotEntryHold {
+  project_key: string;
+  /** Those its operations name or its bases rank. */
+  cards: Set<string>;
+  /** The lots it closes, which the upstream takes only once their cards are terminal there. */
+  closes: Set<string>;
+  /** Set when it quotes the default revision, which the closure of any card outside a named lot moves. */
+  quotesDefault: boolean;
+}
+
+/**
+ * Whether the content push of a terminal card waits for a version 3 entry: arriving first, it would change
+ * what the entry was written over, and the upstream would find the two sides apart. Nothing waits for an
+ * entry that lets cards go or stands behind one.
+ */
+function terminalsAheadOfLotEntries(): (row: PushCandidate) => boolean {
+  const holds: LotEntryHold[] = [];
+  // Per project, the lots of the entries that let cards go and of those behind them.
+  const passed = new Map<string, Set<string>>();
+  for (const entry of LOT_OFFLINE_REPLICA ? allQueueEntries() : []) {
+    const behind = passed.get(entry.project_key) ?? new Set<string>();
+    if (letsCardsGo(entry) || sharesLot(entry, behind)) {
+      passed.set(entry.project_key, new Set([...behind, ...entryLots(entry)]));
+      continue;
+    }
+    if (entry.version !== 3) continue;
+    const { lots, default_queue, meta, ops } = pendingLotDelta(entry);
+    holds.push({
+      project_key: entry.project_key,
+      cards: new Set([
+        ...lotQueueDeltaCardIds(ops),
+        ...lots.flatMap(({ base }) => (base?.kind === "known" ? base.snapshot.waves.flat() : [])),
+      ]),
+      closes: new Set(meta.flatMap((change) => (change.op === "close" ? [change.lot_id] : []))),
+      quotesDefault: default_queue?.expected_queue_rev !== undefined,
+    });
+  }
+  return (row) =>
+    holds.some(
+      (hold) =>
+        hold.project_key === row.project_key &&
+        !(row.lot_id !== null && hold.closes.has(row.lot_id)) &&
+        (hold.cards.has(row.id) || (hold.quotesDefault && !isNamedRoadmapLot(row.lot_id)))
+    );
 }
 
 /**
@@ -15482,6 +15561,31 @@ const syncQueueHeldTerminals = new Map<string, string[]>();
  */
 const syncUnnamedRefusals = new Map<string, number>();
 
+/** Version 3 entries last answered lot_conflict_full by the bound upstream. */
+const fullConflictEntries = new Set<string>();
+/** Version 3 entries by the refusals nothing here knows that they met in a row, and the pass their next send waits for. */
+const lotSendDelays = new Map<string, { refusals: number; resumesAt: number }>();
+
+/**
+ * Takes in what an answer says about sending a version 3 entry again. A 4xx of unknown meaning blocks
+ * nothing, yet repeating up to a whole envelope at every pass buys nothing: the delay grows to a cap. Any
+ * other answer, and a restart, start it over. `named` is false for an answer that another broker may have
+ * given.
+ */
+function noteLotAnswer(mutationId: string, status: number, body: unknown, named: boolean): void {
+  const { code } = Object(body) as { code?: unknown };
+  const full = named && code === "lot_conflict_full";
+  if (full) fullConflictEntries.add(mutationId);
+  else fullConflictEntries.delete(mutationId);
+  // Another broker answering is the pause of the lots, which ends by itself.
+  if (full || status < 400 || status >= 500 || code === "lot_broker_mismatch") {
+    lotSendDelays.delete(mutationId);
+    return;
+  }
+  const refusals = (lotSendDelays.get(mutationId)?.refusals ?? 0) + 1;
+  lotSendDelays.set(mutationId, { refusals, resumesAt: syncPassNumber + lotSendDelayPasses(refusals) });
+}
+
 function noteQueueDeltaFailure(entry: QueueOutboxRow, error: unknown): void {
   const covered = readPlaces(entry);
   const held = (syncQueueHeldTerminals.get(entry.project_key) ?? []).filter((id) => covered.has(id));
@@ -15510,6 +15614,28 @@ function queueHeads(entries: readonly QueueOutboxRow[]): QueueOutboxRow[] {
   });
 }
 
+/** The turn of each chain head: taken when first seen, and anew once sent. The lowest goes first. */
+const queueTurns = new Map<string, number>();
+let lastQueueTurn = 0;
+let queueDeltasSent = 0;
+
+/** The heads by turn, the projects taking one each in rotation: no chain and no project waits for ever. */
+function headsByTurn(heads: readonly QueueOutboxRow[]): QueueOutboxRow[] {
+  for (const { mutation_id } of heads) {
+    if (!queueTurns.has(mutation_id)) queueTurns.set(mutation_id, ++lastQueueTurn);
+  }
+  const rounds = new Map<string, number>();
+  return [...heads]
+    .sort((a, b) => queueTurns.get(a.mutation_id)! - queueTurns.get(b.mutation_id)!)
+    .map((entry) => {
+      const round = rounds.get(entry.project_key) ?? 0;
+      rounds.set(entry.project_key, round + 1);
+      return { entry, round };
+    })
+    .sort((a, b) => a.round - b.round)
+    .map(({ entry }) => entry);
+}
+
 /**
  * Sends the oldest pending mutation of each chain of dependent lots, after the
  * content push so that every card it names exists upstream. It never throws: a
@@ -15521,10 +15647,16 @@ function queueHeads(entries: readonly QueueOutboxRow[]): QueueOutboxRow[] {
 async function syncQueueDeltaPass(): Promise<void> {
   const entries = allQueueEntries();
   const pending = new Set(entries.map((entry) => entry.mutation_id));
-  for (const kept of [syncQueueDeltaFailures, syncUnnamedRefusals]) {
+  for (const kept of [syncQueueDeltaFailures, syncUnnamedRefusals, lotSendDelays, fullConflictEntries, queueTurns]) {
     for (const mutationId of [...kept.keys()]) if (!pending.has(mutationId)) kept.delete(mutationId);
   }
-  for (const entry of queueHeads(entries)) {
+  const heads = queueHeads(entries);
+  const sentBefore = queueDeltasSent;
+  for (const entry of LOT_OFFLINE_REPLICA ? headsByTurn(heads) : heads) {
+    // An entry held back before any request costs the pass nothing and keeps its turn.
+    if (LOT_OFFLINE_REPLICA && queueDeltasSent - sentBefore >= SYNC_QUEUE_DELTAS_MAX) break;
+    // Waiting out its delay, the entry keeps the failure shown for it.
+    if ((lotSendDelays.get(entry.mutation_id)?.resumesAt ?? 0) > syncPassNumber) continue;
     try {
       await sendQueueMutation(entry);
       syncQueueDeltaFailures.delete(entry.mutation_id);
@@ -15573,13 +15705,15 @@ const LOT_BLOCKING_REFUSALS: ReadonlySet<unknown> = new Set<RoadmapQueueBlockCod
 function settleLotAnswer(entry: QueueOutboxRow, delta: AutonomousDelta, res: { status: number; body: unknown }): void {
   const named = delta.lots.map((lot) => lot.lot_id);
   if (res.status === 200) {
-    const read = readLotMutationReceipt(res.body, entry.mutation_id, named);
+    if ((Object(res.body) as { mutation_id?: unknown }).mutation_id !== entry.mutation_id) {
+      throw new QueueDeliveryError(`queue-delta for mutation ${entry.mutation_id} answered another mutation`, res.status);
+    }
+    const read = readLotMutationReceipt(res.body, entry.mutation_id, named, delta.default_queue !== null);
     const refusal = read.ok ? lotFieldsRefusal(read.receipt.items, true) : read.error;
     if (!read.ok || refusal !== null) {
-      throw new QueueDeliveryError(
-        `queue-delta for mutation ${entry.mutation_id} answered a receipt that cannot be read: ${refusal}`,
-        res.status
-      );
+      // The upstream replays the receipt it stored, so sending again would only bring the same one.
+      log.warn(`roadmap sync: receipt of mutation ${entry.mutation_id} cannot be read: ${refusal}`);
+      blockQueueEntry(entry, "receipt_unreadable");
     }
     if (read.receipt.conflict_id !== null) holdLotsInConflict(entry, named, read.receipt.conflict_id);
     else applyLotMutationAck(entry, read.receipt);
@@ -15679,7 +15813,9 @@ function applyLotMutationAck(entry: QueueOutboxRow, receipt: LotMutationReceipt)
       if (!row || row.project_key !== projectKey || (rank !== null && !isValidQueueRank(rank))) continue;
       const lot = storedNullableText(item.lot_id);
       upstreamAfter.set(item.id, { lot, queue: rank });
-      placeAnsweredCard(row, { lot_id: lotForRank(lot, rank), queue: rank });
+      // A card closed here, whose closure is still on its way, takes no rank back.
+      const here = queueForStatus(row.status as RoadmapStatus, rank);
+      placeAnsweredCard(row, { lot_id: lotForRank(lot, here), queue: here });
     }
     writeLotRows(projectKey, shown);
     for (const row of queueEntries(projectKey)) if (row.seq > entry.seq) inheritPlaces(row, upstreamAfter);
@@ -15712,7 +15848,8 @@ function writeLotRows(projectKey: string, lots: readonly [string, LotSnapshot][]
       const row = getRoadmapRow(id);
       if (!row || row.project_key !== projectKey || (row.kind === "directive" && row.lot_id !== lotId)) continue;
       if (row.lot_id !== null && row.lot_id !== lotId && heldLots.has(lotRefKey(projectKey, row.lot_id))) continue;
-      db.run("UPDATE roadmap_items SET lot_id = ?, queue = ? WHERE id = ?", [lotId, ranks.get(id) ?? null, id]);
+      const rank = queueForStatus(row.status as RoadmapStatus, ranks.get(id) ?? null);
+      db.run("UPDATE roadmap_items SET lot_id = ?, queue = ? WHERE id = ?", [lotId, rank, id]);
     }
   }
 }
@@ -15792,9 +15929,12 @@ async function sendQueueMutation(head: QueueOutboxRow): Promise<void> {
       [expected, expectedByLot, entry.seq]
     );
   }
+  queueDeltasSent += 1;
+  queueTurns.set(entry.mutation_id, ++lastQueueTurn);
   const res = await upstreamPost<
     RoadmapQueueDeltaResponse | (Partial<RoadmapLotQueueDeltaConflict> & { error?: string; op_index?: number }) | null
   >("/roadmap/sync/queue-delta", body);
+  if (delta !== null) noteLotAnswer(entry.mutation_id, res.status, res.body, answersFor(target, res.body));
   // The upstream refuses an oversize body unread, so that answer names no broker.
   if (LOT_OFFLINE_REPLICA && res.status === 413) blockQueueEntry(entry, "lot_delta_too_large");
   if (res.status < 500 && !answersFor(target, res.body)) {
@@ -15874,14 +16014,11 @@ async function syncPushPass(): Promise<void> {
   // through another route), so it must never become permanent silence.
   syncPassNumber += 1;
   const retryRefused = syncRefusedPushes.size > 0 && syncPassNumber % SYNC_REFUSED_RETRY_PASSES === 0;
-  const skipped = retryRefused ? [] : [...syncRefusedPushes.keys()];
+  const refused = [...syncRefusedPushes.keys()];
+  // With offline lots the paged read never meets a refused card: a retry pass reads those apart.
+  const skipped = retryRefused && !LOT_OFFLINE_REPLICA ? [] : refused;
   const skipClause =
     skipped.length > 0 ? ` AND id NOT IN (${skipped.map(() => "?").join(", ")})` : "";
-  const rows = db
-    .query(
-      `SELECT * FROM roadmap_items WHERE ${SYNC_PENDING_PUSH_WHERE}${skipClause} ORDER BY content_rev LIMIT ?`
-    )
-    .all(...skipped, SYNC_PUSH_BATCH) as RoadmapRow[];
   syncQueueHeldTerminals.clear();
   const coveredByQueueMutation = queueCoveredCards();
   const projectsWithQueueMutation = new Set(
@@ -15890,15 +16027,55 @@ async function syncPushPass(): Promise<void> {
     )
   );
   const behindSentMutation = cardsBehindSentMutations();
+  const aheadOfLotEntry = terminalsAheadOfLotEntries();
+  const page = db.query(
+    `SELECT id, project_key, status, lot_id, sync_base_rev, content_rev FROM roadmap_items
+      WHERE ${SYNC_PENDING_PUSH_WHERE}${skipClause} AND (content_rev, id) > (?, ?) ORDER BY content_rev, id LIMIT ?`
+  );
+  const pages = LOT_OFFLINE_REPLICA ? SYNC_PUSH_PAGES_MAX : 1;
+  const leaving: string[] = [];
+  const take = (card: PushCandidate): void => {
+    const terminal = isTerminalStatus(card.status as RoadmapStatus);
+    // The upstream clears the rank of a terminal card, which moves the revision a
+    // sent mutation quotes: its retry would meet a 409 and lose the gesture. A lot
+    // entry not sent yet would likewise find its waves changed on both sides. A
+    // card the upstream has never seen goes anyway, the mutation waits for it.
+    if (terminal && card.sync_base_rev !== null && (behindSentMutation.has(card.id) || aheadOfLotEntry(card))) {
+      syncQueueHeldTerminals.set(card.project_key, [...(syncQueueHeldTerminals.get(card.project_key) ?? []), card.id]);
+    } else leaving.push(card.id);
+  };
+  // Out of the room of this batch, and through a position of their own when more wait than it holds.
+  if (LOT_OFFLINE_REPLICA && retryRefused) {
+    const retried = db
+      .query(
+        `SELECT id, project_key, status, lot_id, sync_base_rev, content_rev FROM roadmap_items
+          WHERE ${SYNC_PENDING_PUSH_WHERE} AND id IN (SELECT value FROM json_each(?)) AND (content_rev, id) > (?, ?)
+          ORDER BY content_rev, id LIMIT ?`
+      )
+      .all(JSON.stringify(refused), refusedCursor.content_rev, refusedCursor.id, SYNC_PUSH_BATCH + 1) as PushCandidate[];
+    refusedCursor = retried.length > SYNC_PUSH_BATCH ? retried[SYNC_PUSH_BATCH - 1]! : PUSH_START;
+    retried.slice(0, SYNC_PUSH_BATCH).forEach(take);
+  }
+  let after = pushCursor;
+  let exhausted = false;
+  for (let read = 0; read < pages && !exhausted && leaving.length < SYNC_PUSH_BATCH; read++) {
+    const candidates = page.all(...skipped, after.content_rev, after.id, SYNC_PUSH_PAGE) as PushCandidate[];
+    exhausted = candidates.length < SYNC_PUSH_PAGE;
+    for (const card of candidates) {
+      // The cards past a full batch are for the next pass to read.
+      if (leaving.length === SYNC_PUSH_BATCH) {
+        exhausted = false;
+        break;
+      }
+      after = card;
+      take(card);
+    }
+  }
+  const rows = db
+    .query("SELECT * FROM roadmap_items WHERE id IN (SELECT value FROM json_each(?)) ORDER BY content_rev, id")
+    .all(JSON.stringify(leaving)) as RoadmapRow[];
   for (const row of rows) {
     const terminal = isTerminalStatus(row.status as RoadmapStatus);
-    // The upstream clears the rank of a terminal card, which moves the revision a
-    // sent mutation quotes: its retry would meet a 409 and lose the gesture. A
-    // card the upstream has never seen goes anyway, the mutation waits for it.
-    if (terminal && row.sync_base_rev !== null && behindSentMutation.has(row.id)) {
-      syncQueueHeldTerminals.set(row.project_key, [...(syncQueueHeldTerminals.get(row.project_key) ?? []), row.id]);
-      continue;
-    }
     const content = pickSyncContent(rowToRoadmapItem(row));
     // Read BEFORE the round-trip: a local edit landing while the request is in
     // flight must leave the card dirty, so it departs again on the next pass.
@@ -15968,6 +16145,8 @@ async function syncPushPass(): Promise<void> {
     }
     throw new Error(message);
   }
+  // Moved once the pass went through, so that what a failed one did not send is read again.
+  if (LOT_OFFLINE_REPLICA) pushCursor = exhausted ? PUSH_START : after;
 }
 
 async function syncContextDocumentPushPass(): Promise<void> {

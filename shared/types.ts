@@ -1067,12 +1067,14 @@ export interface RoadmapQueueOutboxRefusal {
 }
 
 /**
- * Why a replica holds a journaled mutation back for good: the upstream refuses it as written, it passes
- * a bound, or an acknowledgement left it impossible to replay. It is never sent again.
+ * Why a replica holds a journaled mutation back for good: the upstream refuses it as written or answers it
+ * with a receipt that cannot be read, it passes a bound, or an acknowledgement left it impossible to
+ * replay. It is never sent again.
  */
 export type RoadmapQueueBlockCode =
   | Exclude<RoadmapLotMutationRefusalCode, "lot_conflict_full">
   | "mutation_reused"
+  | "receipt_unreadable"
   | "replay_failed";
 
 /** What a replica with offline lots shows of their sharing with its upstream. */

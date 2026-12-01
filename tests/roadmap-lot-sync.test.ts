@@ -19,6 +19,7 @@ import {
   judgeTombstone,
   linkedLots,
   lotKey,
+  lotSendDelayPasses,
   parseAutonomousDelta,
   planApply,
   proposeLots,
@@ -1682,7 +1683,7 @@ describe("settling a version 3 mutation", () => {
     replayed: false,
     ...over,
   });
-  const read = (raw: unknown) => readLotMutationReceipt(raw, "mutation-1", ["one"]);
+  const read = (raw: unknown, writesDefault = true) => readLotMutationReceipt(raw, "mutation-1", ["one"], writesDefault);
 
   test("a receipt gives the accepted state of each lot written, and a conflict gives its id and no state", () => {
     expect(read(receipt())).toEqual({
@@ -1695,10 +1696,17 @@ describe("settling a version 3 mutation", () => {
         items: [],
       },
     });
-    expect(read(receipt({ outcome: "conflict", conflict_id: "conflict-1", default_queue_rev: undefined }))).toEqual({
+    expect(read(receipt({ outcome: "conflict", conflict_id: "conflict-1", default_queue_rev: undefined }), false)).toEqual({
       ok: true,
       receipt: { outcome: "conflict", conflict_id: "conflict-1", accepted: new Map(), default_queue_rev: null, items: [] },
     });
+  });
+
+  test("a receipt gives a default revision exactly when the mutation writes the default queue", () => {
+    const without = receipt({ default_queue_rev: undefined });
+    const conflict = receipt({ outcome: "conflict", conflict_id: "conflict-1" });
+    expect([read(without).ok, read(receipt(), false).ok, read(conflict, false).ok]).toEqual([false, false, false]);
+    expect([read(without, false).ok, read(conflict).ok]).toEqual([true, true]);
   });
 
   test.each<[string, unknown]>([
@@ -1716,6 +1724,10 @@ describe("settling a version 3 mutation", () => {
     ["a conflict without its id", receipt({ outcome: "conflict" })],
   ])("a receipt with %s is not acted on", (_, raw) => {
     expect(read(raw)).toMatchObject({ ok: false });
+  });
+
+  test("the delay before a resend doubles from one pass and stops growing", () => {
+    expect([1, 2, 3, 6, 7, 8, 5000].map(lotSendDelayPasses)).toEqual([1, 2, 4, 32, 64, 64, 64]);
   });
 
   const renamed = (name: string, before: LotSnapshot, ops: AutonomousDelta["ops"] = []): AutonomousDelta => ({
