@@ -27,6 +27,7 @@ import {
   LOT_CONFLICT_PAGE,
   LOT_CONFLICT_PAGE_BYTES,
   LOT_FACT_PAGE,
+  LOT_FRONTIER_MAX,
   LOT_STATE_PAGE,
   LOT_TOMBSTONE_PAGE,
   QUEUE_MUTATION_ID_REGEX,
@@ -1482,6 +1483,44 @@ db.run(`
     payload TEXT NOT NULL
   )
 `);
+// What the facts of a lot cite, and the facts of it that nothing cites: the head count reads these two.
+db.run(`
+  CREATE TABLE IF NOT EXISTS roadmap_lot_fact_cites (
+    project_key TEXT NOT NULL,
+    lot_id TEXT NOT NULL,
+    cited_id TEXT NOT NULL,
+    PRIMARY KEY (project_key, lot_id, cited_id)
+  ) WITHOUT ROWID
+`);
+db.run(`
+  CREATE TABLE IF NOT EXISTS roadmap_lot_fact_heads (
+    project_key TEXT NOT NULL,
+    lot_id TEXT NOT NULL,
+    fact_id TEXT NOT NULL,
+    PRIMARY KEY (project_key, lot_id, fact_id)
+  ) WITHOUT ROWID
+`);
+if (
+  db.query("SELECT 1 FROM roadmap_lot_facts LIMIT 1").get() !== null &&
+  db.query("SELECT 1 FROM roadmap_lot_fact_cites LIMIT 1").get() === null &&
+  db.query("SELECT 1 FROM roadmap_lot_fact_heads LIMIT 1").get() === null
+) {
+  db.transaction(() => {
+    db.run(
+      `INSERT OR IGNORE INTO roadmap_lot_fact_cites
+         SELECT g.project_key, g.lot_id, p.value FROM roadmap_lot_facts g, json_each(g.parents) p
+         UNION SELECT g.project_key, g.lot_id, s.value FROM roadmap_lot_facts g, json_each(g.frontier, '$.seen_facts') s
+         UNION SELECT g.project_key, g.lot_id, a.value
+           FROM roadmap_lot_facts g, json_each(g.frontier, '$.accepted_closed_predecessors') a`
+    );
+    db.run(
+      `INSERT INTO roadmap_lot_fact_heads
+         SELECT f.project_key, f.lot_id, f.fact_id FROM roadmap_lot_facts f
+          WHERE NOT EXISTS (SELECT 1 FROM roadmap_lot_fact_cites c
+                             WHERE c.project_key = f.project_key AND c.lot_id = f.lot_id AND c.cited_id = f.fact_id)`
+    );
+  })();
+}
 db.run(`
   CREATE TABLE IF NOT EXISTS roadmap_sync_conflicts (
     conflict_id TEXT PRIMARY KEY,
@@ -3395,12 +3434,24 @@ function writeOwnLotFact(fact: LotFact): void {
   insertLotFact(fact, lotFactFingerprint(canonicalLotFact(fact)), null, true);
 }
 
+class LotFrontierTooWide extends Error {
+  readonly code = "frontier_too_wide";
+  constructor(lotId: string, readonly count: number) {
+    super(`lot ${lotId}: frontier_too_wide, a new fact would cite ${count} facts`);
+  }
+}
+
+/** The facts of a lot that no other fact of it cites, as `lotFactHeads` counts them. */
+function lotHeadCount(projectKey: string, lotId: string): number {
+  const row = db
+    .query("SELECT COUNT(*) AS n FROM roadmap_lot_fact_heads WHERE project_key = ? AND lot_id = ?")
+    .get(projectKey, lotId) as { n: number };
+  return row.n;
+}
+
 /** Throws rather than write a fact citing less than its writer holds. */
 function wholeCitation<T extends { ok: true }>(citation: T | Extract<LotCitation, { ok: false }>, lotId: string): T {
-  if (!citation.ok) {
-    const error = new Error(`lot ${lotId}: ${citation.code}, a new fact would cite ${citation.count} facts`);
-    throw Object.assign(error, { code: citation.code });
-  }
+  if (!citation.ok) throw new LotFrontierTooWide(lotId, citation.count);
   return citation;
 }
 
@@ -6384,7 +6435,13 @@ function admitNamedLotSend(
   );
   if ("error" in judged) return { refusal: judged.code };
   if (judged.execution) return { epoch: judged.execution.epoch };
-  return { epoch: openNextLotExecution(intent.project_key, lotId, target!, intent.to_peer_id) };
+  try {
+    return { epoch: openNextLotExecution(intent.project_key, lotId, target!, intent.to_peer_id) };
+  } catch (error) {
+    if (!(error instanceof LotFrontierTooWide)) throw error;
+    log.warn(`lot ${lotId} send refused: its start would cite ${error.count} facts, ${LOT_FRONTIER_MAX} at most`);
+    return { refusal: "lot_frontier_too_wide" };
+  }
 }
 
 function atomicDispatchDeps(author: RoadmapAuthor, runRef: unknown): AtomicDispatchDeps {
@@ -8850,6 +8907,8 @@ interface LotRouteRefusal {
   code: RoadmapLotRefusalCode | LotExecutionRefusal | LotBoundRefusal;
   open_card_ids?: string[];
   queue_rev?: number;
+  count?: number;
+  limit?: number;
 }
 
 const invalidLotRequest = (error: string): LotRouteRefusal => ({ error, status: 400, code: "lot_invalid_request" });
@@ -9344,7 +9403,19 @@ function handleRoadmapLotExecutionResume(
     closeLotExecution(projectKey, lotId, epoch);
     return { lot_id: lotId, epoch: openNextLotExecution(projectKey, lotId, controller!, toPeerId) };
   });
-  return resume();
+  try {
+    return resume();
+  } catch (error) {
+    if (!(error instanceof LotFrontierTooWide)) throw error;
+    log.warn(`${route}: refused, the new start would cite ${error.count} facts, ${LOT_FRONTIER_MAX} at most`);
+    return {
+      error: `lot ${lotId} holds more facts than one start may cite`,
+      status: 409,
+      code: "lot_frontier_too_wide",
+      count: error.count,
+      limit: LOT_FRONTIER_MAX,
+    };
+  }
 }
 
 /**
@@ -11182,6 +11253,13 @@ class LotConflictFull extends Error {
   }
 }
 
+/** Thrown inside the ingestion so that a batch leaving a lot too many heads writes nothing. */
+class LotFrontierFull extends Error {
+  constructor(readonly factIndex: number, message: string) {
+    super(message);
+  }
+}
+
 function indexConflictLots(projectKey: string, conflictId: string, lotIds: Iterable<string>): void {
   for (const lotId of lotIds) {
     db.run("INSERT OR IGNORE INTO roadmap_sync_conflict_lots (project_key, lot_id, conflict_id) VALUES (?, ?, ?)", [
@@ -11318,18 +11396,36 @@ function lotFactFingerprint(text: string): string {
 
 /** `replicaId` names who relayed the fact here, null for one pulled from the upstream or written here. */
 function insertLotFact(fact: LotFact, fingerprint: string, replicaId: string | null, writtenHere = false): void {
-  db.run(
-    `INSERT INTO roadmap_lot_facts
-       (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload,
-        replica_id, written_here)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      fact.fact_id, fingerprint, fact.origin_broker_id, fact.project_key, fact.lot_id, fact.execution_ref,
-      fact.kind, JSON.stringify(fact.parents),
-      fact.kind === "start" ? JSON.stringify(fact.frontier) : null, JSON.stringify(fact.payload),
-      replicaId, writtenHere ? 1 : 0,
-    ]
-  );
+  const cited = JSON.stringify([
+    ...fact.parents,
+    ...(fact.kind === "start" ? [...fact.frontier.seen_facts, ...fact.frontier.accepted_closed_predecessors] : []),
+  ]);
+  const { project_key, lot_id, fact_id } = fact;
+  db.transaction(() => {
+    db.run(
+      `INSERT INTO roadmap_lot_facts
+         (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload,
+          replica_id, written_here)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        fact_id, fingerprint, fact.origin_broker_id, project_key, lot_id, fact.execution_ref,
+        fact.kind, JSON.stringify(fact.parents),
+        fact.kind === "start" ? JSON.stringify(fact.frontier) : null, JSON.stringify(fact.payload),
+        replicaId, writtenHere ? 1 : 0,
+      ]
+    );
+    db.run("INSERT OR IGNORE INTO roadmap_lot_fact_cites SELECT ?1, ?2, value FROM json_each(?3)", [project_key, lot_id, cited]);
+    db.run(
+      "DELETE FROM roadmap_lot_fact_heads WHERE project_key = ?1 AND lot_id = ?2 AND fact_id IN (SELECT value FROM json_each(?3))",
+      [project_key, lot_id, cited]
+    );
+    // A fact cited before it arrived is no head.
+    db.run(
+      `INSERT INTO roadmap_lot_fact_heads SELECT ?1, ?2, ?3
+        WHERE NOT EXISTS (SELECT 1 FROM roadmap_lot_fact_cites WHERE project_key = ?1 AND lot_id = ?2 AND cited_id = ?3)`,
+      [project_key, lot_id, fact_id]
+    );
+  })();
 }
 
 /**
@@ -11403,6 +11499,8 @@ function handleRoadmapSyncFacts(
   if (notAnUpstream) return notAnUpstream;
   const unauthenticated = requireBrokerToken(route);
   if (unauthenticated) return unauthenticated;
+  const misdirected = refuseOtherBroker(route, body.expected_broker_id);
+  if (misdirected) return misdirected;
   const replicaId = syncReplicaId(body.replica_id);
   if (typeof replicaId !== "string") return replicaId;
   const refuse = (error: string, code: RoadmapSyncFactsRefusalCode, fact_index?: number): SyncFactsRefusal => {
@@ -11422,6 +11520,7 @@ function handleRoadmapSyncFacts(
   }
   const ingest = db.transaction((): RoadmapSyncFactsResponse => {
     const response: RoadmapSyncFactsResponse = { accepted: [], replayed: [], diverged: [] };
+    const grown = new Map<string, { projectKey: string; lotId: string; index: number }>();
     for (const [index, { fact, text }] of facts.entries()) {
       const fingerprint = lotFactFingerprint(text);
       const held = db.query("SELECT * FROM roadmap_lot_facts WHERE fact_id = ?").get(fact.fact_id) as LotFactRow | null;
@@ -11436,6 +11535,13 @@ function handleRoadmapSyncFacts(
       } else {
         insertLotFact(fact, fingerprint, replicaId);
         response.accepted.push(fact.fact_id);
+        grown.set(JSON.stringify([fact.project_key, fact.lot_id]), { projectKey: fact.project_key, lotId: fact.lot_id, index });
+      }
+    }
+    for (const { projectKey, lotId, index } of grown.values()) {
+      const heads = lotHeadCount(projectKey, lotId);
+      if (heads > LOT_FRONTIER_MAX) {
+        throw new LotFrontierFull(index, `lot '${lotId}' would hold ${heads} heads, ${LOT_FRONTIER_MAX} at most`);
       }
     }
     return response;
@@ -11443,6 +11549,9 @@ function handleRoadmapSyncFacts(
   try {
     return { response: ingest() };
   } catch (error) {
+    if (error instanceof LotFrontierFull) {
+      return { ...refuse(error.message, "lot_frontier_too_wide", error.factIndex), status: 409 };
+    }
     if (!(error instanceof LotConflictFull)) throw error;
     lotConflictRefusals += 1;
     return { ...refuse(error.message, "lot_conflict_full", error.factIndex), status: 409 };
@@ -21854,9 +21963,9 @@ const server = Bun.serve<WsData>({
             const received = handleRoadmapSyncFacts(wire as RoadmapSyncFactsRequest);
             if ("error" in received) {
               const { error, code, fact_index, status } = received;
-              return Response.json({ error, code, fact_index }, { status });
+              return namedAnswer(wire, { error, code, fact_index }, status);
             }
-            return Response.json(received.response);
+            return namedAnswer(wire, received.response);
           }
           const result = handleRoadmapSyncPush(body as RoadmapSyncPushRequest);
           if ("error" in result) {

@@ -100,6 +100,8 @@ const EXPECTED_PROJECT_KEY_TABLES = [
   "roadmap_items",
   "roadmap_lot_dispatched",
   "roadmap_lot_executions",
+  "roadmap_lot_fact_cites",
+  "roadmap_lot_fact_heads",
   "roadmap_lot_facts",
   "roadmap_lot_participants",
   "roadmap_lot_pending_resolutions",

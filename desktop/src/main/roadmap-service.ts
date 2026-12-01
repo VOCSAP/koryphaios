@@ -581,6 +581,7 @@ const ATOMIC_REFUSALS: readonly AtomicDispatchRefusal[] = [
   'ineligible',
   'cancelled-before-execution',
   'write-failed',
+  'lot_frontier_too_wide',
   'lot_execution_held',
   'lot_execution_interrupted',
   'lot_execution_not_started',

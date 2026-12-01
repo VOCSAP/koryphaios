@@ -853,6 +853,8 @@ export interface RoadmapSyncPullResponse {
 export interface RoadmapSyncFactsRequest {
   replica_id: string;
   facts: LotFact[];
+  /** The broker the replica means: another one refuses the batch and says who it is. */
+  expected_broker_id?: string;
 }
 
 export interface RoadmapSyncFactsResponse {
@@ -862,6 +864,8 @@ export interface RoadmapSyncFactsResponse {
   replayed: string[];
   /** Fact ids held with another content: the held copy stands and the conflict keeps both. */
   diverged: { fact_id: string; conflict_id: string }[];
+  /** This broker, answered to a request that named the broker it meant. */
+  broker_id?: string;
 }
 
 /** 400 body code of a refused batch, with `fact_index` when one fact is at fault. */
@@ -869,7 +873,9 @@ export type RoadmapSyncFactsRefusalCode =
   | "lot_offline_unsupported"
   | "lot_fact_invalid"
   | "lot_fact_origin"
-  | "lot_conflict_full";
+  | "lot_conflict_full"
+  | "lot_frontier_too_wide"
+  | "lot_broker_mismatch";
 
 /**
  * What a replica pushes: content plus the attribution/timestamp columns that
@@ -2320,6 +2326,7 @@ export type AtomicDispatchRefusal =
   | "ineligible"
   | "cancelled-before-execution"
   | "write-failed"
+  | "lot_frontier_too_wide"
   | "lot_execution_held"
   | "lot_execution_interrupted"
   | "lot_execution_not_started"

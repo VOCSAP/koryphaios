@@ -1749,13 +1749,31 @@ describe("dispatching a named lot", () => {
         writeDb("BEGIN", ...Array.from({ length: LOT_FRONTIER_MAX + 1 }, (_, n) => foreignClose(s, `wide-${n}`)), "COMMIT");
         const before = traces(s);
 
-        await expectRefused([["a start over too many heads", () => send(s, 0, null), "write-failed"]]);
+        await expectRefused([["a start over too many heads", () => send(s, 0, null), "lot_frontier_too_wide"]]);
 
         expect([traces(s), written(s).length]).toEqual([before, LOT_FRONTIER_MAX + 1]);
         writeDb("DELETE FROM roadmap_lot_facts WHERE fact_id = 'wide-0'");
         expect((await send(s, 0, null)).body.delivery).toBe("sent");
         const start = written(s).find((fact) => fact.kind === "start" && fact.origin_broker_id === brokerId);
         expect((start as LotStartFact).frontier.seen_facts).toHaveLength(LOT_FRONTIER_MAX);
+      });
+
+      test("a resume over too many heads answers 409 with the count and the limit and keeps the interrupted execution", async () => {
+        const s = await lotScenario();
+        expect((await send(s, 0, null)).body.delivery).toBe("sent");
+        endRun(s.run);
+        await stateOf(s);
+        const next = await nextWindow(s);
+        writeDb("BEGIN", ...Array.from({ length: LOT_FRONTIER_MAX + 1 }, (_, n) => foreignClose(s, `resume-wide-${n}`)), "COMMIT");
+        const before = [refs(s).map((r) => r[1]), written(s).map((f) => f.kind), traces(s)];
+
+        const res = await route("resume", resumeBody(s, next.lead, next.run, 1));
+
+        expect([res.status, res.body.code, res.body.limit]).toEqual([409, "lot_frontier_too_wide", LOT_FRONTIER_MAX]);
+        // The 257 foreign closures and the closure of the interrupted execution, which the start would cite.
+        expect(res.body.count).toBe(LOT_FRONTIER_MAX + 2);
+        expect([refs(s).map((r) => r[1]), written(s).map((f) => f.kind), traces(s)]).toEqual(before);
+        expect(before[0]).toEqual(["interrupted"]);
       });
 
       /** The rows of the lot still waiting for their fact, blocked ones with their code. */

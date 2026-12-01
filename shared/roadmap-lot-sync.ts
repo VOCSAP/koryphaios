@@ -147,7 +147,11 @@ function list(value: unknown, where: string): unknown[] {
   return value;
 }
 
-const idSet = (value: unknown, where: string): string[] => sortedSet(list(value, where).map((id) => text(id, where)));
+function idSet(value: unknown, where: string): string[] {
+  const ids = list(value, where);
+  if (ids.length > LOT_FRONTIER_MAX) throw new TypeError(`${where} holds more than ${LOT_FRONTIER_MAX} ids`);
+  return sortedSet(ids.map((id) => text(id, where)));
+}
 
 function canonicalPayload(kind: LotFact["kind"], raw: unknown): object {
   const payload = exactly(raw, PAYLOAD_KEYS[kind], `${kind} payload`);

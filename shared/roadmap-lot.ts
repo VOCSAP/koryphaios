@@ -88,7 +88,8 @@ export type RoadmapLotRefusalCode =
   | "lot_queue_incomplete"
   | "lot_queue_stale"
   | "lot_open_send"
-  | "lot_execution_open_sends";
+  | "lot_execution_open_sends"
+  | "lot_frontier_too_wide";
 
 /** Rename and close take an operator-signed body naming a lot other than the default one. */
 export interface RoadmapLotRenameRequest extends RoadmapLotAuthorFields {

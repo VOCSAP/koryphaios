@@ -24,6 +24,7 @@ import { COUNT_QUERIES_HEADER, QUERY_COUNT_HEADER } from "./_query-count.ts";
 import { buildRoadmapAppendHeader } from "../shared/roadmap-append.ts";
 import { ROADMAP_TITLE_MAX } from "../shared/roadmap-title.ts";
 import {
+  LOT_FRONTIER_MAX,
   canonicalAutonomousDelta,
   canonicalLotFact,
   parseAutonomousDelta,
@@ -3980,6 +3981,12 @@ test("with the offline flag off, health, pull, push and queue-delta v2 answer as
   const refused = await pushFacts(shared, [sendFact(project, "off-fact")]);
   expect([refused.status, refused.body.code]).toEqual([400, "lot_offline_unsupported"]);
   expect(factCount(shared, project)).toBe(0);
+  const misdirected = await pushFacts(shared, [sendFact(project, "off-fact")], { expected_broker_id: "broker-somebody-else" });
+  expect([misdirected.status, misdirected.body.code, typeof (misdirected.body as { broker_id?: string }).broker_id]).toEqual([
+    409,
+    "lot_broker_mismatch",
+    "string",
+  ]);
 
   const content = await post<Record<string, unknown>>(`${shared.url}/roadmap/sync/push`, {
     replica_id: R1,
@@ -4126,8 +4133,12 @@ test("facts are bounded by their size in UTF-8 bytes, not in characters", async 
 
 test("a fact is bounded by the JSON it would be stored as, duplicated ids included", async () => {
   const project = queueProject("facts-raw-size");
-  const padded: LotFact = { ...sendFact(project, "size-raw"), parents: Array<string>(20_000).fill("parent") };
-  expect([Buffer.byteLength(JSON.stringify(padded)) > 65_536, Buffer.byteLength(canonicalLotFact(padded)) < 1_024]).toEqual([
+  // A list may hold LOT_FRONTIER_MAX ids: the repeats alone carry the text past the bound its canonical form stays under.
+  const padded: LotFact = {
+    ...sendFact(project, "size-raw", "c".repeat(55_000)),
+    parents: Array<string>(LOT_FRONTIER_MAX).fill("p".repeat(63)),
+  };
+  expect([Buffer.byteLength(JSON.stringify(padded)) > 65_536, Buffer.byteLength(canonicalLotFact(padded)) < 65_536]).toEqual([
     true,
     true,
   ]);
@@ -4343,6 +4354,352 @@ test("receiving facts writes no card, no execution, no participant and no send",
     expect([kind, empty.status, empty.body.code]).toEqual([kind, 400, "lot_fact_invalid"]);
   }
   expect(authority()).toEqual(before);
+}, 30_000);
+
+test("a batch that would leave a lot more heads than a fact may cite is refused whole, and each way of citing a head counts", async () => {
+  const project = queueProject("facts-wide");
+  const fill = (lot: string, n = LOT_FRONTIER_MAX): LotFact[] =>
+    Array.from({ length: n }, (_, i) => ({ ...sendFact(project, `${lot}-${i}`, `${lot}-card-${i}`), lot_id: lot }));
+  const start = (lot: string, frontier: { seen_facts: string[]; accepted_closed_predecessors: string[] }): LotFact => ({
+    ...factIdentity(project, `${lot}-start`),
+    lot_id: lot,
+    execution_ref: `run-${lot}`,
+    kind: "start",
+    frontier,
+    payload: { epoch: 1 },
+  });
+  const other: LotFact = { ...sendFact(project, "narrow-fact", "narrow-card"), lot_id: "fact-lot-two" };
+
+  const full = await pushFacts(offline, fill("wide"));
+  expect([full.status, full.body.accepted?.length]).toEqual([200, LOT_FRONTIER_MAX]);
+
+  const over = await pushFacts(offline, [other, ...fill("wide-over", 1).map((fact) => ({ ...fact, lot_id: "wide" }))]);
+  expect([over.status, over.body.code, over.body.fact_index]).toEqual([409, "lot_frontier_too_wide", 1]);
+  expect(factCount(offline, project), "the batch wrote nothing, the narrow lot's fact included").toBe(LOT_FRONTIER_MAX);
+
+  const replayed = await pushFacts(offline, fill("wide", 3));
+  expect([replayed.status, replayed.body.replayed?.length]).toEqual([200, 3]);
+
+  // A fact of another lot cites a head of this one: that head stays.
+  const elsewhere: LotFact = { ...sendFact(project, "cites-elsewhere", "elsewhere-card"), lot_id: "fact-lot-two", parents: ["wide-1"] };
+  expect((await pushFacts(offline, [elsewhere])).status).toBe(200);
+  const stillOver = await pushFacts(offline, fill("wide-more", 1).map((fact) => ({ ...fact, lot_id: "wide" })));
+  expect([stillOver.status, stillOver.body.code]).toEqual([409, "lot_frontier_too_wide"]);
+
+  // A fact arriving after the one that cites it is no head.
+  await pushFacts(offline, fill("late", LOT_FRONTIER_MAX - 1));
+  const citer: LotFact = { ...sendFact(project, "late-citer", "late-citer-card"), lot_id: "late", parents: ["late-first"] };
+  expect((await pushFacts(offline, [citer])).status).toBe(200);
+  const first: LotFact = { ...sendFact(project, "late-first", "late-first-card"), lot_id: "late" };
+  expect((await pushFacts(offline, [first])).status, "the cited fact arrives late").toBe(200);
+  const lateOver = await pushFacts(offline, [{ ...sendFact(project, "late-extra", "late-extra-card"), lot_id: "late" }]);
+  expect([lateOver.status, lateOver.body.code]).toEqual([409, "lot_frontier_too_wide"]);
+
+  // The fact another lot cited before it arrived is a head of its own lot.
+  await pushFacts(offline, fill("cross", LOT_FRONTIER_MAX - 1));
+  const crossCiter: LotFact = { ...sendFact(project, "cross-citer", "cross-citer-card"), lot_id: "fact-lot-two", parents: ["cross-new"] };
+  expect((await pushFacts(offline, [crossCiter])).status).toBe(200);
+  const crossNew: LotFact = { ...sendFact(project, "cross-new", "cross-new-card"), lot_id: "cross" };
+  expect((await pushFacts(offline, [crossNew])).status).toBe(200);
+  const crossOver = await pushFacts(offline, [{ ...sendFact(project, "cross-extra", "cross-extra-card"), lot_id: "cross" }]);
+  expect([crossOver.status, crossOver.body.code]).toEqual([409, "lot_frontier_too_wide"]);
+
+  // A fact over a lot already at the bound is taken only by citing one of its heads.
+  const ways: [string, (lot: string) => LotFact][] = [
+    ["parents", (lot) => ({ ...sendFact(project, `${lot}-citing`, `${lot}-citing-card`), lot_id: lot, parents: [`${lot}-0`] })],
+    ["seen facts", (lot) => start(lot, { seen_facts: [`${lot}-0`], accepted_closed_predecessors: [] })],
+    ["accepted closures", (lot) => start(lot, { seen_facts: [], accepted_closed_predecessors: [`${lot}-0`] })],
+  ];
+  for (const [way, make] of ways) {
+    const lot = `wide-${way.replace(" ", "-")}`;
+    await pushFacts(offline, fill(lot));
+    const more = await pushFacts(offline, [make(lot)]);
+    expect([way, more.status, more.body.accepted?.length]).toEqual([way, 200, 1]);
+    const extra = { ...sendFact(project, `${lot}-extra`, `${lot}-extra-card`), lot_id: lot };
+    const again = await pushFacts(offline, [extra]);
+    expect([way, again.status, again.body.code], "a head left over leaves the lot full").toEqual([way, 409, "lot_frontier_too_wide"]);
+  }
+}, 30_000);
+
+test("the head bound counts a lot of its own project, though another project holds a lot of the same id", async () => {
+  const [a, b] = [queueProject("facts-scope-a"), queueProject("facts-scope-b")];
+  const fill = (project: string, n: number, prefix: string): LotFact[] =>
+    Array.from({ length: n }, (_, i) => sendFact(project, `${prefix}-${i}`, `${prefix}-card-${i}`));
+  expect((await pushFacts(offline, fill(a, LOT_FRONTIER_MAX, "scope-a"))).status).toBe(200);
+
+  const refused = await pushFacts(offline, [...fill(a, 1, "over-a"), ...fill(b, 1, "scope-b")]);
+
+  expect([refused.status, refused.body.code, refused.body.fact_index]).toEqual([409, "lot_frontier_too_wide", 0]);
+  expect([factCount(offline, a), factCount(offline, b)]).toEqual([LOT_FRONTIER_MAX, 0]);
+}, 30_000);
+
+test("an identifier list past the bound, or a malformed frontier, is refused on the wire with nothing written", async () => {
+  const project = queueProject("facts-lists");
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => `list-${i}`);
+  let starts = 0;
+  const start = (frontier: unknown): LotFact =>
+    ({ ...factIdentity(project, `list-start-${starts++}`), kind: "start", frontier, payload: { epoch: 1 } }) as unknown as LotFact;
+  const empty = { seen_facts: [], accepted_closed_predecessors: [] };
+  const refused: [string, LotFact][] = [
+    ["a null in seen_facts", start({ ...empty, seen_facts: [null] })],
+    ["a string for seen_facts", start({ ...empty, seen_facts: "list-0" })],
+    ["a string for the accepted closures", start({ ...empty, accepted_closed_predecessors: "list-0" })],
+    ["parents past the bound", { ...sendFact(project, "list-parents"), parents: ids(LOT_FRONTIER_MAX + 1) }],
+    ["seen facts past the bound", start({ ...empty, seen_facts: ids(LOT_FRONTIER_MAX + 1) })],
+    ["accepted closures past the bound", start({ ...empty, accepted_closed_predecessors: ids(LOT_FRONTIER_MAX + 1) })],
+    ["repeats count against the bound", { ...sendFact(project, "list-repeats"), parents: Array<string>(LOT_FRONTIER_MAX + 1).fill("list-0") }],
+  ];
+  for (const [name, fact] of refused) {
+    const res = await pushFacts(offline, [fact]);
+    expect([name, res.status, res.body.code]).toEqual([name, 400, "lot_fact_invalid"]);
+  }
+  expect(factCount(offline, project)).toBe(0);
+
+  const atBound = await pushFacts(offline, [{ ...sendFact(project, "list-at-bound"), parents: ids(LOT_FRONTIER_MAX) }]);
+  expect([atBound.status, atBound.body.accepted]).toEqual([200, ["list-at-bound"]]);
+}, 30_000);
+
+test("a database holding facts from before the head tables has them filled at startup", async () => {
+  const project = queueProject("facts-backfill");
+  const flags = { CLAUDE_PEERS_BROKER_TOKEN: TOKEN, CLAUDE_PEERS_SERVE_REPLICAS: "1", CLAUDE_PEERS_LOT_OFFLINE: "1" };
+  const first = await startPlainBroker(flags);
+  first.proc.kill();
+  await first.proc.exited;
+  const seed = openBrokerDb(first.dbPath);
+  try {
+    seed.transaction(() => {
+      // One fact cites by parents, one start by both lists of its frontier.
+      const rows = (i: number) =>
+        i === LOT_FRONTIER_MAX - 1
+          ? ["send", '["backfill-0"]', null, { operator_id: "o", operation_id: "p", card_id: `c${i}` }]
+          : i === LOT_FRONTIER_MAX - 2
+            ? ["start", "[]", '{"seen_facts":["backfill-1"],"accepted_closed_predecessors":["backfill-2"]}', { epoch: 1 }]
+            : ["send", "[]", null, { operator_id: "o", operation_id: "p", card_id: `c${i}` }];
+      for (let i = 0; i < LOT_FRONTIER_MAX; i++) {
+        const [kind, parents, frontier, payload] = rows(i);
+        seed.run(
+          `INSERT INTO roadmap_lot_facts
+             (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload)
+           VALUES (?, ?, 'replica-broker-one', ?, 'fact-lot', 'fact-run', ?, ?, ?, ?)`,
+          [`backfill-${i}`, "0".repeat(64), project, kind as string, parents as string, frontier as string | null, JSON.stringify(payload)]
+        );
+      }
+    })();
+  } finally {
+    seed.close();
+  }
+  const second = await startPlainBroker({ ...flags, CLAUDE_PEERS_DB: first.dbPath });
+  try {
+    // The restarted broker opens the first one's file: its own `dbPath` names another.
+    const tables = offlineRows<{ heads: number; cites: number }>(
+      first,
+      "SELECT (SELECT COUNT(*) FROM roadmap_lot_fact_heads) AS heads, (SELECT COUNT(*) FROM roadmap_lot_fact_cites) AS cites"
+    )[0]!;
+    expect(tables, "256 facts citing three of them: 253 heads, three cited").toEqual({ heads: LOT_FRONTIER_MAX - 3, cites: 3 });
+    const room = await pushFacts(
+      second,
+      Array.from({ length: 3 }, (_, i) => sendFact(project, `backfill-new-${i}`, `new-card-${i}`))
+    );
+    expect([room.status, room.body.accepted?.length]).toEqual([200, 3]);
+    const over = await pushFacts(second, [sendFact(project, "backfill-more", "more-card")]);
+    expect([over.status, over.body.code]).toEqual([409, "lot_frontier_too_wide"]);
+  } finally {
+    await stopBroker(second);
+    await stopBroker(first);
+  }
+}, 60_000);
+
+test("a fact that another project's lot of the same id cited before it arrived is a head of its own lot", async () => {
+  const [a, b] = [queueProject("facts-future-a"), queueProject("facts-future-b")];
+  const citer: LotFact = { ...sendFact(a, "future-citer", "future-citer-card"), parents: ["future-fact"] };
+  expect((await pushFacts(offline, [citer])).status).toBe(200);
+  const fill = Array.from({ length: LOT_FRONTIER_MAX - 1 }, (_, i) => sendFact(b, `future-b-${i}`, `future-b-card-${i}`));
+  expect((await pushFacts(offline, fill)).status).toBe(200);
+  expect((await pushFacts(offline, [sendFact(b, "future-fact", "future-card")])).status).toBe(200);
+
+  const over = await pushFacts(offline, [sendFact(b, "future-over", "future-over-card")]);
+
+  expect([over.status, over.body.code]).toEqual([409, "lot_frontier_too_wide"]);
+}, 30_000);
+
+test("a parent repeated inside one list is cited once", async () => {
+  const project = queueProject("facts-repeat");
+  const fact: LotFact = { ...sendFact(project, "repeat-fact", "repeat-card"), parents: ["repeat-parent", "repeat-parent"] };
+
+  const res = await pushFacts(offline, [fact]);
+
+  expect([res.status, res.body.accepted]).toEqual([200, ["repeat-fact"]]);
+  expect(
+    offlineRows(offline, "SELECT cited_id FROM roadmap_lot_fact_cites WHERE project_key = ?", project),
+    "the repeat is one citation"
+  ).toEqual([{ cited_id: "repeat-parent" }]);
+}, 30_000);
+
+const LEGACY_FLAGS = { CLAUDE_PEERS_BROKER_TOKEN: TOKEN, CLAUDE_PEERS_SERVE_REPLICAS: "1", CLAUDE_PEERS_LOT_OFFLINE: "1" };
+
+/** The file of a stopped broker, holding facts written by SQL alone as before the head tables, and the given statements. */
+async function legacyFile(
+  facts: { id: string; project: string; lot?: string; parents?: string[] }[],
+  statements: string[] = []
+): Promise<TestBroker> {
+  const file = await startPlainBroker(LEGACY_FLAGS);
+  file.proc.kill();
+  await file.proc.exited;
+  const db = openBrokerDb(file.dbPath);
+  try {
+    db.transaction(() => {
+      for (const { id, project, lot = "fact-lot", parents = [] } of facts) {
+        db.run(
+          `INSERT INTO roadmap_lot_facts
+             (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload)
+           VALUES (?, ?, 'replica-broker-one', ?, ?, 'fact-run', 'send', ?, ?)`,
+          [id, "0".repeat(64), project, lot, JSON.stringify(parents), JSON.stringify({ operator_id: "o", operation_id: "p", card_id: id })]
+        );
+      }
+      for (const statement of statements) db.run(statement);
+    })();
+  } finally {
+    db.close();
+  }
+  return file;
+}
+
+/** A broker started over the file, then stopped, so that the file can be read as it left it. */
+async function startOnAndStop(file: TestBroker): Promise<void> {
+  const started = await startPlainBroker({ ...LEGACY_FLAGS, CLAUDE_PEERS_DB: file.dbPath });
+  started.proc.kill();
+  await started.proc.exited;
+  await stopBroker(started);
+}
+
+/** Both head tables of the file, as sorted text. */
+function headTables(file: TestBroker) {
+  const heads = offlineRows<{ line: string }>(
+    file,
+    "SELECT project_key || '/' || lot_id || '/' || fact_id AS line FROM roadmap_lot_fact_heads ORDER BY line"
+  );
+  const cites = offlineRows<{ line: string }>(
+    file,
+    "SELECT project_key || '/' || lot_id || '/' || cited_id AS line FROM roadmap_lot_fact_cites ORDER BY line"
+  );
+  return { heads: heads.map((row) => row.line), cites: cites.map((row) => row.line) };
+}
+
+test("a restart over a database whose facts cite nothing starts, and leaves both head tables as the first start made them", async () => {
+  const project = queueProject("facts-restart");
+  const file = await legacyFile([
+    { id: "restart-0", project },
+    { id: "restart-1", project },
+  ]);
+  try {
+    const first = [`${project}/fact-lot/restart-0`, `${project}/fact-lot/restart-1`];
+    for (const start of [1, 2, 3]) {
+      await startOnAndStop(file);
+      expect([start, headTables(file)]).toEqual([start, { heads: first, cites: [] }]);
+    }
+  } finally {
+    await stopBroker(file);
+  }
+}, 60_000);
+
+test("a legacy citation by another project or another lot leaves the head of the fact it names", async () => {
+  const [a, b] = [queueProject("facts-legacy-a"), queueProject("facts-legacy-b")];
+  const file = await legacyFile([
+    { id: "legacy-named", project: a },
+    { id: "legacy-other-project", project: b, parents: ["legacy-named"] },
+    { id: "legacy-other-lot", project: a, lot: "fact-lot-two", parents: ["legacy-named"] },
+  ]);
+  try {
+    await startOnAndStop(file);
+
+    expect(headTables(file)).toEqual({
+      heads: [`${a}/fact-lot-two/legacy-other-lot`, `${a}/fact-lot/legacy-named`, `${b}/fact-lot/legacy-other-project`].sort(),
+      cites: [`${a}/fact-lot-two/legacy-named`, `${b}/fact-lot/legacy-named`],
+    });
+  } finally {
+    await stopBroker(file);
+  }
+}, 30_000);
+
+test("a backfill that fails leaves neither head table filled, and the next start fills both", async () => {
+  const project = queueProject("facts-atomic");
+  const file = await legacyFile(
+    [
+      { id: "atomic-0", project },
+      { id: "atomic-1", project, parents: ["atomic-0"] },
+    ],
+    ["CREATE TRIGGER inject_heads BEFORE INSERT ON roadmap_lot_fact_heads BEGIN SELECT RAISE(ABORT, 'injected'); END"]
+  );
+  try {
+    const refused = await startPlainBroker({ ...LEGACY_FLAGS, CLAUDE_PEERS_DB: file.dbPath }).then(
+      async (started) => {
+        started.proc.kill();
+        await started.proc.exited;
+        await stopBroker(started);
+        return false;
+      },
+      () => true
+    );
+    expect(refused, "a broker does not start over a backfill that fails").toBe(true);
+    expect(headTables(file), "nothing of the failed backfill is kept").toEqual({ heads: [], cites: [] });
+
+    const db = openBrokerDb(file.dbPath);
+    try {
+      db.run("DROP TRIGGER inject_heads");
+    } finally {
+      db.close();
+    }
+    await startOnAndStop(file);
+    expect(headTables(file)).toEqual({
+      heads: [`${project}/fact-lot/atomic-1`],
+      cites: [`${project}/fact-lot/atomic-0`],
+    });
+  } finally {
+    await stopBroker(file);
+  }
+}, 60_000);
+
+test("a refused facts batch answers its own fields alone, and names this broker only when asked", async () => {
+  const project = queueProject("facts-keys");
+  const ownId = offlineRows<{ value: string }>(offline, "SELECT value FROM roadmap_sync_meta WHERE key = 'broker_id'")[0]!.value;
+  const fill = Array.from({ length: LOT_FRONTIER_MAX }, (_, i) => sendFact(project, `keys-${i}`, `keys-card-${i}`));
+  expect((await pushFacts(offline, fill)).status).toBe(200);
+  const over = [sendFact(project, "keys-over", "keys-over-card")];
+  const keys = (body: object) => Object.keys(body).sort();
+
+  const unnamed = await pushFacts(offline, over);
+  expect([unnamed.status, keys(unnamed.body)]).toEqual([409, ["code", "error", "fact_index"]]);
+  const named = await pushFacts(offline, over, { expected_broker_id: ownId });
+  expect([named.status, keys(named.body)]).toEqual([409, ["broker_id", "code", "error", "fact_index"]]);
+  const misdirected = await pushFacts(offline, over, { expected_broker_id: "broker-somebody-else" });
+  expect([misdirected.status, keys(misdirected.body)]).toEqual([409, ["broker_id", "code", "error"]]);
+}, 30_000);
+
+test("a request naming another broker stores no fact, and the answer names this broker only when asked", async () => {
+  const project = queueProject("facts-broker");
+  const ownId = offlineRows<{ value: string }>(offline, "SELECT value FROM roadmap_sync_meta WHERE key = 'broker_id'")[0]!.value;
+  const fact = sendFact(project, "broker-fact");
+
+  const misdirected = await pushFacts(offline, [fact], { expected_broker_id: "broker-somebody-else" });
+  expect([misdirected.status, misdirected.body.code, (misdirected.body as { broker_id?: string }).broker_id]).toEqual([
+    409,
+    "lot_broker_mismatch",
+    ownId,
+  ]);
+  expect(factCount(offline, project)).toBe(0);
+
+  const named = await pushFacts(offline, [fact], { expected_broker_id: ownId });
+  expect([named.status, named.body.accepted, (named.body as { broker_id?: string }).broker_id]).toEqual([
+    200,
+    ["broker-fact"],
+    ownId,
+  ]);
+  const replay = await pushFacts(offline, [fact]);
+  expect(replay.body, "a request that names no broker is answered as before").toEqual({
+    accepted: [],
+    replayed: ["broker-fact"],
+    diverged: [],
+  });
 }, 30_000);
 
 test("a pull asking for facts gets them after its cursor, field by field, and no stored row outside the closed list", async () => {
@@ -5193,7 +5550,13 @@ test("a pull is a complete snapshot only when its card, fact, conflict and tombs
   expect([await complete(end), await complete({ ...end, since_rev: end.since_rev - 1, limit: 1 })]).toEqual([true, false]);
 
   for (const [from, to] of [[0, 250], [250, 500]] as const) {
-    await pushFacts(offline, Array.from({ length: to - from }, (_, i) => sendFact(project, `snapshot-fact-${from + i}`)));
+    await pushFacts(
+      offline,
+      Array.from({ length: to - from }, (_, i) => ({
+        ...sendFact(project, `snapshot-fact-${from + i}`),
+        lot_id: `snapshot-lot-${(from + i) % 5}`,
+      }))
+    );
   }
   expect([await complete(end), await complete({ ...end, facts_since: end.facts_since + 1 })]).toEqual([false, true]);
 

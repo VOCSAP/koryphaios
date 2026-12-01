@@ -1270,6 +1270,7 @@ export const EN_DEFAULTS: Record<string, string> = {
   'roadmap.lot.refused.lot_execution_controller': 'Only the lead running this lot may do that.',
   'roadmap.lot.refused.lot_execution_stale': 'The execution changed meanwhile: it was refreshed, try again.',
   'roadmap.lot.refused.lot_execution_replica': 'Offline replica: a lot cannot run from here.',
+  'roadmap.lot.refused.lot_frontier_too_wide': 'This lot holds too many unmerged facts to start again.',
   'roadmap.lot.refused.no_lead': 'No team-lead session to hand the lot to.',
   'roadmap.lot.refused.unsupported': 'The broker does not know lots yet: update it.',
   'roadmap.lot.refused.failed': 'The lot did not answer: the change may or may not be saved, the board was refreshed.',

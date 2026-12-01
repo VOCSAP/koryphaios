@@ -44,6 +44,7 @@ const LOT_REFUSALS = [
   "lot_execution_controller",
   "lot_execution_stale",
   "lot_execution_replica",
+  "lot_frontier_too_wide",
 ];
 
 describe("selection", () => {

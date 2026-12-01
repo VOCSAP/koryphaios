@@ -394,8 +394,28 @@ test(
     });
     const after = startFact(lot);
     try {
-      await call("/roadmap/sync/push", { replica_id: "replica-forger-0001", facts: forged });
-      await upstreamFact(after);
+      // Seeded under the upstream: its own door refuses a batch leaving a lot this many heads.
+      const db = openBrokerDb(upstream.dbPath);
+      try {
+        db.transaction(() => {
+          for (const fact of forged) {
+            db.run(
+              `INSERT INTO roadmap_lot_facts
+                 (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload)
+               VALUES (?, ?, ?, ?, ?, ?, 'close', '[]', '{}')`,
+              [fact.fact_id, "0".repeat(64), fact.origin_broker_id, PK, lot, ref]
+            );
+          }
+          db.run(
+            `INSERT INTO roadmap_lot_facts
+               (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload)
+             VALUES (?, ?, ?, ?, ?, ?, 'start', '[]', ?, '{"epoch":1}')`,
+            [after.fact_id, "0".repeat(64), after.origin_broker_id, PK, lot, after.execution_ref, JSON.stringify(after.frontier)]
+          );
+        })();
+      } finally {
+        db.close();
+      }
       await until("the facts after the forged ones reach the replica", () => replicaHasFact(after.fact_id));
       const marks = "SELECT written_here, COUNT(*) AS n FROM roadmap_lot_facts WHERE lot_id = ? GROUP BY written_here";
       expect(

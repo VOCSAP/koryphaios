@@ -176,6 +176,8 @@ test("the offline lot tables, columns and index are added to an older database, 
     "roadmap_lot_tombstones",
     "roadmap_lot_resolutions",
     "roadmap_lot_pending_facts",
+    "roadmap_lot_fact_cites",
+    "roadmap_lot_fact_heads",
   ];
   const downgrade = openBrokerDb(dbPath);
   downgrade.run("DROP TRIGGER IF EXISTS roadmap_lot_tombstone_ad");

@@ -1026,7 +1026,8 @@ test.each([
   "lot_execution_grantee",
   "lot_execution_controller",
   "lot_execution_stale",
-  "lot_execution_replica"
+  "lot_execution_replica",
+  "lot_frontier_too_wide"
 ])("postAtomicDispatch reads the %s refusal as not sent", async (reason) => {
   const refused = { delivery: "not-sent", operation_id: POST_OP, reason, card_ids: ["a"] };
   expect((await postAgainst(() => json(409, refused))).answer as unknown).toEqual(refused);

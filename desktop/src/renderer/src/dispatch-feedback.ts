@@ -11,7 +11,7 @@ export interface ToastFeedback {
 const CHANGED_REASONS = new Set(['card-changed', 'queue-changed', 'ineligible'])
 
 // The broker refused before writing anything; a manual dispatch leaves no journal line for these.
-const REFUSED_REASONS = new Set(['write-failed', 'cancelled-before-execution', 'lot_remote'])
+const REFUSED_REASONS = new Set(['write-failed', 'cancelled-before-execution', 'lot_remote', 'lot_frontier_too_wide'])
 
 const isRefused = (reason: string): boolean => REFUSED_REASONS.has(reason) || reason.startsWith('lot_execution_')
 
