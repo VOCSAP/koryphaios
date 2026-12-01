@@ -5210,6 +5210,12 @@ test("a lot moved or made between two pages of lot states comes in that reading 
 
     expect(statesOf(first)).toEqual(Array.from({ length: 500 }, (_, i) => [`m-${String(i + 1).padStart(3, "0")}`, 1]));
     expect([first.snapshot_complete, second.snapshot_complete, next.snapshot_complete]).toEqual([false, true, true]);
+    // Only a complete page names the latest change, which tells whether lots moved while its reading went on.
+    expect([
+      first.lot_states_latest,
+      second.lot_states_latest! > second.lot_states_high_water!,
+      next.lot_states_latest === next.lot_states_high_water,
+    ]).toEqual([undefined, true, true]);
     expect([statesOf(second), second.lot_states_next, second.lot_states_high_water]).toEqual([
       [["m-501", 1]],
       first.lot_states_high_water,
@@ -5295,6 +5301,13 @@ test("a pull refuses a malformed lot cursor, and reads none without the capabili
     conflicts_since: -1,
   });
   expect([plain.status, "lot_conflicts" in plain.body, "snapshot_complete" in plain.body]).toEqual([200, false, false]);
+  const off = await post<Record<string, unknown>>(`${shared.url}/roadmap/sync/pull`, {
+    replica_id: R1,
+    since_rev: 0,
+    lot_offline_protocol: 1,
+  });
+  const keys = ["items", "next_rev", "queue_revs", "lot_protocol", "lot_queue_revs", "lots"];
+  expect([Object.keys(off.body), Object.keys(plain.body)]).toEqual([keys, [...keys, "lot_offline_protocol"]]);
 }, 30_000);
 
 const readConflicts = (b: TestBroker, body: Record<string, unknown>) =>

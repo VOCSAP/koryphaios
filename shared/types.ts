@@ -841,6 +841,12 @@ export interface RoadmapSyncPullResponse {
   tombstones_next?: number;
   /** True when every page of this answer is the last one: only then are bases and ranks adopted. */
   snapshot_complete?: boolean;
+  /**
+   * The latest change number of any lot state, on a complete page. Past
+   * `lot_states_high_water`, the reading describes no single state of the lots
+   * and no base is taken from it.
+   */
+  lot_states_latest?: number;
 }
 
 /** A batch of public observations, sent to /roadmap/sync/push in place of a card. */

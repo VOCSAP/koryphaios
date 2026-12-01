@@ -873,7 +873,7 @@ const RANK_STATEMENTS_WITHOUT_LOT: Record<string, string> = {
 };
 
 // A dropped extraction would hide a statement from the rule below.
-const EXPECTED_RANK_STATEMENTS = 45;
+const EXPECTED_RANK_STATEMENTS = 46;
 
 test("the rank statement extractor bites: it finds both quote styles and skips other tables", () => {
   const fixture = `

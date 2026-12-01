@@ -3,14 +3,45 @@
 // follows the request's own async context, so a timer's reads are never in it.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Database } from "bun:sqlite";
+import { appendFileSync } from "node:fs";
 
 export const COUNT_QUERIES_HEADER = "x-count-queries";
 export const QUERY_COUNT_HEADER = "x-query-count";
+/**
+ * Names the file a broker appends one JSON line to for each `all()` it runs on
+ * the upstream card places or the lot facts, a timer's reads included.
+ */
+export const ROW_LOG_ENV = "TEST_LOT_ROW_LOG";
+const ROW_LOGGED = /\b(roadmap_lot_upstream_places|roadmap_lot_facts)\b/;
 
 type Handler = (this: unknown, req: Request, server: unknown) => Response | undefined | Promise<Response | undefined>;
 
 // Importing the header names from a test file patches nothing there.
-if (Bun.main.endsWith("broker.ts")) countBrokerQueries();
+if (Bun.main.endsWith("broker.ts")) {
+  countBrokerQueries();
+  const rowLog = process.env[ROW_LOG_ENV];
+  if (rowLog) logLotRowsRead(rowLog);
+}
+
+function logLotRowsRead(path: string): void {
+  const query = Database.prototype.query;
+  const wrapped = new WeakSet<object>();
+  Database.prototype.query = function (this: Database, ...args: Parameters<typeof query>) {
+    const statement = query.apply(this, args);
+    const sql = String(args[0]);
+    // `query` hands the same statement back for the same text.
+    if (ROW_LOGGED.test(sql) && !wrapped.has(statement)) {
+      wrapped.add(statement);
+      const all = statement.all.bind(statement);
+      statement.all = ((...params: Parameters<typeof all>) => {
+        const rows = all(...params);
+        appendFileSync(path, `${JSON.stringify({ sql, rows: rows.length })}\n`);
+        return rows;
+      }) as typeof statement.all;
+    }
+    return statement;
+  } as typeof query;
+}
 
 function countBrokerQueries(): void {
   const counting = new AsyncLocalStorage<{ queries: number }>();

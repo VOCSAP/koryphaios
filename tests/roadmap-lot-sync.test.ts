@@ -239,13 +239,26 @@ describe("causality of starts", () => {
 });
 
 describe("frozen base", () => {
-  const clean: LotSyncState = { ref: { project_key: PROJECT, lot_id: "one" }, base: null, local: null, remote: null };
+  const clean: LotSyncState = {
+    ref: { project_key: PROJECT, lot_id: "one" },
+    base: null,
+    local: null,
+    remote: null,
+    conflict_id: null,
+  };
   const first = freezeBase(clean, known(snap()), snap({ name: "first" }));
   const theirs = { upstream_rev: 4, snapshot: snap({ name: "theirs" }) };
 
   test("a pull adopts the upstream on a clean lot and is set aside on a dirty one", () => {
     expect(adoptPull(clean, theirs)).toEqual({ ...clean, base: { kind: "known", ...theirs } });
     expect(adoptPull(first, theirs)).toEqual({ ...first, remote: theirs });
+  });
+
+  test("a lot in conflict keeps its base through a pull, with or without a pending proposal", () => {
+    const conflicted = { ...clean, base: known(snap()), conflict_id: "conflict-1" };
+
+    expect(adoptPull(conflicted, theirs)).toEqual({ ...conflicted, remote: theirs });
+    expect(adoptPull({ ...first, conflict_id: "conflict-1" }, theirs).base).toEqual(first.base);
   });
 
   test("the first gesture alone freezes the base, through later gestures and pulls", () => {
@@ -1467,8 +1480,19 @@ describe("lot fields of a pull page", () => {
         ...page(),
         facts: [{ fact: fact("f1"), text: canonicalLotFact(fact("f1")) }],
         lot_conflicts: [resolved as RoadmapLotConflictSummary],
+        lot_states_latest: null,
       },
     });
+  });
+
+  test("a complete page carries the latest change number, the high-water mark at least", () => {
+    const read = (latest: number) =>
+      readLotPullPage(page({ snapshot_complete: true, lot_states_latest: latest }), asked, 0);
+
+    expect([read(9), read(12)]).toMatchObject([
+      { ok: true, page: { lot_states_latest: 9 } },
+      { ok: true, page: { lot_states_latest: 12 } },
+    ]);
   });
 
   const foreign = { project_key: "github.com/Test/lot-sync" };
@@ -1476,6 +1500,9 @@ describe("lot fields of a pull page", () => {
   test.each<[string, Record<string, unknown>]>([
     ["a broker id", { broker_id: "short" }],
     ["a completion that is not a boolean", { snapshot_complete: "true" }],
+    ["a completion without its latest change number", { snapshot_complete: true }],
+    ["a latest change number below the high-water mark", { lot_states_latest: 8 }],
+    ["a latest change number that is not a number", { snapshot_complete: true, lot_states_latest: "9" }],
     ["a missing list", { tombstones: undefined }],
     ["a second fact with a key of its own", { facts: [fact("f1"), { ...fact("f2"), token: "t" }] }],
     ["a fact of the default lot", { facts: [{ ...fact("f1"), lot_id: "default" }] }],

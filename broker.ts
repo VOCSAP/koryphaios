@@ -30,6 +30,7 @@ import {
   LOT_STATE_PAGE,
   LOT_TOMBSTONE_PAGE,
   QUEUE_MUTATION_ID_REGEX,
+  adoptPull,
   canonicalAutonomousDelta,
   canonicalLotBase,
   canonicalLotFact,
@@ -55,6 +56,7 @@ import {
   type LotReading,
   type LotResolutionOutcome,
   type LotSnapshot,
+  type UpstreamLotSnapshot,
 } from "./shared/roadmap-lot-sync.ts";
 import {
   MAX_OPEN_DELEGATED_TASKS,
@@ -1495,6 +1497,8 @@ for (const ddl of [
   "ALTER TABLE roadmap_lot_tombstones ADD COLUMN seq INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE roadmap_lot_sync_state ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE roadmap_lot_sync_state ADD COLUMN kept_at TEXT",
+  // The upstream conflict holding a lot of a replica, null outside one.
+  "ALTER TABLE roadmap_lot_sync_state ADD COLUMN conflict_id TEXT",
 ]) {
   try {
     db.run(ddl);
@@ -1532,6 +1536,24 @@ db.run(`
     resolution_id TEXT
   )
 `);
+
+// Where the upstream holds each card of a named lot, as a replica last read it:
+// its own rows differ from it for a held lot. `wave_rank` is null outside the waves.
+db.run(`
+  CREATE TABLE IF NOT EXISTS roadmap_lot_upstream_places (
+    card_id TEXT NOT NULL,
+    project_key TEXT NOT NULL,
+    lot_id TEXT NOT NULL,
+    wave_rank INTEGER,
+    PRIMARY KEY (card_id, project_key)
+  )
+`);
+db.run(
+  "CREATE INDEX IF NOT EXISTS idx_roadmap_lot_upstream_places_lot ON roadmap_lot_upstream_places(project_key, lot_id, card_id)"
+);
+db.run(
+  "CREATE INDEX IF NOT EXISTS idx_roadmap_lot_facts_lot ON roadmap_lot_facts(project_key, lot_id, kind, execution_ref)"
+);
 
 /** A conflict is open until it is merged into another one or resolved. The row must be aliased `c`. */
 const OPEN_CONFLICT = "c.merged_into IS NULL AND c.resolution_id IS NULL";
@@ -10452,9 +10474,10 @@ function offlineLotPage(cursors: LotPageCursors, itemsFinal: boolean) {
         WHERE seq > ? ORDER BY seq LIMIT ?`
     )
     .all(cursors.tombstones_since, LOT_TOMBSTONE_PAGE) as (RoadmapLotTombstone & { seq: number })[];
-  const highWater =
-    cursors.lot_states_high_water ??
-    (db.query("SELECT COALESCE(MAX(change_seq), 0) AS seq FROM roadmap_lot_sync_state").get() as { seq: number }).seq;
+  const latest = (
+    db.query("SELECT COALESCE(MAX(change_seq), 0) AS seq FROM roadmap_lot_sync_state").get() as { seq: number }
+  ).seq;
+  const highWater = cursors.lot_states_high_water ?? latest;
   const states = db
     .query(
       `SELECT l.project_key, l.id AS lot_id, s.coordination_rev AS upstream_rev, s.change_seq
@@ -10463,6 +10486,8 @@ function offlineLotPage(cursors: LotPageCursors, itemsFinal: boolean) {
     )
     .all(cursors.lot_states_since, highWater, LOT_STATE_PAGE) as (RoadmapLotUpstreamRev & { change_seq: number })[];
   const statesFinal = states.length < LOT_STATE_PAGE;
+  const complete =
+    itemsFinal && facts.final && changed.final && statesFinal && tombstones.length < LOT_TOMBSTONE_PAGE;
   return {
     broker_id: BROKER_ID,
     lot_states: states.map(({ change_seq: _, ...state }) => state),
@@ -10473,12 +10498,9 @@ function offlineLotPage(cursors: LotPageCursors, itemsFinal: boolean) {
     conflicts_next: changed.next,
     tombstones: tombstones.map(({ seq: _, ...tombstone }) => tombstone),
     tombstones_next: tombstones.at(-1)?.seq ?? cursors.tombstones_since,
-    snapshot_complete:
-      itemsFinal &&
-      facts.final &&
-      changed.final &&
-      statesFinal &&
-      tombstones.length < LOT_TOMBSTONE_PAGE,
+    snapshot_complete: complete,
+    // Past the high-water mark, a lot moved while the reading went on: its listed revision is behind its cards.
+    ...(complete ? { lot_states_latest: latest } : {}),
   };
 }
 
@@ -13312,6 +13334,11 @@ function handleRoadmapSyncResolve(
       if (refused) return refused;
     }
     clearSyncConflict(row.id, remote, dirty);
+    // A pending card kept its named lot, and a clean one is served again only to a pull that starts over.
+    const upstreamLot = remote.lot_id === undefined ? row.lot_id : storedNullableText(remote.lot_id);
+    if (LOT_OFFLINE_REPLICA && !dirty && namedLotOf(row.lot_id) !== namedLotOf(upstreamLot)) {
+      restartUpstreamPull(`card ${row.id} resolved 'remote' out of its upstream lot`);
+    }
     return null;
   });
   if (writeRefusal) {
@@ -13670,6 +13697,15 @@ function applyPulledRow(remote: RoadmapSyncRow, takesPlaces: boolean): boolean {
       takesPlaces && queueFreeze.get(remote.project_key)?.lots.has(remoteLot ?? DEFAULT_ROADMAP_LOT_ID) === true;
     if (insertFrozen) withholdPulledPlace(remote.project_key, remote, remoteLot);
     const insertRank = !takesPlaces || insertFrozen ? null : upstreamRank(remote);
+    const place = takesPlaces
+      ? guardedPlace(
+          remote.project_key,
+          null,
+          { lot_id: lotForRank(remoteLot, insertRank), queue: insertRank },
+          content.kind,
+          false
+        )
+      : OUTSIDE_LOTS;
     db.run(
       `INSERT INTO roadmap_items
          (id, project_key, kind, title, description, rationale, context, priority, value,
@@ -13684,7 +13720,7 @@ function applyPulledRow(remote: RoadmapSyncRow, takesPlaces: boolean): boolean {
         content.rationale, content.context, content.priority, content.value, content.effort,
         content.status, content.triage, JSON.stringify(content.tags), JSON.stringify(content.depends_on),
         createdBy, updatedBy, remote.created_at, remote.updated_at,
-        content.deleted_at, insertRank, takesPlaces ? lotForRank(remoteLot, insertRank) : null, content.directive,
+        content.deleted_at, place.queue, place.lot_id, content.directive,
         JSON.stringify(content.target_peer_ids), content.inactive ? 1 : 0,
         lockedRemotely ? 1 : 0, lockedRemotely ? remote.locked_by : null,
         lockedRemotely ? remote.locked_group : null, lockedRemotely ? remote.locked_at : null,
@@ -13801,14 +13837,19 @@ function applyPulledRow(remote: RoadmapSyncRow, takesPlaces: boolean): boolean {
 
   if (!takesPlaces) return false;
 
+  const pending = dirty || readSyncState(local.sync_state) === "conflict";
+  const pulled: CardPlace = { lot_id: pulledLot, queue: pulledQueue };
+  const place = guardedPlace(local.project_key, local, pulled, pending ? local.kind : content.kind, pending);
+  const keptHere = place !== pulled && place.queue === local.queue;
+
   // Queue and locks travel outside the content protocol and are applied on
   // every branch, conflict included.
   if (heldLocally) {
     // A card held HERE still shows who else wants it upstream: the local holder
     // is the one who most needs to know the lock is disputed across machines.
     db.run("UPDATE roadmap_items SET queue = ?, lot_id = ?, lock_contested_by = ? WHERE id = ?", [
-      pulledQueue,
-      pulledLot,
+      place.queue,
+      place.lot_id,
       contestedJson,
       remote.id,
     ]);
@@ -13817,23 +13858,242 @@ function applyPulledRow(remote: RoadmapSyncRow, takesPlaces: boolean): boolean {
       `UPDATE roadmap_items SET queue = ?, lot_id = ?, locked = 1, locked_by = ?, locked_group = ?,
          locked_by_token = NULL, locked_at = ?, lock_scope = 'remote',
          lock_contested_by = ? WHERE id = ?`,
-      [pulledQueue, pulledLot, remote.locked_by, remote.locked_group, remote.locked_at, contestedJson, remote.id]
+      [place.queue, place.lot_id, remote.locked_by, remote.locked_group, remote.locked_at, contestedJson, remote.id]
     );
   } else if (localScope === "remote") {
     db.run(
       `UPDATE roadmap_items SET queue = ?, lot_id = ?, ${CLEAR_LOCK_SET}, lock_scope = NULL,
          lock_contested_by = ? WHERE id = ?`,
-      [pulledQueue, pulledLot, contestedJson, remote.id]
+      [place.queue, place.lot_id, contestedJson, remote.id]
     );
   } else {
     db.run("UPDATE roadmap_items SET queue = ?, lot_id = ?, lock_contested_by = ? WHERE id = ?", [
-      pulledQueue,
-      pulledLot,
+      place.queue,
+      place.lot_id,
       contestedJson,
       remote.id,
     ]);
   }
-  return queueReplaced && !queuePending && !setAside && !movedHere && !foreignRank;
+  return queueReplaced && !queuePending && !setAside && !movedHere && !foreignRank && !keptHere;
+}
+
+// --- What a replica with offline lots keeps of the places the upstream gives cards ---
+
+interface CardPlace {
+  lot_id: string | null;
+  queue: number | null;
+}
+
+const OUTSIDE_LOTS: CardPlace = { lot_id: null, queue: null };
+
+const namedLotOf = (lotId: string | null): string | null => (isNamedRoadmapLot(lotId) ? lotId : null);
+
+const lotRefKey = (projectKey: string, lotId: string): string => JSON.stringify([projectKey, lotId]);
+
+/**
+ * The lots the pull leaves as they stand here: a pending proposal or a conflict
+ * holds them. Empty with offline lots off.
+ */
+let heldLots: ReadonlySet<string> = new Set();
+
+function loadHeldLots(): void {
+  const rows = LOT_OFFLINE_REPLICA
+    ? (db
+        .query(
+          "SELECT project_key, lot_id FROM roadmap_lot_sync_state WHERE local_state IS NOT NULL OR conflict_id IS NOT NULL"
+        )
+        .all() as { project_key: string; lot_id: string }[])
+    : [];
+  heldLots = new Set(rows.map((row) => lotRefKey(row.project_key, row.lot_id)));
+}
+
+/**
+ * The place a pulled card takes, `pulled` being where the pull would put it with
+ * offline lots off. `here` is null for a card not held yet, `kind` is the one
+ * the row is left with, `pending` says its content waits to be pushed or
+ * arbitrated. A card of a held lot stays, none enters one, a pending card keeps
+ * its named lot, and a directive is in a named lot only where this database and
+ * the upstream both had it. A card refused a lot is put outside every lot:
+ * keeping its former one would leave that lot apart from the upstream.
+ */
+function guardedPlace(
+  projectKey: string,
+  here: RoadmapRow | null,
+  pulled: CardPlace,
+  kind: string,
+  pending: boolean
+): CardPlace {
+  if (!LOT_OFFLINE_REPLICA) return pulled;
+  const held = (lotId: string | null): boolean => lotId !== null && heldLots.has(lotRefKey(projectKey, lotId));
+  let place = pulled;
+  if (here && (held(here.lot_id) || (pending && namedLotOf(here.lot_id) !== namedLotOf(pulled.lot_id)))) {
+    place = { lot_id: here.lot_id, queue: here.queue };
+  } else if (held(pulled.lot_id)) {
+    place = OUTSIDE_LOTS;
+  }
+  const named = namedLotOf(place.lot_id);
+  const alreadyThere = here?.kind === "directive" && here.lot_id === named && pulled.lot_id === named;
+  return kind === "directive" && named !== null && !alreadyThere ? OUTSIDE_LOTS : place;
+}
+
+/** Records where the upstream holds a pulled card, whatever this database does with the row. */
+function storeUpstreamPlace(remote: RoadmapSyncRow): void {
+  // A row without lot_id says nothing about lots.
+  if (remote.lot_id === undefined || typeof remote.id !== "string") return;
+  if (typeof remote.project_key !== "string" || projectKeyCaseRefusal(remote.project_key)) return;
+  // A card is in one place: a row under another project is a former one.
+  db.run("DELETE FROM roadmap_lot_upstream_places WHERE card_id = ?", [remote.id]);
+  const lotId = storedNullableText(remote.lot_id);
+  if (!isNamedRoadmapLot(lotId)) return;
+  db.run(
+    "INSERT INTO roadmap_lot_upstream_places (card_id, project_key, lot_id, wave_rank) VALUES (?, ?, ?, ?)",
+    [remote.id, remote.project_key, lotId, isTerminalStatus(remote.status) ? null : upstreamRank(remote)]
+  );
+}
+
+/** Rows grouped by the lot they name. */
+function byLotRef<T extends { project_key: string; lot_id: string }>(rows: readonly T[]): Map<string, T[]> {
+  const grouped = new Map<string, T[]>();
+  for (const row of rows) {
+    const key = lotRefKey(row.project_key, row.lot_id);
+    const held = grouped.get(key);
+    if (held) held.push(row);
+    else grouped.set(key, [row]);
+  }
+  return grouped;
+}
+
+/**
+ * Takes the lots of a complete reading into their state rows: the base of a
+ * clean lot, the upstream state set aside of a held one. Their content comes
+ * from the lots listed, the upstream card places and the start facts. A lot
+ * already taken in at this revision is left as it is.
+ */
+function adoptUpstreamLotStates(states: readonly RoadmapLotUpstreamRev[], lots: ReadonlyMap<string, RoadmapLot>): void {
+  const taken = new Map(
+    (
+      db.query("SELECT project_key, lot_id, upstream_rev FROM roadmap_lot_sync_state").all() as {
+        project_key: string;
+        lot_id: string;
+        upstream_rev: number | null;
+      }[]
+    ).map((row) => [lotRefKey(row.project_key, row.lot_id), row.upstream_rev])
+  );
+  const moved = states.filter((state) => {
+    const key = lotRefKey(state.project_key, state.lot_id);
+    return lots.has(key) && taken.get(key) !== state.upstream_rev;
+  });
+  for (let from = 0; from < moved.length; from += LOT_STATE_PAGE) {
+    adoptLotStateBatch(moved.slice(from, from + LOT_STATE_PAGE), lots);
+  }
+}
+
+// CROSS JOIN keeps the asked lots outermost, so that each is one index search and no other row is read.
+const ASKED_LOT = (alias: string): string =>
+  `${alias}.project_key = json_extract(asked.value, '$[0]') AND ${alias}.lot_id = json_extract(asked.value, '$[1]')`;
+
+/** Takes these listed lots into their state rows, reading the places and facts of these lots alone. */
+function adoptLotStateBatch(batch: readonly RoadmapLotUpstreamRev[], lots: ReadonlyMap<string, RoadmapLot>): void {
+  const asked = JSON.stringify(batch.map((state) => [state.project_key, state.lot_id]));
+  const cards = byLotRef(
+    db
+      .query(
+        `SELECT p.project_key, p.lot_id, p.card_id, p.wave_rank FROM json_each(?1) asked
+           CROSS JOIN roadmap_lot_upstream_places p ON ${ASKED_LOT("p")}
+          ORDER BY p.card_id`
+      )
+      .all(asked) as { card_id: string; project_key: string; lot_id: string; wave_rank: number | null }[]
+  );
+  const executions = byLotRef(
+    db
+      .query(
+        `SELECT DISTINCT f.project_key, f.lot_id, f.execution_ref FROM json_each(?1) asked
+           CROSS JOIN roadmap_lot_facts f ON ${ASKED_LOT("f")} AND f.kind = 'start'
+          ORDER BY f.execution_ref`
+      )
+      .all(asked) as { project_key: string; lot_id: string; execution_ref: string }[]
+  );
+  for (const { project_key, lot_id, upstream_rev } of batch) {
+    const key = lotRefKey(project_key, lot_id);
+    const lot = lots.get(key)!;
+    const members = cards.get(key) ?? [];
+    const snapshot: LotSnapshot = {
+      name: lot.name,
+      color: lot.color,
+      closed_at: lot.closed_at,
+      created_by: lot.created_by,
+      created_at: lot.created_at,
+      members: members.map((card) => card.card_id),
+      waves: queueToWaves(
+        members.flatMap((card) => (card.wave_rank === null ? [] : [{ id: card.card_id, queue: card.wave_rank }]))
+      ),
+      execution_refs: (executions.get(key) ?? []).map((row) => row.execution_ref),
+    };
+    const row = db
+      .query(
+        `SELECT base, local_state, remote_state, conflict_id FROM roadmap_lot_sync_state
+          WHERE project_key = ? AND lot_id = ?`
+      )
+      .get(project_key, lot_id) as {
+      base: string | null;
+      local_state: string | null;
+      remote_state: string | null;
+      conflict_id: string | null;
+    };
+    const stored = <T>(text: string | null): T | null => (text === null ? null : (JSON.parse(text) as T));
+    const next = adoptPull(
+      {
+        ref: { project_key, lot_id },
+        base: stored<LotBase>(row.base),
+        local: stored<LotSnapshot>(row.local_state),
+        remote: stored<UpstreamLotSnapshot>(row.remote_state),
+        conflict_id: row.conflict_id,
+      },
+      { upstream_rev, snapshot }
+    );
+    db.run(
+      `UPDATE roadmap_lot_sync_state SET upstream_rev = ?, base = ?, remote_state = ?
+        WHERE project_key = ? AND lot_id = ?`,
+      [
+        upstream_rev,
+        next.base && JSON.stringify(next.base),
+        next.remote && JSON.stringify(next.remote),
+        project_key,
+        lot_id,
+      ]
+    );
+  }
+}
+
+/**
+ * Drops each clean lot read from the upstream that it has since purged, cards
+ * released first. A lot the reading still lists is not purged, whatever an older
+ * tombstone says.
+ */
+function dropPurgedUpstreamLots(listed: ReadonlyMap<string, RoadmapLot>): void {
+  const purged = db
+    .query(
+      `SELECT t.project_key, t.lot_id, t.closed_at, t.final_queue_rev FROM roadmap_lot_tombstones t
+         JOIN roadmap_lots l ON l.project_key = t.project_key AND l.id = t.lot_id
+         JOIN roadmap_lot_sync_state s ON s.project_key = t.project_key AND s.lot_id = t.lot_id
+        WHERE s.upstream_rev IS NOT NULL AND s.local_state IS NULL AND s.conflict_id IS NULL`
+    )
+    .all() as RoadmapLotTombstone[];
+  for (const { project_key, lot_id, closed_at, final_queue_rev } of purged) {
+    if (listed.has(lotRefKey(project_key, lot_id))) continue;
+    db.run("UPDATE roadmap_items SET lot_id = NULL, queue = NULL WHERE project_key = ? AND lot_id = ?", [
+      project_key,
+      lot_id,
+    ]);
+    db.run("DELETE FROM roadmap_lots WHERE project_key = ? AND id = ?", [project_key, lot_id]);
+    db.run("DELETE FROM roadmap_lot_sync_state WHERE project_key = ? AND lot_id = ?", [project_key, lot_id]);
+    // The delete trigger wrote this database's own figures over the upstream's.
+    db.run(
+      "UPDATE roadmap_lot_tombstones SET closed_at = ?, final_queue_rev = ? WHERE project_key = ? AND lot_id = ?",
+      [closed_at, final_queue_rev, project_key, lot_id]
+    );
+    log.info(`roadmap sync: lot ${lot_id} of ${project_key} was purged upstream, dropped here`);
+  }
 }
 
 function warnForeignRank(id: string): void {
@@ -13932,26 +14192,35 @@ function refuseLots(why: string): void {
 const reportedLocalLots = new Set<string>();
 
 /**
- * Adds or updates the upstream's lots, the upstream winning on a lot both hold.
- * A lot it does not list stays: this database wrote it before being a replica.
- * Refused whole on any malformed entry.
+ * Adds or updates the upstream's lots, the upstream winning on a lot both hold,
+ * a held one aside. A lot it does not list stays: this database wrote it before
+ * being a replica. Refused whole on any malformed entry, else returns the lots
+ * listed, by `lotRefKey`.
  */
-function adoptUpstreamLots(lots: unknown): void {
+function adoptUpstreamLots(lots: unknown): ReadonlyMap<string, RoadmapLot> | null {
   if (!Array.isArray(lots)) {
     refuseLots("it is not an array");
-    return;
+    return null;
   }
   const adopted = new Map<string, RoadmapLot>();
   for (const raw of lots) {
     const lot = readUpstreamLot(raw);
-    const key = lot && JSON.stringify([lot.project_key, lot.id]);
+    const key = lot && lotRefKey(lot.project_key, lot.id);
     if (!lot || !key || adopted.has(key)) {
       refuseLots(`entry ${JSON.stringify(raw).slice(0, 200)} is ${lot ? "listed twice" : "not a lot"}`);
-      return;
+      return null;
     }
-    adopted.set(key, lot);
+    // With offline lots on, a creator relayed back is named as this database names it, row and base alike.
+    adopted.set(key, LOT_OFFLINE_REPLICA ? { ...lot, created_by: localAuthor(lot.created_by) } : lot);
   }
-  for (const lot of adopted.values()) {
+  for (const [key, lot] of adopted) {
+    if (LOT_OFFLINE_REPLICA) {
+      db.run("INSERT OR IGNORE INTO roadmap_lot_sync_state (project_key, lot_id) VALUES (?, ?)", [
+        lot.project_key,
+        lot.id,
+      ]);
+    }
+    if (heldLots.has(key)) continue;
     db.run(
       `INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at, color)
          VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -13968,27 +14237,37 @@ function adoptUpstreamLots(lots: unknown): void {
     log.warn(`roadmap sync: lot ${id} of ${project_key} is not listed by the upstream, it is kept here`);
   }
   lotsRefusalLogged = false;
+  return adopted;
 }
 
 /** Final pull pages that announced the lot protocol since this broker started. */
 let lotAnnouncements = 0;
 
-/** What a final pull page says about the upstream beside its rows. Run in the transaction that moves the cursor. */
-function adoptUpstreamAnnouncement(page: RoadmapSyncPullResponse): void {
+/**
+ * What a final pull page says about the upstream beside its rows. Run in the
+ * transaction that moves the cursor. Returns the lots it adopted from the page,
+ * null when it adopted none.
+ */
+function adoptUpstreamAnnouncement(page: RoadmapSyncPullResponse): ReadonlyMap<string, RoadmapLot> | null {
   const takesLots = page.lot_protocol === 2;
   const queueRevs = announcedQueueRevs(page);
   if (queueRevs !== undefined) adoptUpstreamQueueRevs(queueRevs, takesLots);
-  if (takesLots && page.lots !== undefined) adoptUpstreamLots(page.lots);
+  const lots = takesLots && page.lots !== undefined ? adoptUpstreamLots(page.lots) : null;
   if (takesLots) lotAnnouncements += 1;
   // A row pulled before the upstream sent named ranks carries none here.
   if (takesLots && syncMetaGet("upstream_lot_protocol") !== "2") restartUpstreamPull("the upstream takes lots");
   syncMetaSet("upstream_lot_protocol", takesLots ? "2" : "1");
+  return lots;
 }
 
-/** `upstream_lot_cursor` is the pull cursor as a broker that reads lot ranks last left it. */
+/**
+ * `upstream_lot_cursor` is the pull cursor as a broker that reads lot ranks last
+ * left it, `lot_places_cursor` as one that records the upstream card places did.
+ */
 function setUpstreamCursor(value: string): void {
   syncMetaSet("upstream_cursor", value);
   syncMetaSet("upstream_lot_cursor", value);
+  if (LOT_OFFLINE_REPLICA) syncMetaSet("lot_places_cursor", value);
 }
 
 /** An unchanged row is served again only to a pull that starts over. */
@@ -14118,8 +14397,10 @@ function applyPulledPage(
   let isFinal = lots ? lots.snapshot_complete : cardsFinal;
   withApplying(() => {
     loadQueueFreeze();
+    loadHeldLots();
     let queueReplaced = 0;
     for (const remote of items) {
+      if (LOT_OFFLINE_REPLICA && takesPlaces) storeUpstreamPlace(remote);
       if (applyPulledRow(remote, takesPlaces)) queueReplaced += 1;
     }
     // The cursor advances in the same transaction as the rows it covers: a
@@ -14138,7 +14419,15 @@ function applyPulledPage(
     }
     if (isFinal) {
       if (lots) dropListedTombstones(offline!.reading.states);
-      if (takesPlaces) adoptUpstreamAnnouncement(page);
+      const listed = takesPlaces ? adoptUpstreamAnnouncement(page) : null;
+      // Bases and purges are judged on a whole reading alone.
+      if (lots && listed) {
+        // A lot moved past the mark would pair its listed revision with newer cards: the next reading takes the bases.
+        if (lots.lot_states_latest === lots.lot_states_high_water) {
+          adoptUpstreamLotStates(offline!.reading.states, listed);
+        }
+        dropPurgedUpstreamLots(listed);
+      }
     }
     if (queueReplaced > 0) {
       syncQueueReplacedTotal += queueReplaced;
@@ -14202,6 +14491,10 @@ async function syncPullPass(): Promise<void> {
     syncMetaGet("upstream_cursor") !== syncMetaGet("upstream_lot_cursor")
   ) {
     restartUpstreamPull("another broker moved the pull cursor");
+  }
+  // A card pulled with no record of its upstream place would be missing from the bases.
+  if (LOT_OFFLINE_REPLICA && syncMetaGet("upstream_cursor") !== (syncMetaGet("lot_places_cursor") ?? "0")) {
+    restartUpstreamPull("the pull cursor moved without the upstream card places");
   }
   const reading: LotReading | null = LOT_OFFLINE_REPLICA ? { next: {}, states: [], items: 0 } : null;
   // Bounded so one pass cannot loop forever on a broker whose cursor never

@@ -284,6 +284,8 @@ export interface LotSyncState {
   local: LotSnapshot | null;
   /** Upstream state set aside while the lot is not clean. */
   remote: UpstreamLotSnapshot | null;
+  /** The upstream conflict holding the lot, null outside one. */
+  conflict_id: string | null;
 }
 
 /** Records a local gesture: the first one freezes `seen`, the later ones keep that base. */
@@ -291,8 +293,9 @@ export function freezeBase(state: LotSyncState, seen: LotBase | null, proposal: 
   return state.local === null ? { ...state, base: seen, local: proposal } : { ...state, local: proposal };
 }
 
+/** A lot is clean with no pending proposal and no conflict; otherwise its base stays where it is. */
 export function adoptPull(state: LotSyncState, remote: UpstreamLotSnapshot): LotSyncState {
-  return state.local === null
+  return state.local === null && state.conflict_id === null
     ? { ...state, base: { kind: "known", ...remote }, remote: null }
     : { ...state, remote };
 }
@@ -1301,6 +1304,8 @@ export interface LotPullPage {
   tombstones: RoadmapLotTombstone[];
   tombstones_next: number;
   snapshot_complete: boolean;
+  /** Null on a page that does not complete its snapshot and names none. */
+  lot_states_latest: number | null;
 }
 
 /** The keys of a wire shape: one the type gains does not compile until it is listed. */
@@ -1325,6 +1330,7 @@ const PULL_PAGE_KEYS = keysOf<RoadmapSyncPullResponse>({
   tombstones: true,
   tombstones_next: true,
   snapshot_complete: true,
+  lot_states_latest: true,
 });
 const LOT_STATE_KEYS = keysOf<RoadmapLotUpstreamRev>({ project_key: true, lot_id: true, upstream_rev: true });
 const TOMBSTONE_KEYS = keysOf<RoadmapLotTombstone>({
@@ -1458,6 +1464,10 @@ export function readLotPullPage(
     }
     const statesNext = readCursor(o.lot_states_next, asked.lot_states_since ?? 0, "lot_states_next");
     if (statesNext > highWater) throw new TypeError("lot_states_next is past the high-water mark");
+    const latest =
+      o.lot_states_latest === undefined && !o.snapshot_complete
+        ? null
+        : readCursor(o.lot_states_latest, highWater, "lot_states_latest");
     const states = boundedList(o.lot_states, LOT_STATE_PAGE, "lot_states");
     const facts = boundedList(o.facts, LOT_FACT_PAGE, "facts");
     const conflicts = boundedList(o.lot_conflicts, LOT_CONFLICT_PAGE, "lot_conflicts");
@@ -1484,6 +1494,7 @@ export function readLotPullPage(
         tombstones: distinct(tombstones.map(readTombstone), lotKey, "tombstones"),
         tombstones_next: readCursor(o.tombstones_next, asked.tombstones_since, "tombstones_next"),
         snapshot_complete: o.snapshot_complete,
+        lot_states_latest: latest,
       },
     };
   } catch (error) {
