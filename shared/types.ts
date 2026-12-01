@@ -1154,6 +1154,8 @@ export interface RoadmapSyncStatus {
   lot_conflicts?: { open_shape: number; open_fact: number; refused: number };
   /** Waiting claims and settlements no fact could be written for; absent while there is none. */
   lot_blocked_facts?: number;
+  /** Stored facts that cannot be served, which stop every reading of the facts before them; absent while there is none. */
+  lot_unreadable_facts?: number;
   /** Set only when mode === 'replica'. */
   upstream_url?: string;
   online?: boolean;

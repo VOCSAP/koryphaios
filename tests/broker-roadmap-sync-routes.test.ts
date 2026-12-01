@@ -5,6 +5,7 @@
 // across the boundary.
 
 import { test, expect, beforeAll, afterAll } from "bun:test";
+import { readFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { reachedWithin } from "./_bounded-await.ts";
@@ -4727,12 +4728,89 @@ test("a pull asking for facts gets them after its cursor, field by field, and no
   const after = await pullFacts(offline, page.body.facts_next);
   const unasked = await pull(offline, 0, 1);
 
-  expect(page.body.facts).toEqual([opened, sent]);
+  expect(page.body.facts, "the reading stops before the row it cannot serve").toEqual([opened]);
   expect(JSON.stringify(page.body)).not.toContain("leaked");
   expect(page.body.facts_next).toBeGreaterThan(cursor);
   expect([after.body.facts, after.body.facts_next]).toEqual([[], page.body.facts_next!]);
   expect([unasked.body.lot_offline_protocol, "facts" in unasked.body, "facts_next" in unasked.body]).toEqual([1, false, false]);
   expect((await pullFacts(offline, -1)).status).toBe(400);
+
+  // The row served again once it reads, which the next pull takes with what follows it.
+  lotSql(offline, "UPDATE roadmap_lot_facts SET payload = ? WHERE fact_id = ?", JSON.stringify(sendFact(project, "x").payload), "pull-tampered");
+  const healed = await pullFacts(offline, page.body.facts_next);
+  expect(healed.body.facts!.map((fact) => fact.fact_id)).toEqual(["pull-tampered", "pull-send"]);
+}, 30_000);
+
+test("a pull stops before a stored fact it cannot serve, the cards come on, and the row is traced once and counted until it reads again", async () => {
+  const own = await startPlainBroker({ CLAUDE_PEERS_BROKER_TOKEN: TOKEN, CLAUDE_PEERS_SERVE_REPLICAS: "1", CLAUDE_PEERS_LOT_OFFLINE: "1" });
+  try {
+    const project = queueProject("facts-stuck");
+    await seedQueue(own, project, [["stuck-card", null]]);
+    const facts = ["stuck-first", "stuck-middle", "stuck-last"].map((id) => sendFact(project, id, `${id}-card`));
+    expect((await pushFacts(own, facts)).status).toBe(200);
+    const seqOf = (id: string) => offlineRows<{ seq: number }>(own, "SELECT seq FROM roadmap_lot_facts WHERE fact_id = ?", id)[0]!.seq;
+    const corrupt = (id: string) => lotSql(own, `UPDATE roadmap_lot_facts SET payload = '{"x":1}' WHERE fact_id = ?`, id);
+    const mend = (id: string) =>
+      lotSql(own, "UPDATE roadmap_lot_facts SET payload = ? WHERE fact_id = ?", JSON.stringify(sendFact(project, id).payload), id);
+    const read = (since: number) =>
+      post<RoadmapSyncPullResponse & { error?: string }>(`${own.url}/roadmap/sync/pull`, {
+        replica_id: R1,
+        since_rev: 0,
+        limit: 500,
+        lot_offline_protocol: 1,
+        facts_since: since,
+      });
+    // The whole status, so that a field naming the row would show.
+    const status = async () => (await post<Record<string, unknown>>(`${own.url}/roadmap/sync/status`, {})).body;
+    const quiet = { mode: "local", lot_conflicts: { open_shape: 0, open_fact: 0, refused: 0 } };
+    const traces = (id: string) =>
+      readFileSync(join(own.env.CLAUDE_PEERS_LOG_DIR!, "broker.log"), "utf8")
+        .split("\n")
+        .filter((line) => line.includes(`${id} is not servable`)).length;
+
+    expect(await status(), "nothing is counted while every row reads").toEqual(quiet);
+    corrupt("stuck-middle");
+    const stuck = await read(0);
+    const again = await read(stuck.body.facts_next!);
+
+    expect(stuck.body.facts!.map((fact) => fact.fact_id)).toEqual(["stuck-first"]);
+    expect([stuck.body.facts_next, again.body.facts, again.body.facts_next]).toEqual([seqOf("stuck-first"), [], seqOf("stuck-first")]);
+    expect([stuck.body.snapshot_complete, again.body.snapshot_complete], "a reading short of a fact is no snapshot").toEqual([false, false]);
+    expect(stuck.body.items.map((item) => item.id), "the cards of the same pull come on").toContain("stuck-card");
+    expect(await status(), "a count and no name").toEqual({ ...quiet, lot_unreadable_facts: 1 });
+    await pollUntil(5_000, 50, async () => ({ done: traces("stuck-middle") > 0, value: traces("stuck-middle") }));
+    expect(traces("stuck-middle"), "two pulls met the row, one trace").toBe(1);
+
+    mend("stuck-middle");
+    corrupt("stuck-first");
+    const first = await read(0);
+    expect([first.body.facts, first.body.facts_next], "a row first of its page leaves the cursor where it was").toEqual([[], 0]);
+
+    mend("stuck-first");
+    const whole = await read(0);
+    expect(whole.body.facts!.map((fact) => fact.fact_id)).toEqual(["stuck-first", "stuck-middle", "stuck-last"]);
+    expect(whole.body.snapshot_complete).toBe(true);
+    expect(await status(), "the count falls once the rows read again").toEqual(quiet);
+  } finally {
+    await stopBroker(own);
+  }
+}, 60_000);
+
+test("with the offline flag off a stored fact nobody can read is neither read nor counted", async () => {
+  lotSql(
+    shared,
+    `INSERT INTO roadmap_lot_facts
+       (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload)
+     VALUES ('off-unreadable', ?, 'replica-broker-one', 'off-unreadable-project', 'fact-lot', 'fact-run', 'send', '[]', '{"x":1}')`,
+    "0".repeat(64)
+  );
+  try {
+    const page = await pullFacts(shared, 0);
+    expect(Object.keys(page.body).sort()).toEqual(["items", "lot_protocol", "lot_queue_revs", "lots", "next_rev", "queue_revs"]);
+    expect((await post(`${shared.url}/roadmap/sync/status`, {})).body).toEqual({ mode: "local" });
+  } finally {
+    lotSql(shared, "DELETE FROM roadmap_lot_facts WHERE fact_id = 'off-unreadable'");
+  }
 }, 30_000);
 
 // ----- autonomous lot mutations (queue-delta version 3), behind CLAUDE_PEERS_LOT_OFFLINE -----

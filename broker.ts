@@ -3419,6 +3419,9 @@ function lotExecutionPresence(execution: LotExecution): LotExecutionPresence {
   };
 }
 
+/** The stored facts found unservable and not since read again: traced once each, counted in the sync status. */
+const unreadableLotFacts = new Set<string>();
+
 /**
  * The facts held of one lot, in the order this broker got them: whoever wrote them, or those it wrote itself.
  * Its own are told by its mark alone, the origin a fact declares being whatever its sender put there.
@@ -11317,11 +11320,14 @@ function lotConflictStatus(): Pick<RoadmapSyncStatus, "lot_conflicts"> {
   return { lot_conflicts: { open_shape: open.shape, open_fact: open.fact, refused: lotConflictRefusals } };
 }
 
-function lotBlockedFactStatus(): Pick<RoadmapSyncStatus, "lot_blocked_facts"> {
+function lotBlockedFactStatus(): Pick<RoadmapSyncStatus, "lot_blocked_facts" | "lot_unreadable_facts"> {
   const { n } = db
     .query("SELECT COUNT(*) AS n FROM roadmap_lot_pending_facts WHERE blocked_code IS NOT NULL")
     .get() as { n: number };
-  return n > 0 ? { lot_blocked_facts: n } : {};
+  return {
+    ...(n > 0 ? { lot_blocked_facts: n } : {}),
+    ...(unreadableLotFacts.size > 0 ? { lot_unreadable_facts: unreadableLotFacts.size } : {}),
+  };
 }
 
 interface LotFactRow {
@@ -11353,24 +11359,31 @@ function storedLotFact(row: LotFactRow): LotFact | null {
       ...(row.frontier === null ? {} : { frontier: JSON.parse(row.frontier) }),
     } as LotFact;
     canonicalLotFact(fact);
+    unreadableLotFacts.delete(row.fact_id);
     return fact;
   } catch (error) {
-    log.error(`roadmap sync: stored lot fact ${row.fact_id} is not servable, skipped`, error);
+    if (!unreadableLotFacts.has(row.fact_id)) {
+      unreadableLotFacts.add(row.fact_id);
+      log.error(`roadmap sync: stored lot fact ${row.fact_id} is not servable`, error);
+    }
     return null;
   }
 }
 
+/** Stops before the first row it cannot serve: a cursor past it would hide a fact held and never given. */
 function lotFactsAfter(since: number): { page: { facts: LotFact[]; facts_next: number }; final: boolean } {
   const rows = db
     .query("SELECT * FROM roadmap_lot_facts WHERE seq > ? ORDER BY seq LIMIT ?")
     .all(since, LOT_FACT_PAGE) as LotFactRow[];
-  return {
-    page: {
-      facts: rows.flatMap((row) => storedLotFact(row) ?? []),
-      facts_next: rows.length > 0 ? rows[rows.length - 1]!.seq : since,
-    },
-    final: rows.length < LOT_FACT_PAGE,
-  };
+  const facts: LotFact[] = [];
+  let next = since;
+  for (const row of rows) {
+    const fact = storedLotFact(row);
+    if (fact === null) return { page: { facts, facts_next: next }, final: false };
+    facts.push(fact);
+    next = row.seq;
+  }
+  return { page: { facts, facts_next: next }, final: rows.length < LOT_FACT_PAGE };
 }
 
 type SyncFactsRefusal = { error: string; status: number; code?: RoadmapSyncFactsRefusalCode; fact_index?: number };
@@ -15279,6 +15292,16 @@ async function syncPullPass(): Promise<void> {
     const finalPage = applyPulledPage(res.body, nextRev, res.body.items.length < SYNC_PULL_LIMIT_MAX, offline);
     if (finalPage) {
       if (announcedQueueRevs(res.body) === undefined) refuseQueueRevs("it is absent: the upstream predates queue-delta");
+      return;
+    }
+    // A page that brings nothing and moves no cursor would be answered again as it was: the next pass reads on.
+    const brought = [res.body.items, res.body.lot_states, res.body.facts, res.body.lot_conflicts, res.body.tombstones];
+    if (
+      reading &&
+      brought.every((list) => (list?.length ?? 0) === 0) &&
+      JSON.stringify([syncMetaGet("upstream_cursor"), lotPullCursors(reading)]) === JSON.stringify([cursor, offline!.asked])
+    ) {
+      queueRevsDoubt = "the pull made no progress before its lot snapshot completed";
       return;
     }
   }

@@ -999,6 +999,227 @@ test(
   SLOW
 );
 
+const lastSync = async (broker: TestBroker): Promise<string | null> =>
+  ((await post(broker, "/roadmap/sync/status", {})).last_sync_at as string | undefined) ?? null;
+
+/** Waits for the replica to end this many passes: its `last_sync_at` moves once at the end of each. */
+async function replicaPasses(count: number): Promise<void> {
+  const deadline = Date.now() + WAIT_MS;
+  let seen = 0;
+  let last = await lastSync(replica);
+  while (seen < count) {
+    if (Date.now() > deadline) throw new Error(`${count} passes: ${seen} reached within ${WAIT_MS} ms`);
+    await Bun.sleep(25);
+    const now = await lastSync(replica);
+    if (now !== last) {
+      seen += 1;
+      last = now;
+    }
+  }
+}
+
+/** Rewrites the answers into the pages of a reading that never completes: no card, the states cursor on by one a page. */
+function endlessReading(): (answer: Answer) => void {
+  let raised = -1;
+  let next = 0;
+  return (answer) => {
+    // The first page of a reading names the mark, the later ones echo it.
+    if (answer.lot_states_high_water !== raised) {
+      raised = answer.lot_states_high_water + 1000;
+      answer.lot_states_high_water = raised;
+      next = 0;
+    }
+    next += 1;
+    Object.assign(answer, {
+      items: [],
+      next_rev: 0,
+      snapshot_complete: false,
+      lot_states_next: next,
+      lot_states_latest: raised,
+    });
+  };
+}
+
+/** Waits for a pass of the replica to end, so that the next pull is the first page of a pass. */
+async function atPassStart(): Promise<void> {
+  const last = await lastSync(replica);
+  const deadline = Date.now() + WAIT_MS;
+  while ((await lastSync(replica)) === last) {
+    if (Date.now() > deadline) throw new Error(`a pass to end: not reached within ${WAIT_MS} ms`);
+    await Bun.sleep(10);
+  }
+}
+
+const CURSOR_KEYS = [
+  "upstream_cursor",
+  "upstream_lot_cursor",
+  "lot_places_cursor",
+  "lot_facts_cursor",
+  "lot_conflicts_cursor",
+  "lot_tombstones_cursor",
+];
+
+/** One cursor of a reading goes on by one over three pages that bring nothing, then the reading completes. */
+const MOVING_CURSORS: [string, (answer: Answer, step: number, from: Record<string, number>) => void][] = [
+  ["card cursor", (answer, step, from) => void (step <= 3 && (answer.next_rev = from.upstream_cursor! + step))],
+  ["facts cursor", (answer, step, from) => void (step <= 3 && (answer.facts_next = from.lot_facts_cursor! + step))],
+  ["conflicts cursor", (answer, step, from) => void (step <= 3 && (answer.conflicts_next = from.lot_conflicts_cursor! + step))],
+  ["tombstones cursor", (answer, step, from) => void (step <= 3 && (answer.tombstones_next = from.lot_tombstones_cursor! + step))],
+  [
+    "lot states cursor",
+    (answer, step) => {
+      if (step === 1) {
+        answer.lot_states_high_water += 3;
+        answer.lot_states_next = answer.lot_states_high_water - 2;
+      }
+      if (step === 2) answer.lot_states_next = answer.lot_states_high_water - 1;
+      answer.lot_states_latest = answer.lot_states_high_water;
+    },
+  ],
+];
+
+for (const [cursor, advance] of MOVING_CURSORS) {
+  test(
+    `a reading whose ${cursor} alone still moves runs on within its pass, though no card or fact comes`,
+    async () => {
+      const saved = Object.fromEntries(CURSOR_KEYS.map((key) => [key, meta(replica, key)]));
+      const from = Object.fromEntries(CURSOR_KEYS.map((key) => [key, Number(saved[key] ?? 0)]));
+      const passOfPull: (string | null)[] = [];
+      let step = 0;
+      try {
+        await atPassStart();
+        beforePull = async () => {
+          passOfPull.push(await lastSync(replica));
+        };
+        rewrite = (answer) => {
+          step += 1;
+          advance(answer, step, from);
+          if (step <= 3) answer.snapshot_complete = false;
+        };
+        await until("four pages are read", () => step >= 4);
+        rewrite = null;
+        await replicaPasses(1);
+      } finally {
+        rewrite = null;
+        beforePull = null;
+        const db = openBrokerDb(replica.dbPath);
+        try {
+          db.transaction(() => {
+            for (const [key, value] of Object.entries(saved)) {
+              if (value !== null) db.run("UPDATE roadmap_sync_meta SET value = ? WHERE key = ?", [value, key]);
+            }
+          })();
+        } finally {
+          db.close();
+        }
+      }
+
+      expect(new Set(passOfPull.slice(0, 4)).size, "the four pages belong to one pass").toBe(1);
+    },
+    SLOW
+  );
+}
+
+/** An unreadable fact under the upstream, which stops every reading of the facts before it. */
+function stickReading(): string {
+  const fact = randomUUID();
+  sql(
+    upstream,
+    `INSERT INTO roadmap_lot_facts
+       (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload)
+     VALUES (?, ?, 'broker-origin-1', ?, ?, 'run-stuck', 'send', '[]', '{"x":1}')`,
+    fact,
+    "0".repeat(64),
+    PK,
+    randomUUID()
+  );
+  return fact;
+}
+const mendReading = (fact: string) =>
+  sql(upstream, `UPDATE roadmap_lot_facts SET payload = '{"operator_id":"o","operation_id":"p","card_id":"c"}' WHERE fact_id = ?`, fact);
+/** The last page the replica was given brought no fact and left the reading incomplete. */
+const readingStuck = (): boolean => {
+  const answer = exchanges.at(-1)?.answer;
+  return answer?.snapshot_complete === false && answer.facts.length === 0;
+};
+
+test(
+  "a pass over a reading stuck before an unreadable fact ends on the first page that moves nothing",
+  async () => {
+    const plainPassesBefore = plainPulls.length;
+    const fact = stickReading();
+    const log = join(replica.env.CLAUDE_PEERS_LOG_DIR!, "broker.log");
+    const logged = readFileSync(log, "utf8").length;
+    try {
+      await until("the reading stops before the row", readingStuck);
+      await replicaPasses(2);
+      const settled = exchanges.length;
+
+      await replicaPasses(4);
+
+      // The lot states are read again from the start each pass, a few pages of them when many lots are held.
+      expect(exchanges.length - settled, "a few pages a pass, never the hundred of the page cap").toBeLessThanOrEqual(40);
+      expect(exchanges.at(-1)!.answer.snapshot_complete, "a reading short of a fact is no snapshot").toBe(false);
+      expect(readFileSync(log, "utf8").slice(logged)).not.toContain("page cap");
+      expect((await post(upstream, "/roadmap/sync/status", {})).lot_unreadable_facts).toBe(1);
+      expect(plainPulls.length, "a replica without the flag goes on pulling as before").toBeGreaterThan(plainPassesBefore);
+      expect(Object.keys(await post(plain, "/roadmap/sync/status", {}))).not.toContain("lot_unreadable_facts");
+    } finally {
+      mendReading(fact);
+    }
+    await until("the reading completes once the row reads", () => exchanges.at(-1)?.answer.snapshot_complete === true);
+    await until("the replica holds the fact", () => replicaHasFact(fact));
+    expect((await post(upstream, "/roadmap/sync/status", {})).lot_unreadable_facts).toBeUndefined();
+  },
+  SLOW
+);
+
+test(
+  "default queue entries wait while the pull cannot finish its reading, though the upstream queue moved on",
+  async () => {
+    forgetGestures();
+    const [one, two, three] = (await pulledCards("held one", "held two", "held three")) as [string, string, string];
+    for (const [index, id] of [one, two, three].entries()) {
+      await call("/roadmap/upsert", { project_key: PK, id, queue: index + 1, by: "offline-seeder" });
+    }
+    await until("the cards arrive queued", () => [one, two, three].every((id) => placed(id)?.queue != null));
+    await until("their revision is adopted", () => adoptedDefaultRev() === upstreamDefaultRev());
+    const queueDeltasSent = () =>
+      relayed.filter((request) => request.path === "/roadmap/sync/queue-delta" && request.body.includes(replicaId)).length;
+    const fact = stickReading();
+    try {
+      await until("the reading stops before the row", readingStuck);
+      const adopted = adoptedDefaultRev();
+      await call("/roadmap/upsert", { project_key: PK, id: three, queue: 9, by: "offline-seeder" });
+      expect(upstreamDefaultRev(), "the upstream queue moved on").toBeGreaterThan(adopted);
+      const before = queueDeltasSent();
+      await post(replica, "/roadmap/upsert", { project_key: PK, id: one, queue: 7, by: "offline-seeder" });
+      await post(replica, "/roadmap/upsert", { project_key: PK, id: two, queue: 8, by: "offline-seeder" });
+
+      await replicaPasses(3);
+
+      expect(queueDeltasSent() - before, "nothing leaves on a revision that may be stale").toBe(0);
+      // The second gesture joins the first, which has not left.
+      const entries = journal();
+      expect(entries.map((entry) => entry.version), "the entry is kept").toEqual([1]);
+      expect([one, two].map((id) => JSON.stringify(entries[0]!.ops).includes(id)), "with both gestures").toEqual([true, true]);
+      expect([one, two].map((id) => placed(id)?.queue), "the local order stands").toEqual([7, 8]);
+      expect(adoptedDefaultRev()).toBe(adopted);
+      const failure = (((await post(replica, "/roadmap/sync/status", {})).queue_outbox as Answer).last_failure as string | null) ?? "";
+      expect(failure.startsWith("held: ")).toBe(true);
+    } finally {
+      mendReading(fact);
+    }
+    await until("the reading completes", () => exchanges.at(-1)?.answer.snapshot_complete === true);
+    await drained();
+    const [first, second] = [one, two].map(
+      (id) => rows<{ queue: number | null }>(upstream, "SELECT queue FROM roadmap_items WHERE id = ?", id)[0]!.queue
+    );
+    expect(first, "the entry left once the reading completed, in the order it was made").toBeLessThan(second!);
+  },
+  SLOW
+);
+
 test(
   "a complete reading stores the base of a clean lot from the upstream places, under one name for its creator",
   async () => {
@@ -1984,9 +2205,7 @@ test(
       const cappedPasses = () =>
         readFileSync(join(replica.env.CLAUDE_PEERS_LOG_DIR!, "broker.log"), "utf8").split("pull stopped at the page cap").length;
       const capped = cappedPasses();
-      rewrite = (answer) => {
-        Object.assign(answer, { items: [], next_rev: 0, snapshot_complete: false });
-      };
+      rewrite = endlessReading();
       // A second capped pull: the whole pass of the first one has run behind it.
       await until("two passes stop at the page cap", () => cappedPasses() >= capped + 2);
       expect([stored().sync_state, storedLock()]).toEqual(["conflict", false]);
@@ -2474,9 +2693,7 @@ test(
     await post(replica, "/roadmap/upsert", { project_key: PK, id: ranked, queue: 2, by: "offline-seeder" });
     const [lots, behind] = journal();
     expect([lots!.version, behind!.version]).toEqual([3, 1]);
-    rewrite = (answer) => {
-      Object.assign(answer, { items: [], next_rev: 0, snapshot_complete: false });
-    };
+    rewrite = endlessReading();
     await furtherPulls(1);
 
     sendLots();
