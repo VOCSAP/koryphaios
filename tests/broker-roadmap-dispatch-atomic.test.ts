@@ -12,6 +12,14 @@ import {
 import { OPERATOR_INSTANCE_TOKEN, type AtomicDispatchCapability, type AtomicDispatchIntent, type RoadmapItem } from "../shared/types.ts";
 import type { RoadmapLotExecutionStateResponse } from "../shared/roadmap-lot.ts";
 import {
+  LOT_FRONTIER_MAX,
+  canonicalLotFact,
+  readWireLotFact,
+  relateStarts,
+  type LotFact,
+  type LotStartFact,
+} from "../shared/roadmap-lot-sync.ts";
+import {
   FIXTURE_OPERATOR,
   FIXTURE_OPERATOR_ID,
   createNamedLot,
@@ -1518,6 +1526,255 @@ describe("dispatching a named lot", () => {
         deckAuthored({ project_key: s.project, lot_id: "default" })
       );
       expect([view.body.execution, view.body.open_sends]).toEqual([null, []]);
+    });
+
+    const refs = (s: LotScenario) =>
+      executions(s).map((e) => [e.epoch, e.state, e.execution_ref] as [number, string, string | null]);
+    const facts = (s: LotScenario) =>
+      readDb<Record<string, string | null>>(
+        "SELECT * FROM roadmap_lot_facts WHERE project_key = ? AND lot_id = ? ORDER BY seq",
+        s.project,
+        s.lot.lotId
+      ).map(({ seq: _seq, fingerprint, replica_id, parents, frontier, payload, ...row }) => ({
+        fingerprint,
+        replica_id,
+        fact: {
+          ...row,
+          parents: JSON.parse(parents!),
+          payload: JSON.parse(payload!),
+          ...(frontier === null ? {} : { frontier: JSON.parse(frontier!) }),
+        } as unknown as LotFact,
+      }));
+    const written = (s: LotScenario) => facts(s).map((row) => row.fact);
+
+    test("with the flag off no execution takes a ref and no fact is written", async () => {
+      const s = await started();
+      endRun(s.run);
+      await stateOf(s);
+      const next = await nextWindow(s);
+      await ok(route("resume", resumeBody(s, next.lead, next.run, 1)));
+      await ok(close(s, 2, { confirm_card_ids: [s.lot.ids[0]] }));
+
+      expect(refs(s)).toEqual([[1, "closed", null], [2, "closed", null]]);
+      expect(readDb("SELECT kind FROM roadmap_lot_facts WHERE project_key = ?", s.project)).toEqual([]);
+    });
+
+    describe("the facts of an execution, on a broker receiving offline lots", () => {
+      const OFFLINE = { CLAUDE_PEERS_SERVE_REPLICAS: "1", CLAUDE_PEERS_LOT_OFFLINE: "1" };
+      const ELSEWHERE = "foreign-broker-01";
+      let plain: { broker: TestBroker; brokerId: string };
+
+      /** Points every helper of this file at another broker. */
+      async function use(next: TestBroker): Promise<void> {
+        const health = await get<{ atomic_dispatch: AtomicDispatchCapability }>(`${next.url}/health`);
+        broker = next;
+        brokerId = health.body.atomic_dispatch.broker_id;
+      }
+      const offlineBroker = (env: Record<string, string> = {}) =>
+        startBroker({ ...OFFLINE, ...env }, { trustedOperators: [FIXTURE_OPERATOR.publicKey, otherOperator.publicKey] });
+
+      beforeAll(async () => {
+        plain = { broker, brokerId };
+        await use(await offlineBroker());
+      }, 30_000);
+      afterAll(async () => {
+        await stopBroker(broker);
+        ({ broker, brokerId } = plain);
+      });
+
+      const foreignClose = (
+        s: LotScenario,
+        id: string,
+        { project = s.project, lot = s.lot.lotId, ref = `run-${id}` } = {}
+      ) =>
+        `INSERT INTO roadmap_lot_facts
+           (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload)
+         VALUES ('${id}', '${"0".repeat(64)}', '${ELSEWHERE}', '${project}', '${lot}', '${ref}', 'close', '[]', '{}')`;
+      const refuseFact = (s: LotScenario, kind: LotFact["kind"]) =>
+        writeDb(
+          `CREATE TRIGGER inject_fault BEFORE INSERT ON roadmap_lot_facts
+             WHEN NEW.project_key = '${s.project}' AND NEW.kind = '${kind}' BEGIN SELECT RAISE(ABORT, 'injected'); END`
+        );
+      async function underFault(s: LotScenario, kind: LotFact["kind"], act: () => Promise<void>): Promise<void> {
+        refuseFact(s, kind);
+        try {
+          await act();
+        } finally {
+          writeDb("DROP TRIGGER inject_fault");
+        }
+      }
+
+      test("each state an execution passes through writes its fact over the last, and a new ref follows the closure", async () => {
+        const s = await started();
+        const [[, , first]] = refs(s) as [[number, string, string]];
+        expect(first).toEqual(expect.any(String));
+        const [start] = facts(s);
+        const common = { origin_broker_id: brokerId, project_key: s.project, lot_id: s.lot.lotId };
+        expect(start!.fact).toEqual({
+          ...common,
+          fact_id: expect.any(String),
+          execution_ref: first,
+          kind: "start",
+          parents: [],
+          frontier: { seen_facts: [], accepted_closed_predecessors: [] },
+          payload: { epoch: 1 },
+        });
+        expect([start!.replica_id, start!.fingerprint]).toEqual([null, await sha256Hex(canonicalLotFact(start!.fact))]);
+
+        endRun(s.run);
+        await stateOf(s);
+        const next = await nextWindow(s);
+        await ok(route("resume", resumeBody(s, next.lead, next.run, 1)));
+
+        const second = refs(s)[1]![2]!;
+        expect(second).toEqual(expect.any(String));
+        expect(second).not.toBe(first);
+        const [one, interrupt, shut, two] = written(s);
+        expect([interrupt, shut, two]).toEqual([
+          { ...common, fact_id: expect.any(String), execution_ref: first, kind: "interrupt", parents: [one!.fact_id], payload: { reason: "run-ended" } },
+          { ...common, fact_id: expect.any(String), execution_ref: first, kind: "close", parents: [interrupt!.fact_id], payload: {} },
+          {
+            ...common,
+            fact_id: expect.any(String),
+            execution_ref: second,
+            kind: "start",
+            parents: [shut!.fact_id],
+            frontier: { seen_facts: [shut!.fact_id], accepted_closed_predecessors: [shut!.fact_id] },
+            payload: { epoch: 2 },
+          },
+        ]);
+
+        await ok(close(s, 2, { confirm_card_ids: [s.lot.ids[0]] }));
+        const shutAgain = written(s)[4]!;
+        expect(shutAgain).toMatchObject({ kind: "close", execution_ref: second, parents: [two!.fact_id] });
+
+        const again = { ...s, run: next.run, lead: next.lead };
+        const restarted = await send(again, 1, null, { lot: { lot_id: s.lot.lotId, epoch: null, closed_epoch: 2 } });
+        expect(restarted.body.delivery, JSON.stringify(restarted.body)).toBe("sent");
+        const all = written(s);
+        // Each one is a fact another broker accepts as sent.
+        for (const fact of all) expect(() => readWireLotFact(fact)).not.toThrow();
+        const three = all[5] as LotStartFact;
+        expect([three.parents, three.frontier.accepted_closed_predecessors]).toEqual([
+          [shutAgain.fact_id],
+          [shutAgain.fact_id],
+        ]);
+        const held = new Map(all.map((fact) => [fact.fact_id, fact]));
+        for (const earlier of [one, two] as LotStartFact[]) {
+          expect(relateStarts(two as LotStartFact, one as LotStartFact, held)).toBe("a_after_b");
+          expect(relateStarts(three, earlier, held)).toBe("a_after_b");
+        }
+      });
+
+      test("a fact that cannot be written leaves the state it tells of unwritten", async () => {
+        const s = await lotScenario();
+        const before = traces(s);
+        await underFault(s, "start", () => expectRefused([["a start", () => send(s, 0, null), "write-failed"]]));
+        expect([traces(s), written(s)]).toEqual([before, []]);
+
+        expect((await send(s, 0, null)).body.delivery).toBe("sent");
+        writeDb(`DELETE FROM peers WHERE instance_token = '${s.lead.instance_token}'`);
+        // A card write finds the interruption outside any transaction of its own.
+        await underFault(s, "interrupt", async () => {
+          expect((await asOperator(s.lot.ids[1]!, { status: "idea" })).status).toBe(500);
+        });
+        expect([refs(s)[0]![1], written(s).map((f) => f.kind)]).toEqual(["running", ["start"]]);
+        await stateOf(s);
+        expect(written(s)[1]).toMatchObject({ kind: "interrupt", payload: { reason: "controller-gone" } });
+
+        const next = await nextWindow(s);
+        for (const kind of ["close", "start"] as const) {
+          await underFault(s, kind, async () => {
+            expect([kind, (await route("resume", resumeBody(s, next.lead, next.run, 1))).status]).toEqual([kind, 500]);
+          });
+          expect([kind, refs(s).map((r) => r[1]), written(s).map((f) => f.kind)]).toEqual([
+            kind,
+            ["interrupted"],
+            ["start", "interrupt"],
+          ]);
+        }
+
+        await ok(route("resume", resumeBody(s, next.lead, next.run, 1)));
+        await underFault(s, "close", async () => {
+          expect((await close(s, 2, { confirm_card_ids: [s.lot.ids[0]] })).status).toBe(500);
+        });
+        expect([refs(s)[1]![1], settlements(s), written(s).length]).toEqual(["running", [null], 4]);
+      });
+
+      test("a start sees what another broker wrote of the lot without accepting it, and an end cites only its own chain", async () => {
+        const s = await lotScenario();
+        writeDb(
+          foreignClose(s, "foreign-close"),
+          foreignClose(s, "other-lot-close", { lot: "another-lot" }),
+          foreignClose(s, "other-project-close", { project: `${s.project}-elsewhere` })
+        );
+
+        expect((await send(s, 0, null)).body.delivery).toBe("sent");
+
+        const start = written(s)[1]!;
+        expect(start).toMatchObject({
+          kind: "start",
+          parents: ["foreign-close"],
+          frontier: { seen_facts: ["foreign-close"], accepted_closed_predecessors: [] },
+        });
+
+        writeDb(
+          foreignClose(s, "foreign-later"),
+          foreignClose(s, "foreign-same-ref", { ref: refs(s)[0]![2]! })
+        );
+        await ok(close(s, 1, { confirm_card_ids: [s.lot.ids[0]] }));
+        expect(written(s).at(-1)).toMatchObject({ kind: "close", parents: [start.fact_id] });
+      });
+
+      test("a lot holding more heads than one fact may cite takes no start", async () => {
+        const s = await lotScenario();
+        // One commit for them all: a commit each costs seconds on Windows.
+        writeDb("BEGIN", ...Array.from({ length: LOT_FRONTIER_MAX + 1 }, (_, n) => foreignClose(s, `wide-${n}`)), "COMMIT");
+        const before = traces(s);
+
+        await expectRefused([["a start over too many heads", () => send(s, 0, null), "write-failed"]]);
+
+        expect([traces(s), written(s).length]).toEqual([before, LOT_FRONTIER_MAX + 1]);
+        writeDb("DELETE FROM roadmap_lot_facts WHERE fact_id = 'wide-0'");
+        expect((await send(s, 0, null)).body.delivery).toBe("sent");
+        expect((written(s).at(-1) as LotStartFact).frontier.seen_facts).toHaveLength(LOT_FRONTIER_MAX);
+      });
+
+      test("an execution that has a ref keeps writing its facts after a restart with the flag off", async () => {
+        const shared = broker;
+        const first = await offlineBroker();
+        let second: TestBroker | null = null;
+        try {
+          await use(first);
+          const s = await started();
+          const origin = brokerId;
+          endRun(s.run);
+          first.proc.kill();
+          await first.proc.exited;
+          second = await startBroker(
+            { CLAUDE_PEERS_DB: first.dbPath },
+            { trustedOperators: [FIXTURE_OPERATOR.publicKey] }
+          );
+          await use({ ...second, dbPath: first.dbPath });
+
+          expect(refs(s).map((r) => r[1])).toEqual(["interrupted"]);
+          expect(written(s).map((f) => f.kind)).toEqual(["start", "interrupt"]);
+
+          const next = await nextWindow(s);
+          await ok(route("resume", resumeBody(s, next.lead, next.run, 1)));
+          expect(refs(s)[1]![2]).toBeNull();
+          const [start, interrupt] = written(s);
+          expect(written(s).map((f) => [f.kind, f.origin_broker_id, f.parents])).toEqual([
+            ["start", origin, []],
+            ["interrupt", origin, [start!.fact_id]],
+            ["close", origin, [interrupt!.fact_id]],
+          ]);
+        } finally {
+          if (second) await stopBroker(second);
+          await stopBroker(first);
+          await use(shared);
+        }
+      }, 40_000);
     });
   });
 

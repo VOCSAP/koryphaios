@@ -42,9 +42,11 @@ import {
   judgeFact,
   judgeTombstone,
   linkedLots,
+  lotFactHeads,
   lotGestureDelta,
   lotResolutionSizeRefusal,
   lotSendDelayPasses,
+  lotStartFrontier,
   mergeLotDeltas,
   parseAutonomousDelta,
   pickLotConflictSummary,
@@ -59,6 +61,7 @@ import {
   wireDeltaLots,
   type AutonomousDelta,
   type LotBase,
+  type LotCitation,
   type LotFact,
   type LotMutationReceipt,
   type LotPlanCard,
@@ -245,6 +248,7 @@ import {
   type LotExecutionRefusal,
   type LotExecutionSubject,
   type LotInstanceSubject,
+  type LotInterruptionReason,
   type LotRunWindow,
 } from "./shared/roadmap-execution.ts";
 import { resolveRoadmapDateFilter, type RoadmapDateWindow } from "./shared/roadmap-date-filter.ts";
@@ -3341,17 +3345,99 @@ function lotExecutionPresence(execution: LotExecution): LotExecutionPresence {
   };
 }
 
+/** The facts held of one lot, whoever wrote them, in the order this broker got them. */
+function heldLotFacts(projectKey: string, lotId: string): LotFact[] {
+  const rows = db
+    .query("SELECT * FROM roadmap_lot_facts WHERE project_key = ? AND lot_id = ? ORDER BY seq")
+    .all(projectKey, lotId) as LotFactRow[];
+  return rows.flatMap((row) => storedLotFact(row) ?? []);
+}
+
+function writeOwnLotFact(fact: LotFact): void {
+  insertLotFact(fact, lotFactFingerprint(canonicalLotFact(fact)), null);
+}
+
+/** Throws rather than write a fact citing less than its writer holds. */
+function wholeCitation<T extends { ok: true }>(citation: T | Extract<LotCitation, { ok: false }>, lotId: string): T {
+  if (!citation.ok) throw new Error(`lot ${lotId}: ${citation.code}, a new fact would cite ${citation.count} facts`);
+  return citation;
+}
+
+/**
+ * The start of a new execution. It follows this broker's latest closure, and through it the earlier ones;
+ * another broker's closure is only seen, no gesture here having accepted it. The caller holds the transaction.
+ */
+function recordLotStart(projectKey: string, lotId: string, executionRef: string, epoch: number): void {
+  const held = heldLotFacts(projectKey, lotId);
+  const closed = held.filter((fact) => fact.kind === "close" && fact.origin_broker_id === BROKER_ID).at(-1);
+  const { parents, frontier } = wholeCitation(
+    lotStartFrontier(new Map(held.map((fact) => [fact.fact_id, fact])), closed ? [closed.fact_id] : []),
+    lotId
+  );
+  writeOwnLotFact({
+    fact_id: randomUUID(),
+    origin_broker_id: BROKER_ID,
+    project_key: projectKey,
+    lot_id: lotId,
+    execution_ref: executionRef,
+    kind: "start",
+    parents,
+    frontier,
+    payload: { epoch },
+  });
+}
+
+type LotEnd =
+  | { kind: "interrupt"; payload: { reason: LotInterruptionReason } }
+  | { kind: "close"; payload: Record<string, never> };
+
+/**
+ * How an execution ended, over what this broker last wrote of it. It goes by the execution's ref and not by
+ * the flag: a start once written gets its end. The caller holds the transaction.
+ */
+function recordLotEnd(projectKey: string, lotId: string, epoch: number, end: LotEnd): void {
+  const { execution_ref } = db
+    .query("SELECT execution_ref FROM roadmap_lot_executions WHERE project_key = ? AND lot_id = ? AND epoch = ?")
+    .get(projectKey, lotId, epoch) as { execution_ref: string | null };
+  if (execution_ref === null) return;
+  const own = heldLotFacts(projectKey, lotId).filter(
+    (fact) => fact.execution_ref === execution_ref && fact.origin_broker_id === BROKER_ID
+  );
+  writeOwnLotFact({
+    fact_id: randomUUID(),
+    origin_broker_id: BROKER_ID,
+    project_key: projectKey,
+    lot_id: lotId,
+    execution_ref,
+    parents: wholeCitation(lotFactHeads(own), lotId).ids,
+    ...end,
+  });
+}
+
+/** The caller holds the transaction. */
+function closeLotExecution(projectKey: string, lotId: string, epoch: number): void {
+  db.run("UPDATE roadmap_lot_executions SET state = 'closed' WHERE project_key = ? AND lot_id = ? AND epoch = ?", [
+    projectKey,
+    lotId,
+    epoch,
+  ]);
+  recordLotEnd(projectKey, lotId, epoch, { kind: "close", payload: {} });
+}
+
 /** Persists the interruption of a running execution whose holder is gone, and returns the row as it now stands. */
 function settleLotExecution(execution: LotExecution): LotExecution {
   if (execution.state !== "running") return execution;
   const reason = lotExecutionInterruption(lotExecutionPresence(execution), Date.now(), LOT_EXECUTION_TTL_SEC * 1000);
   if (reason === null) return execution;
   const at = new Date().toISOString();
-  db.run(
-    `UPDATE roadmap_lot_executions SET state = 'interrupted', interrupted_at = ?, interrupted_reason = ?
-      WHERE project_key = ? AND lot_id = ? AND epoch = ? AND state = 'running'`,
-    [at, reason, execution.project_key, execution.lot_id, execution.epoch]
-  );
+  db.transaction(() => {
+    db.run(
+      `UPDATE roadmap_lot_executions SET state = 'interrupted', interrupted_at = ?, interrupted_reason = ?
+        WHERE project_key = ? AND lot_id = ? AND epoch = ? AND state = 'running'`,
+      [at, reason, execution.project_key, execution.lot_id, execution.epoch]
+    );
+    recordLotEnd(execution.project_key, execution.lot_id, execution.epoch, { kind: "interrupt", payload: { reason } });
+  })();
   log.warn(`lot execution interrupted (${reason})`, {
     project_key: execution.project_key,
     lot_id: execution.lot_id,
@@ -6095,7 +6181,10 @@ function attestedSession(groupId: string, peerId: string, token: string): LotIns
   return subject.kind === "instance" ? subject : null;
 }
 
-/** Writes the running execution `controller` holds, under the lot's next epoch. */
+/**
+ * Writes the running execution `controller` holds, under the lot's next epoch, with its ref and start fact
+ * where this broker produces facts. The caller holds the transaction.
+ */
 function openNextLotExecution(
   projectKey: string,
   lotId: string,
@@ -6105,10 +6194,12 @@ function openNextLotExecution(
   const { next } = db
     .query("SELECT COALESCE(MAX(epoch), 0) + 1 AS next FROM roadmap_lot_executions WHERE project_key = ? AND lot_id = ?")
     .get(projectKey, lotId) as { next: number };
+  const executionRef = LOT_OFFLINE_UPSTREAM || LOT_OFFLINE_REPLICA ? randomUUID() : null;
   db.run(
     `INSERT INTO roadmap_lot_executions
-       (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id, started_at)
-     VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)`,
+       (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id,
+        started_at, execution_ref)
+     VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)`,
     [
       projectKey,
       lotId,
@@ -6119,8 +6210,10 @@ function openNextLotExecution(
       controller.instance_ref,
       peerId,
       new Date().toISOString(),
+      executionRef,
     ]
   );
+  if (executionRef !== null) recordLotStart(projectKey, lotId, executionRef, next);
   log.info(`lot execution held by '${peerId}'`, { lot_id: lotId, epoch: next });
   return next;
 }
@@ -9112,11 +9205,7 @@ function handleRoadmapLotExecutionResume(
       `a resume to '${toPeerId}'`
     );
     if ("error" in judged) return judged;
-    db.run("UPDATE roadmap_lot_executions SET state = 'closed' WHERE project_key = ? AND lot_id = ? AND epoch = ?", [
-      projectKey,
-      lotId,
-      epoch,
-    ]);
+    closeLotExecution(projectKey, lotId, epoch);
     return { lot_id: lotId, epoch: openNextLotExecution(projectKey, lotId, controller!, toPeerId) };
   });
   return resume();
@@ -9170,11 +9259,7 @@ function handleRoadmapLotExecutionClose(
         WHERE project_key = ? AND lot_id = ? AND settled_at IS NULL`,
       [at, projectKey, lotId]
     );
-    db.run("UPDATE roadmap_lot_executions SET state = 'closed' WHERE project_key = ? AND lot_id = ? AND epoch = ?", [
-      projectKey,
-      lotId,
-      epoch,
-    ]);
+    closeLotExecution(projectKey, lotId, epoch);
     log.info(`${route}: closed epoch ${epoch} with ${open.length} open send(s)`, { lot_id: lotId });
     return { lot_id: lotId, epoch, settled: open };
   });
@@ -11083,9 +11168,11 @@ function readSyncFact(raw: unknown): { fact: LotFact; text: string } | { error: 
   return read;
 }
 
-const lotFactFingerprint = (text: string): string => createHash("sha256").update(text).digest("hex");
+function lotFactFingerprint(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
 
-/** `replicaId` names who relayed the fact here, null for one pulled from the upstream. */
+/** `replicaId` names who relayed the fact here, null for one pulled from the upstream or written here. */
 function insertLotFact(fact: LotFact, fingerprint: string, replicaId: string | null): void {
   db.run(
     `INSERT INTO roadmap_lot_facts
