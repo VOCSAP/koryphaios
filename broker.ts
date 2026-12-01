@@ -36,10 +36,14 @@ import {
   canonicalLotFact,
   canonicalLotResolution,
   compareLot,
+  defaultQueueDelta,
+  freezeBase,
   judgeFact,
   judgeTombstone,
   linkedLots,
+  lotGestureDelta,
   lotResolutionSizeRefusal,
+  mergeLotDeltas,
   parseAutonomousDelta,
   planApply,
   proposeLots,
@@ -56,6 +60,7 @@ import {
   type LotReading,
   type LotResolutionOutcome,
   type LotSnapshot,
+  type LotSyncState,
   type UpstreamLotSnapshot,
 } from "./shared/roadmap-lot-sync.ts";
 import {
@@ -1847,7 +1852,13 @@ db.run(`
 `);
 // Added to a journal that may hold entries: those read as version 1, on the
 // default lot (a null `lots`).
-for (const column of ["version INTEGER NOT NULL DEFAULT 1", "lots TEXT", "expected_lot_revs TEXT", "bases TEXT"]) {
+for (const column of [
+  "version INTEGER NOT NULL DEFAULT 1",
+  "lots TEXT",
+  "expected_lot_revs TEXT",
+  "bases TEXT",
+  "meta TEXT",
+]) {
   try {
     db.run(`ALTER TABLE roadmap_queue_outbox ADD COLUMN ${column}`);
   } catch (e) {
@@ -8634,14 +8645,19 @@ function shownRoadmapLots(projectKey?: string): RoadmapLot[] {
     .all(...(projectKey === undefined ? [] : [projectKey])) as RoadmapLot[];
 }
 
+/** Whether this replica refuses a lot write: with offline lots it takes those it can journal. */
+const replicaRefusesLotWrite = (journaled: boolean): boolean =>
+  BROKER_MODE === "replica" && !(journaled && LOT_OFFLINE_REPLICA);
+
 function resolveLotWrite(
   body: { by?: unknown; instance_token?: unknown; project_key?: unknown },
-  route: string
+  route: string,
+  journaled: boolean
 ): { by: string; groupId: string | null; projectKey: string; author: RoadmapAuthor } | LotRouteRefusal {
   const author = resolveRoadmapAuthor(body, route);
   if ("error" in author) return refusedLotAuthor(author);
-  // A lot written on a replica would exist on this broker only.
-  if (BROKER_MODE === "replica") return refusedOnReplica(route);
+  // A lot written on a replica and not journaled would exist on this broker only.
+  if (replicaRefusesLotWrite(journaled)) return refusedOnReplica(route);
   const projectKey = readLotProjectKey(body.project_key);
   if (typeof projectKey !== "string") return projectKey;
   return { by: author.by, groupId: author.group_id ?? null, projectKey, author };
@@ -8650,7 +8666,7 @@ function resolveLotWrite(
 function handleRoadmapLotCreate(
   body: RoadmapLotCreateRequest
 ): RoadmapLotCreateResponse | LotRouteRefusal {
-  const write = resolveLotWrite(body, "/roadmap/lot/create");
+  const write = resolveLotWrite(body, "/roadmap/lot/create", true);
   if ("error" in write) return write;
   const named = readLotName(body.name);
   if ("error" in named) return named;
@@ -8670,10 +8686,12 @@ function handleRoadmapLotCreate(
       closed_at: null,
       color: allocateLotColor(open),
     };
-    db.run(
-      "INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at, color) VALUES (?, ?, ?, ?, ?, NULL, ?)",
-      [lot.project_key, lot.id, lot.name, lot.created_by, lot.created_at, lot.color]
-    );
+    journaledLotWrite(write.projectKey, [lot.id], [], () => {
+      db.run(
+        "INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at, color) VALUES (?, ?, ?, ?, ?, NULL, ?)",
+        [lot.project_key, lot.id, lot.name, lot.created_by, lot.created_at, lot.color]
+      );
+    });
     return lot;
   });
   return { lot: create() };
@@ -8770,14 +8788,14 @@ function resolveExecutionRequest(
   return { operatorId: author.operator_id, author, projectKey, lotId };
 }
 
-/** The head of an operator write on a named lot itself, which no replica takes. */
+/** The head of an operator write on a named lot itself. */
 function resolveNamedLotWrite(
   body: { by?: unknown; instance_token?: unknown; project_key?: unknown; lot_id?: unknown },
   route: string
 ): ReturnType<typeof resolveExecutionRequest> {
   const request = resolveExecutionRequest(body, route);
   if ("error" in request) return request;
-  if (BROKER_MODE === "replica") return refusedOnReplica(route);
+  if (replicaRefusesLotWrite(true)) return refusedOnReplica(route);
   if (!isNamedRoadmapLot(request.lotId)) return invalidLotRequest("lot_id must name a lot other than the default one");
   return request;
 }
@@ -8806,7 +8824,9 @@ function handleRoadmapLotRename(body: RoadmapLotRenameRequest): RoadmapLotRename
   const rename = db.transaction((): RoadmapLotRenameResponse | LotRouteRefusal => {
     const lot = openRoadmapLot(projectKey, lotId);
     if ("error" in lot) return lot;
-    db.run("UPDATE roadmap_lots SET name = ? WHERE project_key = ? AND id = ?", [named.name, projectKey, lotId]);
+    journaledLotWrite(projectKey, [lotId], [], () => {
+      db.run("UPDATE roadmap_lots SET name = ? WHERE project_key = ? AND id = ?", [named.name, projectKey, lotId]);
+    });
     return { lot: { ...lot, name: named.name, created_by: shownCreator(lot) } };
   });
   return rename();
@@ -8841,17 +8861,19 @@ function handleRoadmapLotClose(body: RoadmapLotShutRequest): RoadmapLotShutRespo
           ORDER BY created_at, id`
       )
       .all(projectKey, lotId) as { id: string }[];
-    db.run(
-      `UPDATE roadmap_items SET lot_id = NULL, queue = NULL, updated_by = ?, updated_at = datetime('now')
-        WHERE project_key = ? AND lot_id = ? AND status NOT IN ('done', 'archived')`,
-      [author.by, projectKey, lotId]
-    );
     const closedAt = new Date().toISOString();
-    db.run("UPDATE roadmap_lots SET closed_at = ?, color = NULL WHERE project_key = ? AND id = ?", [
-      closedAt,
-      projectKey,
-      lotId,
-    ]);
+    journaledLotWrite(projectKey, [lotId], released.map((card) => card.id), () => {
+      db.run(
+        `UPDATE roadmap_items SET lot_id = NULL, queue = NULL, updated_by = ?, updated_at = datetime('now')
+          WHERE project_key = ? AND lot_id = ? AND status NOT IN ('done', 'archived')`,
+        [author.by, projectKey, lotId]
+      );
+      db.run("UPDATE roadmap_lots SET closed_at = ?, color = NULL WHERE project_key = ? AND id = ?", [
+        closedAt,
+        projectKey,
+        lotId,
+      ]);
+    });
     return {
       lot: { ...lot, created_by: shownCreator(lot), closed_at: closedAt, color: null },
       released: released.map((card) => card.id),
@@ -8931,18 +8953,20 @@ function handleRoadmapLotOrder(body: RoadmapLotOrderRequest): RoadmapLotOrderRes
         code: "lot_queue_incomplete",
       };
     }
-    db.run(
-      `UPDATE roadmap_items SET queue = NULL, updated_by = ?, updated_at = datetime('now')
-        WHERE project_key = ? AND lot_id = ? AND queue IS NOT NULL`,
-      [author.by, projectKey, lotId]
-    );
-    waves.forEach((wave, i) => {
-      for (const id of wave) {
-        db.run(
-          "UPDATE roadmap_items SET queue = ?, updated_by = ?, updated_at = datetime('now') WHERE id = ? AND lot_id = ?",
-          [i + 1, author.by, id, lotId]
-        );
-      }
+    journaledLotWrite(projectKey, [lotId], [], () => {
+      db.run(
+        `UPDATE roadmap_items SET queue = NULL, updated_by = ?, updated_at = datetime('now')
+          WHERE project_key = ? AND lot_id = ? AND queue IS NOT NULL`,
+        [author.by, projectKey, lotId]
+      );
+      waves.forEach((wave, i) => {
+        for (const id of wave) {
+          db.run(
+            "UPDATE roadmap_items SET queue = ?, updated_by = ?, updated_at = datetime('now') WHERE id = ? AND lot_id = ?",
+            [i + 1, author.by, id, lotId]
+          );
+        }
+      });
     });
     const rows = db
       .query(
@@ -9173,7 +9197,7 @@ function handleRoadmapLotExecutionRemoveSend(
 function handleRoadmapLotMove(
   body: RoadmapLotMoveRequest
 ): RoadmapLotMoveResponse | LotRouteRefusal {
-  const write = resolveLotWrite(body, "/roadmap/lot/move");
+  const write = resolveLotWrite(body, "/roadmap/lot/move", true);
   if ("error" in write) return write;
   const ids = cleanList(body.ids);
   if (ids === null || ids.length === 0) return invalidLotRequest("ids must be a non-empty array of item ids");
@@ -9230,12 +9254,14 @@ function handleRoadmapLotMove(
         code: "lot_open_send",
       };
     }
-    for (const card of moved.cards) {
-      db.run(
-        "UPDATE roadmap_items SET lot_id = ?, queue = ?, updated_by = ?, updated_at = datetime('now') WHERE id = ?",
-        [card.lot_id, card.queue, write.by, card.id]
-      );
-    }
+    journaledLotWrite(write.projectKey, [from, to].filter((lot) => isNamedRoadmapLot(lot)) as string[], ids, () => {
+      for (const card of moved.cards) {
+        db.run(
+          "UPDATE roadmap_items SET lot_id = ?, queue = ?, updated_by = ?, updated_at = datetime('now') WHERE id = ?",
+          [card.lot_id, card.queue, write.by, card.id]
+        );
+      }
+    });
     return { items: ids.map((id) => getRoadmapItem(id)!) };
   });
   return move();
@@ -9731,7 +9757,7 @@ function handleRoadmapImport(
  */
 function handleRoadmapImportLots(body: RoadmapImportLotsRequest): RoadmapImportLotsResponse | LotRouteRefusal {
   const route = "/roadmap/import-lots";
-  const write = resolveLotWrite(body, route);
+  const write = resolveLotWrite(body, route, false);
   if ("error" in write) return write;
   const { by, projectKey, author } = write;
   if (body.format !== ROADMAP_FILE_FORMAT) return invalidLotRequest(`format must be '${ROADMAP_FILE_FORMAT}'`);
@@ -14029,28 +14055,7 @@ function adoptLotStateBatch(batch: readonly RoadmapLotUpstreamRev[], lots: Reado
       ),
       execution_refs: (executions.get(key) ?? []).map((row) => row.execution_ref),
     };
-    const row = db
-      .query(
-        `SELECT base, local_state, remote_state, conflict_id FROM roadmap_lot_sync_state
-          WHERE project_key = ? AND lot_id = ?`
-      )
-      .get(project_key, lot_id) as {
-      base: string | null;
-      local_state: string | null;
-      remote_state: string | null;
-      conflict_id: string | null;
-    };
-    const stored = <T>(text: string | null): T | null => (text === null ? null : (JSON.parse(text) as T));
-    const next = adoptPull(
-      {
-        ref: { project_key, lot_id },
-        base: stored<LotBase>(row.base),
-        local: stored<LotSnapshot>(row.local_state),
-        remote: stored<UpstreamLotSnapshot>(row.remote_state),
-        conflict_id: row.conflict_id,
-      },
-      { upstream_rev, snapshot }
-    );
+    const next = adoptPull(readLotSyncState(project_key, lot_id), { upstream_rev, snapshot });
     db.run(
       `UPDATE roadmap_lot_sync_state SET upstream_rev = ?, base = ?, remote_state = ?
         WHERE project_key = ? AND lot_id = ?`,
@@ -14500,7 +14505,8 @@ async function syncPullPass(): Promise<void> {
   // Bounded so one pass cannot loop forever on a broker whose cursor never
   // advances; the next pass simply continues where this one stopped.
   for (let page = 0; page < 100; page++) {
-    const since = parseInt(syncMetaGet("upstream_cursor") ?? "0", 10);
+    const cursor = syncMetaGet("upstream_cursor");
+    const since = parseInt(cursor ?? "0", 10);
     const offline = reading ? { reading, asked: lotPullCursors(reading) } : null;
     const res = await upstreamPost<RoadmapSyncPullResponse>("/roadmap/sync/pull", {
       replica_id: REPLICA_ID,
@@ -14513,6 +14519,13 @@ async function syncPullPass(): Promise<void> {
       const reason = classifyUpstreamStatus(res.status);
       if (reason) throw new RoadmapSyncOfflineError(message, reason);
       throw new Error(message);
+    }
+    // A pull started over while the page travelled: applying it would move the cursor past that restart.
+    // The pass ends here, so that the next one opens a new reading from the restarted cursor.
+    if (syncMetaGet("upstream_cursor") !== cursor) {
+      queueRevsDoubt = "the pull was started over while a page was on its way";
+      log.info("roadmap sync: pulled page dropped, the pull was started over while it was on its way");
+      return;
     }
     const nextRev = typeof res.body.next_rev === "number" ? res.body.next_rev : since;
     const finalPage = applyPulledPage(res.body, nextRev, res.body.items.length < SYNC_PULL_LIMIT_MAX, offline);
@@ -14626,6 +14639,9 @@ interface QueueOutboxRow {
   version: number;
   lots: string | null;
   expected_lot_revs: string | null;
+  /** Of a version 3 entry: its named lots with their bases, and its metadata changes. */
+  bases: string | null;
+  meta: string | null;
 }
 
 /** The ranks the upstream is believed to hold for the cards a version 1 mutation covers: the default queue's. */
@@ -14963,6 +14979,235 @@ function clearRankOnlyDirty(projectKey: string): void {
   }
 }
 
+// --- Lot gestures of a replica with offline lots, journaled where they are made ---
+
+/** The reconciliation state of one lot, empty for a lot with no row. */
+function readLotSyncState(projectKey: string, lotId: string): LotSyncState {
+  const row = db
+    .query(
+      `SELECT base, local_state, remote_state, conflict_id FROM roadmap_lot_sync_state
+        WHERE project_key = ? AND lot_id = ?`
+    )
+    .get(projectKey, lotId) as {
+    base: string | null;
+    local_state: string | null;
+    remote_state: string | null;
+    conflict_id: string | null;
+  } | null;
+  const stored = <T>(text: string | null | undefined): T | null => (text ? (JSON.parse(text) as T) : null);
+  return {
+    ref: { project_key: projectKey, lot_id: lotId },
+    base: stored<LotBase>(row?.base),
+    local: stored<LotSnapshot>(row?.local_state),
+    remote: stored<UpstreamLotSnapshot>(row?.remote_state),
+    conflict_id: row?.conflict_id ?? null,
+  };
+}
+
+function cardPlaces(ids: readonly string[]): Map<string, CardPlace> {
+  return new Map(
+    ids.flatMap((id) => {
+      const row = getRoadmapRow(id);
+      return row ? [[id, { lot_id: row.lot_id, queue: row.queue }] as const] : [];
+    })
+  );
+}
+
+/**
+ * Runs a write of lots and of the cards `cardIds` and, on a replica with offline
+ * lots, journals what it changed. Called inside the gesture's transaction, so
+ * that neither the write nor its entry stands without the other.
+ */
+function journaledLotWrite(
+  projectKey: string,
+  lotIds: readonly string[],
+  cardIds: readonly string[],
+  write: () => void
+): void {
+  if (!LOT_OFFLINE_REPLICA) return write();
+  const rowsBefore = storedLotSnapshots(projectKey, lotIds);
+  const placesBefore = cardPlaces(cardIds);
+  write();
+  journalLotGesture(projectKey, lotIds, rowsBefore, placesBefore);
+  clearRankOnlyDirty(projectKey);
+}
+
+interface GestureLotWritten {
+  state: LotSyncState;
+  /** The pending proposal, else the base held, else the rows as they stood; null for a lot the gesture made. */
+  before: LotSnapshot | null;
+  after: LotSnapshot;
+}
+
+/**
+ * Journals a gesture as the difference between each lot as the replica proposed
+ * or last adopted it and its rows now. A card the earlier side showed in a lot
+ * and another named lot now holds brings that lot in, so that no transfer is
+ * halved.
+ */
+function journalLotGesture(
+  projectKey: string,
+  lotIds: readonly string[],
+  rowsBefore: ReadonlyMap<string, LotSnapshot>,
+  placesBefore: ReadonlyMap<string, CardPlace>
+): void {
+  const written = new Map<string, GestureLotWritten>();
+  const elsewhere = new Map<string, { from: string | null; to: string | null }>();
+  const pending = [...lotIds];
+  for (let next = pending.shift(); next !== undefined; next = pending.shift()) {
+    if (written.has(next)) continue;
+    const after = storedLotSnapshots(projectKey, [next]).get(next)!;
+    const state = readLotSyncState(projectKey, next);
+    const made = lotIds.includes(next) && !rowsBefore.has(next);
+    const adopted = state.base?.kind === "known" ? state.base.snapshot : null;
+    const before = made ? null : state.local ?? adopted ?? rowsBefore.get(next) ?? after;
+    written.set(next, { state, before, after: { ...after, execution_refs: before?.execution_refs ?? [] } });
+    for (const id of before?.members ?? []) {
+      if (after.members.includes(id)) continue;
+      const lot = getRoadmapRow(id)?.lot_id ?? null;
+      elsewhere.set(id, { from: next, to: lot });
+      if (lot !== null && isNamedRoadmapLot(lot)) pending.push(lot);
+    }
+  }
+  for (const [id, place] of placesBefore) {
+    elsewhere.set(id, { from: place.lot_id, to: getRoadmapRow(id)?.lot_id ?? null });
+  }
+  const { meta, ops } = lotGestureDelta(
+    [...written].map(([lot_id, { before, after }]) => ({ lot_id, before, after })),
+    elsewhere
+  );
+  if (meta.length === 0 && ops.length === 0) return;
+  const touched = new Set([...lotQueueDeltaLots(ops), ...meta.map((change) => change.lot_id)]);
+  const named = [...touched].filter((lot) => isNamedRoadmapLot(lot)).sort();
+  // The default revision is quoted only by a gesture that moves one of its ranks.
+  const leavesRank = ops.some(
+    (op) =>
+      op.op === "move_members" &&
+      op.from === DEFAULT_ROADMAP_LOT_ID &&
+      op.ids.some((id) => (placesBefore.get(id)?.queue ?? null) !== null)
+  );
+  const rev = leavesRank ? adoptedUpstreamQueueRev(projectKey, DEFAULT_ROADMAP_LOT_ID) : null;
+  appendLotMutation(
+    projectKey,
+    {
+      lots: named.map((lot_id) => {
+        const { state, before } = written.get(lot_id)!;
+        return { lot_id, base: writtenOver(state, before), execution_refs: [] };
+      }),
+      default_queue: touched.has(DEFAULT_ROADMAP_LOT_ID) ? (rev === null ? {} : { expected_queue_rev: rev }) : null,
+      meta,
+      ops,
+    },
+    upstreamPlacesOf(projectKey, lotQueueDeltaCardIds(ops), placesBefore)
+  );
+  for (const lot_id of named) {
+    const { state, before, after } = written.get(lot_id)!;
+    const held = freezeBase(state, before === null ? { kind: "new" } : state.base, after);
+    db.run(
+      `INSERT INTO roadmap_lot_sync_state (project_key, lot_id, base, local_state) VALUES (?, ?, ?, ?)
+         ON CONFLICT(project_key, lot_id) DO UPDATE SET base = excluded.base, local_state = excluded.local_state`,
+      [projectKey, lot_id, held.base && JSON.stringify(held.base), JSON.stringify(held.local)]
+    );
+  }
+}
+
+/** What a new entry says a lot was written over: the proposal already pending when one is, else the base held. */
+function writtenOver(state: LotSyncState, before: LotSnapshot | null): LotBase | null {
+  if (before === null) return { kind: "new" };
+  if (state.local === null) return state.base;
+  const upstream_rev = state.base?.kind === "known" ? state.base.upstream_rev : 0;
+  return { kind: "known", upstream_rev, snapshot: state.local };
+}
+
+/** Where the upstream is believed to hold each card: as last pulled in a named lot, else as it stood here. */
+function upstreamPlacesOf(
+  projectKey: string,
+  ids: readonly string[],
+  placesBefore: ReadonlyMap<string, CardPlace>
+): UpstreamPlaces {
+  const pulled = db.query(
+    "SELECT lot_id, wave_rank FROM roadmap_lot_upstream_places WHERE card_id = ? AND project_key = ?"
+  );
+  const here = cardPlaces(ids);
+  return new Map(
+    ids.flatMap((id): [string, UpstreamPlace][] => {
+      const named = pulled.get(id, projectKey) as { lot_id: string; wave_rank: number | null } | null;
+      if (named) return [[id, { lot: named.lot_id, queue: named.wave_rank }]];
+      const place = placesBefore.get(id) ?? here.get(id);
+      return place ? [[id, { lot: place.lot_id, queue: place.queue }]] : [];
+    })
+  );
+}
+
+/** A pending entry of either version as a mutation across lots. */
+function pendingLotDelta(entry: QueueOutboxRow): AutonomousDelta {
+  if (entry.version === 1) {
+    const unqueued = Object.entries(parseWithheld(entry.withheld)).filter(([, rank]) => rank === null);
+    return defaultQueueDelta(
+      JSON.parse(entry.ops) as QueueDeltaOp[],
+      new Set(unqueued.map(([id]) => id)),
+      adoptedUpstreamQueueRev(entry.project_key, DEFAULT_ROADMAP_LOT_ID)
+    );
+  }
+  const rev = entry.expected_queue_rev;
+  return {
+    lots: JSON.parse(entry.bases!) as AutonomousDelta["lots"],
+    default_queue: entryLots(entry).includes(DEFAULT_ROADMAP_LOT_ID)
+      ? rev === null
+        ? {}
+        : { expected_queue_rev: rev }
+      : null,
+    meta: JSON.parse(entry.meta!) as AutonomousDelta["meta"],
+    ops: JSON.parse(entry.ops) as LotQueueDeltaOp[],
+  };
+}
+
+/**
+ * Adds a mutation to the journal, one entry per chain of linked lots: it joins
+ * the entries not sent yet that share a lot with it, directly or through one
+ * another, a default queue one included, and takes the last place. Past the
+ * bounds of one envelope the oldest stay as they are. A sent entry is never
+ * joined.
+ */
+function appendLotMutation(projectKey: string, delta: AutonomousDelta, places: UpstreamPlaces): void {
+  const unsent = queueEntries(projectKey).filter(
+    (entry) => entry.sent_at === null && (entry.version === 1 || entry.version === 3)
+  );
+  const touched = [...delta.lots.map((lot) => lot.lot_id), ...(delta.default_queue ? [DEFAULT_ROADMAP_LOT_ID] : [])];
+  const linked = new Set(linkedLots(unsent.map((entry) => ({ lot_ids: entryLots(entry) })), touched));
+  const chain = unsent.filter((entry) => sharesLot(entry, linked));
+  let from = 0;
+  let merged: AutonomousDelta | null = null;
+  for (; from < chain.length; from++) {
+    merged = mergeLotDeltas([...chain.slice(from).map(pendingLotDelta), delta]);
+    if (merged) break;
+  }
+  const joined = chain.slice(from);
+  // What the oldest entry knew of the upstream stands.
+  const known: UpstreamPlaces = new Map();
+  for (const source of [...joined.map(readPlaces), places]) {
+    for (const [id, place] of source) if (!known.has(id)) known.set(id, place);
+  }
+  for (const entry of joined) db.run("DELETE FROM roadmap_queue_outbox WHERE seq = ?", [entry.seq]);
+  const written = merged ?? delta;
+  const lots = [...written.lots.map((lot) => lot.lot_id), ...(written.default_queue ? [DEFAULT_ROADMAP_LOT_ID] : [])];
+  db.run(
+    `INSERT INTO roadmap_queue_outbox
+       (project_key, mutation_id, version, lots, bases, meta, ops, expected_queue_rev, withheld)
+     VALUES (?, ?, 3, ?, ?, ?, ?, ?, ?)`,
+    [
+      projectKey,
+      randomUUID(),
+      JSON.stringify(lots),
+      JSON.stringify(written.lots),
+      JSON.stringify(written.meta),
+      JSON.stringify(written.ops),
+      written.default_queue?.expected_queue_rev ?? null,
+      JSON.stringify(Object.fromEntries(known)),
+    ]
+  );
+}
+
 /** Writes places back without marking anything dirty; returns how many cards changed. Run inside withApplying. */
 function restorePlaces(places: UpstreamPlaces, skip: ReadonlySet<string>): number {
   let changed = 0;
@@ -15047,8 +15292,19 @@ function applyQueueDeltaRefusal(
   withApplying(() => {
     // A dependent entry is written against the queue this one was to leave, so
     // it goes with it; its map holds the same upstream places plus the cards it
-    // was first to name.
-    const later = dependentEntries(entry);
+    // was first to name. A version 3 entry holds lot gestures that no refusal
+    // drops: it stays, with what was written on top of it and the cards both cover.
+    const later: QueueOutboxRow[] = [];
+    const staying: QueueOutboxRow[] = [];
+    const stayingLots = new Set<string>();
+    for (const row of dependentEntries(entry)) {
+      if (row.version !== 3 && !sharesLot(row, stayingLots)) {
+        later.push(row);
+        continue;
+      }
+      staying.push(row);
+      for (const lot of entryLots(row)) stayingLots.add(lot);
+    }
     const upstream: UpstreamPlaces = new Map();
     for (const row of [...later].reverse().concat(entry)) {
       for (const [id, place] of readPlaces(row)) {
@@ -15059,7 +15315,7 @@ function applyQueueDeltaRefusal(
         else if (known === DEFAULT_ROADMAP_LOT_ID) upstream.set(id, { lot: known, queue: null });
       }
     }
-    restored = restorePlaces(upstream, new Set());
+    restored = restorePlaces(upstream, new Set(staying.flatMap((row) => [...readPlaces(row).keys()])));
     for (const row of [entry, ...later]) db.run("DELETE FROM roadmap_queue_outbox WHERE seq = ?", [row.seq]);
     dropped = later.length;
   });
@@ -15177,6 +15433,8 @@ async function sendQueueMutation(head: QueueOutboxRow): Promise<void> {
   // since is in the row, not in the copy.
   const entry = db.query("SELECT * FROM roadmap_queue_outbox WHERE seq = ?").get(head.seq) as QueueOutboxRow | null;
   if (entry === null) return;
+  // A version 3 entry stays: sent or refused as a version 2 envelope, its gestures would be lost.
+  if (entry.version === 3) return;
   // Its acknowledgement writes places, and a refusal restores them.
   if (LOT_OFFLINE_REPLICA && lotPlacesWithheld()) {
     throw new QueueDeliveryError("held: the upstream is not the one the lots here were read from", 0);

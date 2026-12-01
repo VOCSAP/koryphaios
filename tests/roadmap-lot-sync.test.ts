@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { RoadmapLot } from "../shared/roadmap-lot.ts";
 import type { RoadmapLotConflictSummary } from "../shared/types.ts";
+import { lotQueueDeltaLots, type QueueDeltaOp } from "../shared/roadmap-queue-delta.ts";
 import {
   adoptAck,
   adoptPull,
@@ -8,7 +9,12 @@ import {
   canonicalLotFact,
   canonicalLotResolution,
   compareLot,
+  defaultQueueDelta,
   freezeBase,
+  lotGestureDelta,
+  mergeLotDeltas,
+  wireDeltaLots,
+  type LotGestureLot,
   judgeFact,
   judgeTombstone,
   linkedLots,
@@ -1630,5 +1636,142 @@ describe("linked lots", () => {
 
     expect(linkedLots(mutations, ["a"])).toEqual(["a", "b", "c"]);
     expect(linkedLots(mutations, ["d"])).toEqual(["d"]);
+  });
+});
+
+type Elsewhere = [string, string | null, string | null][];
+
+/** The envelope a gesture on these lots would journal. */
+function written(lots: LotGestureLot[], elsewhere: Elsewhere = []): AutonomousDelta {
+  const { meta, ops } = lotGestureDelta(lots, new Map(elsewhere.map(([id, from, to]) => [id, { from, to }])));
+  const touched = [...new Set([...lotQueueDeltaLots(ops), ...meta.map((change) => change.lot_id)])];
+  return {
+    lots: lots
+      .filter((entry) => touched.includes(entry.lot_id))
+      .map(({ lot_id, before }) => ({
+        lot_id,
+        base: before === null ? { kind: "new" as const } : known(before),
+        execution_refs: [],
+      })),
+    default_queue: touched.includes("default") ? {} : null,
+    meta,
+    ops,
+  };
+}
+
+const parses = (delta: AutonomousDelta) => parseAutonomousDelta(wireDeltaLots(delta), delta.meta, delta.ops);
+
+/** What the mutation makes of each lot, replayed over its bases. */
+function replayed(delta: AutonomousDelta) {
+  const proposal = proposeLots(delta, null);
+  if (!proposal.ok) throw new Error(JSON.stringify(proposal));
+  return Object.fromEntries(proposal.lots);
+}
+
+describe("a lot gesture as a mutation", () => {
+  const created: LotGestureLot = { lot_id: "made", before: null, after: snap({ members: ["x"], waves: [] }) };
+  const reordered: LotGestureLot = { lot_id: "one", before: snap(), after: snap({ waves: [["x", "y"]] }) };
+  const source: LotGestureLot = { lot_id: "one", before: snap(), after: snap({ members: ["y"], waves: [["y"]] }) };
+  const target: LotGestureLot = {
+    lot_id: "two",
+    before: snap({ members: ["z"], waves: [["z"]] }),
+    after: snap({ members: ["x", "z"], waves: [["z"]] }),
+  };
+  // The card a closure keeps is a terminal one, which no wave holds.
+  const shut: LotGestureLot = {
+    lot_id: "one",
+    before: snap({ waves: [["x"]] }),
+    after: closed({ name: "renamed", members: ["y"], waves: [] }),
+  };
+  const unseen: LotGestureLot = {
+    lot_id: "one",
+    before: snap(),
+    after: snap({ members: ["w", "x", "y"], waves: [["x"], ["w"], ["y"]] }),
+  };
+
+  test.each<[string, LotGestureLot[], Elsewhere]>([
+    ["a creation holding a card brought from the default queue", [created], [["x", "default", "made"]]],
+    ["a new order", [reordered], []],
+    ["a transfer", [source, target], [["x", "one", "two"]]],
+    ["a renaming closure that releases a card", [shut], [["x", "one", null]]],
+    ["a card the earlier snapshot never showed", [unseen], []],
+    ["a card said to come from the lot that never showed it", [unseen], [["w", "one", "one"]]],
+  ])("%s replays over what it was seen on", (_, lots, elsewhere) => {
+    const delta = written(lots, elsewhere);
+
+    expect(parses(delta)).toMatchObject({ ok: true });
+    expect(replayed(delta)).toEqual(Object.fromEntries(lots.map((entry) => [entry.lot_id, entry.after])));
+  });
+
+  test("a transfer is one move, and a closure is its change beside the move of the released cards", () => {
+    expect(written([source, target], [["x", "one", "two"]]).ops).toEqual([
+      { op: "move_members", ids: ["x"], from: "one", to: "two" },
+    ]);
+    const closing = written([shut], [["x", "one", null]]);
+    expect([closing.meta.map((change) => change.op), closing.ops]).toEqual([
+      ["rename", "close"],
+      [{ op: "move_members", ids: ["x"], from: "one", to: null }],
+    ]);
+  });
+
+  test("a gesture that changes nothing writes nothing", () => {
+    expect(lotGestureDelta([{ lot_id: "one", before: snap(), after: snap() }], new Map())).toEqual({ meta: [], ops: [] });
+  });
+
+  test("a move between the default queue and no lot is written without any named lot", () => {
+    expect(written([], [["x", null, "default"]])).toEqual({
+      lots: [],
+      default_queue: {},
+      meta: [],
+      ops: [{ op: "move_members", ids: ["x"], from: null, to: "default" }],
+    });
+  });
+
+  test("joined mutations keep the first base of each lot, the creation and the first default revision", () => {
+    const first = { ...written([created], [["x", "default", "made"]]), default_queue: { expected_queue_rev: 4 } };
+    const renamed = { lot_id: "made", before: created.after, after: { ...created.after, name: "renamed" } };
+    const second = { ...written([renamed]), default_queue: { expected_queue_rev: 9 } };
+
+    const merged = mergeLotDeltas([first, { ...second, ops: [{ op: "clear", lot_id: "default" }] }])!;
+
+    expect([merged.lots, merged.default_queue, merged.meta.map((change) => change.op)]).toEqual([
+      first.lots,
+      { expected_queue_rev: 4 },
+      ["create", "rename"],
+    ]);
+    expect(parses(merged)).toMatchObject({ ok: true });
+  });
+
+  test("two mutations past 500 changes together are not joined", () => {
+    const renames = (count: number): AutonomousDelta => ({
+      ...written([{ lot_id: "one", before: snap(), after: snap({ name: "renamed" }) }]),
+      meta: Array.from({ length: count }, () => ({ op: "rename" as const, lot_id: "one", name: "renamed" })),
+    });
+
+    expect([mergeLotDeltas([renames(250), renames(250)]) === null, mergeLotDeltas([renames(250), renames(251)])]).toEqual([
+      false,
+      null,
+    ]);
+  });
+
+  test("a pending default queue mutation first brings in the cards it ranks from outside the queue", () => {
+    const ops: QueueDeltaOp[] = [
+      { op: "place", ids: ["new"], at: "end" },
+      { op: "join", ids: ["queued"], anchor: "new" },
+      { op: "remove", ids: ["gone"] },
+    ];
+    const delta = defaultQueueDelta(ops, new Set(["new", "gone"]), 3);
+
+    expect(delta).toEqual({
+      lots: [],
+      default_queue: { expected_queue_rev: 3 },
+      meta: [],
+      ops: [
+        { op: "move_members", ids: ["new"], from: null, to: "default" },
+        ...ops.map((op) => ({ ...op, lot_id: "default" })),
+      ],
+    });
+    expect(parses(delta)).toMatchObject({ ok: true });
+    expect(defaultQueueDelta([{ op: "clear" }], new Set(), null).default_queue).toEqual({});
   });
 });

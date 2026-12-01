@@ -16,12 +16,14 @@ import {
   QUEUE_DELTA_MAX_OPS,
   applyLotQueueDelta,
   canonicalLotQueueDelta,
+  diffToDeltaOps,
   lotQueueDeltaCardIds,
   lotQueueDeltaLots,
   lotQueueDeltaMovedIds,
   parseLotQueueOps,
   wavesToRanks,
   type LotQueueDeltaOp,
+  type QueueDeltaOp,
 } from "./roadmap-queue-delta.ts";
 import { projectKeyCaseRefusal, validateProjectKey } from "./project-key-rules.ts";
 import type {
@@ -749,6 +751,117 @@ export function canonicalAutonomousDelta(projectKey: string, delta: AutonomousDe
     meta: delta.meta.map(canonicalMeta),
     ops,
   });
+}
+
+// --- Writing a version 3 mutation on the broker where its gesture happens ---
+
+/** The lots of an envelope as it lists them: the default queue beside the named ones. */
+export const wireDeltaLots = (delta: Pick<AutonomousDelta, "lots" | "default_queue">): object[] => [
+  ...delta.lots,
+  ...(delta.default_queue ? [{ lot_id: DEFAULT_ROADMAP_LOT_ID, ...delta.default_queue }] : []),
+];
+
+/** One lot a gesture wrote, as it stood before and after. `before` is null for a lot the gesture made. */
+export interface LotGestureLot {
+  lot_id: string;
+  before: LotSnapshot | null;
+  after: LotSnapshot;
+}
+
+/**
+ * The metadata changes and operations that turn each lot from `before` into
+ * `after`, written so that they replay over `before`. `elsewhere` places the
+ * cards no snapshot holds on one side: where each was, and where it is now.
+ */
+export function lotGestureDelta(
+  lots: readonly LotGestureLot[],
+  elsewhere: ReadonlyMap<string, { from: string | null; to: string | null }>
+): { meta: LotDeltaMeta[]; ops: LotQueueDeltaOp[] } {
+  const holders = (side: "before" | "after") =>
+    new Map(lots.flatMap((lot) => (lot[side]?.members ?? []).map((id) => [id, lot.lot_id] as const)));
+  const was = holders("before");
+  const is = holders("after");
+  const moves = new Map<string, { from: string | null; to: string | null; ids: string[] }>();
+  for (const id of sortedSet([...was.keys(), ...is.keys(), ...elsewhere.keys()])) {
+    // A named lot answers from its snapshot: a card it did not show comes from no lot.
+    const outside = elsewhere.get(id)?.from ?? null;
+    const from = was.get(id) ?? (isNamedRoadmapLot(outside) ? null : outside);
+    const to = is.get(id) ?? elsewhere.get(id)?.to ?? null;
+    if (from === to) continue;
+    const key = JSON.stringify([from, to]);
+    const move = moves.get(key);
+    if (move) move.ids.push(id);
+    else moves.set(key, { from, to, ids: [id] });
+  }
+  const meta: LotDeltaMeta[] = [];
+  const ops: LotQueueDeltaOp[] = [...moves.values()].map(({ from, to, ids }) => ({ op: "move_members", ids, from, to }));
+  for (const { lot_id, before, after } of lots) {
+    if (before === null) {
+      const { name, color, created_by, created_at } = after;
+      meta.push({ op: "create", lot_id, name, color, created_by, created_at });
+    } else if (before.name !== after.name) {
+      meta.push({ op: "rename", lot_id, name: after.name });
+    }
+    if ((before?.closed_at ?? null) === null && after.closed_at !== null) {
+      meta.push({ op: "close", lot_id, closed_at: after.closed_at });
+    }
+    // A card that enters or leaves has no rank left once moved.
+    const staying = (before?.waves ?? []).map((wave) => wave.filter((id) => is.get(id) === lot_id));
+    for (const op of diffToDeltaOps(normalizeWaves(staying), after.waves)) ops.push({ ...op, lot_id });
+  }
+  return { meta, ops };
+}
+
+/**
+ * A pending mutation of the default queue as a mutation across lots, so that a
+ * later one may be joined to it. A card it ranks that the upstream may hold
+ * outside every lot (`unqueued`) enters the default queue first: the version 3
+ * door ranks no card from outside, and the move changes nothing for a card
+ * already in it.
+ */
+export function defaultQueueDelta(
+  ops: readonly QueueDeltaOp[],
+  unqueued: ReadonlySet<string>,
+  expectedRev: number | null
+): AutonomousDelta {
+  const ranked = ops.flatMap((op) => (op.op === "place" || op.op === "join" ? op.ids : []));
+  const entering = sortedSet(ranked.filter((id) => unqueued.has(id)));
+  return {
+    lots: [],
+    default_queue: expectedRev === null ? {} : { expected_queue_rev: expectedRev },
+    meta: [],
+    ops: [
+      ...(entering.length > 0
+        ? [{ op: "move_members" as const, ids: entering, from: null, to: DEFAULT_ROADMAP_LOT_ID }]
+        : []),
+      ...ops.map((op) => ({ ...op, lot_id: DEFAULT_ROADMAP_LOT_ID })),
+    ],
+  };
+}
+
+/**
+ * Mutations written one on top of the other, oldest first, joined into one: each
+ * lot keeps the base of the first that names it. Null when the join passes the
+ * grammar of an envelope, its bounds included.
+ */
+export function mergeLotDeltas(deltas: readonly AutonomousDelta[]): AutonomousDelta | null {
+  const lots = new Map<string, LotDeltaEntry>();
+  for (const entry of deltas.flatMap((delta) => delta.lots)) {
+    const first = lots.get(entry.lot_id);
+    lots.set(
+      entry.lot_id,
+      first ? { ...first, execution_refs: sortedSet([...first.execution_refs, ...entry.execution_refs]) } : entry
+    );
+  }
+  const queued = deltas.flatMap((delta) => (delta.default_queue ? [delta.default_queue] : []));
+  const rev = queued.find((queue) => queue.expected_queue_rev !== undefined)?.expected_queue_rev;
+  const merged: AutonomousDelta = {
+    lots: [...lots.values()],
+    default_queue: queued.length === 0 ? null : rev === undefined ? {} : { expected_queue_rev: rev },
+    meta: deltas.flatMap((delta) => delta.meta),
+    ops: deltas.flatMap((delta) => delta.ops),
+  };
+  return parseAutonomousDelta(wireDeltaLots(merged), merged.meta, merged.ops).ok ? merged : null;
 }
 
 export type LotProposal =
