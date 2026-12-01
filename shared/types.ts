@@ -1083,6 +1083,17 @@ export interface RoadmapLotOfflineStatus {
   sharing: "supported" | "unsupported";
   blocked: { project_key: string; mutation_id: string; lot_ids: string[]; code: RoadmapQueueBlockCode }[];
   conflicts: { project_key: string; lot_id: string; conflict_id: string }[];
+  /** The resolutions recorded here that the upstream has yet to settle, or refused for good. */
+  resolutions: RoadmapLotPendingResolution[];
+}
+
+export interface RoadmapLotPendingResolution {
+  project_key: string;
+  conflict_id: string;
+  resolution_id: string;
+  state: "pending" | "refused";
+  /** The upstream's refusal; null while pending. */
+  code: RoadmapLotResolutionRefusalCode | null;
 }
 
 export type RoadmapSyncLockAction = "claim" | "release";
@@ -1210,6 +1221,8 @@ export interface RoadmapSyncConflictsResponse {
   /** With a page of summaries: where the next one starts, and whether this one is the last. */
   conflicts_next?: number;
   complete?: boolean;
+  /** A replica alone: `pulled` for summaries its pulls stored, `upstream` for a detail just read from it. */
+  lot_conflicts_source?: "pulled" | "upstream";
 }
 
 export type RoadmapSyncResolution = "remote" | "local" | "merge_reopen";
@@ -1226,7 +1239,13 @@ export interface RoadmapSyncResolveResponse {
   item: RoadmapItem;
 }
 
-/** The operator's direct resolution of a lot conflict, on an upstream receiving offline lots. */
+/** Body code of a card resolution a replica with offline lots refuses while its upstream rows may be another broker's. */
+export type RoadmapSyncResolveRefusalCode = "lot_upstream_foreign";
+
+/**
+ * The operator's resolution of a lot conflict: settled at once by an upstream receiving offline lots,
+ * recorded for it by a replica with offline lots.
+ */
 export interface RoadmapSyncLotResolveRequest {
   target: "lot_conflict";
   /** Signed with the rest of the body: a proof made for another route or broker settles nothing. */
@@ -1253,9 +1272,18 @@ export type RoadmapLotResolutionDecision = Pick<
  * A resolution the operator of a replica took, relayed by that replica: it is
  * attributed to the replica and proves no operator here.
  */
-export interface RoadmapSyncLotRelayRequest {
+export interface RoadmapSyncLotRelayRequest extends RoadmapSyncTarget {
   replica_id: string;
   lot_resolution: RoadmapLotResolutionDecision;
+}
+
+/** A replica's answer to a decision it recorded: nothing of it is applied until the upstream settles it. */
+export interface RoadmapSyncLotPendingResponse {
+  resolution_id: string;
+  conflict_id: string;
+  outcome: "pending";
+  /** True when the same decision already waited. */
+  replayed: boolean;
 }
 
 export interface RoadmapSyncLotResolveResponse {
@@ -1280,6 +1308,7 @@ export type RoadmapLotResolutionRefusalCode =
   | "lot_resolution_misrouted"
   | "lot_resolution_invalid"
   | "lot_resolution_reused"
+  | "lot_resolution_pending"
   | "lot_resolution_stale"
   | "lot_resolution_blocked"
   | "lot_directive"

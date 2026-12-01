@@ -6625,6 +6625,29 @@ test("a content push carrying a resolution is refused and writes nothing, with o
   expect([heldBy(project), factCount(offline, project)]).toEqual(before);
 }, 30_000);
 
+test("a relayed resolution naming another broker is refused before its decision is read, and one naming this broker is answered with its id", async () => {
+  const { project } = await disputed("relay-target");
+  const sent = await decision(project);
+  const own = sent.broker_id;
+  const body = relayedBy(R1, sent);
+  const answered = async (wire: unknown) => {
+    const answer = await relay(wire);
+    return [answer.status, answer.body.code, (answer.body as { broker_id?: string }).broker_id];
+  };
+  const before = heldBy(project);
+
+  for (const wire of [body, { ...body, lot_resolution: null }, { ...body, replica_id: "x" }]) {
+    expect(await answered({ ...wire, expected_broker_id: "broker-somebody-else" })).toEqual([409, "lot_broker_mismatch", own]);
+  }
+  expect(heldBy(project)).toEqual(before);
+  const stale = { ...body, lot_resolution: { ...body.lot_resolution, revision: 99 } };
+  expect(await answered({ ...stale, expected_broker_id: own })).toEqual([409, "lot_conflict_stale", own]);
+
+  expect(await answered({ ...body, expected_broker_id: own })).toEqual([200, undefined, own]);
+  expect(Object.keys((await relay(body)).body)).not.toContain("broker_id");
+  expect(Object.keys((await relay(stale)).body)).not.toContain("broker_id");
+}, 30_000);
+
 test("a resolution is judged in as many reads for 1000 lots as for three", async () => {
   /** A conflict of `lots` lots, resolved as it stands, then one resolved by emptying `moved` of them into one. */
   const judged = async (lots: number, moved: number) => {

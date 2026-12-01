@@ -47,6 +47,7 @@ import {
   lotSendDelayPasses,
   mergeLotDeltas,
   parseAutonomousDelta,
+  pickLotConflictSummary,
   planApply,
   proposeLots,
   readLotMutationReceipt,
@@ -486,6 +487,9 @@ import type {
   RoadmapSyncLotResolveRequest,
   RoadmapSyncLotResolveResponse,
   RoadmapSyncLotRelayRequest,
+  RoadmapSyncLotPendingResponse,
+  RoadmapSyncResolveRefusalCode,
+  RoadmapLotPendingResolution,
   RoadmapLotResolutionDecision,
   RoadmapLotResolutionRefusalCode,
   RoadmapSyncOfflineReason,
@@ -1570,6 +1574,20 @@ db.run(`
 db.run(
   "CREATE INDEX IF NOT EXISTS idx_roadmap_lot_upstream_places_lot ON roadmap_lot_upstream_places(project_key, lot_id, card_id)"
 );
+
+// The operator's resolutions a replica has recorded for its upstream, one per conflict. `decision` is
+// the text sent each time; `refused` is null while one waits.
+db.run(`
+  CREATE TABLE IF NOT EXISTS roadmap_lot_pending_resolutions (
+    project_key TEXT NOT NULL,
+    conflict_id TEXT NOT NULL,
+    resolution_id TEXT NOT NULL UNIQUE,
+    digest TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    refused TEXT,
+    PRIMARY KEY (project_key, conflict_id)
+  )
+`);
 db.run(
   "CREATE INDEX IF NOT EXISTS idx_roadmap_lot_facts_lot ON roadmap_lot_facts(project_key, lot_id, kind, execution_ref)"
 );
@@ -10779,6 +10797,146 @@ function handleRoadmapSyncLotConflicts(body: RoadmapSyncConflictsRequest): Roadm
   return { items: [], broker_id: BROKER_ID, lot_conflicts: [lotConflictDetail(row)] };
 }
 
+// --- Lot conflicts as a replica shows them: it opens none and holds no more of one than its pulls bring ---
+
+/** The summaries stored for a project: its open conflicts, or the one named whatever its state. */
+function pulledLotConflicts(projectKey: string, conflictId: string | null): RoadmapLotConflictSummary[] {
+  const rows = db
+    .query(
+      `SELECT conflict_id, project_key, revision, lot_ids, card_ids, reasons, state, merged_into, resolution_id
+         FROM roadmap_lot_upstream_conflicts
+        WHERE project_key = ?1 AND CASE WHEN ?2 IS NULL THEN state = 'open' ELSE conflict_id = ?2 END
+        ORDER BY conflict_id`
+    )
+    .all(projectKey, conflictId) as (Omit<RoadmapLotConflictSummary, "lot_ids" | "card_ids" | "reasons"> & {
+    lot_ids: string;
+    card_ids: string;
+    reasons: string;
+  })[];
+  return rows.map((row) => ({
+    ...row,
+    lot_ids: storedStrings(row.lot_ids),
+    card_ids: storedStrings(row.card_ids),
+    reasons: storedStrings(row.reasons),
+  }));
+}
+
+const RELAYED_FACT_KEYS: ReadonlySet<string> = new Set([
+  "fact_id", "origin_broker_id", "project_key", "lot_id", "execution_ref", "kind", "parents", "frontier", "payload",
+]);
+
+/**
+ * A fact copy in the projected form the upstream serves, which `canonicalLotFact` refuses: its listed keys
+ * are kept, any `operator_id` dropped.
+ */
+function relayedFactBranch(raw: unknown): RoadmapLotFactBranch {
+  const { fingerprint, fact } = Object(raw) as { fingerprint?: unknown; fact?: unknown };
+  if (typeof fingerprint !== "string" || !LOT_FINGERPRINT_REGEX.test(fingerprint)) {
+    throw new TypeError("the fingerprint is malformed");
+  }
+  if (fact === null) return { fingerprint, fact: null };
+  if (typeof fact !== "object" || Array.isArray(fact)) throw new TypeError("the fact is malformed");
+  const listed = Object.fromEntries(Object.entries(fact).filter(([key]) => RELAYED_FACT_KEYS.has(key)));
+  return { fingerprint, fact: JSON.parse(JSON.stringify(listed), (key, value) => (key === "operator_id" ? undefined : value)) };
+}
+
+/** A conflict detail served by the upstream, rebuilt field by field. Throws TypeError. */
+function readUpstreamConflictDetail(raw: unknown): RoadmapLotConflictDetail {
+  const summary = pickLotConflictSummary(raw);
+  const o = Object(raw) as Record<string, unknown>;
+  const entries = (value: unknown, where: string): unknown[] => {
+    if (!Array.isArray(value)) throw new TypeError(`${where} must be an array`);
+    return value;
+  };
+  const count = (value: unknown, where: string): number => {
+    const read = storedInteger(value);
+    if (read === null) throw new TypeError(`${where} must be a non-negative integer`);
+    return read;
+  };
+  const id = summary.conflict_id;
+  const storedBases = entries(o.bases, "bases");
+  const storedBranches = entries(o.branches, "branches");
+  const bases = storedBases.flatMap((entry) => readStoredEntry(id, "base", () => projectLotBase(entry)) ?? []);
+  const branches = storedBranches.flatMap(
+    (entry) =>
+      readStoredEntry(id, "branch", () =>
+        id.startsWith("fact:") ? relayedFactBranch(entry) : projectMutationBranch(summary.project_key, entry)
+      ) ?? []
+  );
+  const current = entries(o.current, "current").map((entry) => {
+    const lot = Object(entry) as Record<string, unknown>;
+    if (typeof lot.lot_id !== "string" || !ROADMAP_ID_REGEX.test(lot.lot_id)) throw new TypeError("a lot id is malformed");
+    const upstream_rev = count(lot.upstream_rev, "upstream_rev");
+    const known = lot.snapshot === null ? null : canonicalLotBase({ kind: "known", upstream_rev, snapshot: lot.snapshot });
+    const closedAt = lot.purged === null ? null : (Object(lot.purged) as { closed_at?: unknown }).closed_at;
+    if (closedAt !== null && typeof closedAt !== "string") throw new TypeError("purged is malformed");
+    return {
+      lot_id: lot.lot_id,
+      upstream_rev,
+      queue_rev: count(lot.queue_rev, "queue_rev"),
+      snapshot: known?.kind === "known" ? known.snapshot : null,
+      purged: closedAt === null ? null : { closed_at: closedAt },
+    };
+  });
+  const dropped = storedBases.length - bases.length + storedBranches.length - branches.length;
+  return {
+    ...summary,
+    bases,
+    branches,
+    unreadable: count(o.unreadable, "unreadable") + dropped,
+    current,
+    default_queue_rev: count(o.default_queue_rev, "default_queue_rev"),
+  };
+}
+
+/** The detail of one conflict from the bound upstream; null, and traced, when it cannot give it. */
+async function upstreamConflictDetail(projectKey: string, conflictId: string): Promise<RoadmapLotConflictDetail | null> {
+  const target = expectedUpstream();
+  if (target.expected_broker_id === undefined || lotPlacesWithheld()) return null;
+  try {
+    const res = await upstreamPost<RoadmapSyncConflictsResponse>("/roadmap/sync/conflicts", {
+      project_key: projectKey,
+      lot_offline_protocol: 1,
+      conflict_id: conflictId,
+    });
+    if (res.status !== 200 || !answersFor(target, res.body)) {
+      log.warn(`roadmap sync: no detail of a lot conflict, answered ${res.status} or by another broker`);
+      return null;
+    }
+    const detail = readUpstreamConflictDetail(res.body.lot_conflicts?.[0]);
+    if (detail.conflict_id !== conflictId || detail.project_key !== projectKey) {
+      throw new TypeError("it describes another conflict");
+    }
+    return detail;
+  } catch (error) {
+    log.warn("roadmap sync: detail of a lot conflict not read from the upstream", error);
+    return null;
+  }
+}
+
+async function replicaLotConflicts(
+  body: RoadmapSyncConflictsRequest
+): Promise<RoadmapSyncConflictsResponse | SyncConflictsRefusal> {
+  const projectKey = typeof body.project_key === "string" ? body.project_key : "";
+  if (!projectKey) return { error: "project_key is required", status: 400 };
+  const served = (
+    source: NonNullable<RoadmapSyncConflictsResponse["lot_conflicts_source"]>,
+    conflicts: RoadmapLotConflictSummary[]
+  ): RoadmapSyncConflictsResponse => ({
+    items: [],
+    broker_id: BROKER_ID,
+    lot_conflicts: conflicts,
+    lot_conflicts_source: source,
+  });
+  const { conflict_id } = body;
+  if (conflict_id === undefined) return { ...served("pulled", pulledLotConflicts(projectKey, null)), complete: true };
+  if (typeof conflict_id !== "string") return { error: "conflict_id must be a string", status: 400 };
+  const detail = await upstreamConflictDetail(projectKey, conflict_id);
+  if (detail) return served("upstream", [detail]);
+  const pulled = pulledLotConflicts(projectKey, conflict_id);
+  return pulled.length === 0 ? { error: "unknown lot conflict", status: 404 } : served("pulled", pulled);
+}
+
 // --- Facts of lots processed offline: observations, which grant nothing here ---
 
 const LOT_FACT_BATCH_MAX = 500;
@@ -12976,20 +13134,19 @@ function settleLotResolution(
   return response;
 }
 
-type LotResolutionResult = RoadmapSyncLotResolveResponse | LotResolveRefusal | { error: string; status: number };
+type LotResolutionResult =
+  | RoadmapSyncLotResolveResponse
+  | RoadmapSyncLotPendingResponse
+  | LotResolveRefusal
+  | { error: string; status: number; code?: RoadmapSyncResolveRefusalCode };
 
 function tracedResolutionRefusal(route: string, result: LotResolveRefusal): LotResolveRefusal {
   log.warn(`${route}: lot resolution refused (${result.status} ${result.code}): ${result.error}`);
   return result;
 }
 
-/** Reads a decision off the wire, whichever door brought it, and settles it in one transaction. */
-function applyLotResolution(
-  route: string,
-  decision: RoadmapLotResolutionDecision,
-  by: string,
-  relay: string | null
-): LotResolutionResult {
+/** The text a decision is digested from, or why its grammar refuses it. */
+function readLotDecision(route: string, decision: RoadmapLotResolutionDecision): string | LotResolveRefusal {
   const invalid = (error: string) =>
     tracedResolutionRefusal(route, refuseResolution(400, "lot_resolution_invalid", error));
   const { project_key, conflict_id, revision, resolution_id, resolution } = decision;
@@ -13001,13 +13158,23 @@ function applyLotResolution(
   if (typeof resolution_id !== "string" || !QUEUE_MUTATION_ID_REGEX.test(resolution_id)) {
     return invalid("resolution_id must be 8 to 64 chars of [A-Za-z0-9-]");
   }
-  let canonical: string;
   try {
-    canonical = canonicalLotResolution({ project_key, conflict_id, revision, resolution });
+    return canonicalLotResolution({ project_key, conflict_id, revision, resolution });
   } catch (error) {
     if (!(error instanceof TypeError)) throw error;
     return invalid(error.message);
   }
+}
+
+/** Reads a decision off the wire, whichever door brought it, and settles it in one transaction. */
+function applyLotResolution(
+  route: string,
+  decision: RoadmapLotResolutionDecision,
+  by: string,
+  relay: string | null
+): LotResolutionResult {
+  const canonical = readLotDecision(route, decision);
+  if (typeof canonical !== "string") return canonical;
   try {
     const result = db.transaction(() => settleLotResolution(decision, canonical, by, relay))();
     return "error" in result ? tracedResolutionRefusal(route, result) : result;
@@ -13015,6 +13182,49 @@ function applyLotResolution(
     log.error(`${route}: lot resolution write failed`, error);
     return { error: "lot resolution write failed", status: 500 };
   }
+}
+
+/**
+ * The replica's side of its operator's door: a decision it can judge valid is recorded for the upstream,
+ * which alone settles it, and nothing of it is applied here. One decision waits per conflict; a refused
+ * one gives way.
+ */
+function recordLotResolution(route: string, decision: RoadmapLotResolutionDecision): LotResolutionResult {
+  const canonical = readLotDecision(route, decision);
+  if (typeof canonical !== "string") return canonical;
+  const refused = (status: number, code: RoadmapLotResolutionRefusalCode, error: string) =>
+    tracedResolutionRefusal(route, refuseResolution(status, code, error));
+  const oversize = lotResolutionSizeRefusal(JSON.parse(canonical) as Parameters<typeof lotResolutionSizeRefusal>[0]);
+  if (oversize) return refused(400, "lot_resolution_invalid", oversize);
+  const { project_key, conflict_id, revision, resolution_id, resolution } = decision;
+  const digest = createHash("sha256").update(canonical).digest("hex");
+  return db.transaction((): LotResolutionResult => {
+    const named = db
+      .query("SELECT digest, refused FROM roadmap_lot_pending_resolutions WHERE resolution_id = ?")
+      .get(resolution_id) as { digest: string; refused: string | null } | null;
+    // The digest covers the project and the conflict.
+    if (named && named.digest !== digest) {
+      return refused(409, "lot_resolution_reused", "this resolution_id already names another decision");
+    }
+    const waiting = db
+      .query(
+        `SELECT 1 FROM roadmap_lot_pending_resolutions
+          WHERE project_key = ? AND conflict_id = ? AND resolution_id <> ? AND refused IS NULL`
+      )
+      .get(project_key, conflict_id, resolution_id);
+    if (waiting) return refused(409, "lot_resolution_pending", "a resolution of this conflict already waits for the upstream");
+    const replayed = named !== null && named.refused === null;
+    if (!replayed) {
+      const sent: RoadmapLotResolutionDecision = { project_key, conflict_id, revision, resolution_id, resolution };
+      db.run(
+        `INSERT OR REPLACE INTO roadmap_lot_pending_resolutions (project_key, conflict_id, resolution_id, digest, decision)
+         VALUES (?, ?, ?, ?, ?)`,
+        [project_key, conflict_id, resolution_id, digest, JSON.stringify(sent)]
+      );
+      log.info(`roadmap sync: resolution ${resolution_id} of a lot conflict recorded for the upstream`);
+    }
+    return { resolution_id, conflict_id, outcome: "pending", replayed };
+  })();
 }
 
 /** The direct door: this broker's operator, whose proof names this door and this broker. */
@@ -13026,16 +13236,18 @@ function handleRoadmapSyncLotResolve(body: RoadmapSyncLotResolveRequest, author:
   if (author.by !== "deck") {
     return refused(403, "lot_resolution_unproven", "a lot conflict is resolved by the operator alone, as 'deck'");
   }
-  const closed = refuseWhenReplica(route) ?? requireServeReplicas(route) ?? requireBrokerToken(route);
+  const closed = LOT_OFFLINE_REPLICA
+    ? null
+    : refuseWhenReplica(route) ?? requireServeReplicas(route) ?? requireBrokerToken(route);
   if (closed) return closed;
   // Both are signed: a proof made for another door or another broker settles nothing here.
   if (body.route !== route || body.broker_id !== BROKER_ID) {
     return refused(403, "lot_resolution_misbound", "this proof was made for another route or broker");
   }
-  return applyLotResolution(route, body, author.by, null);
+  return LOT_OFFLINE_REPLICA ? recordLotResolution(route, body) : applyLotResolution(route, body, author.by, null);
 }
 
-const LOT_RELAY_KEYS = ["replica_id", "lot_resolution"];
+const LOT_RELAY_KEYS = ["replica_id", "lot_resolution", "expected_broker_id"];
 const LOT_DECISION_KEYS = ["project_key", "conflict_id", "revision", "resolution_id", "resolution"];
 
 /**
@@ -13045,7 +13257,11 @@ const LOT_DECISION_KEYS = ["project_key", "conflict_id", "revision", "resolution
  */
 function handleRoadmapSyncLotRelay(body: RoadmapSyncLotRelayRequest): LotResolutionResult {
   const route = "/roadmap/sync/resolve-relayed";
-  const closed = refuseWhenReplica(route) ?? requireServeReplicas(route) ?? requireBrokerToken(route);
+  const closed =
+    refuseWhenReplica(route) ??
+    requireServeReplicas(route) ??
+    requireBrokerToken(route) ??
+    refuseOtherBroker(route, body.expected_broker_id);
   if (closed) return closed;
   const replicaId = syncReplicaId(body.replica_id);
   if (typeof replicaId !== "string") return replicaId;
@@ -13270,7 +13486,15 @@ function lotOfflineStatus(): Pick<RoadmapSyncStatus, "lot_offline"> {
         WHERE conflict_id IS NOT NULL ORDER BY project_key, lot_id`
     )
     .all() as RoadmapLotOfflineStatus["conflicts"];
-  return { lot_offline: { sharing: shared ? "supported" : "unsupported", blocked, conflicts } };
+  const resolutions = (
+    db
+      .query(
+        `SELECT project_key, conflict_id, resolution_id, refused AS code FROM roadmap_lot_pending_resolutions
+          ORDER BY project_key, conflict_id`
+      )
+      .all() as Omit<RoadmapLotPendingResolution, "state">[]
+  ).map((row): RoadmapLotPendingResolution => ({ ...row, state: row.code === null ? "pending" : "refused" }));
+  return { lot_offline: { sharing: shared ? "supported" : "unsupported", blocked, conflicts, resolutions } };
 }
 
 /**
@@ -13282,8 +13506,9 @@ function lotOfflineStatus(): Pick<RoadmapSyncStatus, "lot_offline"> {
  */
 function handleRoadmapSyncConflicts(
   body: RoadmapSyncConflictsRequest
-): RoadmapSyncConflictsResponse | SyncConflictsRefusal {
+): RoadmapSyncConflictsResponse | SyncConflictsRefusal | Promise<RoadmapSyncConflictsResponse | SyncConflictsRefusal> {
   if (LOT_OFFLINE_UPSTREAM && body.lot_offline_protocol === 1) return handleRoadmapSyncLotConflicts(body);
+  if (LOT_OFFLINE_REPLICA && body.lot_offline_protocol === 1) return replicaLotConflicts(body);
   const refused = requireReplica("/roadmap/sync/conflicts");
   if (refused) return refused;
   const projectKey = typeof body.project_key === "string" ? body.project_key : "";
@@ -13418,7 +13643,7 @@ function handleRoadmapSyncResolve(
   // author is refused identically on every deployment.
   const author = resolveRoadmapAuthor(body, "/roadmap/sync/resolve");
   if ("error" in author) return author;
-  if (LOT_OFFLINE_UPSTREAM && (body as { target?: unknown }).target === "lot_conflict") {
+  if ((LOT_OFFLINE_UPSTREAM || LOT_OFFLINE_REPLICA) && (body as { target?: unknown }).target === "lot_conflict") {
     return handleRoadmapSyncLotResolve(body as unknown as RoadmapSyncLotResolveRequest, author);
   }
   const refused = requireReplica("/roadmap/sync/resolve");
@@ -13431,6 +13656,12 @@ function handleRoadmapSyncResolve(
   if (!row) return { error: "unknown roadmap item", status: 404 };
   if (readSyncState(row.sync_state) !== "conflict") {
     return { error: "item is not in conflict", status: 409 };
+  }
+  // A stored upstream row may carry another broker's card until a whole reading of the bound one.
+  if (LOT_OFFLINE_REPLICA && syncMetaGet("lot_foreign_rows") === "1") {
+    const error = "the upstream rows stored here may come from another broker, resolve once the bound upstream is read again";
+    log.warn(`/roadmap/sync/resolve: card ${row.id} not resolved, ${error}`);
+    return { error, status: 409, code: "lot_upstream_foreign" };
   }
   const remote = parseSyncRemote(row.id, row.sync_remote);
   if (!remote) return { error: "the stored upstream row is unreadable, cannot resolve", status: 409 };
@@ -14483,6 +14714,48 @@ function storeLotObservations(page: LotPullPage): void {
   syncMetaSet("lot_tombstones_cursor", String(page.tombstones_next));
 }
 
+/**
+ * Lets go of the lots whose conflict a stored summary closes: a merged one hands them to the surviving
+ * conflict, a resolved one leaves them to their pending entries, or clean on the upstream state set aside
+ * while they were held. True when a lot came out clean, whose cards the pull has passed by.
+ */
+function releaseClosedConflictLots(): boolean {
+  const closed = db
+    .query(
+      `SELECT s.project_key, s.lot_id, c.state, c.merged_into FROM roadmap_lot_sync_state s
+         JOIN roadmap_lot_upstream_conflicts c ON c.conflict_id = s.conflict_id AND c.project_key = s.project_key
+        WHERE c.state <> 'open'`
+    )
+    .all() as { project_key: string; lot_id: string; state: "merged" | "resolved"; merged_into: string | null }[];
+  let freed = false;
+  for (const { project_key, lot_id, state, merged_into } of closed) {
+    if (state === "merged") {
+      db.run(
+        "UPDATE roadmap_lot_sync_state SET conflict_id = COALESCE(?, conflict_id) WHERE project_key = ? AND lot_id = ?",
+        [merged_into, project_key, lot_id]
+      );
+      continue;
+    }
+    const waiting = queueEntries(project_key).some((entry) => entryLots(entry).includes(lot_id));
+    const held: LotSyncState = { ...readLotSyncState(project_key, lot_id), conflict_id: null };
+    const clean: LotSyncState = { ...held, local: null };
+    const next = waiting ? held : held.remote ? adoptPull(clean, held.remote) : clean;
+    db.run(
+      `UPDATE roadmap_lot_sync_state SET conflict_id = NULL, base = ?, local_state = ?, remote_state = ?
+        WHERE project_key = ? AND lot_id = ?`,
+      [
+        next.base && JSON.stringify(next.base),
+        next.local && JSON.stringify(next.local),
+        next.remote && JSON.stringify(next.remote),
+        project_key,
+        lot_id,
+      ]
+    );
+    freed ||= !waiting;
+  }
+  return freed;
+}
+
 /** A lot the upstream lists in a complete reading outlives its tombstone. A lot it does not list says nothing. */
 function dropListedTombstones(states: readonly RoadmapLotUpstreamRev[]): void {
   for (const { project_key, lot_id } of states) {
@@ -14542,6 +14815,10 @@ function applyPulledPage(
     if (lots) {
       storeLotObservations(lots);
       takeLotPage(offline!.reading, lots);
+      if (releaseClosedConflictLots()) {
+        restartUpstreamPull("a lot left its conflict");
+        isFinal = false;
+      }
     }
     if (isFinal) {
       if (lots) {
@@ -15725,6 +16002,86 @@ async function syncQueueDeltaPass(): Promise<void> {
       noteQueueDeltaFailure(entry, error);
     }
   }
+}
+
+// --- The resolutions a replica relays: the upstream alone settles a lot conflict ---
+
+/** The upstream refusals a decision cannot outlive: sending it again would bring the same answer. */
+const LOT_RESOLUTION_FINAL_REFUSALS: ReadonlySet<unknown> = new Set<RoadmapLotResolutionRefusalCode>([
+  "lot_resolution_too_large",
+  "lot_resolution_invalid",
+  "lot_resolution_reused",
+  "lot_resolution_stale",
+  "lot_resolution_blocked",
+  "lot_directive",
+  "lot_conflict_unknown",
+  "lot_conflict_merged",
+  "lot_conflict_stale",
+  "lot_conflict_too_wide",
+]);
+
+/** The pending resolutions already logged as undelivered: a pass every few seconds would log them all day. */
+const undeliveredResolutions = new Set<string>();
+
+interface PendingResolutionRow {
+  resolution_id: string;
+  conflict_id: string;
+  decision: string;
+}
+
+/**
+ * Relays each decision recorded here to the bound upstream. A settled one leaves, the pull then showing its
+ * conflict closed; one the upstream neither takes nor refuses for good stays, to leave again unchanged.
+ */
+async function syncLotResolutionPass(): Promise<void> {
+  if (!LOT_OFFLINE_REPLICA || lotPlacesWithheld()) return;
+  const target = expectedUpstream();
+  if (target.expected_broker_id === undefined) return;
+  const pending = db
+    .query(
+      `SELECT resolution_id, conflict_id, decision FROM roadmap_lot_pending_resolutions
+        WHERE refused IS NULL ORDER BY rowid`
+    )
+    .all() as PendingResolutionRow[];
+  for (const row of pending) {
+    try {
+      await sendLotResolution(row, target);
+      undeliveredResolutions.delete(row.resolution_id);
+    } catch (error) {
+      if (undeliveredResolutions.has(row.resolution_id)) continue;
+      undeliveredResolutions.add(row.resolution_id);
+      log.warn(`roadmap sync: lot resolution ${row.resolution_id} not delivered, it stays pending`, error);
+    }
+  }
+}
+
+/** Throws when the decision stays pending. */
+async function sendLotResolution(row: PendingResolutionRow, target: { expected_broker_id?: string }): Promise<void> {
+  const request = { replica_id: REPLICA_ID, ...target, lot_resolution: JSON.parse(row.decision) as object };
+  const res = await upstreamPost<unknown>("/roadmap/sync/resolve-relayed", request);
+  const answer = Object(res.body) as Partial<Record<"resolution_id" | "conflict_id" | "outcome" | "code", unknown>>;
+  const refuse = (code: unknown): void => {
+    db.run("UPDATE roadmap_lot_pending_resolutions SET refused = ? WHERE resolution_id = ?", [
+      code as RoadmapLotResolutionRefusalCode,
+      row.resolution_id,
+    ]);
+    log.warn(`roadmap sync: lot resolution ${row.resolution_id} refused by the upstream (${res.status} ${code})`);
+  };
+  // A 413 is answered before the body is read, so it names no broker.
+  if (res.status === 413) return refuse("lot_resolution_too_large");
+  if (answersFor(request, res.body)) {
+    const settled =
+      answer.outcome === "resolved" &&
+      answer.resolution_id === row.resolution_id &&
+      answer.conflict_id === row.conflict_id;
+    if (res.status === 200 && settled) {
+      db.run("DELETE FROM roadmap_lot_pending_resolutions WHERE resolution_id = ?", [row.resolution_id]);
+      log.info(`roadmap sync: lot resolution ${row.resolution_id} settled by the upstream`);
+      return;
+    }
+    if (res.status < 500 && LOT_RESOLUTION_FINAL_REFUSALS.has(answer.code)) return refuse(answer.code);
+  }
+  throw new Error(`resolve-relayed answered ${res.status}`);
 }
 
 // --- Bounds and answers of the entries of a replica with offline lots ---
@@ -17053,6 +17410,7 @@ async function runSyncPass(): Promise<void> {
     resolveStaleConflicts();
     await syncPushPass();
     await syncQueueDeltaPass();
+    await syncLotResolutionPass();
     await syncContextDocumentPushPass();
     await syncLockPass();
     await federationPass();
@@ -20893,7 +21251,8 @@ const server = Bun.serve<WsData>({
       const bounded =
         path === "/roadmap/sync/queue-delta"
           ? { max: LOT_DELTA_BODY_MAX, code: "lot_delta_too_large", body: "envelope", refused: "queue delta" }
-          : path === "/roadmap/sync/resolve-relayed" || (LOT_OFFLINE_UPSTREAM && path === "/roadmap/sync/resolve")
+          : path === "/roadmap/sync/resolve-relayed" ||
+              ((LOT_OFFLINE_UPSTREAM || LOT_OFFLINE_REPLICA) && path === "/roadmap/sync/resolve")
             ? { max: LOT_DELTA_BODY_MAX, code: "lot_resolution_too_large", body: "resolution", refused: "lot resolution" }
             : LOT_OFFLINE_REPLICA && path === "/roadmap/import-lots"
               ? { max: LOT_IMPORT_BODY_MAX, code: "lot_delta_too_large", body: "import file", refused: "lot import" }
@@ -21274,9 +21633,9 @@ const server = Bun.serve<WsData>({
           const settled = handleRoadmapSyncLotRelay(Object(body) as RoadmapSyncLotRelayRequest);
           if ("error" in settled) {
             const { status, ...refusal } = settled;
-            return Response.json(refusal, { status });
+            return namedAnswer(body, refusal, status);
           }
-          return Response.json(settled);
+          return namedAnswer(body, settled);
         }
         case "/roadmap/sync/queue-delta": {
           const result = handleRoadmapQueueDelta(body as RoadmapQueueDeltaRequest);
@@ -21318,7 +21677,7 @@ const server = Bun.serve<WsData>({
           return Response.json(result);
         }
         case "/roadmap/sync/conflicts": {
-          const result = handleRoadmapSyncConflicts(body as RoadmapSyncConflictsRequest);
+          const result = await handleRoadmapSyncConflicts(body as RoadmapSyncConflictsRequest);
           if ("error" in result) {
             return Response.json({ error: result.error, code: result.code }, { status: result.status });
           }

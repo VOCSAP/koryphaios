@@ -1650,6 +1650,12 @@ function readConflictSummary(raw: unknown): RoadmapLotConflictSummary {
   };
 }
 
+/** The summary fields of a conflict served among others, the rest left behind. Throws TypeError. */
+export function pickLotConflictSummary(raw: unknown): RoadmapLotConflictSummary {
+  const o = Object(raw) as Record<string, unknown>;
+  return readConflictSummary(Object.fromEntries(CONFLICT_SUMMARY_KEYS.map((key) => [key, o[key]])));
+}
+
 /** The bytes of one summary's lists, counted as the upstream counts them to cut its page. */
 function conflictListBytes(raw: unknown): number {
   const o = exactly(raw, CONFLICT_SUMMARY_KEYS, "lot conflict");

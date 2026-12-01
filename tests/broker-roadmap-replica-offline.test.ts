@@ -62,6 +62,10 @@ const relayed: { path: string; body: string }[] = [];
 let beforeQueueDelta: (() => Promise<void>) | null = null;
 /** How many answers of the upstream to the flagged replica's queue mutations are lost on the way back. */
 let lostAnswers = 0;
+/** Answers the resolutions the flagged replica relays in place of the upstream. */
+let relayAnswer: ((request: Answer) => Response) | null = null;
+/** The same for its readings of one lot conflict. */
+let conflictAnswer: ((request: Answer) => Response) | null = null;
 /** Answers the queue mutations of the unflagged replica in place of the upstream. */
 let plainAnswer: (() => Response) | null = null;
 /** Cuts the flagged replica off: every request it sends meets an outage. */
@@ -209,6 +213,11 @@ beforeAll(async () => {
         return Response.json({ error: "refused for a test" }, { status: 400 });
       }
       if (url.pathname === "/roadmap/sync/pull" && body?.includes(replicaId)) await beforePull?.();
+      if (url.pathname === "/roadmap/sync/conflicts" && conflictAnswer) return conflictAnswer(JSON.parse(body!) as Answer);
+      if (url.pathname === "/roadmap/sync/resolve-relayed") {
+        relayed.push({ path: url.pathname, body: body! });
+        if (relayAnswer) return relayAnswer(JSON.parse(body!) as Answer);
+      }
       if (url.pathname === "/roadmap/sync/queue-delta" || url.pathname === "/roadmap/sync/lock") {
         relayed.push({ path: url.pathname, body: body! });
         const fake = url.pathname === "/roadmap/sync/lock" ? lockAnswer : queueDeltaAnswer;
@@ -3282,7 +3291,7 @@ test(
  * Posts a lot import in one chunk on a socket of its own, and gives what the broker wrote back. An answer
  * other than a refusal for size is not waited on past its first bytes.
  */
-function chunkedImport(broker: TestBroker, body: string): Promise<string> {
+function chunkedImport(broker: TestBroker, body: string, path = "/roadmap/import-lots"): Promise<string> {
   const { hostname, port } = new URL(broker.url);
   const socket = connect(Number(port), hostname);
   const closed = new Promise<string>((resolve) => {
@@ -3295,12 +3304,12 @@ function chunkedImport(broker: TestBroker, body: string): Promise<string> {
     });
     socket.on("close", () => resolve(received));
     socket.write(
-      `POST /roadmap/import-lots HTTP/1.1\r\nHost: ${hostname}:${port}\r\nContent-Type: application/json\r\n` +
+      `POST ${path} HTTP/1.1\r\nHost: ${hostname}:${port}\r\nContent-Type: application/json\r\n` +
         `Authorization: Bearer ${bearer}\r\nTransfer-Encoding: chunked\r\n\r\n` +
         `${Buffer.byteLength(body).toString(16)}\r\n${body}\r\n0\r\n\r\n`
     );
   });
-  return reachedWithin(closed, "the broker answering a chunked lot import").finally(() => socket.destroy());
+  return reachedWithin(closed, "the broker answering a chunked upload").finally(() => socket.destroy());
 }
 
 /** A lot import of one card and one lot, padded to exactly this many bytes. */
@@ -3509,6 +3518,555 @@ test(
                 (SELECT COUNT(*) FROM roadmap_sync_meta WHERE key LIKE 'lot%') AS keys`
       )
     ).toEqual([{ facts: 0, tombstones: 0, conflicts: 0, keys: 0 }]);
+  },
+  SLOW
+);
+
+// --- Lot conflicts as a replica reads them, and the resolutions it relays ---
+
+const RELAY = "/roadmap/sync/resolve-relayed";
+
+/** A lot held by a conflict of the upstream: renamed on both sides while the replica moved a card into it. */
+async function conflicted(): Promise<{ lot: string; card: string; conflict: string }> {
+  forgetGestures();
+  const { lot } = await adoptedLot();
+  const [card] = (await pulledCards("proposed into a conflict")) as [string];
+  await gesture("move", { ids: [card], from: null, to: lot });
+  await gesture("rename", { lot_id: lot, name: "ours" });
+  sql(upstream, "UPDATE roadmap_lots SET name = 'theirs' WHERE id = ?", lot);
+  sendLots();
+  await drained();
+  const conflict = conflictOf(lot)!;
+  await until("the summary of the conflict arrives", () => replicaHasConflict(conflict));
+  return { lot, card, conflict };
+}
+
+const conflictsHere = (extra: Answer = {}, broker: TestBroker = replica): Promise<Answer> =>
+  post(broker, "/roadmap/sync/conflicts", { project_key: PK, lot_offline_protocol: 1, ...extra });
+const principalDetail = async (conflict: string): Promise<Answer> =>
+  (await call("/roadmap/sync/conflicts", { project_key: PK, lot_offline_protocol: 1, conflict_id: conflict }))
+    .lot_conflicts[0] as Answer;
+
+/** The operator's decision to rename the first lot of a conflict, as the Deck of this broker would send it. */
+async function decided(conflict: string, broker: TestBroker = replica): Promise<Answer> {
+  const read = await principalDetail(conflict);
+  const lot = read.lot_ids[0] as string;
+  return {
+    target: "lot_conflict",
+    route: "/roadmap/sync/resolve",
+    broker_id: meta(broker, "broker_id")!,
+    project_key: PK,
+    conflict_id: conflict,
+    revision: read.revision,
+    resolution_id: randomUUID(),
+    resolution: {
+      lots: (read.current as Answer[]).map(({ lot_id, upstream_rev }) => ({ lot_id, expected_upstream_rev: upstream_rev })),
+      meta: [{ op: "rename", lot_id: lot, name: "settled" }],
+      ops: [],
+    },
+  };
+}
+
+async function resolveAt(broker: TestBroker, body: Answer): Promise<[number, Answer]> {
+  const res = await fetch(`${broker.url}/roadmap/sync/resolve`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+    body: JSON.stringify(deckAuthored(body)),
+  });
+  return [res.status, (await res.json()) as Answer];
+}
+const refusedHere = async (body: Answer) => {
+  const [status, answer] = await resolveAt(replica, body);
+  return [status, answer.code];
+};
+const pendingAnswer = (body: Answer, replayed = false): [number, Answer] => [
+  200,
+  { resolution_id: body.resolution_id, conflict_id: body.conflict_id, outcome: "pending", replayed },
+];
+const resolutionBodies = (resolutionId: string): string[] =>
+  relayed.filter((sent) => sent.path === RELAY && sent.body.includes(resolutionId)).map((sent) => sent.body);
+const sentTimes = (resolutionId: string, count: number) =>
+  until(`${count} sends of the resolution`, () => resolutionBodies(resolutionId).length >= count);
+const waiting = async (): Promise<Answer[]> => (await syncStatus()).lot_offline.resolutions as Answer[];
+const waitingEntry = (body: Answer, state: "pending" | "refused", code: string | null) => ({
+  project_key: PK,
+  conflict_id: body.conflict_id,
+  resolution_id: body.resolution_id,
+  state,
+  code,
+});
+const forgetResolutions = () => {
+  sql(replica, "DELETE FROM roadmap_lot_pending_resolutions");
+  relayAnswer = null;
+};
+const later = () => Response.json({ error: "later" }, { status: 503 });
+
+test(
+  "a replica lists the open lot conflicts of a project as pulled summaries and reads one in detail from the bound upstream",
+  async () => {
+    const { lot, card, conflict } = await conflicted();
+    const here = meta(replica, "broker_id");
+    const settled = upstreamConflict(lot, card);
+    sql(upstream, "UPDATE roadmap_sync_conflicts SET resolution_id = 'resolved-elsewhere' WHERE conflict_id = ?", settled);
+    await until("the closed summary arrives", () =>
+      holds(replica, "roadmap_lot_upstream_conflicts", "state = 'resolved' AND conflict_id", settled)
+    );
+
+    const listed = await conflictsHere();
+    const detail = await conflictsHere({ conflict_id: conflict });
+
+    expect([listed.lot_conflicts_source, listed.broker_id, listed.items, listed.complete]).toEqual(["pulled", here, [], true]);
+    expect(listed.lot_conflicts).toContainEqual(
+      expect.objectContaining({ conflict_id: conflict, project_key: PK, lot_ids: [lot], state: "open" })
+    );
+    expect((listed.lot_conflicts as Answer[]).filter((one) => one.state !== "open")).toEqual([]);
+    expect([detail.lot_conflicts_source, detail.broker_id, detail.items]).toEqual(["upstream", here, []]);
+    expect(detail.lot_conflicts).toEqual([await principalDetail(conflict)]);
+    expect((detail.lot_conflicts as Answer[])[0]!.current[0].upstream_rev).toBe(upstreamRev(lot));
+    expect(rows(replica, "SELECT COUNT(*) AS n FROM roadmap_sync_conflicts")).toEqual([{ n: 0 }]);
+  },
+  SLOW
+);
+
+test(
+  "the detail of a conflict between two copies of one fact keeps its copies, none naming an operator",
+  async () => {
+    const lot = upstreamLot();
+    const settled = {
+      ...startFact(lot),
+      kind: "settle",
+      frontier: undefined,
+      payload: {
+        sends: [{ origin_broker_id: "broker-origin-1", operator_id: "operator-kept", operation_id: "op-1", card_id: "card-1" }],
+      },
+    };
+    const sent = {
+      ...startFact(lot),
+      kind: "send",
+      frontier: undefined,
+      payload: { operator_id: "operator-hidden", operation_id: "op-1", card_id: "card-1" },
+    };
+    for (const fact of [sent, settled]) {
+      await call("/roadmap/sync/push", { replica_id: "replica-seed-0001", facts: [fact] });
+      await call("/roadmap/sync/push", { replica_id: "replica-seed-0002", facts: [{ ...fact, parents: ["another"] }] });
+    }
+    for (const fact of [sent, settled]) {
+      const conflict = `fact:${fact.fact_id}`;
+      await until("the summary of the fact conflict arrives", () => replicaHasConflict(conflict));
+
+      const [detail] = (await conflictsHere({ conflict_id: conflict })).lot_conflicts as Answer[];
+
+      expect([detail!.unreadable, detail!.branches.length]).toEqual([0, 2]);
+      expect(detail).toEqual(await principalDetail(conflict));
+
+      const genuine = await call("/roadmap/sync/conflicts", { project_key: PK, lot_offline_protocol: 1, conflict_id: conflict });
+      const [read] = genuine.lot_conflicts as Answer[];
+      const branches = (read!.branches as Answer[]).map((branch) => ({
+        ...branch,
+        fact: {
+          ...branch.fact,
+          instance_token: "leaked",
+          payload: { ...branch.fact.payload, operator_id: "leaked" },
+        },
+      }));
+      conflictAnswer = () => Response.json({ ...genuine, lot_conflicts: [{ ...read, branches }] });
+      const altered = await conflictsHere({ conflict_id: conflict });
+      conflictAnswer = null;
+      expect([altered.lot_conflicts_source, JSON.stringify(altered).includes("leaked")]).toEqual(["upstream", false]);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a detail the bound upstream does not give is answered with the pulled summary",
+  async () => {
+    const { conflict } = await conflicted();
+    const genuine = await call("/roadmap/sync/conflicts", { project_key: PK, lot_offline_protocol: 1, conflict_id: conflict });
+    const [read] = genuine.lot_conflicts as Answer[];
+    const altered = (over: Answer) => () => Response.json({ ...genuine, lot_conflicts: [{ ...read, ...over }] });
+    const summary = (await conflictsHere()).lot_conflicts.find((one: Answer) => one.conflict_id === conflict);
+
+    for (const [what, answer] of [
+      ["no answer", later],
+      ["another broker", () => Response.json({ ...genuine, broker_id: "broker-somebody-else" })],
+      ["another conflict", altered({ conflict_id: randomUUID() })],
+      ["another project", altered({ project_key: "github.com/vocsap/elsewhere" })],
+      ["a revision that is no number", altered({ current: [{ ...read!.current[0], upstream_rev: "1" }] })],
+      ["a snapshot out of grammar", altered({ current: [{ ...read!.current[0], snapshot: { name: "x" } }] })],
+      ["no default queue revision", altered({ default_queue_rev: null })],
+    ] as [string, () => Response][]) {
+      conflictAnswer = answer;
+      const served = await conflictsHere({ conflict_id: conflict });
+      expect([what, served.lot_conflicts_source, served.lot_conflicts]).toEqual([what, "pulled", [summary]]);
+    }
+    conflictAnswer = altered({ instance_token: "leaked", current: [{ ...read!.current[0], instance_token: "leaked" }] });
+    const served = await conflictsHere({ conflict_id: conflict });
+    expect(served.lot_conflicts_source).toBe("upstream");
+    expect(JSON.stringify(served)).not.toContain("leaked");
+    conflictAnswer = null;
+
+    await expect(conflictsHere({ conflict_id: randomUUID() })).rejects.toThrow("answered 404");
+    rewrite = withoutOfflineLots;
+    await furtherPulls(2);
+    expect((await conflictsHere({ conflict_id: conflict })).lot_conflicts_source).toBe("pulled");
+    rewrite = null;
+  },
+  SLOW
+);
+
+test(
+  "a decision is recorded pending, applies nothing here, and leaves with the same bytes until the upstream settles it",
+  async () => {
+    const { lot, card, conflict } = await conflicted();
+    const body = await decided(conflict);
+    relayAnswer = later;
+
+    expect(await resolveAt(replica, body)).toEqual(pendingAnswer(body));
+    await sentTimes(body.resolution_id, 3);
+
+    expect([conflictOf(lot), proposalOf(lot)?.name, lotRow(replica, lot)?.name, lotRow(upstream, lot)?.name]).toEqual([
+      conflict,
+      "ours",
+      "ours",
+      "theirs",
+    ]);
+    expect((await conflictsHere()).lot_conflicts).toContainEqual(expect.objectContaining({ conflict_id: conflict, state: "open" }));
+    expect(await waiting()).toEqual([waitingEntry(body, "pending", null)]);
+    const { project_key, revision, resolution_id, resolution } = body;
+    const bodies = resolutionBodies(resolution_id);
+    expect([new Set(bodies).size, JSON.parse(bodies[0]!)]).toEqual([
+      1,
+      {
+        replica_id: replicaId,
+        expected_broker_id: upstreamBrokerId,
+        lot_resolution: { project_key, conflict_id: conflict, revision, resolution_id, resolution },
+      },
+    ]);
+
+    expect(await resolveAt(replica, body)).toEqual(pendingAnswer(body, true));
+    expect(await refusedHere({ ...body, resolution_id: randomUUID() })).toEqual([409, "lot_resolution_pending"]);
+    expect(await refusedHere({ ...body, revision: revision + 1 })).toEqual([409, "lot_resolution_reused"]);
+    expect(await waiting()).toEqual([waitingEntry(body, "pending", null)]);
+
+    relayAnswer = null;
+    await until("the lot leaves its conflict", () => conflictOf(lot) === null);
+    await until("the resolved lot arrives", () => lotRow(replica, lot)?.name === "settled" && places(card)[0]![0] === null);
+    await caughtUp(lot);
+
+    expect([proposalOf(lot), stateOf(lot)!.base, stateOf(lot)!.remote, places(card)]).toEqual([
+      null,
+      { kind: "known", upstream_rev: upstreamRev(lot), snapshot: expect.objectContaining({ name: "settled", members: [] }) },
+      null,
+      [[null, null]],
+    ]);
+    expect(await waiting()).toEqual([]);
+    expect(rows(upstream, "SELECT resolution_id FROM roadmap_sync_conflicts WHERE conflict_id = ?", conflict)).toEqual([
+      { resolution_id },
+    ]);
+    expect(new Set(resolutionBodies(resolution_id)).size).toBe(1);
+  },
+  SLOW
+);
+
+test(
+  "the upstream's answer alone shows no conflict resolved: only a pulled summary does",
+  async () => {
+    const { lot, conflict } = await conflicted();
+    const body = await decided(conflict);
+    relayAnswer = () =>
+      Response.json({
+        resolution_id: body.resolution_id,
+        conflict_id: conflict,
+        outcome: "resolved",
+        broker_id: upstreamBrokerId,
+        lots: [],
+        items: [],
+        replayed: false,
+      });
+
+    await resolveAt(replica, body);
+    await until("the decision is settled", () => resolutionBodies(body.resolution_id).length === 1);
+    await furtherPulls(3);
+
+    expect([await waiting(), conflictOf(lot), proposalOf(lot)?.name, lotRow(replica, lot)?.name]).toEqual([
+      [],
+      conflict,
+      "ours",
+      "ours",
+    ]);
+    expect((await conflictsHere()).lot_conflicts).toContainEqual(expect.objectContaining({ conflict_id: conflict, state: "open" }));
+    expect(resolutionBodies(body.resolution_id).length).toBe(1);
+    forgetResolutions();
+  },
+  SLOW
+);
+
+test(
+  "an answer that settles nothing leaves the decision pending",
+  async () => {
+    const { conflict } = await conflicted();
+    const body = await decided(conflict);
+    const resolved = { resolution_id: body.resolution_id, conflict_id: conflict, outcome: "resolved", lots: [], items: [] };
+    const bound = () => ({ broker_id: upstreamBrokerId });
+    for (const [what, status, answer] of [
+      ["a failure", 500, bound()],
+      ["a success of another broker", 200, { ...resolved, broker_id: "broker-somebody-else" }],
+      ["a success naming no broker", 200, resolved],
+      ["a success for another resolution", 200, { ...resolved, ...bound(), resolution_id: randomUUID() }],
+      ["a refusal of another broker", 409, { code: "lot_conflict_stale", broker_id: "broker-somebody-else" }],
+      ["a mismatch", 409, { code: "lot_broker_mismatch", broker_id: "broker-somebody-else" }],
+      ["an upstream with offline lots off", 400, { code: "lot_offline_unsupported", ...bound() }],
+      ["a refused credential", 401, { error: "unauthorized" }],
+      ["a refusal with no code", 404, bound()],
+    ] as [string, number, Answer][]) {
+      sql(replica, "DELETE FROM roadmap_lot_pending_resolutions");
+      const sent = { ...body, resolution_id: randomUUID() };
+      relayAnswer = (request) =>
+        Response.json(
+          "resolution_id" in answer && what !== "a success for another resolution"
+            ? { ...answer, resolution_id: request.lot_resolution.resolution_id }
+            : answer,
+          { status }
+        );
+      await resolveAt(replica, sent);
+      await sentTimes(sent.resolution_id, 2);
+      expect([what, await waiting()]).toEqual([what, [waitingEntry(sent, "pending", null)]]);
+    }
+    forgetResolutions();
+  },
+  SLOW
+);
+
+test(
+  "a refusal of the upstream is shown with its code, sent no further, and gives way to the next decision",
+  async () => {
+    const { lot, conflict } = await conflicted();
+    const body = await decided(conflict);
+    const stale = { ...body, revision: body.revision + 1, resolution_id: randomUUID() };
+    const refused = () => until("the refusal is shown", () => holds(replica, "roadmap_lot_pending_resolutions", "refused IS NOT NULL AND conflict_id", conflict));
+
+    await resolveAt(replica, stale);
+    await refused();
+    await furtherPulls(3);
+
+    expect([await waiting(), resolutionBodies(stale.resolution_id).length, conflictOf(lot)]).toEqual([
+      [waitingEntry(stale, "refused", "lot_conflict_stale")],
+      1,
+      conflict,
+    ]);
+    expect(await resolveAt(replica, stale)).toEqual(pendingAnswer(stale));
+    await refused();
+    expect(resolutionBodies(stale.resolution_id).length).toBe(2);
+
+    relayAnswer = () => Response.json({ error: "too large" }, { status: 413 });
+    const large = { ...body, resolution_id: randomUUID() };
+    expect(await resolveAt(replica, large)).toEqual(pendingAnswer(large));
+    await refused();
+    expect(await waiting()).toEqual([waitingEntry(large, "refused", "lot_resolution_too_large")]);
+
+    relayAnswer = null;
+    expect(await resolveAt(replica, body)).toEqual(pendingAnswer(body));
+    await until("the lot leaves its conflict", () => conflictOf(lot) === null);
+    await until("nothing waits", () => !holds(replica, "roadmap_lot_pending_resolutions", "conflict_id", conflict));
+  },
+  SLOW
+);
+
+test(
+  "a conflict resolved on the upstream by another path releases its lot, and the decision waiting here is shown refused",
+  async () => {
+    const { lot, conflict } = await conflicted();
+    const body = await decided(conflict);
+    relayAnswer = later;
+    await resolveAt(replica, body);
+
+    expect((await resolveAt(upstream, await decided(conflict, upstream)))[0]).toBe(200);
+    await until("the lot leaves its conflict", () => conflictOf(lot) === null);
+    await caughtUp(lot);
+    expect([proposalOf(lot), lotRow(replica, lot)?.name, await waiting()]).toEqual([
+      null,
+      "settled",
+      [waitingEntry(body, "pending", null)],
+    ]);
+
+    relayAnswer = null;
+    await until("the refusal is shown", () => holds(replica, "roadmap_lot_pending_resolutions", "refused IS NOT NULL AND conflict_id", conflict));
+    expect(await waiting()).toEqual([waitingEntry(body, "refused", "lot_conflict_stale")]);
+    forgetResolutions();
+  },
+  SLOW
+);
+
+test(
+  "a lot whose conflict closes without moving it takes the upstream state set aside as its base",
+  async () => {
+    const { lot, conflict } = await conflicted();
+    await until("the upstream state is set aside", () => stateOf(lot)!.remote?.upstream_rev === upstreamRev(lot));
+
+    sql(upstream, "UPDATE roadmap_sync_conflicts SET resolution_id = 'resolved-elsewhere' WHERE conflict_id = ?", conflict);
+    await until("the lot leaves its conflict", () => conflictOf(lot) === null);
+    await furtherPulls(2);
+
+    expect([proposalOf(lot), stateOf(lot)!.base, stateOf(lot)!.remote, lotRow(replica, lot)?.name]).toEqual([
+      null,
+      { kind: "known", upstream_rev: upstreamRev(lot), snapshot: expect.objectContaining({ name: "theirs" }) },
+      null,
+      "theirs",
+    ]);
+  },
+  SLOW
+);
+
+test(
+  "a decision waits while the bound upstream is away",
+  async () => {
+    const { lot, conflict } = await conflicted();
+    const body = await decided(conflict);
+    rewrite = withoutOfflineLots;
+    await furtherPulls(2);
+
+    expect(await resolveAt(replica, body)).toEqual(pendingAnswer(body));
+    await furtherPulls(3);
+    expect([resolutionBodies(body.resolution_id), await waiting(), conflictOf(lot)]).toEqual([
+      [],
+      [waitingEntry(body, "pending", null)],
+      conflict,
+    ]);
+
+    rewrite = null;
+    await until("the lot leaves its conflict", () => conflictOf(lot) === null);
+    expect(await waiting()).toEqual([]);
+  },
+  SLOW
+);
+
+test(
+  "a lot follows a merged conflict to the surviving one, and keeps its proposal while an entry still waits",
+  async () => {
+    const { lot, card, conflict } = await conflicted();
+    const survivor = upstreamConflict(lot, card);
+    sql(upstream, "UPDATE roadmap_sync_conflicts SET merged_into = ? WHERE conflict_id = ?", survivor, conflict);
+    await until("the lot follows the merge", () => conflictOf(lot) === survivor);
+    expect(proposalOf(lot)?.name).toBe("ours");
+
+    holdLots();
+    await gesture("rename", { lot_id: lot, name: "made while held" });
+    const base = stateOf(lot)!.base;
+    sql(upstream, "UPDATE roadmap_sync_conflicts SET resolution_id = 'resolved-elsewhere' WHERE conflict_id = ?", survivor);
+    await until("the lot leaves its conflict", () => conflictOf(lot) === null);
+    await furtherPulls(2);
+
+    expect([proposalOf(lot)?.name, stateOf(lot)!.base, lotRow(replica, lot)?.name, journal().length]).toEqual([
+      "made while held",
+      base,
+      "made while held",
+      1,
+    ]);
+    forgetGestures();
+    sql(replica, "UPDATE roadmap_lot_sync_state SET local_state = NULL WHERE lot_id = ?", lot);
+    sendLots();
+  },
+  SLOW
+);
+
+test(
+  "a decision this broker can judge invalid is refused at once, and nothing is recorded or sent",
+  async () => {
+    const { conflict } = await conflicted();
+    const body = await decided(conflict);
+    const sent = relayed.filter((one) => one.path === RELAY).length;
+    // 501 changes of which neither list alone is past 500.
+    const ops = Array.from({ length: 201 }, (_, n) => ({ op: "remove", lot_id: "lot-0", ids: [`card-${n}`] }));
+    const renames = Array.from({ length: 300 }, (_, n) => ({ op: "rename", lot_id: `lot-${n}`, name: "renamed" }));
+
+    for (const [over, status, code] of [
+      [{ route: RELAY }, 403, "lot_resolution_misbound"],
+      [{ broker_id: upstreamBrokerId }, 403, "lot_resolution_misbound"],
+      [{ revision: 0 }, 400, "lot_resolution_invalid"],
+      [{ resolution_id: "short" }, 400, "lot_resolution_invalid"],
+      [{ conflict_id: "" }, 400, "lot_resolution_invalid"],
+      [{ project_key: PK.toUpperCase() }, 400, "lot_resolution_invalid"],
+      [{ resolution: { ...body.resolution, extra: true } }, 400, "lot_resolution_invalid"],
+      [{ resolution: { ...body.resolution, meta: renames, ops } }, 400, "lot_resolution_invalid"],
+    ] as [Answer, number, string][]) {
+      expect([over, await refusedHere({ ...body, ...over })]).toEqual([over, [status, code]]);
+    }
+    const unsigned = await fetch(`${replica.url}/roadmap/sync/resolve`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+      body: JSON.stringify({ ...body, by: "offline-seeder" }),
+    });
+    expect([unsigned.status, ((await unsigned.json()) as Answer).code]).toEqual([403, "lot_resolution_unproven"]);
+    // Sent by hand: the broker closes on an oversize body, which `fetch` may report as a reset.
+    const wide = await chunkedImport(replica, JSON.stringify(deckAuthored(body)).padEnd(2_097_153), "/roadmap/sync/resolve");
+    expect([/^HTTP\/1\.1 (\d{3})/.exec(wide)?.[1], /"code":"([a-z_]+)"/.exec(wide)?.[1]]).toEqual([
+      "413",
+      "lot_resolution_too_large",
+    ]);
+    await furtherPulls(2);
+
+    expect([await waiting(), relayed.filter((one) => one.path === RELAY).length]).toEqual([[], sent]);
+  },
+  SLOW
+);
+
+test(
+  "a card conflict is not resolved while the stored upstream rows may come from another broker",
+  async () => {
+    const card = await upstreamCard("diverged before the upstream changed");
+    await until("the card arrives", () => replicaHasCard(card));
+    refusedPushes.add(card);
+    sql(replica, "UPDATE roadmap_items SET title = 'mine' WHERE id = ?", card);
+    sql(upstream, "UPDATE roadmap_items SET title = 'theirs' WHERE id = ?", card);
+    await until("the card is in conflict", () => holds(replica, "roadmap_items", "sync_state = 'conflict' AND id", card));
+    rewrite = (answer) => void (answer.broker_id = "broker-somebody-else");
+    await until("the foreign page is seen", () => meta(replica, "lot_foreign_rows") === "1");
+
+    for (const choice of ["remote", "local", "merge_reopen"]) {
+      expect([choice, await refusedHere({ id: card, choice })]).toEqual([choice, [409, "lot_upstream_foreign"]]);
+    }
+    expect(placed(card)?.title).toBe("mine");
+
+    rewrite = null;
+    await until("the bound upstream is read whole again", () => meta(replica, "lot_foreign_rows") === "0");
+    expect((await resolveAt(replica, { id: card, choice: "remote" }))[0]).toBe(200);
+    expect(placed(card)?.title).toBe("theirs");
+    refusedPushes.clear();
+  },
+  SLOW
+);
+
+test(
+  "with the flag off a replica records no lot resolution, serves no lot conflict and refuses no card resolution",
+  async () => {
+    const body = {
+      target: "lot_conflict",
+      route: "/roadmap/sync/resolve",
+      broker_id: meta(plain, "broker_id"),
+      project_key: PK,
+      conflict_id: "conflict-unread",
+      revision: 1,
+      resolution_id: randomUUID(),
+      resolution: { lots: [], meta: [], ops: [] },
+    };
+    expect(await resolveAt(plain, body)).toEqual([400, { error: "id is required" }]);
+    expect(await resolveAt(plain, { ...body, padding: "x".repeat(2_097_152) })).toEqual([400, { error: "id is required" }]);
+    expect(Object.keys(await conflictsHere({}, plain))).toEqual(["items"]);
+    expect(Object.keys(await conflictsHere({ conflict_id: "conflict-unread" }, plain))).toEqual(["items"]);
+    expect(Object.keys(await syncStatus(plain))).not.toContain("lot_offline");
+
+    const card = await upstreamCard("arbitrated with the flag off");
+    await until("the card reaches the unflagged replica", () => holds(plain, "roadmap_items", "id", card));
+    sql(plain, "UPDATE roadmap_items SET sync_state = 'conflict', sync_remote = NULL WHERE id = ?", card);
+    sql(plain, "INSERT INTO roadmap_sync_meta (key, value) VALUES ('lot_foreign_rows', '1')");
+    expect(await resolveAt(plain, { id: card, choice: "remote" })).toEqual([
+      409,
+      { error: "the stored upstream row is unreadable, cannot resolve" },
+    ]);
+    sql(plain, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_foreign_rows'");
+    sql(plain, "UPDATE roadmap_items SET sync_state = 'clean' WHERE id = ?", card);
+    expect(rows(plain, "SELECT COUNT(*) AS n FROM roadmap_lot_pending_resolutions")).toEqual([{ n: 0 }]);
   },
   SLOW
 );
