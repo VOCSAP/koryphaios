@@ -926,12 +926,20 @@ export interface RoadmapSyncPushConflict {
  * hash of its payload. A rank operation depends on `expected_queue_rev` alone,
  * never on the content revision of the cards it moves.
  */
-export interface RoadmapQueueDeltaRequest {
+export interface RoadmapQueueDeltaRequest extends RoadmapSyncTarget {
   replica_id: string;
   project_key: string;
   mutation_id: string;
   expected_queue_rev: number;
   ops: QueueDeltaOp[];
+}
+
+/**
+ * A replica with offline lots names the upstream it means. Another broker refuses with 409
+ * `lot_broker_mismatch`, and every answer to a request naming one carries the answering `broker_id`.
+ */
+export interface RoadmapSyncTarget {
+  expected_broker_id?: string;
 }
 
 export interface RoadmapQueueDeltaResponse {
@@ -962,7 +970,7 @@ export interface RoadmapQueueDeltaConflict {
  * The queue mutation across several lots, on the same route: `version` tells the
  * two envelopes apart. `lots` lists exactly the lots the operations touch.
  */
-export interface RoadmapLotQueueDeltaRequest {
+export interface RoadmapLotQueueDeltaRequest extends RoadmapSyncTarget {
   replica_id: string;
   project_key: string;
   mutation_id: string;
@@ -995,7 +1003,7 @@ export interface RoadmapLotQueueDeltaConflict {
  * one entry per named lot touched, plus `{ lot_id: "default", expected_queue_rev? }`
  * when the default queue is touched.
  */
-export interface RoadmapLotMutationRequest {
+export interface RoadmapLotMutationRequest extends RoadmapSyncTarget {
   replica_id: string;
   project_key: string;
   mutation_id: string;
@@ -1060,7 +1068,7 @@ export interface RoadmapQueueOutboxRefusal {
 
 export type RoadmapSyncLockAction = "claim" | "release";
 
-export interface RoadmapSyncLockRequest {
+export interface RoadmapSyncLockRequest extends RoadmapSyncTarget {
   replica_id: string;
   id: string;
   action: RoadmapSyncLockAction;

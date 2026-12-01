@@ -934,6 +934,26 @@ test("push is refused on a card the upstream work-locks for a holder this replic
     JSON.stringify([contested.body, foreignRelease.body]),
     "neither sync/lock reply holds the holder's token value"
   ).not.toContain(heldToken!);
+  const misdirected = await post(`${b.url}/roadmap/sync/lock`, {
+    replica_id: R1,
+    id: held.body.item.id,
+    action: "claim",
+    owner: { peer_id: "agent-remote", group_id: "default" },
+    expected_broker_id: "broker-somebody-else",
+  });
+  const ownId = (misdirected.body as { broker_id: string }).broker_id;
+  const named = await post(`${b.url}/roadmap/sync/lock`, {
+    replica_id: R1,
+    id: held.body.item.id,
+    action: "claim",
+    owner: { peer_id: "agent-remote", group_id: "default" },
+    expected_broker_id: ownId,
+  });
+  expect([misdirected.status, named.status]).toEqual([409, 409]);
+  expect(
+    JSON.stringify([misdirected.body, named.body]),
+    "neither a refusal for another broker nor a named reply holds the holder's token value"
+  ).not.toContain(heldToken!);
 
   // The lock THIS replica relays is not somebody else's: its own agent's
   // edits keep flowing while it holds the card.
@@ -1392,6 +1412,85 @@ test("a replicated write carries content and never locks; a relayed claim still 
     "inactive",
     undefined,
   ]);
+}, 20_000);
+
+test("a sync request naming a broker is judged on that name before anything else, and answered with this one's", async () => {
+  const b = shared;
+  const db = openBrokerDb(b.dbPath, { readonly: true });
+  const ownId = (db.query("SELECT value FROM roadmap_sync_meta WHERE key = 'broker_id'").get() as { value: string }).value;
+  const OTHER = "broker-somebody-else";
+  const created = await post<UpsertRes>(`${b.url}/roadmap/upsert`, {
+    project_key: PK,
+    by: "agent-seed",
+    title: "named broker",
+  });
+  const id = created.body.item.id;
+  type Named = { error?: string; code?: string; broker_id?: string; scope?: string; released?: boolean; replayed?: boolean };
+  const lock = (action: "claim" | "release", extra: Record<string, unknown> = {}, card = id) =>
+    post<Named>(`${b.url}/roadmap/sync/lock`, {
+      replica_id: R1,
+      id: card,
+      action,
+      owner: { peer_id: "agent-a", group_id: "default" },
+      ...extra,
+    });
+  const columns = () =>
+    db.query("SELECT locked, locked_by, lock_relay, lock_contested_by, rev, queue FROM roadmap_items WHERE id = ?").get(id);
+  const receipts = (mutation: string) =>
+    db.query("SELECT 1 FROM roadmap_queue_receipts WHERE mutation_id = ?").all(mutation).length;
+  const mismatch = (res: { status: number; body: Named }) => [res.status, res.body.code, res.body.broker_id];
+  const refused = [409, "lot_broker_mismatch", ownId];
+
+  const before = columns();
+  expect(mismatch(await lock("claim", { expected_broker_id: OTHER }))).toEqual(refused);
+  expect(mismatch(await lock("release", { expected_broker_id: OTHER }, "no-such-card"))).toEqual(refused);
+  expect(mismatch(await lock("claim", { expected_broker_id: null }))).toEqual(refused);
+  // Judged ahead of the request's own shape.
+  expect(mismatch(await lock("claim", { expected_broker_id: OTHER, replica_id: "!" }))).toEqual(refused);
+  expect(columns()).toEqual(before);
+
+  const claimed = await lock("claim", { expected_broker_id: ownId });
+  expect([claimed.status, claimed.body.scope, claimed.body.broker_id]).toEqual([200, "global", ownId]);
+  const held = columns();
+  expect(mismatch(await lock("release", { expected_broker_id: OTHER }))).toEqual(refused);
+  expect(columns()).toEqual(held);
+  const unnamed = await lock("claim");
+  expect([unnamed.status, Object.keys(unnamed.body)]).toEqual([200, ["scope", "item"]]);
+  const contested = await lock("claim", { expected_broker_id: ownId, replica_id: R2 });
+  expect([contested.status, contested.body.scope, contested.body.broker_id]).toEqual([409, "contested", ownId]);
+  const unknown = await lock("claim", { expected_broker_id: ownId }, "no-such-card");
+  expect([unknown.status, unknown.body.broker_id]).toEqual([404, ownId]);
+  expect(Object.keys((await lock("claim", {}, "no-such-card")).body)).toEqual(["error"]);
+  expect((await lock("release", { expected_broker_id: ownId })).body.released).toBe(true);
+
+  const quoted =
+    (
+      db.query("SELECT rev FROM roadmap_queue_state WHERE project_key = ? AND lot_id = 'default'").get(PK) as {
+        rev: number;
+      } | null
+    )?.rev ?? 0;
+  const delta = (mutation_id: string, extra: Record<string, unknown>) =>
+    post<Named>(`${b.url}/roadmap/sync/queue-delta`, {
+      replica_id: R1,
+      project_key: PK,
+      mutation_id,
+      expected_queue_rev: quoted,
+      ops: [{ op: "place", ids: [id], at: "end" }],
+      ...extra,
+    });
+  const unqueued = columns();
+  expect(mismatch(await delta("named-delta-0001", { expected_broker_id: OTHER }))).toEqual(refused);
+  expect(mismatch(await delta("named-delta-0001", { expected_broker_id: OTHER, version: 2, lots: [] }))).toEqual(refused);
+  expect([columns(), receipts("named-delta-0001")]).toEqual([unqueued, 0]);
+
+  const first = await delta("named-delta-0002", {});
+  expect([first.status, "broker_id" in first.body]).toEqual([200, false]);
+  const retried = await delta("named-delta-0002", { expected_broker_id: ownId });
+  expect([retried.status, retried.body.replayed, retried.body.broker_id]).toEqual([200, true, ownId]);
+  expect(mismatch(await delta("named-delta-0002", { expected_broker_id: OTHER }))).toEqual(refused);
+  const stale = await delta("named-delta-0003", { expected_broker_id: ownId });
+  expect([stale.status, stale.body.broker_id]).toEqual([409, ownId]);
+  db.close();
 }, 20_000);
 
 test("lock relay: claim, re-assert, contested annotation, and who may release", async () => {

@@ -449,6 +449,7 @@ import type {
   RoadmapSyncConflictsRequest,
   RoadmapSyncConflictsResponse,
   RoadmapSyncContent,
+  RoadmapSyncLockAction,
   RoadmapSyncLockClaimResponse,
   RoadmapSyncLockInactiveResponse,
   RoadmapSyncLockReleaseResponse,
@@ -9990,6 +9991,24 @@ function requireBrokerToken(route: string): { error: string; status: number } | 
   };
 }
 
+type OtherBrokerRefusal = { error: string; status: 409; code: "lot_broker_mismatch" };
+
+/**
+ * Refuses a request whose replica meant another broker, ahead of any read or write for it. Judged
+ * whenever the request names one, this broker's offline flag aside: ignoring the name would apply the request.
+ */
+function refuseOtherBroker(route: string, expected: unknown): OtherBrokerRefusal | null {
+  if (expected === undefined || expected === BROKER_ID) return null;
+  log.warn(`${route}: refused (409 lot_broker_mismatch), the request is meant for another broker`);
+  return { error: `${route}: this request is meant for another broker`, status: 409, code: "lot_broker_mismatch" };
+}
+
+/** A request naming the broker it is meant for is answered with this broker's own id, refusals included. */
+function namedAnswer(request: unknown, answer: object, status = 200): Response {
+  const named = (Object(request) as { expected_broker_id?: unknown }).expected_broker_id !== undefined;
+  return Response.json(named ? { ...answer, broker_id: BROKER_ID } : answer, { status });
+}
+
 /**
  * The two replica-only routes. 409, not 400: the request is well-formed and
  * the caller is entitled to it, the deployment simply has no replication state
@@ -11637,7 +11656,9 @@ function queueRev(projectKey: string): number {
  * No `content_rev` is read: a rank move depends on the queue, not on what the
  * cards say.
  */
-function handleRoadmapQueueDelta(body: RoadmapQueueDeltaRequest): QueueDeltaResult | LotQueueDeltaResult | LotMutationResult {
+function handleRoadmapQueueDelta(
+  body: RoadmapQueueDeltaRequest
+): QueueDeltaResult | LotQueueDeltaResult | LotMutationResult | OtherBrokerRefusal {
   const route = "/roadmap/sync/queue-delta";
   const refused = refuseWhenReplica(route);
   if (refused) return refused;
@@ -11646,6 +11667,8 @@ function handleRoadmapQueueDelta(body: RoadmapQueueDeltaRequest): QueueDeltaResu
   const unauthenticated = requireBrokerToken(route);
   if (unauthenticated) return unauthenticated;
   if (typeof body !== "object" || body === null) return { error: "body must be an object", status: 400 };
+  const misdirected = refuseOtherBroker(route, body.expected_broker_id);
+  if (misdirected) return misdirected;
   const replicaId = syncReplicaId(body.replica_id);
   if (typeof replicaId !== "string") return replicaId;
   const projectKey = typeof body.project_key === "string" ? body.project_key : "";
@@ -12046,7 +12069,9 @@ const LOT_DELTA_BODY_MAX = 2_097_152;
 /** Also what one conflict branch holds, so it stays well under the bound of a conflict. */
 const LOT_DELTA_TEXT_MAX = 1_048_576;
 const LOT_CONFLICT_BYTES_MAX = 4_194_304;
-const LOT_MUTATION_KEYS = ["replica_id", "project_key", "mutation_id", "version", "lots", "meta", "ops"];
+const LOT_MUTATION_KEYS = [
+  "replica_id", "project_key", "mutation_id", "version", "lots", "meta", "ops", "expected_broker_id",
+];
 
 type LotMutationRefusal = {
   error: string;
@@ -12990,7 +13015,7 @@ type SyncLockResult =
   | { ok: true; release: RoadmapSyncLockReleaseResponse }
   | { ok: false; contested: RoadmapSyncLockClaimResponse }
   | { ok: false; inactive: RoadmapSyncLockInactiveResponse }
-  | { error: string; status: number };
+  | { error: string; status: number; code?: OtherBrokerRefusal["code"] };
 
 /**
  * The upstream half of the lock relay. A relayed lock keeps the agent's
@@ -13005,6 +13030,8 @@ function handleRoadmapSyncLock(body: RoadmapSyncLockRequest): SyncLockResult {
   if (notAnUpstream) return notAnUpstream;
   const unauthenticated = requireBrokerToken("/roadmap/sync/lock");
   if (unauthenticated) return unauthenticated;
+  const misdirected = refuseOtherBroker("/roadmap/sync/lock", body.expected_broker_id);
+  if (misdirected) return misdirected;
   const replicaId = syncReplicaId(body.replica_id);
   if (typeof replicaId !== "string") return replicaId;
   if (body.action !== "claim" && body.action !== "release") {
@@ -14320,6 +14347,21 @@ function fromBoundUpstream(brokerId: string | null): boolean {
 /** True while the last page applied came from another upstream than the bound one. */
 const lotPlacesWithheld = (): boolean => syncMetaGet("lot_places_withheld") === "1";
 
+/**
+ * The broker a request of this replica is meant for: the one its lots were read from. Empty with the
+ * flag off or before any binding, which leaves the request as any replica sends it.
+ */
+function expectedUpstream(): { expected_broker_id?: string } {
+  const bound = LOT_OFFLINE_REPLICA ? syncMetaGet("lot_upstream_broker_id") : null;
+  return bound === null ? {} : { expected_broker_id: bound };
+}
+
+/** False for an answer another broker may have given, which consumes nothing here. */
+function answersFor(request: { expected_broker_id?: string }, answer: unknown): boolean {
+  const { expected_broker_id } = request;
+  return expected_broker_id === undefined || (Object(answer) as { broker_id?: unknown }).broker_id === expected_broker_id;
+}
+
 /** Run in the transaction that applies the page, so that no cursor moves apart from what it covers. */
 function storeLotObservations(page: LotPullPage): void {
   for (const { fact, text } of page.facts) {
@@ -14411,8 +14453,10 @@ function applyPulledPage(
     // The cursor advances in the same transaction as the rows it covers: a
     // crash between the two would otherwise skip a page for good.
     setUpstreamCursor(String(nextRev));
-    if (offline && !takesPlaces) syncMetaSet("lot_places_withheld", "1");
-    else if (offline && lotPlacesWithheld()) {
+    if (offline && !takesPlaces) {
+      syncMetaSet("lot_places_withheld", "1");
+      syncMetaSet("lot_foreign_rows", "1");
+    } else if (offline && lotPlacesWithheld()) {
       syncMetaSet("lot_places_withheld", "0");
       // The cards pulled meanwhile are behind the cursor without their places.
       restartUpstreamPull("the upstream the lots here were read from is back");
@@ -14423,7 +14467,10 @@ function applyPulledPage(
       takeLotPage(offline!.reading, lots);
     }
     if (isFinal) {
-      if (lots) dropListedTombstones(offline!.reading.states);
+      if (lots) {
+        dropListedTombstones(offline!.reading.states);
+        syncMetaSet("lot_foreign_rows", "0");
+      }
       const listed = takesPlaces ? adoptUpstreamAnnouncement(page) : null;
       // Bases and purges are judged on a whole reading alone.
       if (lots && listed) {
@@ -14454,6 +14501,8 @@ const unreadableSyncRemotes = new Set<string>();
  * upstream since the base resolves 'local', the operator's own answer.
  */
 function resolveStaleConflicts(): void {
+  // A stored upstream row may carry another broker's lock holder until a whole reading of the bound one.
+  if (LOT_OFFLINE_REPLICA && syncMetaGet("lot_foreign_rows") === "1") return;
   const rows = db
     .query(
       `SELECT * FROM roadmap_items
@@ -15475,7 +15524,8 @@ async function sendQueueMutation(head: QueueOutboxRow): Promise<void> {
       [expected, expectedByLot, entry.seq]
     );
   }
-  const envelope = { replica_id: REPLICA_ID, project_key: entry.project_key, mutation_id: entry.mutation_id };
+  const target = expectedUpstream();
+  const envelope = { replica_id: REPLICA_ID, project_key: entry.project_key, mutation_id: entry.mutation_id, ...target };
   const lotRevs = byLot ? (JSON.parse(expectedByLot!) as Record<string, number>) : {};
   const res = await upstreamPost<
     RoadmapQueueDeltaResponse | (Partial<RoadmapLotQueueDeltaConflict> & { error?: string; op_index?: number }) | null
@@ -15490,6 +15540,12 @@ async function sendQueueMutation(head: QueueOutboxRow): Promise<void> {
         }
       : { ...envelope, expected_queue_rev: expected, ops }
   );
+  if (res.status < 500 && !answersFor(target, res.body)) {
+    throw new QueueDeliveryError(
+      `queue-delta for mutation ${entry.mutation_id}: held, the answer (${res.status}) does not name the upstream the lots here were read from: ${upstreamErrorText(res.body)}`,
+      res.status
+    );
+  }
   if (res.status === 200) {
     const answer = res.body as RoadmapQueueDeltaResponse | null;
     if (!answer || !Array.isArray(answer.items) || answer.mutation_id !== entry.mutation_id) {
@@ -15766,6 +15822,16 @@ async function syncLockPass(): Promise<void> {
   for (const id of [...syncRefusedLocks.keys()]) {
     if (!asserted.has(id)) syncRefusedLocks.delete(id);
   }
+  const target = expectedUpstream();
+  // A 5xx consumes nothing and fails the pass, whoever sent it.
+  const heldAnswer = (id: string, action: RoadmapSyncLockAction, res: { status: number; body: unknown }): boolean => {
+    if (res.status >= 500 || answersFor(target, res.body)) return false;
+    noteRefusedLock(
+      id,
+      `lock ${action} on card ${id} held, the answer (${res.status}) does not name the upstream the lots here were read from`
+    );
+    return true;
+  };
   for (const claim of claims) {
     if (!claim.locked_by) {
       log.warn(`roadmap sync: card ${claim.id} is locked with no owner, no upstream claim sent`);
@@ -15776,7 +15842,9 @@ async function syncLockPass(): Promise<void> {
       id: claim.id,
       action: "claim",
       owner: { peer_id: claim.locked_by, group_id: claim.locked_group },
+      ...target,
     });
+    if (heldAnswer(claim.id, "claim", res)) continue;
     if (res.status === 200) {
       syncRefusedLocks.delete(claim.id);
       setLockScope(claim.id, "global");
@@ -15828,7 +15896,9 @@ async function syncLockPass(): Promise<void> {
       id: pending.id,
       action: "release",
       owner: { peer_id: pending.lock_release_owner, group_id: null },
+      ...target,
     });
+    if (heldAnswer(pending.id, "release", res)) continue;
     if (res.status === 200 || res.status === 404) {
       syncRefusedLocks.delete(pending.id);
       setLockScope(pending.id, null);
@@ -20693,10 +20763,10 @@ const server = Bun.serve<WsData>({
           const result = handleRoadmapQueueDelta(body as RoadmapQueueDeltaRequest);
           if ("error" in result) {
             const { status, ...errorBody } = result;
-            return Response.json(errorBody, { status });
+            return namedAnswer(body, errorBody, status);
           }
-          if (!result.ok) return Response.json(result.conflict, { status: 409 });
-          return Response.json(result.response);
+          if (!result.ok) return namedAnswer(body, result.conflict, 409);
+          return namedAnswer(body, result.response);
         }
         case "/roadmap/sync/lock": {
           const result = handleRoadmapSyncLock(body as RoadmapSyncLockRequest);
@@ -20704,14 +20774,11 @@ const server = Bun.serve<WsData>({
           // own error field INSIDE its body, and an `"error" in result` test
           // would drag it into the generic error shape.
           if (!("ok" in result)) {
-            return Response.json({ error: result.error }, { status: result.status });
+            const { status, ...errorBody } = result;
+            return namedAnswer(body, errorBody, status);
           }
-          if (!result.ok) {
-            return Response.json("inactive" in result ? result.inactive : result.contested, {
-              status: 409,
-            });
-          }
-          return Response.json("claim" in result ? result.claim : result.release);
+          if (!result.ok) return namedAnswer(body, "inactive" in result ? result.inactive : result.contested, 409);
+          return namedAnswer(body, "claim" in result ? result.claim : result.release);
         }
         case "/roadmap/sync/status":
           return Response.json(handleRoadmapSyncStatus());

@@ -48,7 +48,11 @@ const refusedPushes = new Set<string>();
 /** Run before the proxy forwards a pull of the flagged replica, while the upstream has yet to answer it. */
 let beforePull: (() => void | Promise<void>) | null = null;
 /** Answers the queue mutations of the flagged replica in place of the upstream. */
-let queueDeltaAnswer: (() => Response) | null = null;
+let queueDeltaAnswer: ((request: Answer) => Response) | null = null;
+/** The same for its lock claims and releases. */
+let lockAnswer: ((request: Answer) => Response) | null = null;
+/** The raw body of every queue mutation and lock request either replica sent. */
+const relayed: { path: string; body: string }[] = [];
 /** Where the flagged replica logs the rows it reads from the upstream card places and the lot facts. */
 const rowLogDir = mkdtempSync(join(tmpdir(), "lot-rows-"));
 const rowLog = join(rowLogDir, "rows.log");
@@ -181,8 +185,10 @@ beforeAll(async () => {
         return Response.json({ error: "refused for a test" }, { status: 400 });
       }
       if (url.pathname === "/roadmap/sync/pull" && body?.includes(replicaId)) await beforePull?.();
-      if (url.pathname === "/roadmap/sync/queue-delta" && body?.includes(replicaId) && queueDeltaAnswer) {
-        return queueDeltaAnswer();
+      if (url.pathname === "/roadmap/sync/queue-delta" || url.pathname === "/roadmap/sync/lock") {
+        relayed.push({ path: url.pathname, body: body! });
+        const fake = url.pathname === "/roadmap/sync/lock" ? lockAnswer : queueDeltaAnswer;
+        if (fake && body!.includes(replicaId)) return fake(JSON.parse(body!) as Answer);
       }
       const response = await fetch(`${upstream.url}${url.pathname}${url.search}`, {
         method: req.method,
@@ -711,6 +717,20 @@ test(
     const lot = upstreamLot();
 
     await until("the lot is adopted", () => replicaHasLot(lot));
+    const card = await upstreamCard("locked before any binding");
+    await until("the card arrives", () => replicaHasCard(card));
+    lockAnswer = () => Response.json({ scope: "global" });
+    sql(
+      replica,
+      "UPDATE roadmap_items SET locked = 1, locked_by = 'deck', locked_at = datetime('now'), lock_scope = 'local' WHERE id = ?",
+      card
+    );
+    await until("an answer naming none is taken", () =>
+      rows(replica, "SELECT 1 FROM roadmap_items WHERE id = ? AND lock_scope = 'global'", card).length === 1
+    );
+    expect(lockBodies(card)).toContain(claimBody(replicaId, card));
+    sql(replica, "UPDATE roadmap_items SET locked = 0, locked_by = NULL, locked_at = NULL, lock_scope = NULL WHERE id = ?", card);
+    lockAnswer = null;
     rewrite = null;
     await until("an upstream is bound again", () => meta(replica, "lot_upstream_broker_id") === upstreamBrokerId);
   },
@@ -1481,12 +1501,262 @@ test(
       [3, false],
     ]);
     expect(journal()[1]!.rev).toBe(adoptedDefaultRev());
-    queueDeltaAnswer = () => Response.json({ error: "conflict", reason: "queue_rev" }, { status: 409 });
+    queueDeltaAnswer = () =>
+      Response.json({ error: "conflict", reason: "queue_rev", broker_id: upstreamBrokerId }, { status: 409 });
     await until("the refused entry leaves", () => journal()[0]?.version === 3);
     await furtherPulls(2);
 
     expect([journal().map((entry) => entry.version), places(card)]).toEqual([[3], [[null, null]]]);
     queueDeltaAnswer = null;
+  },
+  SLOW
+);
+
+// --- Requests bound to the upstream the lots were read from ---
+
+const OTHER_BROKER = "broker-somebody-else";
+
+const relayedOf = (path: string, replica_id: string | null, card = ""): Answer[] =>
+  relayed
+    .filter((sent) => sent.path === path && sent.body.includes(card))
+    .map((sent) => JSON.parse(sent.body) as Answer)
+    .filter((request) => request.replica_id === replica_id);
+
+/**
+ * Waits for two further requests, the second sent once the answer to the first is dealt with, or for `consumed`,
+ * after which no request may follow.
+ */
+async function answeredAgain(path: string, card: string, consumed: () => boolean = () => false, from = replicaId) {
+  const target = relayedOf(path, from, card).length + 2;
+  await until(`two further requests to ${path}`, () => consumed() || relayedOf(path, from, card).length >= target);
+}
+
+test(
+  "a bound replica names its upstream in a queue mutation, and an answer naming another broker or none consumes nothing",
+  async () => {
+    forgetGestures();
+    const [card] = (await pulledCards("bound queue move")) as [string];
+    const receipt = (request: Answer, named: Answer) =>
+      Response.json({ mutation_id: request.mutation_id, payload_hash: "h", queue_rev: 1, replayed: false, items: [], ...named });
+    const refusal = (status: number, named: Answer) =>
+      Response.json({ error: "conflict", reason: "queue_rev", item_id: card, ...named }, { status });
+    const answers: [string, (request: Answer) => Response][] = [
+      ["an acknowledgement of another broker", (request) => receipt(request, { broker_id: OTHER_BROKER })],
+      ["an acknowledgement naming none", (request) => receipt(request, {})],
+      ["a refusal of another broker", () => refusal(409, { broker_id: OTHER_BROKER })],
+      ["a refusal naming none", () => refusal(409, {})],
+      ["a card refusal naming none", () => refusal(400, {})],
+    ];
+    // An outage keeps the entry whatever the code under test, so the state to compare with is taken under it.
+    queueDeltaAnswer = () => Response.json({ error: "later" }, { status: 503 });
+    await post(replica, "/roadmap/upsert", { project_key: PK, id: card, queue: 1, by: "offline-seeder" });
+    await until("the move is sent", () => journal()[0]?.sent_at != null);
+    const held = [journal(), places(card)];
+
+    for (const [name, answer] of answers) {
+      queueDeltaAnswer = answer;
+      await answeredAgain("/roadmap/sync/queue-delta", card, () => journal().length === 0);
+      expect([name, journal(), places(card)]).toEqual([name, ...held]);
+    }
+    expect(
+      new Set(relayedOf("/roadmap/sync/queue-delta", replicaId, card).map((request) => request.expected_broker_id))
+    ).toEqual(new Set([upstreamBrokerId]));
+
+    queueDeltaAnswer = null;
+    await until("the bound upstream takes the move", () => journal().length === 0);
+  },
+  SLOW
+);
+
+const localLock = (broker: TestBroker, id: string) =>
+  sql(
+    broker,
+    "UPDATE roadmap_items SET locked = 1, locked_by = 'deck', locked_at = datetime('now'), lock_scope = 'local' WHERE id = ?",
+    id
+  );
+const awaitRelease = (broker: TestBroker, id: string) =>
+  sql(
+    broker,
+    `UPDATE roadmap_items SET locked = 0, locked_by = NULL, locked_at = NULL, lock_scope = 'release_pending',
+       lock_release_owner = 'deck' WHERE id = ?`,
+    id
+  );
+const scopeOf = (broker: TestBroker, id: string) =>
+  rows<{ lock_scope: string | null }>(broker, "SELECT lock_scope FROM roadmap_items WHERE id = ?", id)[0]!.lock_scope;
+const claimBody = (replica_id: string | null, id: string) =>
+  JSON.stringify({ replica_id, id, action: "claim", owner: { peer_id: "deck", group_id: null } });
+const lockBodies = (card: string) =>
+  relayed.filter((sent) => sent.path === "/roadmap/sync/lock" && sent.body.includes(card)).map((sent) => sent.body);
+
+test(
+  "a lock answer naming another broker or none writes no lock scope and leaves a release pending",
+  async () => {
+    const [card] = (await pulledCards("bound lock")) as [string];
+    const answer = (status: number, body: Answer) => () => Response.json(body, { status });
+    const claims: [string, () => Response][] = [
+      ["a claim taken by another broker", answer(200, { scope: "global", broker_id: OTHER_BROKER })],
+      ["a claim taken by a broker naming none", answer(200, { scope: "global" })],
+      ["a contest of another broker", answer(409, { scope: "contested", broker_id: OTHER_BROKER })],
+      ["a contest naming none", answer(409, { scope: "contested" })],
+    ];
+    lockAnswer = claims[0]![1];
+    localLock(replica, card);
+    for (const [name, fake] of claims) {
+      lockAnswer = fake;
+      await answeredAgain("/roadmap/sync/lock", card);
+      expect([name, scopeOf(replica, card)]).toEqual([name, "local"]);
+    }
+    lockAnswer = answer(503, { error: "restarting" });
+    await answeredAgain("/roadmap/sync/lock", card);
+    // A 5xx fails the pass as an outage does: it is not noted as a lock held back.
+    expect(readFileSync(join(replica.env.CLAUDE_PEERS_LOG_DIR!, "broker.log"), "utf8")).not.toContain("held, the answer (503)");
+    lockAnswer = null;
+    await until("the bound upstream grants the claim", () => scopeOf(replica, card) === "global");
+    // A release made before the claimed row is pulled back would be overwritten by it.
+    await answeredAgain("/roadmap/sync/lock", card);
+
+    const releases: [string, () => Response][] = [
+      ["a release answered by another broker", answer(200, { released: true, item: null, broker_id: OTHER_BROKER })],
+      ["a release answered by a broker naming none", answer(200, { released: true, item: null })],
+      ["an unknown card of another broker", answer(404, { error: "unknown", broker_id: OTHER_BROKER })],
+      ["an unknown card of a broker naming none", answer(404, { error: "unknown" })],
+    ];
+    lockAnswer = releases[0]![1];
+    awaitRelease(replica, card);
+    for (const [name, fake] of releases) {
+      lockAnswer = fake;
+      await answeredAgain("/roadmap/sync/lock", card, () => scopeOf(replica, card) !== "release_pending");
+      expect([name, scopeOf(replica, card)]).toEqual([name, "release_pending"]);
+    }
+    expect(new Set(relayedOf("/roadmap/sync/lock", replicaId, card).map((request) => request.expected_broker_id))).toEqual(
+      new Set([upstreamBrokerId])
+    );
+
+    lockAnswer = null;
+    await until("the bound upstream takes the release", () => scopeOf(replica, card) === null);
+    expect(rows(upstream, "SELECT locked FROM roadmap_items WHERE id = ?", card)).toEqual([{ locked: 0 }]);
+  },
+  SLOW
+);
+
+test(
+  "with the flag off a replica names no upstream, and takes answers that name none",
+  async () => {
+    const card = await upstreamCard("unbound witness");
+    await until("the card reaches the unflagged replica", () => holds(plain, "roadmap_items", "id", card));
+    const plainId = meta(plain, "replica_id");
+    // As on a replica whose flag was on once: the stored binding alone names nobody.
+    sql(plain, "INSERT INTO roadmap_sync_meta (key, value) VALUES ('lot_upstream_broker_id', ?)", OTHER_BROKER);
+
+    await post(plain, "/roadmap/upsert", { project_key: PK, id: card, queue: 1, by: "offline-seeder" });
+    await until("the move is taken", () => rows(plain, "SELECT 1 FROM roadmap_queue_outbox").length === 0);
+    localLock(plain, card);
+    await until("the claim is taken", () => scopeOf(plain, card) === "global");
+    await answeredAgain("/roadmap/sync/lock", card, undefined, plainId!);
+    awaitRelease(plain, card);
+    await until("the release is taken", () => scopeOf(plain, card) === null);
+
+    expect(Object.keys(relayedOf("/roadmap/sync/queue-delta", plainId, card)[0]!)).toEqual([
+      "replica_id",
+      "project_key",
+      "mutation_id",
+      "expected_queue_rev",
+      "ops",
+    ]);
+    expect(lockBodies(card)).toContain(claimBody(plainId, card));
+    sql(plain, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
+  },
+  SLOW
+);
+
+test(
+  "a card conflict stays while the stored upstream row comes from another broker, until a whole reading of the bound one",
+  async () => {
+    forgetGestures();
+    const [card] = (await pulledCards("contested content")) as [string];
+    const upstreamLock = (locked: number) =>
+      sql(
+        upstream,
+        `UPDATE roadmap_items SET locked = ?1, locked_by = CASE ?1 WHEN 1 THEN 'deck' END,
+           locked_at = CASE ?1 WHEN 1 THEN datetime('now') END WHERE id = ?2`,
+        locked,
+        card
+      );
+    const stored = () =>
+      rows<{ sync_state: string; sync_base_rev: number; sync_remote: string | null }>(
+        replica,
+        "SELECT sync_state, sync_base_rev, sync_remote FROM roadmap_items WHERE id = ?",
+        card
+      )[0]!;
+    const storedLock = () => (JSON.parse(stored().sync_remote ?? "null") as Answer | null)?.locked;
+    upstreamLock(1);
+    await until("the replica mirrors the lock", () => scopeOf(replica, card) === "remote");
+    sql(replica, "UPDATE roadmap_items SET title = 'edited behind the upstream lock' WHERE id = ?", card);
+    await until("the push is refused", () => stored().sync_state === "conflict");
+    const base = stored().sync_base_rev;
+    // A push the real upstream would refuse again must not hide a conflict resolved in the meantime.
+    refusedPushes.add(card);
+
+    rewrite = (answer) => {
+      answer.broker_id = OTHER_BROKER;
+      for (const item of answer.items as Answer[]) {
+        if (item.id === card) Object.assign(item, { locked: false, locked_by: null, content_rev: base });
+      }
+    };
+    await furtherPulls(1);
+    // A rank move serves the card again without touching its content.
+    move(upstream, card, "default", 9);
+    await until("the foreign row is parked", () => storedLock() === false || stored().sync_state === "clean");
+    await furtherPulls(2);
+    expect(stored().sync_state).toBe("conflict");
+
+    // The bound upstream is back, its reading from the first card not past its first page yet.
+    const cappedPasses = () =>
+      readFileSync(join(replica.env.CLAUDE_PEERS_LOG_DIR!, "broker.log"), "utf8").split("pull stopped at the page cap").length;
+    const capped = cappedPasses();
+    rewrite = (answer) => {
+      Object.assign(answer, { items: [], next_rev: 0, snapshot_complete: false });
+    };
+    // A second capped pull: the whole pass of the first one has run behind it.
+    await until("two passes stop at the page cap", () => cappedPasses() >= capped + 2);
+    expect([stored().sync_state, storedLock()]).toEqual(["conflict", false]);
+
+    rewrite = null;
+    await until("the bound row is stored again", () => storedLock() === true);
+    expect(stored().sync_state).toBe("conflict");
+    refusedPushes.clear();
+    upstreamLock(0);
+    await until("the bound upstream frees the card", () => stored().sync_state === "clean");
+  },
+  SLOW
+);
+
+test(
+  "the principal takes a version 3 mutation naming it, and refuses one naming another broker",
+  async () => {
+    const lot = randomUUID();
+    const send = async (expected_broker_id: string) => {
+      const res = await fetch(`${upstream.url}/roadmap/sync/queue-delta`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+        body: JSON.stringify({
+          replica_id: "replica-seed-0001",
+          project_key: PK,
+          mutation_id: "named-mutation-0001",
+          version: 3,
+          lots: [{ lot_id: lot, base: { kind: "new" }, execution_refs: [] }],
+          meta: [{ op: "create", lot_id: lot, name: "named", color: null, created_by: "deck", created_at: CLOSED_AT }],
+          ops: [],
+          expected_broker_id,
+        }),
+      });
+      const answer = (await res.json()) as Answer;
+      return [res.status, answer.code ?? answer.outcome, answer.broker_id];
+    };
+
+    expect(await send(OTHER_BROKER)).toEqual([409, "lot_broker_mismatch", upstreamBrokerId]);
+    expect(holds(upstream, "roadmap_lots", "id", lot)).toBe(false);
+    expect(await send(upstreamBrokerId)).toEqual([200, "applied", upstreamBrokerId]);
   },
   SLOW
 );
