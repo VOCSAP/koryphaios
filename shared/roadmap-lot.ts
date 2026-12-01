@@ -386,10 +386,12 @@ function readLotEntry(raw: unknown): RoadmapLotFileEntry | string {
 export function readRoadmapLotEntries(raw: unknown): { lots: RoadmapLotFileEntry[] } | { error: string } {
   if (!Array.isArray(raw)) return { error: "lots must be an array" };
   const lots: RoadmapLotFileEntry[] = [];
+  const listed = new Set<string>();
   for (const [index, entry] of raw.entries()) {
     const lot = readLotEntry(entry);
     if (typeof lot === "string") return { error: `invalid lot at index ${index}: ${lot}` };
-    if (lots.some((read) => read.id === lot.id)) return { error: `lot '${lot.id}' is listed twice` };
+    if (listed.has(lot.id)) return { error: `lot '${lot.id}' is listed twice` };
+    listed.add(lot.id);
     lots.push(lot);
   }
   return { lots };

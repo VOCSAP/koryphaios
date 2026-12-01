@@ -6,6 +6,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -17,6 +18,8 @@ import {
   parseAutonomousDelta,
   wireDeltaLots,
 } from "../shared/roadmap-lot-sync.ts";
+import { ROADMAP_FILE_FORMAT, ROADMAP_LOT_NAME_MAX } from "../shared/roadmap-lot.ts";
+import { reachedWithin } from "./_bounded-await.ts";
 import { deckAuthored, openBrokerDb, startBroker, stopBroker, type TestBroker } from "./_helper.ts";
 import { ROW_LOG_ENV } from "./_query-count.ts";
 
@@ -2957,6 +2960,414 @@ test(
   SLOW
 );
 
+// --- A lot import on the replica ---
+
+const importCard = (title: string, over: Answer = {}): Answer => ({ id: randomUUID(), kind: "chore", title, ...over });
+
+const fileLot = (members: [string, number | null][], over: Answer = {}): Answer => ({
+  id: randomUUID(),
+  name: "imported",
+  created_by: "deck",
+  created_at: CLOSED_AT,
+  closed_at: null,
+  color: null,
+  members: members.map(([card, rank]) => ({ card, rank })),
+  ...over,
+});
+
+const importing = (items: Answer[], lots: Answer[]) => ({ format: ROADMAP_FILE_FORMAT, items, lots });
+
+/** The ids among these that the replica holds as cards or as lots. */
+const written = (items: Answer[], lots: Answer[]) => [
+  ...items.map((item) => item.id as string).filter(replicaHasCard),
+  ...lots.map((lot) => lot.id as string).filter(replicaHasLot),
+];
+
+/** A name of the longest length a lot takes, each character of which travels as six bytes. */
+const WIDE_NAME = `a${"\u0001".repeat(ROADMAP_LOT_NAME_MAX - 2)}z`;
+const wideLots = (count: number) => Array.from({ length: count }, () => fileLot([], { name: WIDE_NAME }));
+
+/** A snapshot of this many cards, each ranked alone, under ids of the longest length the grammar takes. */
+function largeSnapshot(cards: number) {
+  const members = Array.from({ length: cards }, (_, n) => `proposed-${n}`.padEnd(64, "x")).sort();
+  return {
+    name: "lot",
+    color: null,
+    closed_at: null,
+    created_by: "deck",
+    created_at: CLOSED_AT,
+    members,
+    waves: members.map((id) => [id]),
+    execution_refs: [],
+  };
+}
+
+test(
+  "an import of lots on the replica writes its effect and one version 3 entry, that the principal applies",
+  async () => {
+    forgetGestures();
+    const queued = await queuedUpstream(41);
+    const fresh = importCard("carried by the file");
+    const done = importCard("carried finished", { status: "done" });
+    const open = fileLot([[queued, 1], [fresh.id, 2]], { name: "imported open" });
+    const shut = fileLot([[done.id, null]], { name: "imported closed", closed_at: CLOSED_AT });
+
+    const answer = await gesture("import-lots", importing([fresh, done], [open, shut]));
+
+    expect([answer.lots_created, answer.cards_placed]).toEqual([[open.id, shut.id], [queued, fresh.id, done.id]]);
+    const [entry, ...others] = journal();
+    expect([others, entry!.version, entry!.sent_at, entry!.rev]).toEqual([[], 3, null, adoptedDefaultRev()]);
+    expect([...entry!.lots].sort()).toEqual(sortedIds("default", open.id, shut.id));
+    expect(entry!.bases.map((lot) => lot.base)).toEqual([{ kind: "new" }, { kind: "new" }]);
+    expect(entry!.meta.map((change) => change.op).sort()).toEqual(["close", "create", "create"]);
+    expect([proposalOf(open.id)!.waves, proposalOf(shut.id)!.members]).toEqual([[[queued], [fresh.id]], [done.id]]);
+
+    sendLots();
+    await drained();
+
+    expect([conflictOf(open.id), conflictOf(shut.id)]).toEqual([null, null]);
+    expect(upstreamCards(queued, fresh.id, done.id)).toEqual([
+      { status: "idea", lot_id: open.id, queue: 1 },
+      { status: "idea", lot_id: open.id, queue: 2 },
+      { status: "done", lot_id: shut.id, queue: null },
+    ]);
+    expect(rows(upstream, "SELECT closed_at FROM roadmap_lots WHERE id = ?", shut.id)).toEqual([{ closed_at: CLOSED_AT }]);
+    forgetGestures();
+    sendLots();
+  },
+  SLOW
+);
+
+test(
+  "an import is journaled over the base held at the gesture, which a later pull leaves, and once",
+  async () => {
+    forgetGestures();
+    const { lot, cards } = await adoptedLot("there before the import");
+    const [added] = (await pulledCards("added by the import")) as [string];
+    const base = stateOf(lot)!.base;
+    const file = importing([], [fileLot([[cards[0]!, null], [added, null]], { id: lot })]);
+
+    await gesture("import-lots", file);
+    sql(upstream, "UPDATE roadmap_lots SET name = 'theirs' WHERE id = ?", lot);
+    await caughtUp(lot);
+    await gesture("import-lots", file);
+
+    expect(journal().map((entry) => [entry.bases, entry.meta, entry.ops])).toEqual([
+      [
+        [{ lot_id: lot, base, execution_refs: [] } as never],
+        [],
+        [{ op: "move_members", ids: [added], from: null, to: lot }],
+      ],
+    ]);
+    forgetGestures();
+    sendLots();
+  },
+  SLOW
+);
+
+test(
+  "a lot an import lists as it stands journals nothing, even after a card of it was finished",
+  async () => {
+    forgetGestures();
+    const { lot, cards } = await rankedLot("finished then listed", "listed with its rank");
+    const [done, ranked] = cards as [string, string];
+
+    await whileCutOff(async () => {
+      holdLots();
+      await finish(done);
+      await gesture("import-lots", importing([], [fileLot([[done, null], [ranked, 2]], { id: lot })]));
+
+      expect(journal()).toEqual([]);
+      sql(replica, "DELETE FROM roadmap_queue_outbox");
+    });
+    await until("the closure reaches the upstream", () => closedUpstream(done));
+    forgetGestures();
+    sendLots();
+  },
+  SLOW
+);
+
+test(
+  "a queued card the same import finishes leaves the default queue it stood in before the file was read",
+  async () => {
+    forgetGestures();
+    const card = await queuedUpstream(43);
+    const shut = fileLot([[card, null]], { closed_at: CLOSED_AT });
+
+    await gesture("import-lots", importing([{ id: card, kind: "chore", title: "finished by the file", status: "done" }], [shut]));
+
+    expect(journal().map((entry) => [entry.ops, entry.rev])).toEqual([
+      [[{ op: "move_members", ids: [card], from: "default", to: shut.id }], adoptedDefaultRev()],
+    ]);
+    forgetGestures();
+    sendLots();
+  },
+  SLOW
+);
+
+test.each<[string, () => { items: Answer[]; lots: Answer[] }, [number, string]]>([
+  [
+    "more than 500 changes",
+    () => ({ items: [importCard("beside too many lots")], lots: Array.from({ length: 501 }, () => fileLot([])) }),
+    [413, "lot_delta_too_large"],
+  ],
+  [
+    "more than 5000 cards",
+    () => {
+      const items = Array.from({ length: 5001 }, (_, n) => importCard(`one of too many ${n}`));
+      return { items, lots: [fileLot(items.map((item) => [item.id, null]))] };
+    },
+    [413, "lot_delta_too_large"],
+  ],
+  [
+    "a card id outside the envelope grammar",
+    () => {
+      const items = [importCard("under a long id", { id: "z".repeat(65) })];
+      return { items, lots: [fileLot([[items[0]!.id, null]])] };
+    },
+    [400, "lot_delta_invalid"],
+  ],
+  [
+    "a directive in a named lot",
+    () => {
+      const items = [importCard("a command", { kind: "directive", directive: "clear" })];
+      return { items, lots: [fileLot([[items[0]!.id, null]])] };
+    },
+    [400, "lot_directive"],
+  ],
+])(
+  "an import with %s is refused whole: no card, no lot, no entry",
+  async (_, file, refusal) => {
+    forgetGestures();
+    const { items, lots } = file();
+
+    expect(await refusedGesture(replica, "import-lots", importing(items, lots))).toEqual(refusal);
+    expect([written(items, lots), journal()]).toEqual([[], []]);
+    sendLots();
+  },
+  SLOW
+);
+
+test(
+  "an import whose entry passes the text bound alone is refused whole, the lot it adds to untouched",
+  async () => {
+    forgetGestures();
+    // A pending proposal of this size makes the base of the next entry on its lot.
+    const lot = randomUUID();
+    sql(replica, INSERT_LOT, PK, lot, null);
+    sql(
+      replica,
+      "INSERT INTO roadmap_lot_sync_state (project_key, lot_id, local_state) VALUES (?, ?, ?)",
+      PK,
+      lot,
+      JSON.stringify(largeSnapshot(3500))
+    );
+    const card = importCard("added to the large lot");
+    const created = wideLots(450);
+
+    expect(
+      await refusedGesture(replica, "import-lots", importing([card], [...created, fileLot([[card.id, null]], { id: lot })]))
+    ).toEqual([413, "lot_delta_too_large"]);
+    expect([written([card], created), journal(), proposalOf(lot)!.members.length]).toEqual([[], [], 3500]);
+
+    sql(replica, "DELETE FROM roadmap_lots WHERE id = ?", lot);
+    sql(replica, "DELETE FROM roadmap_lot_sync_state WHERE lot_id = ?", lot);
+    sql(replica, "DELETE FROM roadmap_lot_tombstones WHERE lot_id = ?", lot);
+    forgetGestures();
+    sendLots();
+  },
+  SLOW
+);
+
+test(
+  "an import joins no entry it would take past the text bound, and follows it whole",
+  async () => {
+    forgetGestures();
+    const { lot } = await adoptedLot();
+    await gesture("rename", { lot_id: lot, name: "written before the import" });
+    const [older] = journal();
+    sql(
+      replica,
+      "UPDATE roadmap_queue_outbox SET bases = ? WHERE mutation_id = ?",
+      JSON.stringify([{ lot_id: lot, base: { kind: "known", upstream_rev: 1, snapshot: largeSnapshot(5000) }, execution_refs: [] }]),
+      older!.mutation_id
+    );
+    const card = importCard("added behind the large entry");
+    const created = wideLots(480);
+
+    await gesture("import-lots", importing([card], [...created, fileLot([[card.id, null]], { id: lot })]));
+
+    const entries = journal();
+    expect(entries.map((entry) => [entry.mutation_id === older!.mutation_id, entry.meta.length])).toEqual([
+      [true, 1],
+      [false, 480],
+    ]);
+    forgetGestures();
+    sql(replica, "DELETE FROM roadmap_lot_sync_state WHERE lot_id IN (SELECT value FROM json_each(?))", JSON.stringify(created.map((made) => made.id)));
+    sql(replica, "DELETE FROM roadmap_lots WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(created.map((made) => made.id)));
+    sendLots();
+  },
+  SLOW
+);
+
+test(
+  "an import placing a card the upstream holds under another project is refused whole, one never pushed is taken",
+  async () => {
+    forgetGestures();
+    const elsewhere = "github.com/vocsap/replica-offline-elsewhere";
+    const known = (
+      await call("/roadmap/upsert", { project_key: elsewhere, title: "held upstream elsewhere", by: "offline-seeder" })
+    ).item.id as string;
+    const marker = `never-pushed-${randomUUID()}`;
+    refusedPushes.add(marker);
+    const unpushed = (await post(replica, "/roadmap/upsert", { project_key: elsewhere, title: marker, by: "offline-seeder" }))
+      .item.id as string;
+    await until("the upstream card arrives", () => replicaHasCard(known));
+    const beside = importCard("beside a card of another project");
+    const lot = fileLot([[known, null]]);
+
+    expect(
+      await refusedGesture(
+        replica,
+        "import-lots",
+        importing([beside, { id: known, kind: "chore", title: "brought over" }], [lot])
+      )
+    ).toEqual([404, "lot_unknown_card"]);
+    expect([
+      written([beside], [lot]),
+      journal(),
+      rows(replica, "SELECT project_key, title FROM roadmap_items WHERE id = ?", known),
+    ]).toEqual([[], [], [{ project_key: elsewhere, title: "held upstream elsewhere" }]]);
+
+    const taken = fileLot([[unpushed, null]]);
+    await gesture("import-lots", importing([{ id: unpushed, kind: "chore", title: marker }], [taken]));
+
+    expect(journal().map((entry) => entry.lots)).toEqual([[taken.id]]);
+    refusedPushes.clear();
+    forgetGestures();
+    sendLots();
+  },
+  SLOW
+);
+
+test(
+  "an import re-keying a synced card that keeps its lot and rank is refused whole",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const { lot, cards } = await rankedLot("synced under its project");
+    const [card] = cards as [string];
+    const elsewhere = "github.com/vocsap/replica-offline-rekeyed";
+    const kept = fileLot([[card, 1]], { id: lot, name: "lot" });
+
+    expect(
+      await refusedGesture(replica, "import-lots", {
+        project_key: elsewhere,
+        ...importing([{ id: card, kind: "chore", title: "re-keyed" }], [kept]),
+      })
+    ).toEqual([404, "lot_unknown_card"]);
+
+    expect([
+      rows(replica, "SELECT project_key, title, lot_id, queue FROM roadmap_items WHERE id = ?", card),
+      rows(replica, "SELECT 1 FROM roadmap_lots WHERE project_key = ?", elsewhere),
+      journal(),
+    ]).toEqual([[{ project_key: PK, title: "synced under its project", lot_id: lot, queue: 1 }], [], []]);
+    forgetGestures();
+    sendLots();
+  },
+  SLOW
+);
+
+/**
+ * Posts a lot import in one chunk on a socket of its own, and gives what the broker wrote back. An answer
+ * other than a refusal for size is not waited on past its first bytes.
+ */
+function chunkedImport(broker: TestBroker, body: string): Promise<string> {
+  const { hostname, port } = new URL(broker.url);
+  const socket = connect(Number(port), hostname);
+  const closed = new Promise<string>((resolve) => {
+    let received = "";
+    // A reset is one way for the broker to close, and "close" follows it.
+    socket.on("error", () => {});
+    socket.on("data", (chunk) => {
+      received += chunk.toString("utf8");
+      if (!received.startsWith("HTTP/1.1 413")) socket.end();
+    });
+    socket.on("close", () => resolve(received));
+    socket.write(
+      `POST /roadmap/import-lots HTTP/1.1\r\nHost: ${hostname}:${port}\r\nContent-Type: application/json\r\n` +
+        `Authorization: Bearer ${bearer}\r\nTransfer-Encoding: chunked\r\n\r\n` +
+        `${Buffer.byteLength(body).toString(16)}\r\n${body}\r\n0\r\n\r\n`
+    );
+  });
+  return reachedWithin(closed, "the broker answering a chunked lot import").finally(() => socket.destroy());
+}
+
+/** A lot import of one card and one lot, padded to exactly this many bytes. */
+function paddedImport(bytes: number, project_key: string = PK) {
+  const card = importCard("in a file of a set size");
+  const lot = fileLot([[card.id, null]]);
+  const text = JSON.stringify(deckAuthored({ project_key, ...importing([card], [lot]) }));
+  return { card, lot, body: text + " ".repeat(bytes - Buffer.byteLength(text)) };
+}
+
+const postImport = (broker: TestBroker, body: string) =>
+  fetch(`${broker.url}/roadmap/import-lots`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+    body,
+  });
+
+test(
+  "a replica reads no lot import past 33554432 bytes, a bound the principal does not set",
+  async () => {
+    forgetGestures();
+    const over = paddedImport(33_554_433);
+
+    const answer = await chunkedImport(replica, over.body);
+
+    expect([
+      /^HTTP\/1\.1 (\d{3})/.exec(answer)?.[1],
+      /"code":"([a-z_]+)"/.exec(answer)?.[1],
+      /^connection: close\r$/im.test(answer),
+    ]).toEqual(["413", "lot_delta_too_large", true]);
+    expect([written([over.card], [over.lot]), journal()]).toEqual([[], []]);
+
+    const full = paddedImport(33_554_432);
+    expect((await postImport(replica, full.body)).status).toBe(200);
+    expect(written([full.card], [full.lot])).toEqual([full.card.id, full.lot.id]);
+    const past = paddedImport(33_554_433, "github.com/vocsap/replica-offline-principal");
+    expect((await postImport(upstream, past.body)).status).toBe(200);
+    forgetGestures();
+    sendLots();
+  },
+  SLOW
+);
+
+test(
+  "the principal takes the import of a lot it purged into a conflict and does not make the lot again",
+  async () => {
+    forgetGestures();
+    const purged = purgedLot();
+    await until("the tombstone arrives", () => replicaHasTombstone(purged));
+    const card = importCard("brought back with a purged lot");
+
+    await gesture("import-lots", importing([card], [fileLot([[card.id, null]], { id: purged })]));
+    expect(journal().map((entry) => entry.bases.map((lot) => lot.base))).toEqual([[{ kind: "new" }]]);
+    sendLots();
+    await drained();
+
+    expect(rows(upstream, "SELECT 1 FROM roadmap_lots WHERE id = ?", purged)).toEqual([]);
+    expect(rows(upstream, "SELECT reasons FROM roadmap_sync_conflicts WHERE conflict_id = ?", conflictOf(purged))).toEqual([
+      { reasons: '["purged"]' },
+    ]);
+    expect(replicaHasLot(purged)).toBe(true);
+    forgetGestures();
+    sendLots();
+  },
+  SLOW
+);
+
 test(
   "with the flag off an oversize answer still restores and drops the entry, and the status says nothing of offline lots",
   async () => {
@@ -2975,13 +3386,27 @@ test(
 );
 
 test(
-  "a lot import stays refused with the flag on, and every lot gesture with it off",
+  "with the flag off every lot gesture and the lot import stay refused, nothing written",
   async () => {
     forgetGestures();
     const lot = upstreamLot();
     await until("both replicas hold the lot", () => replicaHasLot(lot) && holds(plain, "roadmap_lots", "id", lot));
 
-    expect(await refusedGesture(replica, "import-lots", {})).toEqual([403, "lot_replica_read_only"]);
+    const card = importCard("offered to the unflagged replica");
+    const offered = fileLot([[card.id, null]]);
+    const res = await fetch(`${plain.url}/roadmap/import-lots`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+      body: JSON.stringify(deckAuthored({ project_key: PK, ...importing([card], [offered]) })),
+    });
+    expect([res.status, await res.text()]).toEqual([
+      403,
+      '{"error":"/roadmap/import-lots is refused on a replica broker","code":"lot_replica_read_only"}',
+    ]);
+    expect([holds(plain, "roadmap_items", "id", card.id), holds(plain, "roadmap_lots", "id", offered.id)]).toEqual([
+      false,
+      false,
+    ]);
     for (const [route, body] of [
       ["create", { name: "refused" }],
       ["rename", { lot_id: lot, name: "refused" }],

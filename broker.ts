@@ -8593,11 +8593,14 @@ function namedLotRankRefusal(id: string): string {
   return `item '${id}' belongs to a named lot -- a rank cannot be written there`;
 }
 
+/** Why a mutation across lots cannot travel: past a bound of an envelope, or outside its grammar. */
+type LotBoundRefusal = Extract<RoadmapLotMutationRefusalCode, "lot_delta_too_large" | "lot_delta_invalid">;
+
 /** A lot route's refusal: the whole object but `status` is the answer's body. */
 interface LotRouteRefusal {
   error: string;
   status: number;
-  code: RoadmapLotRefusalCode | LotExecutionRefusal;
+  code: RoadmapLotRefusalCode | LotExecutionRefusal | LotBoundRefusal;
   open_card_ids?: string[];
   queue_rev?: number;
 }
@@ -8661,19 +8664,17 @@ function shownRoadmapLots(projectKey?: string): RoadmapLot[] {
     .all(...(projectKey === undefined ? [] : [projectKey])) as RoadmapLot[];
 }
 
-/** Whether this replica refuses a lot write: with offline lots it takes those it can journal. */
-const replicaRefusesLotWrite = (journaled: boolean): boolean =>
-  BROKER_MODE === "replica" && !(journaled && LOT_OFFLINE_REPLICA);
+/** Whether this replica refuses a lot write: it takes one only with offline lots, which journal it. */
+const replicaRefusesLotWrite = (): boolean => BROKER_MODE === "replica" && !LOT_OFFLINE_REPLICA;
 
 function resolveLotWrite(
   body: { by?: unknown; instance_token?: unknown; project_key?: unknown },
-  route: string,
-  journaled: boolean
+  route: string
 ): { by: string; groupId: string | null; projectKey: string; author: RoadmapAuthor } | LotRouteRefusal {
   const author = resolveRoadmapAuthor(body, route);
   if ("error" in author) return refusedLotAuthor(author);
   // A lot written on a replica and not journaled would exist on this broker only.
-  if (replicaRefusesLotWrite(journaled)) return refusedOnReplica(route);
+  if (replicaRefusesLotWrite()) return refusedOnReplica(route);
   const projectKey = readLotProjectKey(body.project_key);
   if (typeof projectKey !== "string") return projectKey;
   return { by: author.by, groupId: author.group_id ?? null, projectKey, author };
@@ -8682,7 +8683,7 @@ function resolveLotWrite(
 function handleRoadmapLotCreate(
   body: RoadmapLotCreateRequest
 ): RoadmapLotCreateResponse | LotRouteRefusal {
-  const write = resolveLotWrite(body, "/roadmap/lot/create", true);
+  const write = resolveLotWrite(body, "/roadmap/lot/create");
   if ("error" in write) return write;
   const named = readLotName(body.name);
   if ("error" in named) return named;
@@ -8811,7 +8812,7 @@ function resolveNamedLotWrite(
 ): ReturnType<typeof resolveExecutionRequest> {
   const request = resolveExecutionRequest(body, route);
   if ("error" in request) return request;
-  if (replicaRefusesLotWrite(true)) return refusedOnReplica(route);
+  if (replicaRefusesLotWrite()) return refusedOnReplica(route);
   if (!isNamedRoadmapLot(request.lotId)) return invalidLotRequest("lot_id must name a lot other than the default one");
   return request;
 }
@@ -9213,7 +9214,7 @@ function handleRoadmapLotExecutionRemoveSend(
 function handleRoadmapLotMove(
   body: RoadmapLotMoveRequest
 ): RoadmapLotMoveResponse | LotRouteRefusal {
-  const write = resolveLotWrite(body, "/roadmap/lot/move", true);
+  const write = resolveLotWrite(body, "/roadmap/lot/move");
   if ("error" in write) return write;
   const ids = cleanList(body.ids);
   if (ids === null || ids.length === 0) return invalidLotRequest("ids must be a non-empty array of item ids");
@@ -9769,11 +9770,13 @@ function handleRoadmapImport(
  * The lot half of an import, in the transaction of its rows: every member is
  * judged against what the rows left stored, and a refusal undoes the whole file.
  * Bearer and `by` suffice, so a ranked lot's queue is never rewritten and a lot
- * under execution takes no change.
+ * under execution takes no change. On a replica with offline lots the same
+ * transaction journals one entry, and a file whose entry could not travel is
+ * refused whole.
  */
 function handleRoadmapImportLots(body: RoadmapImportLotsRequest): RoadmapImportLotsResponse | LotRouteRefusal {
   const route = "/roadmap/import-lots";
-  const write = resolveLotWrite(body, route, false);
+  const write = resolveLotWrite(body, route);
   if ("error" in write) return write;
   const { by, projectKey, author } = write;
   if (body.format !== ROADMAP_FILE_FORMAT) return invalidLotRequest(`format must be '${ROADMAP_FILE_FORMAT}'`);
@@ -9788,10 +9791,22 @@ function handleRoadmapImportLots(body: RoadmapImportLotsRequest): RoadmapImportL
       return typeof id === "string" ? [id.trim()] : [];
     })
   );
+  // Read ahead of the rows, whose write already drops the rank of a card the file closes.
+  const earlier = LOT_OFFLINE_REPLICA
+    ? {
+        lots: storedLotSnapshots(projectKey, file.lots.map((lot) => lot.id)),
+        carried: new Map([...carried].flatMap((id) => {
+          const row = getRoadmapRow(id);
+          return row ? [[id, row] as const] : [];
+        })),
+      }
+    : null;
 
   const place = (skipped: ReadonlyMap<string, ImportSkipCode>): LotRouteRefusal | null => {
     const ids = projectRoadmapIds(projectKey);
     const named = new Set<string>();
+    const lotsWritten: string[] = [];
+    const placesBefore = new Map<string, CardPlace>();
     for (const { members, ...lot } of file.lots) {
       const stored = db
         .query("SELECT closed_at FROM roadmap_lots WHERE project_key = ? AND id = ?")
@@ -9814,6 +9829,12 @@ function handleRoadmapImportLots(body: RoadmapImportLotsRequest): RoadmapImportL
         const row = "id" in match ? getRoadmapRow(match.id) : null;
         if (!row) {
           return { error: `no card of this project matches '${card}'`, status: 404, code: "lot_unknown_card" };
+        }
+        // A content push never changes a card's project upstream, which would refuse an entry naming this one
+        // there, or never learn of it where it kept its lot and rank.
+        const was = earlier?.carried.get(row.id);
+        if (was && was.sync_base_rev !== null && was.project_key !== projectKey) {
+          return { error: `item '${row.id}' is held upstream under another project`, status: 404, code: "lot_unknown_card" };
         }
         if (named.has(row.id)) return invalidLotRequest(`card '${row.id}' is named twice`);
         named.add(row.id);
@@ -9888,7 +9909,11 @@ function handleRoadmapImportLots(body: RoadmapImportLotsRequest): RoadmapImportL
         );
         lotsCreated.push(lot.id);
       }
+      // A lot listed as it stands is no gesture: journaled, it would carry what content writes did to its waves.
+      if (!stored || moves.length > 0) lotsWritten.push(lot.id);
       for (const { row, rank } of moves) {
+        const before = earlier?.carried.get(row.id) ?? row;
+        placesBefore.set(row.id, { lot_id: before.lot_id, queue: before.queue });
         db.run("UPDATE roadmap_items SET lot_id = ?, queue = ? WHERE id = ?", [lot.id, rank, row.id]);
         // A restored row keeps the author and date its file gave it.
         if (!carried.has(row.id)) {
@@ -9897,6 +9922,16 @@ function handleRoadmapImportLots(body: RoadmapImportLotsRequest): RoadmapImportL
         cardsPlaced.push(row.id);
       }
     }
+    if (!earlier) return null;
+    const unfit = journalLotGesture(projectKey, lotsWritten, earlier.lots, placesBefore, true);
+    if (unfit !== null) {
+      return {
+        error: "the journal entry of this import would pass the bounds or the grammar of a lot mutation",
+        status: unfit === "lot_delta_too_large" ? 413 : 400,
+        code: unfit,
+      };
+    }
+    clearRankOnlyDirty(projectKey);
     return null;
   };
 
@@ -12081,6 +12116,8 @@ function judgeLotQueueMutation(
 // --- Autonomous lot mutations: version 3 of the queue delta, behind LOT_OFFLINE_UPSTREAM ---
 
 const LOT_DELTA_BODY_MAX = 2_097_152;
+/** An import file carries whole cards, so it runs far past the entry journaled from it. */
+const LOT_IMPORT_BODY_MAX = 33_554_432;
 /** Also what one conflict branch holds, so it stays well under the bound of a conflict. */
 const LOT_DELTA_TEXT_MAX = 1_048_576;
 const LOT_CONFLICT_BYTES_MAX = 4_194_304;
@@ -15208,14 +15245,16 @@ interface GestureLotWritten {
  * Journals a gesture as the difference between each lot as the replica proposed
  * or last adopted it and its rows now. A card the earlier side showed in a lot
  * and another named lot now holds brings that lot in, so that no transfer is
- * halved.
+ * halved. A `measured` gesture whose entry could not travel journals nothing
+ * and says why, for the caller to undo its write.
  */
 function journalLotGesture(
   projectKey: string,
   lotIds: readonly string[],
   rowsBefore: ReadonlyMap<string, LotSnapshot>,
-  placesBefore: ReadonlyMap<string, CardPlace>
-): void {
+  placesBefore: ReadonlyMap<string, CardPlace>,
+  measured = false
+): LotBoundRefusal | null {
   const written = new Map<string, GestureLotWritten>();
   const elsewhere = new Map<string, { from: string | null; to: string | null }>();
   const pending = [...lotIds];
@@ -15241,7 +15280,7 @@ function journalLotGesture(
     [...written].map(([lot_id, { before, after }]) => ({ lot_id, before, after })),
     elsewhere
   );
-  if (meta.length === 0 && ops.length === 0) return;
+  if (meta.length === 0 && ops.length === 0) return null;
   const touched = new Set([...lotQueueDeltaLots(ops), ...meta.map((change) => change.lot_id)]);
   const named = [...touched].filter((lot) => isNamedRoadmapLot(lot)).sort();
   // The default revision is quoted only by a gesture that moves one of its ranks.
@@ -15252,7 +15291,7 @@ function journalLotGesture(
       op.ids.some((id) => (placesBefore.get(id)?.queue ?? null) !== null)
   );
   const rev = leavesRank ? adoptedUpstreamQueueRev(projectKey, DEFAULT_ROADMAP_LOT_ID) : null;
-  appendLotMutation(
+  const unfit = appendLotMutation(
     projectKey,
     {
       lots: named.map((lot_id) => {
@@ -15263,8 +15302,10 @@ function journalLotGesture(
       meta,
       ops,
     },
-    upstreamPlacesOf(projectKey, lotQueueDeltaCardIds(ops), placesBefore)
+    upstreamPlacesOf(projectKey, lotQueueDeltaCardIds(ops), placesBefore),
+    measured
   );
+  if (unfit !== null) return unfit;
   for (const lot_id of named) {
     const { state, before, after } = written.get(lot_id)!;
     const held = freezeBase(state, before === null ? { kind: "new" } : state.base, after);
@@ -15274,6 +15315,7 @@ function journalLotGesture(
       [projectKey, lot_id, held.base && JSON.stringify(held.base), JSON.stringify(held.local)]
     );
   }
+  return null;
 }
 
 /** What a new entry says a lot was written over: the proposal already pending when one is, else the base held. */
@@ -15333,9 +15375,16 @@ function pendingLotDelta(entry: QueueOutboxRow): AutonomousDelta {
  * another, a default queue one included, and takes the last place. Past the
  * bounds of one envelope the oldest stay as they are. A sent or blocked entry is
  * never joined, and a mutation waiting behind a blocked one joins only entries
- * already waiting there: joined, a free one would wait too.
+ * already waiting there: joined, a free one would wait too. For a `measured`
+ * mutation the bytes bound a join too, and one past a bound on its own changes
+ * nothing and is refused.
  */
-function appendLotMutation(projectKey: string, delta: AutonomousDelta, places: UpstreamPlaces): void {
+function appendLotMutation(
+  projectKey: string,
+  delta: AutonomousDelta,
+  places: UpstreamPlaces,
+  measured: boolean
+): LotBoundRefusal | null {
   const entries = queueEntries(projectKey);
   const stuck = new Set<string>();
   for (const entry of entries) {
@@ -15353,12 +15402,23 @@ function appendLotMutation(projectKey: string, delta: AutonomousDelta, places: U
   );
   const linked = new Set(linkedLots(unsent.map((entry) => ({ lot_ids: entryLots(entry) })), touched));
   const chain = unsent.filter((entry) => sharesLot(entry, linked));
+  const mutationId = randomUUID();
+  const unfit = (candidate: AutonomousDelta): LotBoundRefusal | null => {
+    if (!measured) return null;
+    const envelope = queueEnvelope(projectKey, mutationId, expectedUpstream());
+    return queueBoundRefusal(projectKey, lotMutationBody(envelope, candidate), candidate);
+  };
   let from = 0;
   let merged: AutonomousDelta | null = null;
   for (; from < chain.length; from++) {
-    merged = mergeLotDeltas([...chain.slice(from).map(pendingLotDelta), delta]);
-    if (merged) break;
+    const candidate = mergeLotDeltas([...chain.slice(from).map(pendingLotDelta), delta]);
+    if (candidate && unfit(candidate) === null) {
+      merged = candidate;
+      break;
+    }
   }
+  const refusal = merged === null ? unfit(delta) : null;
+  if (refusal !== null) return refusal;
   const joined = chain.slice(from);
   // What the oldest entry knew of the upstream stands.
   const known: UpstreamPlaces = new Map();
@@ -15374,7 +15434,7 @@ function appendLotMutation(projectKey: string, delta: AutonomousDelta, places: U
      VALUES (?, ?, 3, ?, ?, ?, ?, ?, ?)`,
     [
       projectKey,
-      randomUUID(),
+      mutationId,
       JSON.stringify(lots),
       JSON.stringify(written.lots),
       JSON.stringify(written.meta),
@@ -15383,6 +15443,7 @@ function appendLotMutation(projectKey: string, delta: AutonomousDelta, places: U
       JSON.stringify(Object.fromEntries(known)),
     ]
   );
+  return null;
 }
 
 /** Writes places back without marking anything dirty; returns how many cards changed. Run inside withApplying. */
@@ -15678,12 +15739,29 @@ function blockQueueEntry(entry: QueueOutboxRow, code: RoadmapQueueBlockCode): ne
   throw new QueueDeliveryError(blockedEntryMessage(entry, code), 0);
 }
 
+/** What every queue mutation carries to the upstream, whatever its version. */
+const queueEnvelope = (projectKey: string, mutationId: string, target: object) => ({
+  replica_id: REPLICA_ID,
+  project_key: projectKey,
+  mutation_id: mutationId,
+  ...target,
+});
+
+/** The body of a version 3 mutation, as it is sent and as it is measured. */
+const lotMutationBody = (envelope: object, delta: AutonomousDelta) => ({
+  ...envelope,
+  version: 3,
+  lots: wireDeltaLots(delta),
+  meta: delta.meta,
+  ops: delta.ops,
+});
+
 /** Why an entry cannot travel as it stands: past a bound, the upstream would refuse it at every pass. */
 function queueBoundRefusal(
   projectKey: string,
   body: object,
   delta: AutonomousDelta | null
-): RoadmapQueueBlockCode | null {
+): LotBoundRefusal | null {
   if (Buffer.byteLength(JSON.stringify(body), "utf8") > LOT_DELTA_BODY_MAX) return "lot_delta_too_large";
   if (delta === null) return null;
   const parsed = parseAutonomousDelta(wireDeltaLots(delta), delta.meta, delta.ops);
@@ -15906,11 +15984,11 @@ async function sendQueueMutation(head: QueueOutboxRow): Promise<void> {
     }
   }
   const target = expectedUpstream();
-  const envelope = { replica_id: REPLICA_ID, project_key: entry.project_key, mutation_id: entry.mutation_id, ...target };
+  const envelope = queueEnvelope(entry.project_key, entry.mutation_id, target);
   const lotRevs = byLot && delta === null ? (JSON.parse(expectedByLot!) as Record<string, number>) : {};
   const body =
     delta !== null
-      ? { ...envelope, version: 3, lots: wireDeltaLots(delta), meta: delta.meta, ops: delta.ops }
+      ? lotMutationBody(envelope, delta)
       : byLot
         ? {
             ...envelope,
@@ -20814,14 +20892,16 @@ const server = Bun.serve<WsData>({
       // The routes whose body is measured before it is parsed, with how each names its refusal.
       const bounded =
         path === "/roadmap/sync/queue-delta"
-          ? { code: "lot_delta_too_large", body: "envelope", refused: "queue delta" }
+          ? { max: LOT_DELTA_BODY_MAX, code: "lot_delta_too_large", body: "envelope", refused: "queue delta" }
           : path === "/roadmap/sync/resolve-relayed" || (LOT_OFFLINE_UPSTREAM && path === "/roadmap/sync/resolve")
-            ? { code: "lot_resolution_too_large", body: "resolution", refused: "lot resolution" }
-            : null;
+            ? { max: LOT_DELTA_BODY_MAX, code: "lot_resolution_too_large", body: "resolution", refused: "lot resolution" }
+            : LOT_OFFLINE_REPLICA && path === "/roadmap/import-lots"
+              ? { max: LOT_IMPORT_BODY_MAX, code: "lot_delta_too_large", body: "import file", refused: "lot import" }
+              : null;
       if (bounded) {
-        const raw = await readBodyUpTo(req, LOT_DELTA_BODY_MAX);
+        const raw = await readBodyUpTo(req, bounded.max);
         if (raw === null) {
-          const error = `the ${bounded.body} exceeds ${LOT_DELTA_BODY_MAX} bytes`;
+          const error = `the ${bounded.body} exceeds ${bounded.max} bytes`;
           log.warn(`${path}: ${bounded.refused} refused (413 ${bounded.code}): ${error}`);
           // The unread rest of the body must never be parsed as the next request of this connection.
           return Response.json({ error, code: bounded.code }, { status: 413, headers: { Connection: "close" } });
