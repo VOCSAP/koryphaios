@@ -297,13 +297,25 @@ test(
     const fact = startFact(heldLot);
     heldFact = fact.fact_id;
     await upstreamFact(fact);
+    const { frontier: _frontier, ...cited } = fact;
+    const sentElsewhere = randomUUID();
+    await upstreamFact({
+      ...cited,
+      fact_id: sentElsewhere,
+      kind: "send",
+      payload: { operator_id: "operator", operation_id: "operation", card_id: card },
+    } as unknown as typeof fact);
     const purged = purgedLot();
     const conflict = upstreamConflict(heldLot, card);
 
     await until(
       "the observations reach the replica",
-      () => replicaHasFact(heldFact) && replicaHasTombstone(purged) && replicaHasConflict(conflict)
+      () => replicaHasFact(heldFact) && replicaHasFact(sentElsewhere) && replicaHasTombstone(purged) && replicaHasConflict(conflict)
     );
+    expect(
+      rows(replica, "SELECT * FROM roadmap_lot_dispatched"),
+      "the send registry holds only sends made on this broker: a pulled send fact adds none"
+    ).toEqual([]);
 
     const stored = "SELECT fingerprint, execution_ref, parents, frontier, payload FROM roadmap_lot_facts WHERE fact_id = ?";
     expect(rows(replica, stored, heldFact)).toEqual(rows(upstream, stored, heldFact));
@@ -335,6 +347,142 @@ test(
     await until("the cursors reach the last observations", () =>
       Bun.deepEquals(lotCursors(), [String(last!.facts), String(last!.conflicts), String(last!.tombstones)])
     );
+  },
+  SLOW
+);
+
+/** An execution of this replica and one send of it, written in SQL: a replica opens none by itself yet. */
+function waitingSend(): { lot: string; ref: string } {
+  const lot = randomUUID();
+  const ref = randomUUID();
+  sql(
+    replica,
+    `INSERT INTO roadmap_lot_executions
+       (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id, started_at, execution_ref)
+     VALUES (?, ?, 1, 'closed', 'operator', 'group', 'run', 'controller', 'peer', '2026-01-01T00:00:00.000Z', ?)`,
+    PK,
+    lot,
+    ref
+  );
+  sql(
+    replica,
+    `INSERT INTO roadmap_lot_dispatched
+       (project_key, lot_id, epoch, card_id, operator_id, operation_id, mode, target_peer_id, sent_at)
+     VALUES (?, ?, 1, 'card', 'operator', ?, 'wave', 'peer', '2026-01-01T00:00:00.000Z')`,
+    PK,
+    lot,
+    lot
+  );
+  return { lot, ref };
+}
+
+function forgetWaitingSend(lot: string, ref: string): void {
+  sql(replica, "DELETE FROM roadmap_lot_facts WHERE execution_ref = ?", ref);
+  sql(replica, "DELETE FROM roadmap_lot_dispatched WHERE lot_id = ?", lot);
+  sql(replica, "DELETE FROM roadmap_lot_executions WHERE lot_id = ?", lot);
+}
+
+test(
+  "a pulled fact claiming this replica's identity is set aside and never one of its chain",
+  async () => {
+    const { lot, ref } = waitingSend();
+    const identity = meta(replica, "broker_id")!;
+    // More heads than one fact may cite, all of the replica's own execution.
+    const forged = Array.from({ length: 257 }, () => {
+      const { frontier: _frontier, ...fact } = startFact(lot);
+      return { ...fact, origin_broker_id: identity, execution_ref: ref, kind: "close", payload: {} };
+    });
+    const after = startFact(lot);
+    try {
+      await call("/roadmap/sync/push", { replica_id: "replica-forger-0001", facts: forged });
+      await upstreamFact(after);
+      await until("the facts after the forged ones reach the replica", () => replicaHasFact(after.fact_id));
+      const marks = "SELECT written_here, COUNT(*) AS n FROM roadmap_lot_facts WHERE lot_id = ? GROUP BY written_here";
+      expect(
+        [rows(upstream, marks, lot), rows(replica, marks, lot)],
+        "a fact received or pulled never takes the mark of one written here"
+      ).toEqual([[{ written_here: 0, n: forged.length + 1 }], [{ written_here: 0, n: 1 }]]);
+
+      sql(replica, "UPDATE roadmap_lot_dispatched SET settled_at = ?, settled_as = 'removed' WHERE lot_id = ?", CLOSED_AT, lot);
+      await post(replica, "/roadmap/list", { project_key: PK });
+
+      expect(rows(replica, "SELECT kind, parents, written_here FROM roadmap_lot_facts WHERE execution_ref = ?", ref)).toEqual([
+        { kind: "settle", parents: "[]", written_here: 1 },
+      ]);
+    } finally {
+      forgetWaitingSend(lot, ref);
+      sql(upstream, "DELETE FROM roadmap_lot_facts WHERE lot_id = ?", lot);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a fact of this replica read back from the upstream stays written here, and the next one cites it",
+  async () => {
+    const { lot, ref } = waitingSend();
+    sql(
+      replica,
+      `INSERT INTO roadmap_lot_dispatched
+         (project_key, lot_id, epoch, card_id, operator_id, operation_id, mode, target_peer_id, sent_at)
+       VALUES (?, ?, 1, 'card-two', 'operator', ?, 'wave', 'peer', '2026-01-01T00:00:00.000Z')`,
+      PK,
+      lot,
+      `${lot}-two`
+    );
+    const held = () =>
+      rows<{ fact_id: string; seq: number; written_here: number; parents: string }>(
+        replica,
+        "SELECT fact_id, seq, written_here, parents FROM roadmap_lot_facts WHERE execution_ref = ? ORDER BY seq",
+        ref
+      );
+    const settle = (operation: string) =>
+      sql(replica, "UPDATE roadmap_lot_dispatched SET settled_at = ?, settled_as = 'removed' WHERE operation_id = ?", CLOSED_AT, operation);
+    try {
+      settle(lot);
+      await until("the first settlement is written", () => held().length === 1);
+      const [first] = held() as [ReturnType<typeof held>[number]];
+      // As a replica sends its own facts: the row it holds, in the shape of the wire.
+      const [row] = rows<Record<string, string>>(
+        replica,
+        `SELECT fact_id, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload
+           FROM roadmap_lot_facts WHERE fact_id = ?`,
+        first.fact_id
+      ) as [Record<string, string>];
+      await call("/roadmap/sync/push", {
+        replica_id: replicaId,
+        facts: [{ ...row, parents: JSON.parse(row.parents!), payload: JSON.parse(row.payload!) }],
+      });
+      const [{ seq }] = rows<{ seq: number }>(upstream, "SELECT seq FROM roadmap_lot_facts WHERE fact_id = ?", first.fact_id) as [
+        { seq: number },
+      ];
+      await until("the replica reads its own fact back", () => Number(meta(replica, "lot_facts_cursor")) >= seq);
+
+      expect(held(), "a copy read back is a replay: the row, its mark and its place stand").toEqual([first]);
+
+      settle(`${lot}-two`);
+      await post(replica, "/roadmap/list", { project_key: PK });
+      expect(held()[1]).toMatchObject({ written_here: 1, parents: JSON.stringify([first.fact_id]) });
+    } finally {
+      forgetWaitingSend(lot, ref);
+      sql(upstream, "DELETE FROM roadmap_lot_facts WHERE lot_id = ?", lot);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a settlement waiting on a replica becomes a fact when a pull is applied",
+  async () => {
+    const { lot, ref } = waitingSend();
+    const written = () => rows(replica, "SELECT kind FROM roadmap_lot_facts WHERE execution_ref = ?", ref);
+    try {
+      sql(replica, "UPDATE roadmap_lot_dispatched SET settled_at = ?, settled_as = 'removed' WHERE lot_id = ?", CLOSED_AT, lot);
+      await until("the waiting settlement is written", () => written().length === 1);
+      expect(written()).toEqual([{ kind: "settle" }]);
+    } finally {
+      forgetWaitingSend(lot, ref);
+    }
   },
   SLOW
 );

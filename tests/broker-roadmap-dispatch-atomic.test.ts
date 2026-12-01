@@ -1535,9 +1535,10 @@ describe("dispatching a named lot", () => {
         "SELECT * FROM roadmap_lot_facts WHERE project_key = ? AND lot_id = ? ORDER BY seq",
         s.project,
         s.lot.lotId
-      ).map(({ seq: _seq, fingerprint, replica_id, parents, frontier, payload, ...row }) => ({
+      ).map(({ seq: _seq, fingerprint, replica_id, written_here, parents, frontier, payload, ...row }) => ({
         fingerprint,
         replica_id,
+        written_here,
         fact: {
           ...row,
           parents: JSON.parse(parents!),
@@ -1549,6 +1550,9 @@ describe("dispatching a named lot", () => {
 
     test("with the flag off no execution takes a ref and no fact is written", async () => {
       const s = await started();
+      await ok(asPeer(s.lead, s.lot.ids[0]!, { status: "in_progress" }));
+      expect((await send(s, 1, 1)).body.delivery).toBe("sent");
+      await ok(removeSend(s, 1, 1));
       endRun(s.run);
       await stateOf(s);
       const next = await nextWindow(s);
@@ -1556,7 +1560,9 @@ describe("dispatching a named lot", () => {
       await ok(close(s, 2, { confirm_card_ids: [s.lot.ids[0]] }));
 
       expect(refs(s)).toEqual([[1, "closed", null], [2, "closed", null]]);
+      expect(settlements(s)).toEqual(["closed", "removed"]);
       expect(readDb("SELECT kind FROM roadmap_lot_facts WHERE project_key = ?", s.project)).toEqual([]);
+      expect(readDb("SELECT * FROM roadmap_lot_pending_facts")).toEqual([]);
     });
 
     describe("the facts of an execution, on a broker receiving offline lots", () => {
@@ -1585,11 +1591,11 @@ describe("dispatching a named lot", () => {
       const foreignClose = (
         s: LotScenario,
         id: string,
-        { project = s.project, lot = s.lot.lotId, ref = `run-${id}` } = {}
+        { project = s.project, lot = s.lot.lotId, ref = `run-${id}`, origin = ELSEWHERE } = {}
       ) =>
         `INSERT INTO roadmap_lot_facts
            (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload)
-         VALUES ('${id}', '${"0".repeat(64)}', '${ELSEWHERE}', '${project}', '${lot}', '${ref}', 'close', '[]', '{}')`;
+         VALUES ('${id}', '${"0".repeat(64)}', '${origin}', '${project}', '${lot}', '${ref}', 'close', '[]', '{}')`;
       const refuseFact = (s: LotScenario, kind: LotFact["kind"]) =>
         writeDb(
           `CREATE TRIGGER inject_fault BEFORE INSERT ON roadmap_lot_facts
@@ -1629,9 +1635,9 @@ describe("dispatching a named lot", () => {
         const second = refs(s)[1]![2]!;
         expect(second).toEqual(expect.any(String));
         expect(second).not.toBe(first);
-        const [one, interrupt, shut, two] = written(s);
+        const [one, sent, interrupt, shut, two] = written(s);
         expect([interrupt, shut, two]).toEqual([
-          { ...common, fact_id: expect.any(String), execution_ref: first, kind: "interrupt", parents: [one!.fact_id], payload: { reason: "run-ended" } },
+          { ...common, fact_id: expect.any(String), execution_ref: first, kind: "interrupt", parents: [sent!.fact_id], payload: { reason: "run-ended" } },
           { ...common, fact_id: expect.any(String), execution_ref: first, kind: "close", parents: [interrupt!.fact_id], payload: {} },
           {
             ...common,
@@ -1645,7 +1651,9 @@ describe("dispatching a named lot", () => {
         ]);
 
         await ok(close(s, 2, { confirm_card_ids: [s.lot.ids[0]] }));
-        const shutAgain = written(s)[4]!;
+        // The send of the first epoch is settled by this close, on the chain of its own execution.
+        const [settled, shutAgain] = written(s).slice(5) as [LotFact, LotFact];
+        expect(settled).toMatchObject({ kind: "settle", execution_ref: first, parents: [shut!.fact_id] });
         expect(shutAgain).toMatchObject({ kind: "close", execution_ref: second, parents: [two!.fact_id] });
 
         const again = { ...s, run: next.run, lead: next.lead };
@@ -1654,9 +1662,9 @@ describe("dispatching a named lot", () => {
         const all = written(s);
         // Each one is a fact another broker accepts as sent.
         for (const fact of all) expect(() => readWireLotFact(fact)).not.toThrow();
-        const three = all[5] as LotStartFact;
+        const three = all[7] as LotStartFact;
         expect([three.parents, three.frontier.accepted_closed_predecessors]).toEqual([
-          [shutAgain.fact_id],
+          [settled.fact_id, shutAgain.fact_id].sort(),
           [shutAgain.fact_id],
         ]);
         const held = new Map(all.map((fact) => [fact.fact_id, fact]));
@@ -1678,9 +1686,9 @@ describe("dispatching a named lot", () => {
         await underFault(s, "interrupt", async () => {
           expect((await asOperator(s.lot.ids[1]!, { status: "idea" })).status).toBe(500);
         });
-        expect([refs(s)[0]![1], written(s).map((f) => f.kind)]).toEqual(["running", ["start"]]);
+        expect([refs(s)[0]![1], written(s).map((f) => f.kind)]).toEqual(["running", ["start", "send"]]);
         await stateOf(s);
-        expect(written(s)[1]).toMatchObject({ kind: "interrupt", payload: { reason: "controller-gone" } });
+        expect(written(s)[2]).toMatchObject({ kind: "interrupt", payload: { reason: "controller-gone" } });
 
         const next = await nextWindow(s);
         for (const kind of ["close", "start"] as const) {
@@ -1690,7 +1698,7 @@ describe("dispatching a named lot", () => {
           expect([kind, refs(s).map((r) => r[1]), written(s).map((f) => f.kind)]).toEqual([
             kind,
             ["interrupted"],
-            ["start", "interrupt"],
+            ["start", "send", "interrupt"],
           ]);
         }
 
@@ -1698,7 +1706,7 @@ describe("dispatching a named lot", () => {
         await underFault(s, "close", async () => {
           expect((await close(s, 2, { confirm_card_ids: [s.lot.ids[0]] })).status).toBe(500);
         });
-        expect([refs(s)[1]![1], settlements(s), written(s).length]).toEqual(["running", [null], 4]);
+        expect([refs(s)[1]![1], settlements(s), written(s).length]).toEqual(["running", [null], 5]);
       });
 
       test("a start sees what another broker wrote of the lot without accepting it, and an end cites only its own chain", async () => {
@@ -1706,24 +1714,33 @@ describe("dispatching a named lot", () => {
         writeDb(
           foreignClose(s, "foreign-close"),
           foreignClose(s, "other-lot-close", { lot: "another-lot" }),
-          foreignClose(s, "other-project-close", { project: `${s.project}-elsewhere` })
+          foreignClose(s, "other-project-close", { project: `${s.project}-elsewhere` }),
+          // Declares this broker's id without having been written by it.
+          foreignClose(s, "claimed-close", { origin: brokerId })
         );
 
         expect((await send(s, 0, null)).body.delivery).toBe("sent");
 
-        const start = written(s)[1]!;
+        const start = written(s)[2]!;
         expect(start).toMatchObject({
           kind: "start",
-          parents: ["foreign-close"],
-          frontier: { seen_facts: ["foreign-close"], accepted_closed_predecessors: [] },
+          parents: ["claimed-close", "foreign-close"],
+          frontier: { seen_facts: ["claimed-close", "foreign-close"], accepted_closed_predecessors: [] },
         });
 
         writeDb(
           foreignClose(s, "foreign-later"),
-          foreignClose(s, "foreign-same-ref", { ref: refs(s)[0]![2]! })
+          foreignClose(s, "foreign-same-ref", { ref: refs(s)[0]![2]! }),
+          foreignClose(s, "claimed-same-ref", { ref: refs(s)[0]![2]!, origin: brokerId })
         );
         await ok(close(s, 1, { confirm_card_ids: [s.lot.ids[0]] }));
-        expect(written(s).at(-1)).toMatchObject({ kind: "close", parents: [start.fact_id] });
+        const own = facts(s).flatMap((row) => (Number(row.written_here) === 1 ? [row.fact] : []));
+        expect(own.map((fact) => [fact.kind, fact.parents])).toEqual([
+          ["start", ["claimed-close", "foreign-close"]],
+          ["send", [start.fact_id]],
+          ["settle", [own[1]!.fact_id]],
+          ["close", [own[2]!.fact_id]],
+        ]);
       });
 
       test("a lot holding more heads than one fact may cite takes no start", async () => {
@@ -1737,7 +1754,374 @@ describe("dispatching a named lot", () => {
         expect([traces(s), written(s).length]).toEqual([before, LOT_FRONTIER_MAX + 1]);
         writeDb("DELETE FROM roadmap_lot_facts WHERE fact_id = 'wide-0'");
         expect((await send(s, 0, null)).body.delivery).toBe("sent");
-        expect((written(s).at(-1) as LotStartFact).frontier.seen_facts).toHaveLength(LOT_FRONTIER_MAX);
+        const start = written(s).find((fact) => fact.kind === "start" && fact.origin_broker_id === brokerId);
+        expect((start as LotStartFact).frontier.seen_facts).toHaveLength(LOT_FRONTIER_MAX);
+      });
+
+      /** The rows of the lot still waiting for their fact, blocked ones with their code. */
+      const waiting = (s: LotScenario) =>
+        readDb<{ kind: string; blocked_code: string | null }>(
+          `SELECT p.kind, p.blocked_code FROM roadmap_lot_pending_facts p
+             JOIN roadmap_lot_dispatched d USING (operator_id, operation_id, card_id)
+            WHERE d.project_key = ? AND d.lot_id = ? ORDER BY p.seq`,
+          s.project,
+          s.lot.lotId
+        );
+      const unblocked = (kind: string) => ({ kind, blocked_code: null });
+      const blocked = (kind: string, blocked_code = "SQLITE_CONSTRAINT_TRIGGER") => ({ kind, blocked_code });
+      /** A send of the lot's open epoch written straight in the registry, which no trigger sees. */
+      const seededSend = (s: LotScenario, operation: string, cardId: string, operator = FIXTURE_OPERATOR_ID, settledAt = "NULL") =>
+        `INSERT INTO roadmap_lot_dispatched
+           (project_key, lot_id, epoch, card_id, operator_id, operation_id, mode, target_peer_id, sent_at, settled_at)
+         VALUES ('${s.project}', '${s.lot.lotId}', 1, '${cardId}', '${operator}', '${operation}', 'wave', 'peer', 'then', ${settledAt})`;
+      const markDone = (...ids: string[]) =>
+        writeDb(`UPDATE roadmap_items SET status = 'done' WHERE id IN (${ids.map((id) => `'${id}'`).join(",")})`);
+      const list = (s: LotScenario) => post(`${broker.url}/roadmap/list`, { project_key: s.project });
+      const blockedCount = async () =>
+        (await post<{ lot_blocked_facts?: number }>(`${broker.url}/roadmap/sync/status`, {})).body.lot_blocked_facts;
+      /** Each fact of the lot as its kind, the facts it cites by position, and the cards it names by position. */
+      function story(s: LotScenario) {
+        const all = written(s);
+        const at = new Map(all.map((fact, n) => [fact.fact_id, n]));
+        return all.map((fact) => [
+          fact.kind,
+          fact.parents.map((id) => at.get(id)),
+          ...(fact.kind === "send" || fact.kind === "claim" ? [s.lot.ids.indexOf(fact.payload.card_id)] : []),
+          ...(fact.kind === "settle" ? fact.payload.sends.map((sent) => s.lot.ids.indexOf(sent.card_id)) : []),
+        ]);
+      }
+      const archive = (id: string) => post<RouteReply>(`${broker.url}/roadmap/archive`, deckAuthored({ id }));
+
+      test("each send of a card is a fact of its own, a resend settling the earlier one first", async () => {
+        const s = await started();
+        expect(story(s)).toEqual([["start", []], ["send", [0], 0]]);
+
+        expect((await send(s, 0, 1, assignTo(s.lead))).body.delivery).toBe("sent");
+
+        expect(story(s).slice(2)).toEqual([["settle", [1], 0], ["send", [2], 0], ["claim", [3], 0]]);
+        const [first, again] = readDb<{ operation_id: string }>(
+          "SELECT operation_id FROM roadmap_lot_dispatched WHERE project_key = ? ORDER BY rowid",
+          s.project
+        ).map((row) => row.operation_id);
+        const sent = (operation_id: string) => ({ operator_id: FIXTURE_OPERATOR_ID, operation_id, card_id: s.lot.ids[0]! });
+        const key = (operation_id: string) => ({ origin_broker_id: brokerId, ...sent(operation_id) });
+        const all = written(s);
+        expect(all.slice(1).map((fact) => fact.payload)).toEqual([
+          sent(first!),
+          { sends: [key(first!)] },
+          sent(again!),
+          key(again!),
+        ]);
+        for (const fact of all) expect(() => readWireLotFact(fact)).not.toThrow();
+      });
+
+      test("a claim and every way a send ends write their fact after the last of that send's execution", async () => {
+        const s = await started();
+        const [[, , first]] = refs(s) as [[number, string, string]];
+        let told = 2;
+        /** The facts written since the last call, read before any other request reaches the broker. */
+        const since = () => {
+          const news = story(s).slice(told);
+          told += news.length;
+          return news;
+        };
+
+        await ok(asPeer(s.lead, s.lot.ids[0]!, { status: "in_progress" }));
+        expect(since()).toEqual([["claim", [1], 0]]);
+        await ok(asPeer(s.lead, s.lot.ids[0]!, { status: "planned" }));
+        expect(since()).toEqual([["settle", [2], 0]]);
+        expect((await send(s, 1, 1)).body.delivery).toBe("sent");
+        expect(since()).toEqual([["send", [3], 1]]);
+        await ok(removeSend(s, 1, 1));
+        expect(since()).toEqual([["settle", [4], 1]]);
+        expect((await send(s, 1, 1, assignTo(s.lead))).body.delivery).toBe("sent");
+        expect(since()).toEqual([["send", [5], 1], ["claim", [6], 1]]);
+
+        endRun(s.run);
+        const next = await nextWindow(s);
+        await ok(route("resume", resumeBody(s, next.lead, next.run, 1)));
+        expect(since()).toEqual([["interrupt", [7]], ["close", [8]], ["start", [9]]]);
+        // The send outlives its execution: its end still goes to that execution's chain.
+        await ok(archive(s.lot.ids[1]!));
+        expect(since()).toEqual([["settle", [9], 1]]);
+        expect(written(s)[11]!.execution_ref).toBe(first);
+
+        const again = { ...s, run: next.run, lead: next.lead };
+        expect((await send(again, 0, 2, assignTo(next.lead))).body.delivery).toBe("sent");
+        expect(since()).toEqual([["send", [10], 0], ["claim", [12], 0]]);
+        await ok(asOperator(s.lot.ids[0]!, { status: "done" }));
+        expect(since()).toEqual([["settle", [13], 0]]);
+        expect(settlements(s)).toEqual(["abandoned", "removed", "card_closed", "card_closed"]);
+        expect(waiting(s)).toEqual([]);
+      });
+
+      test("a close settles every send still open and cites the last settlement", async () => {
+        const s = await started();
+        expect((await send(s, 1, 1)).body.delivery).toBe("sent");
+
+        await ok(close(s, 1, { confirm_card_ids: s.lot.ids }));
+
+        expect(story(s).slice(3)).toEqual([["settle", [2], 0], ["settle", [3], 1], ["close", [4]]]);
+      });
+
+      test("a settlement made where nothing drains it is written before the journal is next read", async () => {
+        const s = await started();
+        markDone(s.lot.ids[0]!);
+        expect([waiting(s), story(s)]).toEqual([[unblocked("settle")], [["start", []], ["send", [0], 0]]]);
+
+        await reread(s, [s.lot.ids[0]!]);
+        expect([waiting(s), story(s).slice(2)]).toEqual([[], [["settle", [1], 0]]]);
+      });
+
+      test("a send that cannot be written rolls its dispatch back, a claim or settlement waits blocked", async () => {
+        const s = await lotScenario();
+        const before = traces(s);
+        await underFault(s, "send", () => expectRefused([["a send", () => send(s, 0, null), "write-failed"]]));
+        expect([traces(s), written(s)]).toEqual([before, []]);
+        expect((await send(s, 0, null)).body.delivery).toBe("sent");
+        expect((await send(s, 1, 1)).body.delivery).toBe("sent");
+
+        await underFault(s, "claim", () => ok(asPeer(s.lead, s.lot.ids[0]!, { status: "in_progress" })));
+        await underFault(s, "settle", async () => {
+          await ok(removeSend(s, 0, 1));
+          await ok(archive(s.lot.ids[1]!));
+        });
+
+        expect([cardsOf(s)[0], cardsOf(s)[1], settlements(s)]).toMatchObject([
+          { status: "in_progress" },
+          { status: "archived" },
+          ["removed", "card_closed"],
+        ]);
+        expect([written(s).map((fact) => fact.kind), waiting(s)]).toEqual([
+          ["start", "send", "send"],
+          [blocked("claim"), blocked("settle"), blocked("settle")],
+        ]);
+      });
+
+      test("a row no fact can be written for blocks alone: the others drain, requests answer, a restart tries it again", async () => {
+        const shared = broker;
+        const first = await offlineBroker();
+        let second: TestBroker | null = null;
+        try {
+          await use(first);
+          const s = await started();
+          expect((await send(s, 1, 1)).body.delivery).toBe("sent");
+          writeDb(
+            `CREATE TRIGGER inject_fault BEFORE INSERT ON roadmap_lot_facts
+               WHEN NEW.kind = 'settle' AND NEW.payload LIKE '%${s.lot.ids[0]}%' BEGIN SELECT RAISE(ABORT, 'injected'); END`
+          );
+          markDone(...s.lot.ids);
+
+          expect((await list(s)).status).toBe(200);
+
+          expect([story(s).slice(3), waiting(s)]).toEqual([[["settle", [2], 1]], [blocked("settle")]]);
+          expect(await blockedCount()).toBe(1);
+          // The status tells how many are blocked, never which, nor why.
+          const status = (await post<Record<string, unknown>>(`${broker.url}/roadmap/sync/status`, {})).body;
+          expect([Object.keys(status).sort(), typeof status.lot_blocked_facts]).toEqual([
+            ["lot_blocked_facts", "mode"],
+            "number",
+          ]);
+          const log = await Bun.file(`${first.env.CLAUDE_PEERS_LOG_DIR}/broker.log`).text();
+          expect(log).toContain("stays blocked (SQLITE_CONSTRAINT_TRIGGER)");
+
+          // A lot holding more own heads than a fact may cite blocks its row under that code.
+          const wide = await started();
+          const ref = refs(wide)[0]![2]!;
+          writeDb(
+            "BEGIN",
+            ...Array.from({ length: LOT_FRONTIER_MAX + 1 }, (_, n) => foreignClose(wide, `own-${n}`, { ref })),
+            "UPDATE roadmap_lot_facts SET written_here = 1 WHERE fact_id LIKE 'own-%'",
+            "COMMIT"
+          );
+          markDone(wide.lot.ids[0]!);
+          expect((await list(wide)).status).toBe(200);
+          expect([waiting(wide), await blockedCount()]).toEqual([[blocked("settle", "frontier_too_wide")], 2]);
+
+          writeDb("DROP TRIGGER inject_fault", "DELETE FROM roadmap_lot_facts WHERE fact_id LIKE 'own-%'");
+          expect((await list(s)).status).toBe(200);
+          expect(waiting(s)).toEqual([blocked("settle")]);
+          first.proc.kill();
+          await first.proc.exited;
+          second = await startBroker(
+            { ...OFFLINE, CLAUDE_PEERS_DB: first.dbPath },
+            { trustedOperators: [FIXTURE_OPERATOR.publicKey] }
+          );
+          await use({ ...second, dbPath: first.dbPath });
+
+          expect((await list(s)).status).toBe(200);
+          expect([waiting(s), waiting(wide), await blockedCount()]).toEqual([[], [], undefined]);
+          expect(story(s).slice(4)).toEqual([["settle", [3], 0]]);
+        } finally {
+          if (second) await stopBroker(second);
+          await stopBroker(first);
+          await use(shared);
+        }
+      }, 40_000);
+
+      test("a fault that stays is tried once for each start of the broker, however many requests follow", async () => {
+        const shared = broker;
+        const first = await offlineBroker();
+        let second: TestBroker | null = null;
+        const attempts = async (at: TestBroker) =>
+          (await Bun.file(`${at.env.CLAUDE_PEERS_LOG_DIR}/broker.log`).text()).split("stays blocked").length - 1;
+        try {
+          await use(first);
+          const s = await started();
+          writeDb(
+            `CREATE TRIGGER inject_fault BEFORE INSERT ON roadmap_lot_facts
+               WHEN NEW.kind = 'settle' BEGIN SELECT RAISE(ABORT, 'injected'); END`
+          );
+          markDone(s.lot.ids[0]!);
+          for (let n = 0; n < 3; n++) expect((await list(s)).status).toBe(200);
+          expect([await attempts(first), waiting(s)]).toEqual([1, [blocked("settle")]]);
+
+          first.proc.kill();
+          await first.proc.exited;
+          second = await startBroker(
+            { ...OFFLINE, CLAUDE_PEERS_DB: first.dbPath },
+            { trustedOperators: [FIXTURE_OPERATOR.publicKey] }
+          );
+          await use({ ...second, dbPath: first.dbPath });
+          for (let n = 0; n < 3; n++) expect((await list(s)).status).toBe(200);
+
+          expect([await attempts(second), waiting(s)]).toEqual([1, [blocked("settle")]]);
+        } finally {
+          if (second) await stopBroker(second);
+          await stopBroker(first);
+          await use(shared);
+        }
+      }, 40_000);
+
+      test("a drain takes a bounded batch, the next takes the rest, and no row leaves without its fact", async () => {
+        const s = await started();
+        const many = 250;
+        writeDb(
+          "BEGIN",
+          ...Array.from({ length: many }, (_, n) => seededSend(s, `bulk-${n}`, `bulk-card-${n}`)),
+          "UPDATE roadmap_lot_dispatched SET settled_at = 'now' WHERE operation_id LIKE 'bulk-%'",
+          "COMMIT"
+        );
+        const settled = () => written(s).filter((fact) => fact.kind === "settle").length;
+
+        expect((await list(s)).status).toBe(200);
+
+        // The batch a drain takes, pinned: a larger one would hold a request longer than the others.
+        expect([settled(), waiting(s).length]).toEqual([200, many - 200]);
+        expect((await list(s)).status).toBe(200);
+        expect([settled(), waiting(s)]).toEqual([many, []]);
+        // Each fact cites the one before it, across rows and across drains.
+        const all = written(s);
+        expect(all.slice(1).map((fact) => fact.parents)).toEqual(all.slice(0, -1).map((fact) => [fact.fact_id]));
+      });
+
+      test("a waiting row becomes the fact of its own send, whoever else holds the same operation and card", async () => {
+        const s = await started();
+        const [mine] = readDb<{ operation_id: string }>(
+          "SELECT operation_id FROM roadmap_lot_dispatched WHERE project_key = ?",
+          s.project
+        );
+        writeDb(seededSend(s, mine!.operation_id, s.lot.ids[0]!, "another-operator", "'then'"));
+        markDone(s.lot.ids[0]!);
+
+        expect((await list(s)).status).toBe(200);
+
+        expect(written(s).slice(2).map((fact) => fact.payload)).toEqual([
+          {
+            sends: [
+              {
+                origin_broker_id: brokerId,
+                operator_id: FIXTURE_OPERATOR_ID,
+                operation_id: mine!.operation_id,
+                card_id: s.lot.ids[0]!,
+              },
+            ],
+          },
+        ]);
+      });
+
+      test("each send and settlement takes the ref of its own lot, among lots and projects at the same epoch", async () => {
+        const s = await lotScenario();
+        const sibling = await createNamedLot(broker, s.project, "sibling", [{ title: "third" }]);
+        writeDb(`UPDATE roadmap_items SET queue = 1 WHERE id = '${sibling.ids[0]}'`);
+        const other: LotScenario = { ...s, lot: sibling };
+        // The same lot ids held by a project that sorts first.
+        writeDb(
+          ...[s.lot.lotId, sibling.lotId].map(
+            (lotId) => `INSERT INTO roadmap_lot_executions
+               (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id, started_at, execution_ref)
+             VALUES ('github.com/aaa/decoy', '${lotId}', 1, 'closed', 'op', 'g', 'run', 'ref', 'peer', 'then', 'decoy-${lotId}')`
+          )
+        );
+
+        for (const lot of [s, other]) expect((await send(lot, 0, null)).body.delivery).toBe("sent");
+        // Sent again once both executions are open, so that neither lot can take the other's ref by chance.
+        for (const lot of [s, other]) expect((await send(lot, 0, 1, assignTo(s.lead))).body.delivery).toBe("sent");
+        markDone(s.lot.ids[0]!, sibling.ids[0]!);
+        expect((await list(s)).status).toBe(200);
+
+        for (const lot of [s, other]) {
+          const ref = executions(lot).find((row) => row.lot_id === lot.lot.lotId)!.execution_ref as string;
+          expect(written(lot).map((fact) => [fact.kind, fact.execution_ref])).toEqual(
+            ["start", "send", "settle", "send", "claim", "settle"].map((kind) => [kind, ref])
+          );
+          // One drain wrote both last settlements, each after its own lot's claim.
+          const all = written(lot);
+          expect(all.slice(1).map((fact) => fact.parents)).toEqual(all.slice(0, -1).map((fact) => [fact.fact_id]));
+        }
+      });
+
+      test("a request refused for its bearer drains nothing", async () => {
+        const shared = broker;
+        const guarded = await offlineBroker({ CLAUDE_PEERS_BROKER_TOKEN: "drain-bearer" });
+        try {
+          await use(guarded);
+          const s = { project: "github.com/vocsap/bearer", lot: { lotId: "bearer-lot" } } as LotScenario;
+          writeDb(
+            `INSERT INTO roadmap_lot_executions
+               (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id, started_at, execution_ref)
+             VALUES ('${s.project}', '${s.lot.lotId}', 1, 'closed', 'op', 'g', 'run', 'ref', 'peer', 'then', 'bearer-ref')`,
+            seededSend(s, "bearer-operation", "bearer-card"),
+            "UPDATE roadmap_lot_dispatched SET settled_at = 'now' WHERE operation_id = 'bearer-operation'"
+          );
+          const listed = async (bearer: string) =>
+            (
+              await fetch(`${guarded.url}/roadmap/list`, {
+                method: "POST",
+                headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+                body: JSON.stringify({ project_key: s.project }),
+              })
+            ).status;
+
+          expect(await listed("wrong-bearer")).toBe(401);
+          expect([waiting(s), written(s)]).toEqual([[unblocked("settle")], []]);
+
+          expect(await listed("drain-bearer")).toBe(200);
+          expect([waiting(s), written(s).map((fact) => fact.kind)]).toEqual([[], ["settle"]]);
+        } finally {
+          await stopBroker(guarded);
+          await use(shared);
+        }
+      }, 30_000);
+
+      test("a default queue send writes no fact and leaves nothing waiting", async () => {
+        const s = await scenario();
+        const [item] = await queuedWave(s, 1);
+        expect((await dispatch(s, "execute", intentFor(s, [item!]))).body.delivery).toBe("sent");
+
+        await ok(asOperator(item!.id, { status: "done" }));
+
+        expect(readDb("SELECT settled_as FROM roadmap_lot_dispatched WHERE project_key = ?", s.project)).toEqual([
+          { settled_as: "card_closed" },
+        ]);
+        expect(readDb("SELECT kind FROM roadmap_lot_facts WHERE project_key = ?", s.project)).toEqual([]);
+        expect(
+          readDb(
+            `SELECT p.seq FROM roadmap_lot_pending_facts p
+               JOIN roadmap_lot_dispatched d USING (operator_id, operation_id, card_id) WHERE d.project_key = ?`,
+            s.project
+          )
+        ).toEqual([]);
       });
 
       test("an execution that has a ref keeps writing its facts after a restart with the flag off", async () => {
@@ -1758,15 +2142,16 @@ describe("dispatching a named lot", () => {
           await use({ ...second, dbPath: first.dbPath });
 
           expect(refs(s).map((r) => r[1])).toEqual(["interrupted"]);
-          expect(written(s).map((f) => f.kind)).toEqual(["start", "interrupt"]);
+          expect(written(s).map((f) => f.kind)).toEqual(["start", "send", "interrupt"]);
 
           const next = await nextWindow(s);
           await ok(route("resume", resumeBody(s, next.lead, next.run, 1)));
           expect(refs(s)[1]![2]).toBeNull();
-          const [start, interrupt] = written(s);
+          const [start, sent, interrupt] = written(s);
           expect(written(s).map((f) => [f.kind, f.origin_broker_id, f.parents])).toEqual([
             ["start", origin, []],
-            ["interrupt", origin, [start!.fact_id]],
+            ["send", origin, [start!.fact_id]],
+            ["interrupt", origin, [sent!.fact_id]],
             ["close", origin, [interrupt!.fact_id]],
           ]);
         } finally {

@@ -1146,6 +1146,8 @@ export interface RoadmapSyncStatus {
   mode: RoadmapSyncMode;
   /** Upstream receiving offline lots only: conflicts open in every project, and refusals since it started. */
   lot_conflicts?: { open_shape: number; open_fact: number; refused: number };
+  /** Waiting claims and settlements no fact could be written for; absent while there is none. */
+  lot_blocked_facts?: number;
   /** Set only when mode === 'replica'. */
   upstream_url?: string;
   online?: boolean;

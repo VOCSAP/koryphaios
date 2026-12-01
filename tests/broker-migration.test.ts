@@ -175,11 +175,15 @@ test("the offline lot tables, columns and index are added to an older database, 
     "roadmap_sync_conflict_lots",
     "roadmap_lot_tombstones",
     "roadmap_lot_resolutions",
+    "roadmap_lot_pending_facts",
   ];
   const downgrade = openBrokerDb(dbPath);
   downgrade.run("DROP TRIGGER IF EXISTS roadmap_lot_tombstone_ad");
   for (const { name } of downgrade
-    .query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'roadmap\\_lot\\_coord\\_%' ESCAPE '\\'")
+    .query(
+      `SELECT name FROM sqlite_master WHERE type = 'trigger'
+          AND (name LIKE 'roadmap\\_lot\\_coord\\_%' ESCAPE '\\' OR name LIKE 'roadmap\\_lot\\_pending\\_%' ESCAPE '\\')`
+    )
     .all() as { name: string }[]) {
     downgrade.run(`DROP TRIGGER ${name}`);
   }
@@ -209,6 +213,7 @@ test("the offline lot tables, columns and index are added to an older database, 
     expect(columns("roadmap_queue_outbox")).toContain("bases");
     expect(columns("roadmap_lot_sync_state")).toContain("kept_at");
     expect(columns("roadmap_lot_facts")).toContain("replica_id");
+    expect(columns("roadmap_lot_facts")).toContain("written_here");
     expect(columns("roadmap_sync_conflicts").filter((column) => column === "created_seq" || column === "merged_into")).toEqual([
       "created_seq",
       "merged_into",

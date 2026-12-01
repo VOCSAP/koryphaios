@@ -56,6 +56,7 @@ import {
   readLotPullPage,
   readWireLotFact,
   rebaseLotDeltas,
+  settleFactFromRow,
   takeLotPage,
   validateResolution,
   wireDeltaLots,
@@ -71,6 +72,7 @@ import {
   type LotResolutionOutcome,
   type LotSnapshot,
   type LotSyncState,
+  type PendingLotSettlement,
   type UpstreamLotSnapshot,
 } from "./shared/roadmap-lot-sync.ts";
 import {
@@ -1511,6 +1513,8 @@ db.run(`
 // while roadmap_lots keeps the one its bases are compared with.
 for (const ddl of [
   "ALTER TABLE roadmap_lot_facts ADD COLUMN replica_id TEXT",
+  // Set on the facts this broker writes itself, and by nothing a wire carries.
+  "ALTER TABLE roadmap_lot_facts ADD COLUMN written_here INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE roadmap_sync_conflicts ADD COLUMN created_seq INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE roadmap_sync_conflicts ADD COLUMN merged_into TEXT",
   "ALTER TABLE roadmap_lot_sync_state ADD COLUMN relayed_created_by TEXT",
@@ -3282,6 +3286,37 @@ db.run(`
   END
 `);
 
+// A claim or a settlement waiting to become a fact: SQL takes no digest. It names its send alone, the send
+// registry holding only sends made on this broker.
+db.run(`
+  CREATE TABLE IF NOT EXISTS roadmap_lot_pending_facts (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    operator_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    card_id TEXT NOT NULL,
+    blocked_code TEXT
+  )
+`);
+// A blocked row is tried again by the next broker to open this database.
+db.run("UPDATE roadmap_lot_pending_facts SET blocked_code = NULL");
+/** The most waiting rows one drain turns into facts; the next one takes up where it stopped. */
+const LOT_DRAIN_MAX = 200;
+for (const [column, kind] of [["claimed_at", "claim"], ["settled_at", "settle"]] as const) {
+  db.run(`DROP TRIGGER IF EXISTS roadmap_lot_pending_${kind}`);
+  db.run(`
+    CREATE TRIGGER roadmap_lot_pending_${kind} AFTER UPDATE OF ${column} ON roadmap_lot_dispatched
+    WHEN OLD.${column} IS NULL AND NEW.${column} IS NOT NULL AND EXISTS (
+      SELECT 1 FROM roadmap_lot_executions e
+       WHERE e.project_key = NEW.project_key AND e.lot_id = NEW.lot_id AND e.epoch = NEW.epoch
+         AND e.execution_ref IS NOT NULL)
+    BEGIN
+      INSERT INTO roadmap_lot_pending_facts (kind, operator_id, operation_id, card_id)
+      VALUES ('${kind}', NEW.operator_id, NEW.operation_id, NEW.card_id);
+    END
+  `);
+}
+
 /** The sends of one lot still waited on, oldest first. */
 function openLotSends(projectKey: string, lotId: string): LotSendRow[] {
   return db
@@ -3345,21 +3380,27 @@ function lotExecutionPresence(execution: LotExecution): LotExecutionPresence {
   };
 }
 
-/** The facts held of one lot, whoever wrote them, in the order this broker got them. */
-function heldLotFacts(projectKey: string, lotId: string): LotFact[] {
+/**
+ * The facts held of one lot, in the order this broker got them: whoever wrote them, or those it wrote itself.
+ * Its own are told by its mark alone, the origin a fact declares being whatever its sender put there.
+ */
+function heldLotFacts(projectKey: string, lotId: string, writtenHere = false): LotFact[] {
   const rows = db
-    .query("SELECT * FROM roadmap_lot_facts WHERE project_key = ? AND lot_id = ? ORDER BY seq")
-    .all(projectKey, lotId) as LotFactRow[];
+    .query("SELECT * FROM roadmap_lot_facts WHERE project_key = ? AND lot_id = ? AND written_here >= ? ORDER BY seq")
+    .all(projectKey, lotId, writtenHere ? 1 : 0) as LotFactRow[];
   return rows.flatMap((row) => storedLotFact(row) ?? []);
 }
 
 function writeOwnLotFact(fact: LotFact): void {
-  insertLotFact(fact, lotFactFingerprint(canonicalLotFact(fact)), null);
+  insertLotFact(fact, lotFactFingerprint(canonicalLotFact(fact)), null, true);
 }
 
 /** Throws rather than write a fact citing less than its writer holds. */
 function wholeCitation<T extends { ok: true }>(citation: T | Extract<LotCitation, { ok: false }>, lotId: string): T {
-  if (!citation.ok) throw new Error(`lot ${lotId}: ${citation.code}, a new fact would cite ${citation.count} facts`);
+  if (!citation.ok) {
+    const error = new Error(`lot ${lotId}: ${citation.code}, a new fact would cite ${citation.count} facts`);
+    throw Object.assign(error, { code: citation.code });
+  }
   return citation;
 }
 
@@ -3369,7 +3410,7 @@ function wholeCitation<T extends { ok: true }>(citation: T | Extract<LotCitation
  */
 function recordLotStart(projectKey: string, lotId: string, executionRef: string, epoch: number): void {
   const held = heldLotFacts(projectKey, lotId);
-  const closed = held.filter((fact) => fact.kind === "close" && fact.origin_broker_id === BROKER_ID).at(-1);
+  const closed = heldLotFacts(projectKey, lotId, true).filter((fact) => fact.kind === "close").at(-1);
   const { parents, frontier } = wholeCitation(
     lotStartFrontier(new Map(held.map((fact) => [fact.fact_id, fact])), closed ? [closed.fact_id] : []),
     lotId
@@ -3387,6 +3428,100 @@ function recordLotStart(projectKey: string, lotId: string, executionRef: string,
   });
 }
 
+/** What the next fact of an execution cites: the last ones this broker wrote of it. */
+function ownChainHeads(projectKey: string, lotId: string, executionRef: string): string[] {
+  const own = heldLotFacts(projectKey, lotId, true).filter((fact) => fact.execution_ref === executionRef);
+  return wholeCitation(lotFactHeads(own), lotId).ids;
+}
+
+/** Null for an execution born without one, and on the default queue, which has no execution. */
+function executionRefOf(projectKey: string, lotId: string, epoch: number): string | null {
+  const row = db
+    .query("SELECT execution_ref FROM roadmap_lot_executions WHERE project_key = ? AND lot_id = ? AND epoch = ?")
+    .get(projectKey, lotId, epoch) as { execution_ref: string | null } | null;
+  return row?.execution_ref ?? null;
+}
+
+/**
+ * Turns waiting claims and settlements into facts, oldest first and a batch at most, in one write transaction:
+ * a row leaves with its fact or stays, blocked under the code of its failure, which fails no caller. To run
+ * before the journal is read, never between two reads of one answer.
+ */
+function drainLotPendingFacts(): void {
+  if (db.query("SELECT 1 FROM roadmap_lot_pending_facts WHERE blocked_code IS NULL LIMIT 1").get() === null) return;
+  db.transaction(() => {
+    const rows = db
+      .query(
+        `SELECT p.seq, p.kind, s.project_key, s.lot_id, e.execution_ref, s.operator_id, s.operation_id, s.card_id
+           FROM roadmap_lot_pending_facts p
+           JOIN roadmap_lot_dispatched s
+             ON s.operator_id = p.operator_id AND s.operation_id = p.operation_id AND s.card_id = p.card_id
+           JOIN roadmap_lot_executions e
+             ON e.project_key = s.project_key AND e.lot_id = s.lot_id AND e.epoch = s.epoch
+          WHERE p.blocked_code IS NULL ORDER BY p.seq LIMIT ?`
+      )
+      .all(LOT_DRAIN_MAX) as (PendingLotSettlement & { seq: number; kind: "claim" | "settle" })[];
+    // Each execution's heads, read once: a fact citing them all is then the only one.
+    const heads = new Map<string, string[]>();
+    for (const { seq, kind, ...send } of rows) {
+      const { project_key, lot_id, execution_ref, operator_id, operation_id, card_id } = send;
+      try {
+        // Nested, so that a failure undoes this row's writes alone.
+        const written = db.transaction(() => {
+          const writer = {
+            fact_id: randomUUID(),
+            origin_broker_id: BROKER_ID,
+            parents: heads.get(execution_ref) ?? ownChainHeads(project_key, lot_id, execution_ref),
+          };
+          if (kind === "settle") writeOwnLotFact(settleFactFromRow(send, writer));
+          else {
+            writeOwnLotFact({
+              ...writer,
+              project_key,
+              lot_id,
+              execution_ref,
+              kind: "claim",
+              payload: { origin_broker_id: BROKER_ID, operator_id, operation_id, card_id },
+            });
+          }
+          db.run("DELETE FROM roadmap_lot_pending_facts WHERE seq = ?", [seq]);
+          return writer.fact_id;
+        })();
+        heads.set(execution_ref, [written]);
+      } catch (error) {
+        const { code, name } = error as { code?: string; name?: string };
+        const blocked = code ?? name ?? "unknown";
+        db.run("UPDATE roadmap_lot_pending_facts SET blocked_code = ? WHERE seq = ?", [blocked, seq]);
+        log.error(`lot fact: a waiting ${kind} cannot be written and stays blocked (${blocked})`, {
+          project_key,
+          lot_id,
+          card_id,
+          error: String(error),
+        });
+      }
+    }
+  }).immediate();
+}
+
+/** The send of one card, after what its execution already told. The caller holds the transaction. */
+function recordLotSend(send: LotSendRecord): void {
+  const { project_key, lot_id, operator_id, operation_id, card_id } = send;
+  // The resend that settled the card's earlier send is told first.
+  drainLotPendingFacts();
+  const execution_ref = executionRefOf(project_key, lot_id, send.epoch);
+  if (execution_ref === null) return;
+  writeOwnLotFact({
+    fact_id: randomUUID(),
+    origin_broker_id: BROKER_ID,
+    project_key,
+    lot_id,
+    execution_ref,
+    kind: "send",
+    parents: ownChainHeads(project_key, lot_id, execution_ref),
+    payload: { operator_id, operation_id, card_id },
+  });
+}
+
 type LotEnd =
   | { kind: "interrupt"; payload: { reason: LotInterruptionReason } }
   | { kind: "close"; payload: Record<string, never> };
@@ -3396,20 +3531,16 @@ type LotEnd =
  * the flag: a start once written gets its end. The caller holds the transaction.
  */
 function recordLotEnd(projectKey: string, lotId: string, epoch: number, end: LotEnd): void {
-  const { execution_ref } = db
-    .query("SELECT execution_ref FROM roadmap_lot_executions WHERE project_key = ? AND lot_id = ? AND epoch = ?")
-    .get(projectKey, lotId, epoch) as { execution_ref: string | null };
+  drainLotPendingFacts();
+  const execution_ref = executionRefOf(projectKey, lotId, epoch);
   if (execution_ref === null) return;
-  const own = heldLotFacts(projectKey, lotId).filter(
-    (fact) => fact.execution_ref === execution_ref && fact.origin_broker_id === BROKER_ID
-  );
   writeOwnLotFact({
     fact_id: randomUUID(),
     origin_broker_id: BROKER_ID,
     project_key: projectKey,
     lot_id: lotId,
     execution_ref,
-    parents: wholeCitation(lotFactHeads(own), lotId).ids,
+    parents: ownChainHeads(projectKey, lotId, execution_ref),
     ...end,
   });
 }
@@ -6324,6 +6455,7 @@ function atomicDispatchDeps(author: RoadmapAuthor, runRef: unknown): AtomicDispa
             send.sent_at,
           ]
         );
+        recordLotSend(send);
       }
     },
     writeMember: (member, patch, expectedContentRev, intent) => {
@@ -7927,6 +8059,7 @@ function handleRoadmapUpsert(
       if (BROKER_MODE === "replica" && isTerminalStatus(next.status) && written.changes > 0) {
         unnameTerminalCard(existing.project_key, body.id!);
       }
+      drainLotPendingFacts();
       return written;
     })();
     if (compareContentRevision && write.changes === 0) {
@@ -8150,19 +8283,22 @@ function handleRoadmapArchive(
     };
   }
 
-  db.run(
-    `UPDATE roadmap_items SET
-       status = 'archived',
-       queue = NULL,
-       deleted_at = COALESCE(deleted_at, datetime('now')),
-       ${CLEAR_LOCK_SET},
-       operator_id = COALESCE(?, operator_id),
-       lock_parked_at = NULL, lock_parked_by = NULL, ${CLEAR_LOCK_RELAY_SET},
-       content_updated_at = CASE WHEN status = 'archived' AND deleted_at IS NOT NULL THEN content_updated_at ELSE ? END,
-       updated_by = ?, updated_at = datetime('now')
-     WHERE id = ?`,
-    [author.operator_id ?? null, new Date().toISOString(), by, body.id]
-  );
+  db.transaction(() => {
+    db.run(
+      `UPDATE roadmap_items SET
+         status = 'archived',
+         queue = NULL,
+         deleted_at = COALESCE(deleted_at, datetime('now')),
+         ${CLEAR_LOCK_SET},
+         operator_id = COALESCE(?, operator_id),
+         lock_parked_at = NULL, lock_parked_by = NULL, ${CLEAR_LOCK_RELAY_SET},
+         content_updated_at = CASE WHEN status = 'archived' AND deleted_at IS NOT NULL THEN content_updated_at ELSE ? END,
+         updated_by = ?, updated_at = datetime('now')
+       WHERE id = ?`,
+      [author.operator_id ?? null, new Date().toISOString(), by, body.id]
+    );
+    drainLotPendingFacts();
+  })();
   if (BROKER_MODE === "replica") unnameTerminalCard(existing.project_key, body.id);
   return { item: getRoadmapItem(body.id)! };
 }
@@ -9309,6 +9445,7 @@ function handleRoadmapLotExecutionRemoveSend(
         [at, send.operator_id, send.operation_id, send.card_id]
       );
     }
+    drainLotPendingFacts();
     return { lot_id: lotId, card_id: cardId, settled: waited.length };
   });
   return remove();
@@ -11102,6 +11239,13 @@ function lotConflictStatus(): Pick<RoadmapSyncStatus, "lot_conflicts"> {
   return { lot_conflicts: { open_shape: open.shape, open_fact: open.fact, refused: lotConflictRefusals } };
 }
 
+function lotBlockedFactStatus(): Pick<RoadmapSyncStatus, "lot_blocked_facts"> {
+  const { n } = db
+    .query("SELECT COUNT(*) AS n FROM roadmap_lot_pending_facts WHERE blocked_code IS NOT NULL")
+    .get() as { n: number };
+  return n > 0 ? { lot_blocked_facts: n } : {};
+}
+
 interface LotFactRow {
   seq: number;
   fact_id: string;
@@ -11173,17 +11317,17 @@ function lotFactFingerprint(text: string): string {
 }
 
 /** `replicaId` names who relayed the fact here, null for one pulled from the upstream or written here. */
-function insertLotFact(fact: LotFact, fingerprint: string, replicaId: string | null): void {
+function insertLotFact(fact: LotFact, fingerprint: string, replicaId: string | null, writtenHere = false): void {
   db.run(
     `INSERT INTO roadmap_lot_facts
        (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload,
-        replica_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        replica_id, written_here)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       fact.fact_id, fingerprint, fact.origin_broker_id, fact.project_key, fact.lot_id, fact.execution_ref,
       fact.kind, JSON.stringify(fact.parents),
       fact.kind === "start" ? JSON.stringify(fact.frontier) : null, JSON.stringify(fact.payload),
-      replicaId,
+      replicaId, writtenHere ? 1 : 0,
     ]
   );
 }
@@ -13501,8 +13645,8 @@ function handleRoadmapSyncLock(body: RoadmapSyncLockRequest): SyncLockResult {
  * directly, so it holds no cursor and no conflicts of its own.
  */
 function handleRoadmapSyncStatus(): RoadmapSyncStatus {
-  if (BROKER_MODE === "local") return { mode: "local", ...lotConflictStatus() };
-  if (BROKER_MODE === "remote") return { mode: "upstream", ...lotConflictStatus() };
+  if (BROKER_MODE === "local") return { mode: "local", ...lotConflictStatus(), ...lotBlockedFactStatus() };
+  if (BROKER_MODE === "remote") return { mode: "upstream", ...lotConflictStatus(), ...lotBlockedFactStatus() };
   // `conflicts`, `pending_push` and `refused` are BROKER-WIDE, every project
   // included: a replica mirrors every project its upstream carries, and the
   // operator's badge must not hide work waiting under another project_key.
@@ -13547,6 +13691,7 @@ function handleRoadmapSyncStatus(): RoadmapSyncStatus {
       last_failure: syncPublished.queue_last_failure,
     },
     ...lotOfflineStatus(),
+    ...lotBlockedFactStatus(),
     locks,
     federation: syncPublished.federation,
   };
@@ -14765,7 +14910,10 @@ function storeLotObservations(page: LotPullPage): void {
       fingerprint: string;
     } | null;
     const verdict = judgeFact(held?.fingerprint ?? null, fingerprint);
-    if (verdict === "new") insertLotFact(fact, fingerprint, null);
+    // This broker writes its own facts here: one it does not hold already is another's claim to its identity.
+    if (verdict === "new" && fact.origin_broker_id.toLowerCase() === BROKER_ID.toLowerCase()) {
+      log.warn(`roadmap sync: lot fact ${fact.fact_id} claims this broker, which never wrote it, set aside`);
+    } else if (verdict === "new") insertLotFact(fact, fingerprint, null);
     // The upstream alone opens conflicts.
     else if (verdict === "diverged") {
       log.warn(`roadmap sync: lot fact ${fact.fact_id} came with another content, the held copy stands`);
@@ -14880,6 +15028,7 @@ function applyPulledPage(
   const lots = takesPlaces ? read : null;
   let isFinal = lots ? lots.snapshot_complete : cardsFinal;
   withApplying(() => {
+    drainLotPendingFacts();
     loadQueueFreeze();
     loadHeldLots();
     let queueReplaced = 0;
@@ -21360,6 +21509,8 @@ const server = Bun.serve<WsData>({
     }
 
     try {
+      // Ahead of the handler, so that no answer reads the journal on both sides of a fact written here.
+      if (path.startsWith("/roadmap/")) drainLotPendingFacts();
       switch (path) {
         case "/operator/check": {
           const auth = approvalAuth.authenticateOperator(
