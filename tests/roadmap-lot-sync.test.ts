@@ -29,7 +29,9 @@ import {
   LOT_READING_ITEMS_MAX,
   LOT_STATE_PAGE,
   LOT_TOMBSTONE_PAGE,
+  readLotMutationReceipt,
   readLotPullPage,
+  rebaseLotDeltas,
   relateStarts,
   samePlan,
   takeLotPage,
@@ -1667,6 +1669,120 @@ function replayed(delta: AutonomousDelta) {
   if (!proposal.ok) throw new Error(JSON.stringify(proposal));
   return Object.fromEntries(proposal.lots);
 }
+
+describe("settling a version 3 mutation", () => {
+  const answered = { lot_id: "one", upstream_rev: 7, queue_rev: 2, snapshot: snap({ name: "accepted" }) };
+  const receipt = (over: Record<string, unknown> = {}) => ({
+    mutation_id: "mutation-1",
+    payload_hash: "h",
+    outcome: "merged",
+    lots: [answered],
+    default_queue_rev: 5,
+    items: [],
+    replayed: false,
+    ...over,
+  });
+  const read = (raw: unknown) => readLotMutationReceipt(raw, "mutation-1", ["one"]);
+
+  test("a receipt gives the accepted state of each lot written, and a conflict gives its id and no state", () => {
+    expect(read(receipt())).toEqual({
+      ok: true,
+      receipt: {
+        outcome: "merged",
+        conflict_id: null,
+        accepted: new Map([["one", { upstream_rev: 7, snapshot: answered.snapshot }]]),
+        default_queue_rev: 5,
+        items: [],
+      },
+    });
+    expect(read(receipt({ outcome: "conflict", conflict_id: "conflict-1", default_queue_rev: undefined }))).toEqual({
+      ok: true,
+      receipt: { outcome: "conflict", conflict_id: "conflict-1", accepted: new Map(), default_queue_rev: null, items: [] },
+    });
+  });
+
+  test.each<[string, unknown]>([
+    ["no body", null],
+    ["another mutation", receipt({ mutation_id: "mutation-2" })],
+    ["an unknown outcome", receipt({ outcome: "elsewhere" })],
+    ["a lot left out", receipt({ lots: [] })],
+    ["another lot in place of the one written", receipt({ lots: [{ ...answered, lot_id: "two" }] })],
+    ["a lot listed twice", receipt({ lots: [answered, answered] })],
+    ["a revision that is no count", receipt({ lots: [{ ...answered, upstream_rev: -1 }] })],
+    ["an absent lot", receipt({ lots: [{ ...answered, snapshot: null }] })],
+    ["a snapshot with another key", receipt({ lots: [{ ...answered, snapshot: { ...answered.snapshot, extra: 1 } }] })],
+    ["a default revision that is no count", receipt({ default_queue_rev: "5" })],
+    ["cards that are no list", receipt({ items: {} })],
+    ["a conflict without its id", receipt({ outcome: "conflict" })],
+  ])("a receipt with %s is not acted on", (_, raw) => {
+    expect(read(raw)).toMatchObject({ ok: false });
+  });
+
+  const renamed = (name: string, before: LotSnapshot, ops: AutonomousDelta["ops"] = []): AutonomousDelta => ({
+    lots: [{ lot_id: "one", base: known(before, 3), execution_refs: [] }],
+    default_queue: { expected_queue_rev: 1 },
+    meta: [{ op: "rename", lot_id: "one", name }],
+    ops,
+  });
+
+  const open = (...deltas: AutonomousDelta[]) => deltas.map((delta) => ({ delta, blocked: false }));
+
+  test("later mutations take the accepted lot and then each other as base, at the answered default revision", () => {
+    const accepted = snap({ name: "accepted", color: 2 });
+    const stale = snap();
+
+    const { rebased, proposals, failed } = rebaseLotDeltas(
+      new Map([["one", { upstream_rev: 7, snapshot: accepted }]]),
+      open(renamed("second", stale), renamed("third", { ...stale, name: "second" })),
+      9
+    );
+
+    expect(rebased.map((delta) => [delta!.lots[0]!.base, delta!.default_queue])).toEqual([
+      [known(accepted, 7), { expected_queue_rev: 9 }],
+      [known({ ...accepted, name: "second" }, 7), { expected_queue_rev: 9 }],
+    ]);
+    expect([proposals.get("one"), failed]).toEqual([{ ...accepted, name: "third" }, []]);
+  });
+
+  /** A rename of one lot alone, off the default queue. */
+  const apart = (lot_id: string, name: string): AutonomousDelta => ({
+    lots: [{ lot_id, base: known(snap(), 3), execution_refs: [] }],
+    default_queue: null,
+    meta: [{ op: "rename", lot_id, name }],
+    ops: [],
+  });
+  const gone = (): AutonomousDelta => ({
+    ...apart("one", "unreplayable"),
+    ops: [{ op: "place", ids: ["x"], at: "end", lot_id: "one" }],
+  });
+
+  test("one that does not replay stops what shares a lot with it, and nothing else", () => {
+    const accepted = snap({ members: ["y"], waves: [["y"]] });
+
+    const { rebased, proposals, failed, stuck } = rebaseLotDeltas(
+      new Map([["one", { upstream_rev: 7, snapshot: accepted }]]),
+      open(renamed("second", snap()), gone(), apart("one", "behind"), apart("two", "free")),
+      null
+    );
+
+    expect([rebased.map((delta) => delta?.default_queue), failed, [...stuck]]).toEqual([
+      [{ expected_queue_rev: 1 }, undefined, undefined, null],
+      [1],
+      ["one"],
+    ]);
+    expect([proposals.get("one"), proposals.get("two")?.name]).toEqual([{ ...accepted, name: "second" }, "free"]);
+  });
+
+  test("a blocked one is not rewritten, nor what shares a lot with it", () => {
+    const { rebased, failed, stuck } = rebaseLotDeltas(
+      new Map(),
+      [{ delta: apart("one", "blocked"), blocked: true }, ...open(apart("one", "behind"), apart("two", "free"))],
+      null
+    );
+
+    expect([rebased.map((delta) => delta !== null), failed, [...stuck]]).toEqual([[false, false, true], [], ["one"]]);
+  });
+});
 
 describe("a lot gesture as a mutation", () => {
   const created: LotGestureLot = { lot_id: "made", before: null, after: snap({ members: ["x"], waves: [] }) };

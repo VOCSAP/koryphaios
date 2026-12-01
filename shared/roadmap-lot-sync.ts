@@ -28,9 +28,11 @@ import {
 import { projectKeyCaseRefusal, validateProjectKey } from "./project-key-rules.ts";
 import type {
   RoadmapLotConflictSummary,
+  RoadmapLotMutationResponse,
   RoadmapLotTombstone,
   RoadmapLotUpstreamRev,
   RoadmapSyncPullResponse,
+  RoadmapSyncRow,
 } from "./types.ts";
 
 /** A broker's persistent identity. */
@@ -965,6 +967,116 @@ export function proposeLots(delta: AutonomousDelta, defaultQueue: readonly (read
     origins,
     default_waves: defaultQueue ? applied.waves.get(DEFAULT_ROADMAP_LOT_ID) ?? [] : null,
   };
+}
+
+// --- Settling a version 3 mutation on the broker that wrote it ---
+
+/** What the writer of a version 3 mutation takes from its receipt. */
+export interface LotMutationReceipt {
+  outcome: RoadmapLotMutationResponse["outcome"];
+  /** Set for a conflict alone. */
+  conflict_id: string | null;
+  /** The named lots of the mutation as the upstream holds them; empty for a conflict, which wrote nothing. */
+  accepted: Map<string, UpstreamLotSnapshot>;
+  default_queue_rev: number | null;
+  items: RoadmapSyncRow[];
+}
+
+/**
+ * Reads the receipt of the mutation `mutationId`, which wrote the named lots `lotIds`, or says why it
+ * cannot be acted on. The cards it lists are left to the caller, which judges every upstream card alike.
+ */
+export function readLotMutationReceipt(
+  raw: unknown,
+  mutationId: string,
+  lotIds: readonly string[]
+): { ok: true; receipt: LotMutationReceipt } | { ok: false; error: string } {
+  try {
+    const o = Object(raw) as Record<string, unknown>;
+    if (o.mutation_id !== mutationId) throw new TypeError("it answers another mutation");
+    const outcome = o.outcome;
+    if (outcome !== "applied" && outcome !== "merged" && outcome !== "conflict") {
+      throw new TypeError("its outcome is unknown");
+    }
+    const rev = o.default_queue_rev;
+    if (rev !== undefined && !isCount(rev)) throw new TypeError("default_queue_rev must be a non-negative integer");
+    const accepted = new Map<string, UpstreamLotSnapshot>();
+    if (outcome !== "conflict") {
+      for (const entry of list(o.lots, "lots")) {
+        const lot = Object(entry) as Record<string, unknown>;
+        const lot_id = readId(lot.lot_id, "lot_id");
+        if (!lotIds.includes(lot_id) || accepted.has(lot_id)) throw new TypeError("it lists a lot once per lot written");
+        if (!isCount(lot.upstream_rev)) throw new TypeError("upstream_rev must be a non-negative integer");
+        accepted.set(lot_id, { upstream_rev: lot.upstream_rev, snapshot: readSnapshot(lot.snapshot) });
+      }
+      if (accepted.size !== lotIds.length) throw new TypeError("it leaves out a lot the mutation wrote");
+    }
+    return {
+      ok: true,
+      receipt: {
+        outcome,
+        conflict_id: outcome === "conflict" ? readConflictId(o.conflict_id, "conflict_id") : null,
+        accepted,
+        default_queue_rev: rev ?? null,
+        items: list(o.items, "items") as RoadmapSyncRow[],
+      },
+    };
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return { ok: false, error: error.message };
+  }
+}
+
+/**
+ * Rewrites the mutations written on top of an acknowledged one, oldest first, over what the upstream
+ * accepted: each takes as base the lot the one before it leaves, and `defaultRev` as the revision of the
+ * default queue. One that is blocked or does not replay, and each later one sharing a lot with such a one,
+ * is left as written: null in `rebased`, its lots in `stuck`. `failed` indexes those that did not replay,
+ * and `proposals` holds each lot as the rewritten ones leave it.
+ */
+export function rebaseLotDeltas(
+  accepted: ReadonlyMap<string, UpstreamLotSnapshot>,
+  later: readonly { delta: AutonomousDelta; blocked: boolean }[],
+  defaultRev: number | null
+): {
+  rebased: (AutonomousDelta | null)[];
+  failed: number[];
+  stuck: Set<string>;
+  proposals: Map<string, LotSnapshot>;
+} {
+  const seen = new Map(accepted);
+  const failed: number[] = [];
+  const stuck = new Set<string>();
+  const proposals = new Map<string, LotSnapshot>();
+  const rebased = later.map(({ delta, blocked }, index): AutonomousDelta | null => {
+    const touched = [...delta.lots.map((lot) => lot.lot_id), ...(delta.default_queue ? [DEFAULT_ROADMAP_LOT_ID] : [])];
+    const leave = (): null => {
+      for (const lot of touched) stuck.add(lot);
+      return null;
+    };
+    if (blocked || touched.some((lot) => stuck.has(lot))) return leave();
+    const next: AutonomousDelta = {
+      ...delta,
+      lots: delta.lots.map((entry) => {
+        const held = seen.get(entry.lot_id);
+        return held ? { ...entry, base: { kind: "known", ...held } } : entry;
+      }),
+      default_queue:
+        delta.default_queue && defaultRev !== null ? { expected_queue_rev: defaultRev } : delta.default_queue,
+    };
+    const proposal = proposeLots(next, null);
+    if (!proposal.ok) {
+      failed.push(index);
+      return leave();
+    }
+    for (const { lot_id, base } of next.lots) {
+      const snapshot = proposal.lots.get(lot_id)!;
+      seen.set(lot_id, { upstream_rev: base?.kind === "known" ? base.upstream_rev : 0, snapshot });
+      proposals.set(lot_id, snapshot);
+    }
+    return next;
+  });
+  return { rebased, failed, stuck, proposals };
 }
 
 /** One card as the receiver stores it. */

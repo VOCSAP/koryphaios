@@ -30,6 +30,7 @@ import {
   LOT_STATE_PAGE,
   LOT_TOMBSTONE_PAGE,
   QUEUE_MUTATION_ID_REGEX,
+  adoptAck,
   adoptPull,
   canonicalAutonomousDelta,
   canonicalLotBase,
@@ -47,13 +48,17 @@ import {
   parseAutonomousDelta,
   planApply,
   proposeLots,
+  readLotMutationReceipt,
   readLotPullPage,
   readWireLotFact,
+  rebaseLotDeltas,
   takeLotPage,
   validateResolution,
+  wireDeltaLots,
   type AutonomousDelta,
   type LotBase,
   type LotFact,
+  type LotMutationReceipt,
   type LotPlanCard,
   type LotPullCursors,
   type LotPullPage,
@@ -355,6 +360,8 @@ import type {
   RoadmapQueueDeltaConflict,
   RoadmapQueueDeltaRequest,
   RoadmapQueueDeltaResponse,
+  RoadmapQueueBlockCode,
+  RoadmapLotOfflineStatus,
   RoadmapQueueOutboxRefusal,
   RoadmapReorderRequest,
   RoadmapReorderResponse,
@@ -1859,6 +1866,8 @@ for (const column of [
   "expected_lot_revs TEXT",
   "bases TEXT",
   "meta TEXT",
+  // The closed code of an entry never to be sent again.
+  "blocked TEXT",
 ]) {
   try {
     db.run(`ALTER TABLE roadmap_queue_outbox ADD COLUMN ${column}`);
@@ -13191,9 +13200,34 @@ function handleRoadmapSyncStatus(): RoadmapSyncStatus {
       refused: syncPublished.queue_refusals,
       last_failure: syncPublished.queue_last_failure,
     },
+    ...lotOfflineStatus(),
     locks,
     federation: syncPublished.federation,
   };
+}
+
+function lotOfflineStatus(): Pick<RoadmapSyncStatus, "lot_offline"> {
+  if (!LOT_OFFLINE_REPLICA) return {};
+  const shared = syncMetaGet("lot_upstream_broker_id") !== null && !lotPlacesWithheld();
+  const blocked = allQueueEntries().flatMap((entry) =>
+    entry.blocked === null
+      ? []
+      : [
+          {
+            project_key: entry.project_key,
+            mutation_id: entry.mutation_id,
+            lot_ids: entryLots(entry),
+            code: entry.blocked,
+          },
+        ]
+  );
+  const conflicts = db
+    .query(
+      `SELECT project_key, lot_id, conflict_id FROM roadmap_lot_sync_state
+        WHERE conflict_id IS NOT NULL ORDER BY project_key, lot_id`
+    )
+    .all() as RoadmapLotOfflineStatus["conflicts"];
+  return { lot_offline: { sharing: shared ? "supported" : "unsupported", blocked, conflicts } };
 }
 
 /**
@@ -14691,6 +14725,8 @@ interface QueueOutboxRow {
   /** Of a version 3 entry: its named lots with their bases, and its metadata changes. */
   bases: string | null;
   meta: string | null;
+  /** Set on an entry held back for good, which the later entries of its lots wait behind. */
+  blocked: RoadmapQueueBlockCode | null;
 }
 
 /** The ranks the upstream is believed to hold for the cards a version 1 mutation covers: the default queue's. */
@@ -14835,7 +14871,8 @@ function cardsBehindSentMutations(): Set<string> {
   const entries = allQueueEntries();
   const sent = new Map<string, Set<string>>();
   for (const entry of entries) {
-    if (entry.sent_at === null) continue;
+    // A blocked entry waits for no answer, so it holds no card back.
+    if (entry.sent_at === null || entry.blocked !== null) continue;
     sent.set(entry.project_key, new Set([...(sent.get(entry.project_key) ?? []), ...entryLots(entry)]));
   }
   return new Set(
@@ -14903,7 +14940,7 @@ function compactQueueOps(
  */
 function unnameTerminalCard(projectKey: string, id: string): void {
   const latest = latestDefaultEntry(projectKey);
-  if (latest === undefined || latest.version !== 1 || latest.sent_at !== null) return;
+  if (latest === undefined || latest.version !== 1 || latest.sent_at !== null || latest.blocked !== null) return;
   const ops = JSON.parse(latest.ops) as QueueDeltaOp[];
   if (!queueDeltaCardIds(ops).includes(id)) return;
   const rewritten = compactQueueOps(projectKey, latest.seq, parseWithheld(latest.withheld), ops);
@@ -14941,7 +14978,7 @@ function journalQueueMutation(projectKey: string, ops: QueueDeltaOp[], before: M
   const latest = latestDefaultEntry(projectKey);
   const merged: WithheldRanks = { ...base, ...(latest ? defaultRanksOf(latest) : {}) };
   const withheld = JSON.stringify(merged);
-  if (latest && latest.version === 1 && latest.sent_at === null) {
+  if (latest && latest.version === 1 && latest.sent_at === null && latest.blocked === null) {
     const joined = [...(JSON.parse(latest.ops) as QueueDeltaOp[]), ...ops];
     const kept = fitsQueueDeltaLimits(joined) ? joined : compactQueueOps(projectKey, latest.seq, merged, joined);
     db.run("UPDATE roadmap_queue_outbox SET ops = ?, withheld = ? WHERE seq = ?", [JSON.stringify(kept), withheld, latest.seq]);
@@ -15215,14 +15252,26 @@ function pendingLotDelta(entry: QueueOutboxRow): AutonomousDelta {
  * Adds a mutation to the journal, one entry per chain of linked lots: it joins
  * the entries not sent yet that share a lot with it, directly or through one
  * another, a default queue one included, and takes the last place. Past the
- * bounds of one envelope the oldest stay as they are. A sent entry is never
- * joined.
+ * bounds of one envelope the oldest stay as they are. A sent or blocked entry is
+ * never joined, and a mutation waiting behind a blocked one joins only entries
+ * already waiting there: joined, a free one would wait too.
  */
 function appendLotMutation(projectKey: string, delta: AutonomousDelta, places: UpstreamPlaces): void {
-  const unsent = queueEntries(projectKey).filter(
-    (entry) => entry.sent_at === null && (entry.version === 1 || entry.version === 3)
-  );
+  const entries = queueEntries(projectKey);
+  const stuck = new Set<string>();
+  for (const entry of entries) {
+    if (entry.blocked === null && !sharesLot(entry, stuck)) continue;
+    for (const lot of entryLots(entry)) stuck.add(lot);
+  }
   const touched = [...delta.lots.map((lot) => lot.lot_id), ...(delta.default_queue ? [DEFAULT_ROADMAP_LOT_ID] : [])];
+  const waits = touched.some((lot) => stuck.has(lot));
+  const unsent = entries.filter(
+    (entry) =>
+      entry.sent_at === null &&
+      entry.blocked === null &&
+      (entry.version === 1 || entry.version === 3) &&
+      (!waits || sharesLot(entry, stuck))
+  );
   const linked = new Set(linkedLots(unsent.map((entry) => ({ lot_ids: entryLots(entry) })), touched));
   const chain = unsent.filter((entry) => sharesLot(entry, linked));
   let from = 0;
@@ -15259,6 +15308,7 @@ function appendLotMutation(projectKey: string, delta: AutonomousDelta, places: U
 
 /** Writes places back without marking anything dirty; returns how many cards changed. Run inside withApplying. */
 function restorePlaces(places: UpstreamPlaces, skip: ReadonlySet<string>): number {
+  loadHeldLots();
   let changed = 0;
   for (const [id, { lot, queue }] of places) {
     if (skip.has(id)) continue;
@@ -15270,10 +15320,20 @@ function restorePlaces(places: UpstreamPlaces, skip: ReadonlySet<string>): numbe
       continue;
     }
     const restored = lotForRank(lot === undefined ? row.lot_id : lot, queue);
-    db.run("UPDATE roadmap_items SET queue = ?, lot_id = ? WHERE id = ?", [queue, restored, id]);
-    changed += 1;
+    if (placeAnsweredCard(row, { lot_id: restored, queue })) changed += 1;
   }
   return changed;
+}
+
+/**
+ * Gives a card the place an answer of the upstream leaves it, held lots standing as for a pulled card.
+ * True when the row changed. Run inside withApplying, once the held lots are loaded.
+ */
+function placeAnsweredCard(row: RoadmapRow, answered: CardPlace): boolean {
+  const place = guardedPlace(row.project_key, row, answered, row.kind, false);
+  if (place.queue === row.queue && place.lot_id === row.lot_id) return false;
+  db.run("UPDATE roadmap_items SET queue = ?, lot_id = ? WHERE id = ?", [place.queue, place.lot_id, row.id]);
+  return true;
 }
 
 /** Copies into a dependent entry what an acknowledgement made of the upstream, for the cards it holds and those of its lots. */
@@ -15299,6 +15359,7 @@ function applyQueueDeltaAck(entry: QueueOutboxRow, response: RoadmapQueueDeltaRe
   const refusal = lotFieldsRefusal(response.items, syncMetaGet("upstream_lot_protocol") === "2");
   if (refusal !== null) throw new QueueDeliveryError(`queue-delta for mutation ${entry.mutation_id}: ${refusal}`, 200);
   withApplying(() => {
+    loadHeldLots();
     const moved = new Set<string>();
     const upstreamAfter = readPlaces(entry);
     for (const item of response.items) {
@@ -15316,10 +15377,7 @@ function applyQueueDeltaAck(entry: QueueOutboxRow, response: RoadmapQueueDeltaRe
       moved.add(item.id);
       const upstreamLot = item.lot_id === undefined ? row.lot_id : storedNullableText(item.lot_id);
       upstreamAfter.set(item.id, { lot: item.lot_id === undefined ? undefined : upstreamLot, queue: rank });
-      const lot = lotForRank(upstreamLot, rank);
-      if (row.queue !== rank || row.lot_id !== lot) {
-        db.run("UPDATE roadmap_items SET queue = ?, lot_id = ? WHERE id = ?", [rank, lot, item.id]);
-      }
+      placeAnsweredCard(row, { lot_id: lotForRank(upstreamLot, rank), queue: rank });
     }
     restorePlaces(readPlaces(entry), moved);
     db.run("DELETE FROM roadmap_queue_outbox WHERE seq = ?", [entry.seq]);
@@ -15476,17 +15534,204 @@ async function syncQueueDeltaPass(): Promise<void> {
   }
 }
 
+// --- Bounds and answers of the entries of a replica with offline lots ---
+
+const blockedEntryMessage = (entry: QueueOutboxRow, code: RoadmapQueueBlockCode): string =>
+  `queue mutation ${entry.mutation_id} is blocked (${code}), it stays in the journal with what waits behind it`;
+
+/** Holds an entry back for good: its gestures, its proposal and the rows stay as they are. */
+function blockQueueEntry(entry: QueueOutboxRow, code: RoadmapQueueBlockCode): never {
+  db.run("UPDATE roadmap_queue_outbox SET blocked = ? WHERE seq = ?", [code, entry.seq]);
+  log.error(`roadmap sync: ${blockedEntryMessage(entry, code)}`);
+  throw new QueueDeliveryError(blockedEntryMessage(entry, code), 0);
+}
+
+/** Why an entry cannot travel as it stands: past a bound, the upstream would refuse it at every pass. */
+function queueBoundRefusal(
+  projectKey: string,
+  body: object,
+  delta: AutonomousDelta | null
+): RoadmapQueueBlockCode | null {
+  if (Buffer.byteLength(JSON.stringify(body), "utf8") > LOT_DELTA_BODY_MAX) return "lot_delta_too_large";
+  if (delta === null) return null;
+  const parsed = parseAutonomousDelta(wireDeltaLots(delta), delta.meta, delta.ops);
+  if (!parsed.ok) return parsed.code === "too_large" ? "lot_delta_too_large" : "lot_delta_invalid";
+  const text = canonicalAutonomousDelta(projectKey, parsed.delta);
+  return Buffer.byteLength(text, "utf8") > LOT_DELTA_TEXT_MAX ? "lot_delta_too_large" : null;
+}
+
+/** The refusals of a version 3 envelope that sending it again would only repeat. */
+const LOT_BLOCKING_REFUSALS: ReadonlySet<unknown> = new Set<RoadmapQueueBlockCode>([
+  "lot_delta_invalid",
+  "lot_delta_too_large",
+  "lot_directive",
+  "lot_unknown_card",
+  "lot_conflict_too_wide",
+]);
+
+/** Settles the answer to a version 3 entry. No answer drops a gesture: it is taken upstream, or stays here. */
+function settleLotAnswer(entry: QueueOutboxRow, delta: AutonomousDelta, res: { status: number; body: unknown }): void {
+  const named = delta.lots.map((lot) => lot.lot_id);
+  if (res.status === 200) {
+    const read = readLotMutationReceipt(res.body, entry.mutation_id, named);
+    const refusal = read.ok ? lotFieldsRefusal(read.receipt.items, true) : read.error;
+    if (!read.ok || refusal !== null) {
+      throw new QueueDeliveryError(
+        `queue-delta for mutation ${entry.mutation_id} answered a receipt that cannot be read: ${refusal}`,
+        res.status
+      );
+    }
+    if (read.receipt.conflict_id !== null) holdLotsInConflict(entry, named, read.receipt.conflict_id);
+    else applyLotMutationAck(entry, read.receipt);
+    return;
+  }
+  const { code, reason } = Object(res.body) as { code?: unknown; reason?: unknown };
+  if (res.status === 409 && reason === "mutation_reused") blockQueueEntry(entry, reason);
+  if ((res.status === 400 || res.status === 404) && LOT_BLOCKING_REFUSALS.has(code)) {
+    blockQueueEntry(entry, code as RoadmapQueueBlockCode);
+  }
+  const full = code === "lot_conflict_full" ? " lot_conflict_full" : "";
+  throw new QueueDeliveryError(
+    `queue-delta for mutation ${entry.mutation_id} answered ${res.status}${full}, it stays in the journal`,
+    res.status
+  );
+}
+
+/** The upstream took the mutation into a conflict: the proposals stay, held by it, and the entry leaves. */
+function holdLotsInConflict(entry: QueueOutboxRow, lotIds: readonly string[], conflictId: string): void {
+  withApplying(() => {
+    for (const lotId of lotIds) {
+      db.run("UPDATE roadmap_lot_sync_state SET conflict_id = ? WHERE project_key = ? AND lot_id = ?", [
+        conflictId,
+        entry.project_key,
+        lotId,
+      ]);
+    }
+    db.run("DELETE FROM roadmap_queue_outbox WHERE seq = ?", [entry.seq]);
+    // The ranks the pull set aside in the entry leave with it.
+    restartUpstreamPull(`mutation ${entry.mutation_id} joined lot conflict ${conflictId}`);
+  });
+}
+
+/**
+ * The upstream took the mutation: each lot it wrote takes the accepted state as base, the entries written
+ * on top are rewritten over it, and the rows show what those leave pending. A lot nothing waits on is clean
+ * again. An entry that does not replay is blocked, and its lots and those behind it keep their proposals
+ * and rows. The pull starts over for what was set aside while the lots were held.
+ */
+function applyLotMutationAck(entry: QueueOutboxRow, receipt: LotMutationReceipt): void {
+  const projectKey = entry.project_key;
+  withApplying(() => {
+    const accepted = new Map(
+      [...receipt.accepted].map(([lot_id, { upstream_rev, snapshot }]) => [
+        lot_id,
+        { upstream_rev, snapshot: { ...snapshot, created_by: localAuthor(snapshot.created_by) } },
+      ])
+    );
+    const later = dependentEntries(entry).filter((row) => row.version === 3);
+    const { rebased, failed, stuck, proposals } = rebaseLotDeltas(
+      accepted,
+      later.map((row) => ({ delta: pendingLotDelta(row), blocked: row.blocked !== null })),
+      receipt.default_queue_rev
+    );
+    rebased.forEach((delta, index) => {
+      if (delta === null) return;
+      db.run("UPDATE roadmap_queue_outbox SET bases = ?, expected_queue_rev = ? WHERE seq = ?", [
+        JSON.stringify(delta.lots),
+        delta.default_queue?.expected_queue_rev ?? null,
+        later[index]!.seq,
+      ]);
+    });
+    for (const row of failed.map((index) => later[index]!)) {
+      db.run("UPDATE roadmap_queue_outbox SET blocked = 'replay_failed' WHERE seq = ?", [row.seq]);
+      log.error(`roadmap sync: ${blockedEntryMessage(row, "replay_failed")}`);
+    }
+    db.run("DELETE FROM roadmap_queue_outbox WHERE seq = ?", [entry.seq]);
+
+    const shown: [string, LotSnapshot][] = [];
+    for (const lotId of new Set([...accepted.keys(), ...proposals.keys()])) {
+      const state = readLotSyncState(projectKey, lotId);
+      const taken = accepted.get(lotId);
+      const pending = stuck.has(lotId) ? state.local : proposals.get(lotId) ?? null;
+      const next = taken ? adoptAck(state, taken, pending) : { ...state, local: pending };
+      const base = next.base?.kind === "known" ? next.base : null;
+      db.run(
+        `UPDATE roadmap_lot_sync_state SET upstream_rev = COALESCE(?, upstream_rev), base = ?, local_state = ?,
+           remote_state = ? WHERE project_key = ? AND lot_id = ?`,
+        [
+          taken ? base!.upstream_rev : null,
+          next.base && JSON.stringify(next.base),
+          next.local && JSON.stringify(next.local),
+          next.remote && JSON.stringify(next.remote),
+          projectKey,
+          lotId,
+        ]
+      );
+      const rows = next.local ?? base?.snapshot;
+      if (!stuck.has(lotId) && rows) shown.push([lotId, rows]);
+    }
+
+    loadHeldLots();
+    const upstreamAfter = readPlaces(entry);
+    for (const item of receipt.items) {
+      const row = getRoadmapRow(item.id);
+      const rank = upstreamRank(item);
+      if (!row || row.project_key !== projectKey || (rank !== null && !isValidQueueRank(rank))) continue;
+      const lot = storedNullableText(item.lot_id);
+      upstreamAfter.set(item.id, { lot, queue: rank });
+      placeAnsweredCard(row, { lot_id: lotForRank(lot, rank), queue: rank });
+    }
+    writeLotRows(projectKey, shown);
+    for (const row of queueEntries(projectKey)) if (row.seq > entry.seq) inheritPlaces(row, upstreamAfter);
+    restartUpstreamPull(`mutation ${entry.mutation_id} was acknowledged`);
+  });
+}
+
+/** Writes lots and the places of their cards as given; a card another lot holds stays there, no directive enters one. */
+function writeLotRows(projectKey: string, lots: readonly [string, LotSnapshot][]): void {
+  // Every departure first, so that a card passing between two of these lots is held by neither.
+  for (const [lotId, snapshot] of lots) {
+    db.run("UPDATE roadmap_lots SET name = ?, color = ?, closed_at = ? WHERE project_key = ? AND id = ?", [
+      snapshot.name,
+      snapshot.color,
+      snapshot.closed_at,
+      projectKey,
+      lotId,
+    ]);
+    const members = new Set(snapshot.members);
+    const held = db
+      .query("SELECT id FROM roadmap_items WHERE project_key = ? AND lot_id = ?")
+      .all(projectKey, lotId) as { id: string }[];
+    for (const { id } of held) {
+      if (!members.has(id)) db.run("UPDATE roadmap_items SET lot_id = NULL, queue = NULL WHERE id = ?", [id]);
+    }
+  }
+  for (const [lotId, snapshot] of lots) {
+    const ranks = wavesToRanks(snapshot.waves.map((wave) => [...wave]));
+    for (const id of snapshot.members) {
+      const row = getRoadmapRow(id);
+      if (!row || row.project_key !== projectKey || (row.kind === "directive" && row.lot_id !== lotId)) continue;
+      if (row.lot_id !== null && row.lot_id !== lotId && heldLots.has(lotRefKey(projectKey, row.lot_id))) continue;
+      db.run("UPDATE roadmap_items SET lot_id = ?, queue = ? WHERE id = ?", [lotId, ranks.get(id) ?? null, id]);
+    }
+  }
+}
+
 // Throws for retryable non-delivery or a visible hold; returns after an ack, a handled refusal, or a transient local wait.
 async function sendQueueMutation(head: QueueOutboxRow): Promise<void> {
   // The pass read its heads before sending another one: a gesture journaled
   // since is in the row, not in the copy.
   const entry = db.query("SELECT * FROM roadmap_queue_outbox WHERE seq = ?").get(head.seq) as QueueOutboxRow | null;
   if (entry === null) return;
-  // A version 3 entry stays: sent or refused as a version 2 envelope, its gestures would be lost.
-  if (entry.version === 3) return;
+  if (entry.blocked !== null) throw new QueueDeliveryError(blockedEntryMessage(entry, entry.blocked), 0);
+  // Without offline lots a version 3 entry stays: sent or refused as a version 2 envelope, its gestures would be lost.
+  if (entry.version === 3 && !LOT_OFFLINE_REPLICA) return;
   // Its acknowledgement writes places, and a refusal restores them.
   if (LOT_OFFLINE_REPLICA && lotPlacesWithheld()) {
     throw new QueueDeliveryError("held: the upstream is not the one the lots here were read from", 0);
+  }
+  if (entry.version === 3 && syncMetaGet("lot_upstream_broker_id") === null) {
+    throw new QueueDeliveryError("held: the upstream does not take offline lots", 0);
   }
   const byLot = entry.version !== 1;
   // Sent or not: an upstream without the protocol would answer 400 to it, and a
@@ -15494,6 +15739,7 @@ async function sendQueueMutation(head: QueueOutboxRow): Promise<void> {
   if (byLot && syncMetaGet("upstream_lot_protocol") !== "2") {
     throw new QueueDeliveryError("held: the upstream does not announce the multi-lot queue", 0);
   }
+  const delta = entry.version === 3 ? pendingLotDelta(entry) : null;
   const ops = JSON.parse(entry.ops) as QueueDeltaOp[] | LotQueueDeltaOp[];
   let expected = entry.expected_queue_rev;
   let expectedByLot = entry.expected_lot_revs;
@@ -15502,50 +15748,64 @@ async function sendQueueMutation(head: QueueOutboxRow): Promise<void> {
     const unpushed = named.find((id) => getRoadmapRow(id)?.sync_base_rev === null);
     const refused = unpushed === undefined ? undefined : syncRefusedPushes.get(unpushed);
     if (unpushed !== undefined && refused) {
-      throw new QueueDeliveryError(
-        `the mutation waits for card ${unpushed}, which the upstream refuses to take: ${refused.message}`,
-        0
-      );
+      const said = delta === null ? `: ${refused.message}` : "";
+      throw new QueueDeliveryError(`the mutation waits for card ${unpushed}, which the upstream refuses to take${said}`, 0);
     }
-    if (queueRevsDoubt !== null) {
+    // A version 3 entry quotes the revision of its gesture, so it waits for none of this pull.
+    if (delta === null && queueRevsDoubt !== null) {
       throw new QueueDeliveryError(`held: upstream queue revisions not adopted this pass (${queueRevsDoubt})`, 0);
     }
-    if (unpushed !== undefined || queueRevStaleProjects.has(entry.project_key)) return;
-    const revs: [string, number][] = [];
-    for (const lot of entryLots(entry)) {
-      const rev = adoptedUpstreamQueueRev(entry.project_key, lot);
-      if (rev === null) return;
-      revs.push([lot, rev]);
+    if (unpushed !== undefined) return;
+    if (delta === null) {
+      if (queueRevStaleProjects.has(entry.project_key)) return;
+      const revs: [string, number][] = [];
+      for (const lot of entryLots(entry)) {
+        const rev = adoptedUpstreamQueueRev(entry.project_key, lot);
+        if (rev === null) return;
+        revs.push([lot, rev]);
+      }
+      if (byLot) expectedByLot = JSON.stringify(Object.fromEntries(revs));
+      else expected = revs[0]![1];
     }
-    if (byLot) expectedByLot = JSON.stringify(Object.fromEntries(revs));
-    else expected = revs[0]![1];
+  }
+  const target = expectedUpstream();
+  const envelope = { replica_id: REPLICA_ID, project_key: entry.project_key, mutation_id: entry.mutation_id, ...target };
+  const lotRevs = byLot && delta === null ? (JSON.parse(expectedByLot!) as Record<string, number>) : {};
+  const body =
+    delta !== null
+      ? { ...envelope, version: 3, lots: wireDeltaLots(delta), meta: delta.meta, ops: delta.ops }
+      : byLot
+        ? {
+            ...envelope,
+            version: 2,
+            lots: entryLots(entry).map((lot_id) => ({ lot_id, expected_queue_rev: lotRevs[lot_id] })),
+            ops,
+          }
+        : { ...envelope, expected_queue_rev: expected, ops };
+  if (LOT_OFFLINE_REPLICA) {
+    const refusal = queueBoundRefusal(entry.project_key, body, delta);
+    if (refusal !== null) blockQueueEntry(entry, refusal);
+  }
+  if (entry.sent_at === null) {
     db.run(
       "UPDATE roadmap_queue_outbox SET expected_queue_rev = ?, expected_lot_revs = ?, sent_at = datetime('now') WHERE seq = ?",
       [expected, expectedByLot, entry.seq]
     );
   }
-  const target = expectedUpstream();
-  const envelope = { replica_id: REPLICA_ID, project_key: entry.project_key, mutation_id: entry.mutation_id, ...target };
-  const lotRevs = byLot ? (JSON.parse(expectedByLot!) as Record<string, number>) : {};
   const res = await upstreamPost<
     RoadmapQueueDeltaResponse | (Partial<RoadmapLotQueueDeltaConflict> & { error?: string; op_index?: number }) | null
-  >(
-    "/roadmap/sync/queue-delta",
-    byLot
-      ? {
-          ...envelope,
-          version: 2,
-          lots: entryLots(entry).map((lot_id) => ({ lot_id, expected_queue_rev: lotRevs[lot_id] })),
-          ops,
-        }
-      : { ...envelope, expected_queue_rev: expected, ops }
-  );
+  >("/roadmap/sync/queue-delta", body);
+  // The upstream refuses an oversize body unread, so that answer names no broker.
+  if (LOT_OFFLINE_REPLICA && res.status === 413) blockQueueEntry(entry, "lot_delta_too_large");
   if (res.status < 500 && !answersFor(target, res.body)) {
+    // A version 3 failure shows in the status, which quotes no upstream text.
+    const said = delta === null ? `: ${upstreamErrorText(res.body)}` : "";
     throw new QueueDeliveryError(
-      `queue-delta for mutation ${entry.mutation_id}: held, the answer (${res.status}) does not name the upstream the lots here were read from: ${upstreamErrorText(res.body)}`,
+      `queue-delta for mutation ${entry.mutation_id}: held, the answer (${res.status}) does not name the upstream the lots here were read from${said}`,
       res.status
     );
   }
+  if (delta !== null) return settleLotAnswer(entry, delta, res);
   if (res.status === 200) {
     const answer = res.body as RoadmapQueueDeltaResponse | null;
     if (!answer || !Array.isArray(answer.items) || answer.mutation_id !== entry.mutation_id) {

@@ -1066,6 +1066,23 @@ export interface RoadmapQueueOutboxRefusal {
   at: string;
 }
 
+/**
+ * Why a replica holds a journaled mutation back for good: the upstream refuses it as written, it passes
+ * a bound, or an acknowledgement left it impossible to replay. It is never sent again.
+ */
+export type RoadmapQueueBlockCode =
+  | Exclude<RoadmapLotMutationRefusalCode, "lot_conflict_full">
+  | "mutation_reused"
+  | "replay_failed";
+
+/** What a replica with offline lots shows of their sharing with its upstream. */
+export interface RoadmapLotOfflineStatus {
+  /** 'unsupported' until the upstream the lots are read from announces offline lots, and while it does not. */
+  sharing: "supported" | "unsupported";
+  blocked: { project_key: string; mutation_id: string; lot_ids: string[]; code: RoadmapQueueBlockCode }[];
+  conflicts: { project_key: string; lot_id: string; conflict_id: string }[];
+}
+
 export type RoadmapSyncLockAction = "claim" | "release";
 
 export interface RoadmapSyncLockRequest extends RoadmapSyncTarget {
@@ -1152,6 +1169,8 @@ export interface RoadmapSyncStatus {
    * went through.
    */
   queue_outbox?: { pending: number; refused: RoadmapQueueOutboxRefusal[]; last_failure: string | null };
+  /** Replica with offline lots only. */
+  lot_offline?: RoadmapLotOfflineStatus;
   locks?: { local: number; global: number; contested: number; remote: number };
   /** Replica only; absent on an upstream/local broker. */
   federation?: FederationStatus;
