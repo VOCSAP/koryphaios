@@ -68,6 +68,10 @@ let relayAnswer: ((request: Answer) => Response) | null = null;
 let conflictAnswer: ((request: Answer) => Response) | null = null;
 /** Answers the queue mutations of the unflagged replica in place of the upstream. */
 let plainAnswer: (() => Response) | null = null;
+/** The batches of lot facts the flagged replica pushed. */
+const factPushes: Answer[] = [];
+/** Answers those batches in place of the upstream; null forwards the batch. */
+let factsAnswer: ((request: Answer) => Response | null) | null = null;
 /** Cuts the flagged replica off: every request it sends meets an outage. */
 let cutOff = false;
 let requestsCutOff = 0;
@@ -206,8 +210,13 @@ beforeAll(async () => {
         return Response.json({ error: "cut off for a test" }, { status: 503 });
       }
       if (url.pathname === "/roadmap/sync/push" && body?.includes(replicaId)) {
-        const { item } = JSON.parse(body) as Answer;
-        if (item) contentPushed.push([item.id, item.status, exchanges.length]);
+        const pushed = JSON.parse(body) as Answer;
+        if (pushed.item) contentPushed.push([pushed.item.id, pushed.item.status, exchanges.length]);
+        if (pushed.facts && pushed.replica_id === replicaId) {
+          factPushes.push(pushed);
+          const fake = factsAnswer?.(pushed);
+          if (fake) return fake;
+        }
       }
       if (url.pathname === "/roadmap/sync/push" &&[...refusedPushes].some((id) => body?.includes(id))) {
         return Response.json({ error: "refused for a test" }, { status: 400 });
@@ -276,6 +285,7 @@ afterEach(() => {
   relayAnswer = null;
   conflictAnswer = null;
   plainAnswer = null;
+  factsAnswer = null;
   cutOff = false;
   refusedPushes.clear();
 });
@@ -1601,7 +1611,8 @@ test(
     const reads = readFileSync(rowLog, "utf8")
       .split("\n")
       .filter(Boolean)
-      .map((line) => JSON.parse(line) as { sql: string; rows: number });
+      .map((line) => JSON.parse(line) as { sql: string; rows: number })
+      .filter((read) => !read.sql.includes("written_here = 1"));
     expect(reads.map((read) => read.rows).sort()).toEqual([1, 2]);
     for (const read of reads) {
       const plan = rows<{ detail: string }>(replica, `EXPLAIN QUERY PLAN ${read.sql}`, "[]").map((row) => row.detail);
@@ -4595,6 +4606,755 @@ test(
       sql(plain, "UPDATE roadmap_items SET sync_state = 'clean' WHERE id = ?", card);
     }
     expect(rows(plain, "SELECT COUNT(*) AS n FROM roadmap_lot_pending_resolutions")).toEqual([{ n: 0 }]);
+  },
+  SLOW
+);
+
+// --- The lot facts this replica wrote, sent to the bound upstream ---
+
+const sentSeq = (): number => Number(meta(replica, "lot_facts_sent_seq") ?? "0");
+const holdFacts = (): void => void (factsAnswer = later);
+const pushesOf = (...facts: string[]) =>
+  factPushes.filter((push) => facts.some((fact) => (push.facts as Answer[]).some((sent) => sent.fact_id === fact)));
+const upstreamHolds = (fact: string) => holds(upstream, "roadmap_lot_facts", "fact_id", fact);
+const replicaLog = () => readFileSync(join(replica.env.CLAUDE_PEERS_LOG_DIR!, "broker.log"), "utf8");
+const factIds = (push: Answer): string[] => (push.facts as Answer[]).map((fact) => fact.fact_id);
+
+interface OwnFact {
+  lot: string;
+  ref: string;
+  fact: string;
+  seq: number;
+}
+
+/** A settlement this replica wrote as a fact, whose execution is one of its own. */
+async function ownFact(): Promise<OwnFact> {
+  const { lot, ref } = waitingSend();
+  sql(replica, "UPDATE roadmap_lot_dispatched SET settled_at = ?, settled_as = 'removed' WHERE lot_id = ?", CLOSED_AT, lot);
+  const written = () =>
+    rows<{ fact_id: string; seq: number }>(
+      replica,
+      "SELECT fact_id, seq FROM roadmap_lot_facts WHERE execution_ref = ? AND written_here = 1",
+      ref
+    );
+  await until("the settlement is written", () => written().length === 1);
+  return { lot, ref, fact: written()[0]!.fact_id, seq: written()[0]!.seq };
+}
+
+const forgetOwnFact = ({ lot, ref }: OwnFact): void => {
+  forgetWaitingSend(lot, ref);
+  sql(upstream, "DELETE FROM roadmap_lot_facts WHERE lot_id = ?", lot);
+};
+
+test(
+  "a fact written here goes to the bound upstream, which holds it as relayed, and the sent cursor passes it",
+  async () => {
+    const own = await ownFact();
+    try {
+      await until("the upstream holds the fact", () => upstreamHolds(own.fact));
+      await until("the cursor passes it", () => sentSeq() >= own.seq);
+
+      expect(pushesOf(own.fact)[0]).toMatchObject({ replica_id: replicaId, expected_broker_id: upstreamBrokerId });
+      expect(
+        rows(upstream, "SELECT replica_id, written_here, origin_broker_id FROM roadmap_lot_facts WHERE fact_id = ?", own.fact)
+      ).toEqual([{ replica_id: replicaId, written_here: 0, origin_broker_id: meta(replica, "broker_id") }]);
+    } finally {
+      forgetOwnFact(own);
+    }
+  },
+  SLOW
+);
+
+const named = (push: Answer, over: Answer = {}): Answer => ({
+  broker_id: upstreamBrokerId,
+  accepted: factIds(push),
+  replayed: [],
+  diverged: [],
+  ...over,
+});
+
+test.each<[string, (push: Answer) => Response]>([
+  ["names no broker", (push) => Response.json({ accepted: factIds(push), replayed: [], diverged: [] })],
+  ["names another broker", (push) => Response.json(named(push, { broker_id: "broker-somebody-else" }))],
+  ["leaves a sent fact out of its three lists", (push) => Response.json(named(push, { accepted: [] }))],
+  [
+    "is a 409 lot_conflict_full",
+    () => Response.json({ broker_id: upstreamBrokerId, code: "lot_conflict_full", fact_index: 0, error: "full" }, { status: 409 }),
+  ],
+  [
+    "is a 409 lot_frontier_too_wide",
+    () => Response.json({ broker_id: upstreamBrokerId, code: "lot_frontier_too_wide", fact_index: 0, error: "wide" }, { status: 409 }),
+  ],
+  ["is an outage", later],
+])(
+  "an answer that %s moves the sent cursor nowhere, the batch goes again every pass, said once for its lot",
+  async (_, answer) => {
+    holdFacts();
+    const own = await ownFact();
+    try {
+      const cursor = sentSeq();
+      factsAnswer = answer;
+      await until("the batch is sent three times", () => pushesOf(own.fact).length >= 3);
+
+      expect([sentSeq(), upstreamHolds(own.fact)]).toEqual([cursor, false]);
+      expect(replicaLog().split("\n").filter((line) => line.includes(own.lot)).length, "one trace for the lot").toBe(1);
+
+      factsAnswer = null;
+      await until("the cursor passes the fact once the upstream answers", () => sentSeq() >= own.seq);
+      expect(upstreamHolds(own.fact)).toBe(true);
+    } finally {
+      forgetOwnFact(own);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a receipt placing the first of two facts only leaves the cursor where it was, the pair going again",
+  async () => {
+    holdFacts();
+    const one = await ownFact();
+    const two = await ownFact();
+    try {
+      const cursor = sentSeq();
+      factsAnswer = (push) => Response.json(named(push, { accepted: [factIds(push)[0]] }));
+      await until("the pair is sent three times", () => pushesOf(two.fact).length >= 3);
+
+      expect(sentSeq()).toBe(cursor);
+      expect(pushesOf(two.fact).at(-1)!.facts.map((fact: Answer) => fact.fact_id)).toEqual([one.fact, two.fact]);
+    } finally {
+      factsAnswer = null;
+      forgetOwnFact(one);
+      forgetOwnFact(two);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a fact the upstream replays, or holds with another content, lets the cursor pass: the principal keeps the conflict",
+  async () => {
+    holdFacts();
+    const one = await ownFact();
+    const two = await ownFact();
+    try {
+      factsAnswer = (push) => {
+        const [first, ...others] = factIds(push);
+        return Response.json(
+          named(push, {
+            accepted: [],
+            replayed: [first],
+            diverged: others.map((fact_id) => ({ fact_id, conflict_id: `fact:${fact_id}` })),
+          })
+        );
+      };
+      await until("the cursor passes both", () => sentSeq() >= two.seq);
+
+      expect([upstreamHolds(one.fact), upstreamHolds(two.fact)]).toEqual([false, false]);
+    } finally {
+      forgetOwnFact(one);
+      forgetOwnFact(two);
+    }
+  },
+  SLOW
+);
+
+test.each(["lot_fact_invalid", "lot_fact_origin"])(
+  "a fact refused with %s holds the cursor in front of it, is counted, and nothing behind it is sent",
+  async (code) => {
+    holdFacts();
+    const one = await ownFact();
+    const two = await ownFact();
+    const three = await ownFact();
+    try {
+      factsAnswer = (push) => {
+        const at = factIds(push).indexOf(two.fact);
+        return at < 0 ? null : Response.json({ broker_id: upstreamBrokerId, error: "refused for a test", code, fact_index: at }, { status: 400 });
+      };
+      await until("the fact before it is taken", () => sentSeq() >= one.seq);
+      await replicaPasses(3);
+
+      expect([sentSeq(), upstreamHolds(one.fact), upstreamHolds(two.fact), upstreamHolds(three.fact)]).toEqual([
+        one.seq,
+        true,
+        false,
+        false,
+      ]);
+      expect((await syncStatus()).lot_blocked_facts).toBe(1);
+      expect(replicaLog(), "an error, not a skip").toContain(two.fact);
+
+      const sent = pushesOf(two.fact, three.fact).length;
+      await replicaPasses(2);
+      expect(pushesOf(two.fact, three.fact).length, "the refused fact is not sent again").toBe(sent);
+    } finally {
+      for (const own of [one, two, three]) forgetOwnFact(own);
+    }
+    await replicaPasses(2);
+    expect((await syncStatus()).lot_blocked_facts, "a fact that left the journal is no longer counted").toBeUndefined();
+  },
+  SLOW
+);
+
+test(
+  "no fact is sent while the lots here are held from another broker, and each goes once it is the bound one again",
+  async () => {
+    rewrite = (answer) => {
+      answer.broker_id = "broker-somebody-else";
+    };
+    await furtherPulls(1);
+    const own = await ownFact();
+    try {
+      const before = pushesOf(own.fact).length;
+      await replicaPasses(3);
+      expect([pushesOf(own.fact).length, upstreamHolds(own.fact)]).toEqual([before, false]);
+
+      rewrite = null;
+      await until("the fact reaches the upstream", () => upstreamHolds(own.fact));
+    } finally {
+      forgetOwnFact(own);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a settlement waiting while every pass drops its page unapplied is turned into a fact and sent by the pass itself",
+  async () => {
+    // The cursor moves while a page travels: the pass ends before applying it.
+    beforePull = async () => {
+      sql(replica, "UPDATE roadmap_sync_meta SET value = 'moved' WHERE key = 'upstream_cursor'");
+    };
+    await furtherPulls(2);
+    const { lot, ref } = waitingSend();
+    try {
+      sql(replica, "UPDATE roadmap_lot_dispatched SET settled_at = ?, settled_as = 'removed' WHERE lot_id = ?", CLOSED_AT, lot);
+      await until("the waiting settlement reaches the upstream", () => holds(upstream, "roadmap_lot_facts", "execution_ref", ref));
+    } finally {
+      beforePull = null;
+      forgetWaitingSend(lot, ref);
+      sql(upstream, "DELETE FROM roadmap_lot_facts WHERE lot_id = ?", lot);
+    }
+    await replicaPasses(2);
+  },
+  SLOW
+);
+
+test(
+  "a fact leaves though the queue revisions are in doubt, which only its parents decide",
+  async () => {
+    forgetGestures();
+    const [card] = (await pulledCards("held by the doubt")) as [string];
+    await atPassStart();
+    rewrite = endlessReading();
+    const own = await ownFact();
+    try {
+      await post(replica, "/roadmap/upsert", { project_key: PK, id: card, queue: 5, by: "offline-seeder" });
+      await until("the fact reaches the upstream", () => upstreamHolds(own.fact));
+      await replicaPasses(2);
+
+      const failure = (((await syncStatus()).queue_outbox as Answer).last_failure as string | null) ?? "";
+      expect(failure.startsWith("held: "), "the default queue entry is held by the doubt meanwhile").toBe(true);
+    } finally {
+      forgetOwnFact(own);
+      rewrite = null;
+      forgetGestures();
+    }
+  },
+  SLOW
+);
+
+test(
+  "a replica without the flag sends no fact and keeps no sent cursor",
+  async () => {
+    const lot = randomUUID();
+    const fact = randomUUID();
+    sql(
+      plain,
+      `INSERT INTO roadmap_lot_facts
+         (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload, written_here)
+       VALUES (?, ?, ?, ?, ?, ?, 'start', '[]', '{"seen_facts":[],"accepted_closed_predecessors":[]}', '{"epoch":1}', 1)`,
+      fact,
+      "0".repeat(64),
+      meta(plain, "broker_id"),
+      PK,
+      lot,
+      `run-${randomUUID()}`
+    );
+    try {
+      for (let passes = 0, last = await lastSync(plain); passes < 3; ) {
+        await Bun.sleep(25);
+        const now = await lastSync(plain);
+        if (now !== last) [passes, last] = [passes + 1, now];
+      }
+      expect([upstreamHolds(fact), meta(plain, "lot_facts_sent_seq")]).toEqual([false, null]);
+    } finally {
+      sql(plain, "DELETE FROM roadmap_lot_facts WHERE fact_id = ?", fact);
+    }
+  },
+  SLOW
+);
+
+// --- What the sender hands over, and what it takes for a refusal of a fact ---
+
+test(
+  "a fact pulled from the upstream is never sent back, though it sits above the cursor before an own fact",
+  async () => {
+    holdFacts();
+    const lot = upstreamLot();
+    const foreign = startFact(lot);
+    await upstreamFact(foreign);
+    await until("the replica holds the foreign fact", () => replicaHasFact(foreign.fact_id));
+    const own = await ownFact();
+    try {
+      const [{ seq }] = rows<{ seq: number }>(replica, "SELECT seq FROM roadmap_lot_facts WHERE fact_id = ?", foreign.fact_id) as [
+        { seq: number },
+      ];
+      expect([seq > sentSeq(), seq < own.seq], "the foreign fact is in the range the sender reads").toEqual([true, true]);
+
+      factsAnswer = null;
+      await until("the own fact is taken", () => upstreamHolds(own.fact) && sentSeq() >= own.seq);
+
+      expect(pushesOf(foreign.fact_id), "no batch carried it").toEqual([]);
+      expect(pushesOf(own.fact).length).toBeGreaterThan(0);
+    } finally {
+      forgetOwnFact(own);
+      sql(replica, "DELETE FROM roadmap_lot_facts WHERE fact_id = ?", foreign.fact_id);
+      sql(upstream, "DELETE FROM roadmap_lot_facts WHERE lot_id = ?", lot);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a fact acknowledged is not sent again by the passes that follow",
+  async () => {
+    const own = await ownFact();
+    try {
+      await until("the cursor passes it", () => sentSeq() >= own.seq);
+      const sent = pushesOf(own.fact).length;
+      await replicaPasses(3);
+
+      expect(pushesOf(own.fact).length).toBe(sent);
+    } finally {
+      forgetOwnFact(own);
+    }
+  },
+  SLOW
+);
+
+test.each<[string, unknown]>([
+  ["negative", -1],
+  ["the length of the batch", 2],
+  ["a fraction", 1.5],
+  ["a string", "1"],
+])(
+  "a refusal whose fact_index is %s names no fact of the batch: nothing is held, counted or skipped",
+  async (_, index) => {
+    holdFacts();
+    const one = await ownFact();
+    const two = await ownFact();
+    try {
+      const cursor = sentSeq();
+      factsAnswer = () =>
+        Response.json({ broker_id: upstreamBrokerId, error: "refused for a test", code: "lot_fact_invalid", fact_index: index }, { status: 400 });
+      const before = pushesOf(two.fact).length;
+      await until("the pair is sent three more times", () => pushesOf(two.fact).length >= before + 3);
+
+      expect(sentSeq()).toBe(cursor);
+      expect((await syncStatus()).lot_blocked_facts).toBeUndefined();
+      expect(factIds(pushesOf(two.fact).at(-1)!), "the whole pair goes again").toEqual([one.fact, two.fact]);
+    } finally {
+      factsAnswer = null;
+      forgetOwnFact(one);
+      forgetOwnFact(two);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a fact held at the principal with another content is a conflict there, and the replica cursor passes it",
+  async () => {
+    const [fact, lot] = [randomUUID(), randomUUID()];
+    const send = (origin_broker_id: string, execution_ref: string, operation_id: string) => ({
+      fact_id: fact,
+      origin_broker_id,
+      project_key: PK,
+      lot_id: lot,
+      execution_ref,
+      kind: "send",
+      parents: [],
+      payload: { operator_id: "operator", operation_id, card_id: "card" },
+    });
+    await upstreamFact(send("broker-origin-1", `run-${randomUUID()}`, "held-at-the-principal") as never);
+    const ref = `run-${randomUUID()}`;
+    sql(
+      replica,
+      `INSERT INTO roadmap_lot_facts
+         (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload, written_here)
+       VALUES (?, ?, ?, ?, ?, ?, 'send', '[]', ?, 1)`,
+      fact,
+      "0".repeat(64),
+      meta(replica, "broker_id"),
+      PK,
+      lot,
+      ref,
+      JSON.stringify(send("", "", "held-here").payload)
+    );
+    const [{ seq }] = rows<{ seq: number }>(replica, "SELECT seq FROM roadmap_lot_facts WHERE fact_id = ?", fact) as [{ seq: number }];
+    const conflict = `fact:${fact}`;
+    try {
+      await until("the cursor passes the fact", () => sentSeq() >= seq);
+      await until("the replica reads the summary of the conflict", () => replicaHasConflict(conflict));
+
+      expect(rows(upstream, "SELECT conflict_id, reasons FROM roadmap_sync_conflicts WHERE conflict_id = ?", conflict)).toEqual([
+        { conflict_id: conflict, reasons: '["fact_provenance"]' },
+      ]);
+      expect(
+        rows(upstream, "SELECT origin_broker_id FROM roadmap_lot_facts WHERE fact_id = ?", fact),
+        "the copy held first stands"
+      ).toEqual([{ origin_broker_id: "broker-origin-1" }]);
+      expect((await syncStatus()).lot_blocked_facts).toBeUndefined();
+    } finally {
+      sql(upstream, "DELETE FROM roadmap_sync_conflict_lots WHERE conflict_id = ?", conflict);
+      sql(upstream, "DELETE FROM roadmap_sync_conflicts WHERE conflict_id = ?", conflict);
+      sql(upstream, "DELETE FROM roadmap_lot_facts WHERE fact_id = ?", fact);
+      sql(replica, "DELETE FROM roadmap_lot_upstream_conflicts WHERE conflict_id = ?", conflict);
+      sql(replica, "DELETE FROM roadmap_lot_facts WHERE fact_id = ?", fact);
+    }
+  },
+  SLOW
+);
+
+// --- The bounds of a batch of facts ---
+
+const BATCH_BYTES = 2 * 1024 * 1024;
+const BATCH_FACTS = 500;
+const factBytes = (fact: Answer): number => Buffer.byteLength(JSON.stringify(fact), "utf8");
+
+/** Facts this replica wrote, in SQL, behind a held upstream: a settlement of one send padded to `padding`, or a bare send. */
+function seedOwnFacts(count: number, kind: "send" | "settle", padding = 0): string[] {
+  const ids: string[] = [];
+  const db = openBrokerDb(replica.dbPath);
+  try {
+    db.transaction(() => {
+      for (let i = 0; i < count; i++) {
+        const id = randomUUID();
+        ids.push(id);
+        const payload =
+          kind === "send"
+            ? { operator_id: "operator", operation_id: `bound-${i}`, card_id: "card" }
+            : { sends: [{ origin_broker_id: "broker-origin-1", operator_id: "operator", operation_id: "x".repeat(padding), card_id: "card" }] };
+        db.run(
+          `INSERT INTO roadmap_lot_facts
+             (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload, written_here)
+           VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, 1)`,
+          [id, "0".repeat(64), meta(replica, "broker_id"), PK, randomUUID(), `bound-${randomUUID()}`, kind, JSON.stringify(payload)]
+        );
+      }
+    })();
+  } finally {
+    db.close();
+  }
+  return ids;
+}
+
+const forgetSeededFacts = (): void => sql(replica, "DELETE FROM roadmap_lot_facts WHERE execution_ref LIKE 'bound-%'");
+const everyFactTaken = (push: Answer) => Response.json(named(push));
+const lastSeq = (ids: string[]): number =>
+  Math.max(...ids.map((id) => rows<{ seq: number }>(replica, "SELECT seq FROM roadmap_lot_facts WHERE fact_id = ?", id)[0]!.seq));
+
+test(
+  "facts close to the size bound go in several batches, none past the byte budget",
+  async () => {
+    holdFacts();
+    const ids = seedOwnFacts(40, "settle", 60_000);
+    try {
+      const from = factPushes.length;
+      factsAnswer = everyFactTaken;
+      await until("the cursor passes the last fact", () => sentSeq() >= lastSeq(ids));
+
+      const taken = factPushes.slice(from).filter((push) => pushesOf(...ids).includes(push));
+      expect(taken.reduce((total, push) => total + push.facts.length, 0), "each fact once").toBe(ids.length);
+      expect(taken.length, "more than one batch").toBeGreaterThan(1);
+      for (const push of taken) {
+        expect((push.facts as Answer[]).reduce((total, fact) => total + factBytes(fact), 0)).toBeLessThanOrEqual(BATCH_BYTES);
+      }
+    } finally {
+      forgetSeededFacts();
+    }
+  },
+  SLOW
+);
+
+test(
+  "a fact past the byte budget goes alone, and the facts behind it follow",
+  async () => {
+    holdFacts();
+    const [huge] = seedOwnFacts(1, "settle", BATCH_BYTES + 1000) as [string];
+    const [behind] = seedOwnFacts(1, "send") as [string];
+    try {
+      const from = factPushes.length;
+      factsAnswer = everyFactTaken;
+      await until("the cursor passes the fact behind", () => sentSeq() >= lastSeq([behind]));
+
+      const taken = factPushes.slice(from).filter((push) => pushesOf(huge, behind).includes(push));
+      expect(taken.map((push) => (push.facts as Answer[]).map((fact) => fact.fact_id))).toEqual([[huge], [behind]]);
+    } finally {
+      forgetSeededFacts();
+    }
+  },
+  SLOW
+);
+
+test(
+  "a batch holds 500 facts at most: 501 small facts go in two sends",
+  async () => {
+    holdFacts();
+    const ids = seedOwnFacts(BATCH_FACTS + 1, "send");
+    try {
+      const from = factPushes.length;
+      factsAnswer = everyFactTaken;
+      await until("the cursor passes the last fact", () => sentSeq() >= lastSeq(ids));
+
+      const taken = factPushes.slice(from).filter((push) => pushesOf(...ids).includes(push));
+      expect(taken.map((push) => push.facts.length)).toEqual([BATCH_FACTS, 1]);
+    } finally {
+      forgetSeededFacts();
+    }
+  },
+  SLOW
+);
+
+test(
+  "the read of the facts written here goes through its index",
+  async () => {
+    writeFileSync(rowLog, "");
+    await replicaPasses(2);
+    const reads = readFileSync(rowLog, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { sql: string })
+      .filter((read) => read.sql.includes("written_here = 1"));
+
+    expect(reads.length, "the sender read once a pass").toBeGreaterThan(0);
+    const plan = rows<{ detail: string }>(replica, `EXPLAIN QUERY PLAN ${reads[0]!.sql}`, 0, BATCH_FACTS).map((row) => row.detail);
+    expect(plan).toEqual([expect.stringMatching(/^SEARCH roadmap_lot_facts USING (COVERING )?INDEX idx_roadmap_lot_facts_own/)]);
+  },
+  SLOW
+);
+
+// --- A start not yet shared is left out of what this replica shows of its lots ---
+
+/** A lot made here with one execution of its own: the execution row and its start fact, as a dispatch writes them. */
+function ownedLot(): { lot: string; ref: string; seq: number } {
+  const { lot, ref } = waitingSend();
+  sql(replica, INSERT_LOT, PK, lot, null);
+  sql(
+    replica,
+    `INSERT INTO roadmap_lot_facts
+       (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload, written_here)
+     VALUES (?, ?, ?, ?, ?, ?, 'start', '[]', '{"seen_facts":[],"accepted_closed_predecessors":[]}', '{"epoch":1}', 1)`,
+    randomUUID(),
+    "0".repeat(64),
+    meta(replica, "broker_id"),
+    PK,
+    lot,
+    ref
+  );
+  const [{ seq }] = rows<{ seq: number }>(replica, "SELECT seq FROM roadmap_lot_facts WHERE execution_ref = ?", ref) as [{ seq: number }];
+  return { lot, ref, seq };
+}
+
+const forgetOwnedLot = ({ lot, ref }: { lot: string; ref: string }): void => {
+  forgetWaitingSend(lot, ref);
+  sql(upstream, "DELETE FROM roadmap_lot_facts WHERE lot_id = ?", lot);
+  sql(replica, "DELETE FROM roadmap_lot_sync_state WHERE lot_id = ?", lot);
+  sql(replica, "DELETE FROM roadmap_lots WHERE id = ?", lot);
+};
+
+/** What a first gesture on a lot made by SQL takes as the execution refs this replica shows of it. */
+async function shownRefs(lot: string): Promise<string[]> {
+  await gesture("rename", { lot_id: lot, name: `renamed ${randomUUID()}` });
+  return proposalOf(lot)!.execution_refs as string[];
+}
+
+test(
+  "an execution whose start the upstream does not hold yet is not among the refs this replica shows, and a shared one is",
+  async () => {
+    forgetGestures();
+    const shared = ownedLot();
+    await until("the upstream holds the first start", () => sentSeq() >= shared.seq);
+    holdFacts();
+    const unshared = ownedLot();
+    try {
+      expect([await shownRefs(shared.lot), await shownRefs(unshared.lot)]).toEqual([[shared.ref], []]);
+    } finally {
+      factsAnswer = null;
+      forgetOwnedLot(shared);
+      forgetOwnedLot(unshared);
+      forgetGestures();
+    }
+  },
+  SLOW
+);
+
+test(
+  "the base adopted from the upstream lists a start of this replica only once the upstream holds it",
+  async () => {
+    holdFacts();
+    const lot = upstreamLot();
+    await caughtUp(lot);
+    const foreign = startFact(lot);
+    await upstreamFact(foreign);
+    await until("the replica reads the foreign start", () => replicaHasFact(foreign.fact_id));
+    const own = ownedLot();
+    sql(replica, "DELETE FROM roadmap_lots WHERE id = ?", own.lot);
+    sql(replica, "UPDATE roadmap_lot_facts SET lot_id = ? WHERE execution_ref = ?", lot, own.ref);
+    const refs = () => stateOf(lot)!.base!.snapshot.execution_refs as string[];
+    const bump = async () => {
+      sql(upstream, "UPDATE roadmap_lots SET name = ? WHERE id = ?", `bumped ${randomUUID()}`, lot);
+      await caughtUp(lot);
+    };
+    try {
+      await bump();
+      expect(refs(), "the foreign start counts, the one not shared does not").toEqual([foreign.execution_ref]);
+
+      factsAnswer = null;
+      await until("the upstream holds the start", () => sentSeq() >= own.seq);
+      await bump();
+      expect(refs()).toEqual([own.ref, foreign.execution_ref].sort());
+    } finally {
+      factsAnswer = null;
+      sql(replica, "DELETE FROM roadmap_lot_facts WHERE execution_ref = ?", own.ref);
+      forgetWaitingSend(own.lot, own.ref);
+      sql(upstream, "DELETE FROM roadmap_lot_facts WHERE lot_id = ?", lot);
+    }
+  },
+  SLOW
+);
+
+test(
+  "an upstream shows the executions it started itself, shared or not",
+  async () => {
+    const lot = upstreamLot();
+    const card = await upstreamCard("in an upstream lot");
+    const ref = `run-${randomUUID()}`;
+    sql(
+      upstream,
+      `INSERT INTO roadmap_lot_facts
+         (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload, written_here)
+       VALUES (?, ?, ?, ?, ?, ?, 'start', '[]', '{"seen_facts":[],"accepted_closed_predecessors":[]}', '{"epoch":1}', 1)`,
+      randomUUID(),
+      "0".repeat(64),
+      upstreamBrokerId,
+      PK,
+      lot,
+      ref
+    );
+    const conflict = upstreamConflict(lot, card);
+    try {
+      const [read] = (await call("/roadmap/sync/conflicts", { project_key: PK, lot_offline_protocol: 1, conflict_id: conflict }))
+        .lot_conflicts as Answer[];
+      expect(read!.current[0].snapshot.execution_refs).toEqual([ref]);
+    } finally {
+      sql(upstream, "DELETE FROM roadmap_lot_facts WHERE lot_id = ?", lot);
+    }
+  },
+  SLOW
+);
+
+// --- Held and sent entries while the reading of the upstream is stuck ---
+
+test(
+  "a version 2 entry not sent yet waits while the reading is stuck, as a version 1 one does",
+  async () => {
+    forgetGestures();
+    const [card] = (await pulledCards("v2 held by the doubt")) as [string];
+    const mutation = randomUUID();
+    const fact = stickReading();
+    try {
+      await until("the reading stops before the row", readingStuck);
+      sql(
+        replica,
+        `INSERT INTO roadmap_queue_outbox (project_key, mutation_id, version, lots, ops) VALUES (?, ?, 2, '["default"]', ?)`,
+        PK,
+        mutation,
+        JSON.stringify([{ op: "remove", ids: [card], lot_id: "default" }])
+      );
+      await replicaPasses(3);
+
+      expect([sentBodies(mutation).length, left(mutation)]).toEqual([0, false]);
+      const failure = (((await syncStatus()).queue_outbox as Answer).last_failure as string | null) ?? "";
+      expect(failure.startsWith("held: ")).toBe(true);
+    } finally {
+      mendReading(fact);
+      sql(replica, "DELETE FROM roadmap_queue_outbox WHERE mutation_id = ?", mutation);
+    }
+    await until("the reading completes", () => exchanges.at(-1)?.answer.snapshot_complete === true);
+  },
+  SLOW
+);
+
+test(
+  "an entry already sent is sent again while the reading is stuck, and its receipt settles it",
+  async () => {
+    forgetGestures();
+    const [card] = (await pulledCards("sent before the doubt")) as [string];
+    lostAnswers = 1_000_000;
+    const before = queueDeltas;
+    await post(replica, "/roadmap/upsert", { project_key: PK, id: card, queue: 4, by: "offline-seeder" });
+    await until("the entry is sent and its answer lost", () => queueDeltas > before && journal().length === 1);
+    const fact = stickReading();
+    try {
+      await until("the reading stops before the row", readingStuck);
+      lostAnswers = 0;
+      await drained();
+    } finally {
+      lostAnswers = 0;
+      mendReading(fact);
+    }
+    await until("the reading completes", () => exchanges.at(-1)?.answer.snapshot_complete === true);
+  },
+  SLOW
+);
+
+test(
+  "a card edited here reaches the upstream while the reading is stuck",
+  async () => {
+    const [card] = (await pulledCards("edited while stuck")) as [string];
+    const fact = stickReading();
+    try {
+      await until("the reading stops before the row", readingStuck);
+      await post(replica, "/roadmap/upsert", { project_key: PK, id: card, title: "edited while stuck here", by: "offline-seeder" });
+      await until("the upstream takes the edit", () =>
+        rows<{ title: string }>(upstream, "SELECT title FROM roadmap_items WHERE id = ?", card)[0]?.title === "edited while stuck here"
+      );
+    } finally {
+      mendReading(fact);
+    }
+    await until("the reading completes", () => exchanges.at(-1)?.answer.snapshot_complete === true);
+  },
+  SLOW
+);
+
+test(
+  "a decision relayed here gets its receipt while the reading is stuck",
+  async () => {
+    const { conflict } = await conflicted();
+    const body = await decided(conflict);
+    const fact = stickReading();
+    try {
+      await until("the reading stops before the row", readingStuck);
+      expect((await resolveAt(replica, body))[0]).toBe(200);
+      await until("the decision is settled", () => rows(replica, "SELECT 1 FROM roadmap_lot_pending_resolutions").length === 0);
+      expect(rows(upstream, "SELECT resolution_id FROM roadmap_sync_conflicts WHERE conflict_id = ?", conflict)).toEqual([
+        { resolution_id: body.resolution_id },
+      ]);
+    } finally {
+      mendReading(fact);
+    }
+    await until("the reading completes", () => exchanges.at(-1)?.answer.snapshot_complete === true);
   },
   SLOW
 );

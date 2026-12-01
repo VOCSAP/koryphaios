@@ -1578,6 +1578,9 @@ for (const ddl of [
   }
 }
 
+// The facts written here that the sender has yet to hand over: without it every pass reads the whole journal.
+db.run("CREATE INDEX IF NOT EXISTS idx_roadmap_lot_facts_own ON roadmap_lot_facts(written_here, seq)");
+
 // One row per resolution applied, kept for good: the retry of a lost answer reads it back.
 db.run(`
   CREATE TABLE IF NOT EXISTS roadmap_lot_resolutions (
@@ -3421,6 +3424,9 @@ function lotExecutionPresence(execution: LotExecution): LotExecutionPresence {
 
 /** The stored facts found unservable and not since read again: traced once each, counted in the sync status. */
 const unreadableLotFacts = new Set<string>();
+
+/** The facts of this broker that the upstream refused for good, with the code: held in front of the sent cursor, never skipped. */
+const refusedLotFacts = new Map<string, string>();
 
 /**
  * The facts held of one lot, in the order this broker got them: whoever wrote them, or those it wrote itself.
@@ -11325,7 +11331,7 @@ function lotBlockedFactStatus(): Pick<RoadmapSyncStatus, "lot_blocked_facts" | "
     .query("SELECT COUNT(*) AS n FROM roadmap_lot_pending_facts WHERE blocked_code IS NOT NULL")
     .get() as { n: number };
   return {
-    ...(n > 0 ? { lot_blocked_facts: n } : {}),
+    ...(n + refusedLotFacts.size > 0 ? { lot_blocked_facts: n + refusedLotFacts.size } : {}),
     ...(unreadableLotFacts.size > 0 ? { lot_unreadable_facts: unreadableLotFacts.size } : {}),
   };
 }
@@ -12680,6 +12686,22 @@ function byLotId<T extends { lot_id: string }>(rows: readonly T[]): Map<string, 
 const AMONG_LOTS = "IN (SELECT value FROM json_each(?2))";
 
 /**
+ * Condition on a row of `roadmap_lot_facts`: shown outside this database. A replica with offline lots shows a fact
+ * it wrote itself only once the upstream holds it, the sent cursor having reached it.
+ */
+function sharedLotFact(alias: string): string {
+  if (!LOT_OFFLINE_REPLICA) return "1";
+  return `(${alias}.written_here = 0 OR ${alias}.seq <= COALESCE((SELECT CAST(value AS INTEGER) FROM roadmap_sync_meta WHERE key = 'lot_facts_sent_seq'), 0))`;
+}
+
+/** Condition on an execution row: no start of its own is still held back. */
+function sharedLotExecution(alias: string): string {
+  if (!LOT_OFFLINE_REPLICA) return "1";
+  return `NOT EXISTS (SELECT 1 FROM roadmap_lot_facts u WHERE u.project_key = ${alias}.project_key AND u.lot_id = ${alias}.lot_id
+            AND u.execution_ref = ${alias}.execution_ref AND u.kind = 'start' AND NOT ${sharedLotFact("u")})`;
+}
+
+/**
  * Each of these lots as this broker compares it, those it holds no row of left
  * out: canonical creator, every card and every execution it has heard of. A
  * fixed number of reads, however many lots are asked for.
@@ -12697,10 +12719,10 @@ function storedLotSnapshots(projectKey: string, lotIds: readonly string[]): Map<
   const executions = byLotId(
     db
       .query(
-        `SELECT lot_id, execution_ref FROM roadmap_lot_executions
-          WHERE project_key = ?1 AND lot_id ${AMONG_LOTS} AND execution_ref IS NOT NULL
-         UNION SELECT lot_id, execution_ref FROM roadmap_lot_facts
-          WHERE project_key = ?1 AND lot_id ${AMONG_LOTS} AND kind = 'start'
+        `SELECT lot_id, execution_ref FROM roadmap_lot_executions e
+          WHERE project_key = ?1 AND lot_id ${AMONG_LOTS} AND execution_ref IS NOT NULL AND ${sharedLotExecution("e")}
+         UNION SELECT lot_id, execution_ref FROM roadmap_lot_facts f
+          WHERE project_key = ?1 AND lot_id ${AMONG_LOTS} AND kind = 'start' AND ${sharedLotFact("f")}
          ORDER BY execution_ref`
       )
       .all(projectKey, asked) as { lot_id: string; execution_ref: string }[]
@@ -14723,7 +14745,7 @@ function adoptLotStateBatch(batch: readonly RoadmapLotUpstreamRev[], lots: Reado
     db
       .query(
         `SELECT DISTINCT f.project_key, f.lot_id, f.execution_ref FROM json_each(?1) asked
-           CROSS JOIN roadmap_lot_facts f ON ${ASKED_LOT("f")} AND f.kind = 'start'
+           CROSS JOIN roadmap_lot_facts f ON ${ASKED_LOT("f")} AND f.kind = 'start' AND ${sharedLotFact("f")}
           ORDER BY f.execution_ref`
       )
       .all(asked) as { project_key: string; lot_id: string; execution_ref: string }[]
@@ -16452,6 +16474,82 @@ async function sendLotResolution(row: PendingResolutionRow, target: { expected_b
   throw new Error(`resolve-relayed answered ${res.status}`);
 }
 
+// --- The facts this replica wrote, handed to the upstream in the order it wrote them ---
+
+/** What a batch of own facts weighs at most; a fact past it still travels, alone. */
+const LOT_FACTS_SENT_BYTES = 2 * 1024 * 1024;
+
+/** The lots whose facts the upstream did not take at the last attempt, said once each until a batch is taken. */
+const stuckLotFacts = new Set<string>();
+
+function noteLotFactsStuck(lotId: string, why: string, error?: unknown): void {
+  if (stuckLotFacts.has(lotId)) return;
+  stuckLotFacts.add(lotId);
+  log.warn(`roadmap sync: lot facts of lot ${lotId} not taken by the upstream (${why}), they go again`, error);
+}
+
+const listed = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+
+/**
+ * Sends the facts written here, oldest first, to the bound upstream. The sent cursor passes a batch only on a
+ * receipt of the bound broker that places each of its facts: accepted, replayed, or held there with another
+ * content, which the upstream settles as a conflict. A fact refused for good holds the cursor in front of it.
+ */
+async function syncLotFactPass(): Promise<void> {
+  if (!LOT_OFFLINE_REPLICA || lotPlacesWithheld()) return;
+  const target = expectedUpstream();
+  if (target.expected_broker_id === undefined) return;
+  drainLotPendingFacts();
+  const since = parseInt(syncMetaGet("lot_facts_sent_seq") ?? "0", 10);
+  const waiting = db
+    .query("SELECT * FROM roadmap_lot_facts WHERE written_here = 1 AND seq > ? ORDER BY seq LIMIT ?")
+    .all(since, LOT_FACT_BATCH_MAX) as LotFactRow[];
+  const held = new Set(waiting.map((row) => row.fact_id));
+  for (const id of refusedLotFacts.keys()) if (!held.has(id)) refusedLotFacts.delete(id);
+  const batch: { seq: number; fact: LotFact }[] = [];
+  let bytes = 0;
+  for (const row of waiting) {
+    const fact = refusedLotFacts.has(row.fact_id) ? null : storedLotFact(row);
+    if (fact === null) break;
+    const size = Buffer.byteLength(JSON.stringify(fact), "utf8");
+    if (batch.length > 0 && bytes + size > LOT_FACTS_SENT_BYTES) break;
+    batch.push({ seq: row.seq, fact });
+    bytes += size;
+  }
+  if (batch.length === 0) return;
+  const request = { replica_id: REPLICA_ID, ...target, facts: batch.map((sent) => sent.fact) };
+  let res: { status: number; body: unknown };
+  try {
+    res = await upstreamPost<unknown>("/roadmap/sync/push", request);
+  } catch (error) {
+    return noteLotFactsStuck(batch[0]!.fact.lot_id, "no answer", error);
+  }
+  const answer = Object(res.body) as Record<"accepted" | "replayed" | "diverged" | "code" | "fact_index", unknown>;
+  if (res.status === 200 && answersFor(request, answer)) {
+    const diverged = listed(answer.diverged).map((entry) => Object(entry).fact_id as unknown);
+    const placed = new Set([...listed(answer.accepted), ...listed(answer.replayed), ...diverged]);
+    if (!batch.every(({ fact }) => placed.has(fact.fact_id))) {
+      return noteLotFactsStuck(batch[0]!.fact.lot_id, "its receipt leaves a fact out");
+    }
+    for (const id of diverged) log.warn(`roadmap sync: lot fact ${String(id)} is held upstream with another content, the upstream settles it`);
+    syncMetaSet("lot_facts_sent_seq", String(batch.at(-1)!.seq));
+    stuckLotFacts.clear();
+    return;
+  }
+  const refused = typeof answer.fact_index === "number" ? batch[answer.fact_index] : undefined;
+  if (
+    res.status === 400 &&
+    refused !== undefined &&
+    answersFor(request, answer) &&
+    (answer.code === "lot_fact_invalid" || answer.code === "lot_fact_origin")
+  ) {
+    refusedLotFacts.set(refused.fact.fact_id, answer.code);
+    log.error(`roadmap sync: the upstream refused lot fact ${refused.fact.fact_id} (${answer.code}), it and the facts behind it stay here`);
+    return;
+  }
+  noteLotFactsStuck((refused ?? batch[0]!).fact.lot_id, `answered ${res.status} ${String(answer.code ?? "")}`.trim());
+}
+
 // --- Bounds and answers of the entries of a replica with offline lots ---
 
 const blockedEntryMessage = (entry: QueueOutboxRow, code: RoadmapQueueBlockCode): string =>
@@ -17779,6 +17877,7 @@ async function runSyncPass(): Promise<void> {
     await syncPushPass();
     await syncQueueDeltaPass();
     await syncLotResolutionPass();
+    await syncLotFactPass();
     await syncContextDocumentPushPass();
     await syncLockPass();
     await federationPass();

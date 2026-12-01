@@ -216,6 +216,10 @@ test("the offline lot tables, columns and index are added to an older database, 
     expect(columns("roadmap_lot_sync_state")).toContain("kept_at");
     expect(columns("roadmap_lot_facts")).toContain("replica_id");
     expect(columns("roadmap_lot_facts")).toContain("written_here");
+    expect(
+      (db.query("PRAGMA index_info(idx_roadmap_lot_facts_own)").all() as { name: string }[]).map((column) => column.name),
+      "the facts written here are read through an index"
+    ).toEqual(["written_here", "seq"]);
     expect(columns("roadmap_sync_conflicts").filter((column) => column === "created_seq" || column === "merged_into")).toEqual([
       "created_seq",
       "merged_into",
