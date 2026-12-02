@@ -4484,13 +4484,16 @@ test("a replica writes no coordination revision", async () => {
   expect(seen).toHaveLength(19);
 }, 30_000);
 
-test("receiving facts writes no card, no execution, no participant and no send", async () => {
+test("receiving facts writes no card, no execution, no participant, no send and no message", async () => {
   const project = queueProject("facts-authority");
   await seedQueue(offline, project, [["fact-card", null]]);
-  const authority = () =>
-    ["roadmap_items", "roadmap_lot_executions", "roadmap_lot_participants", "roadmap_lot_dispatched", "roadmap_lots"].map(
+  const authority = () => [
+    ...["roadmap_items", "roadmap_lot_executions", "roadmap_lot_participants", "roadmap_lot_dispatched", "roadmap_lots"].map(
       (table) => offlineRows(offline, `SELECT * FROM ${table} WHERE project_key = ?`, project)
-    );
+    ),
+    // A fact is an observation: no message is replayed from it, whatever its kind.
+    offlineRows(offline, "SELECT id FROM messages ORDER BY id"),
+  ];
   const before = authority();
   const identity = (id: string) => factIdentity(project, id);
   const facts: LotFact[] = [

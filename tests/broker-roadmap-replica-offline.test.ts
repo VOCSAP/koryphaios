@@ -319,6 +319,7 @@ test(
   async () => {
     heldLot = upstreamLot();
     const card = await upstreamCard("observed");
+    const messagesBefore = rows(replica, "SELECT id FROM messages ORDER BY id");
     const fact = startFact(heldLot);
     heldFact = fact.fact_id;
     await upstreamFact(fact);
@@ -330,13 +331,29 @@ test(
       kind: "send",
       payload: { operator_id: "operator", operation_id: "operation", card_id: card },
     } as unknown as typeof fact);
+    const claimedElsewhere = randomUUID();
+    await upstreamFact({
+      ...cited,
+      fact_id: claimedElsewhere,
+      kind: "claim",
+      payload: { origin_broker_id: "broker-origin-1", operator_id: "operator", operation_id: "operation", card_id: card },
+    } as unknown as typeof fact);
     const purged = purgedLot();
     const conflict = upstreamConflict(heldLot, card);
 
     await until(
       "the observations reach the replica",
-      () => replicaHasFact(heldFact) && replicaHasFact(sentElsewhere) && replicaHasTombstone(purged) && replicaHasConflict(conflict)
+      () =>
+        replicaHasFact(heldFact) &&
+        replicaHasFact(sentElsewhere) &&
+        replicaHasFact(claimedElsewhere) &&
+        replicaHasTombstone(purged) &&
+        replicaHasConflict(conflict)
     );
+    expect(
+      rows(replica, "SELECT id FROM messages ORDER BY id"),
+      "a pulled send or claim fact is an observation: no message is replayed from it"
+    ).toEqual(messagesBefore);
     expect(
       rows(replica, "SELECT * FROM roadmap_lot_dispatched"),
       "the send registry holds only sends made on this broker: a pulled send fact adds none"
