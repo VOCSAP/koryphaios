@@ -2741,6 +2741,29 @@ test(
 );
 
 test(
+  "a card another worker locked on the flagged replica refuses the start of its lot as card-locked, and opens no execution",
+  async () => {
+    forgetGestures();
+    const world = await sendWorld(replica, "locked here");
+    const [card] = world.cards as [string];
+    sql(
+      replica,
+      `UPDATE roadmap_items SET locked = 1, locked_by = 'local-worker', locked_group = 'local-group',
+         locked_at = datetime('now'), lock_scope = 'local' WHERE id = ?`,
+      card
+    );
+    try {
+      const refused = await sendCards(replica, world, [card], null);
+      expect([refused.body.delivery, refused.body.reason], JSON.stringify(refused.body)).toEqual(["not-sent", "card-locked"]);
+      expect([executionsOf(replica, world.lot), sendsOf(replica, world.lot)]).toEqual([[], []]);
+    } finally {
+      sql(replica, `UPDATE roadmap_items SET locked = 0, locked_by = NULL, locked_group = NULL, locked_at = NULL, lock_scope = NULL WHERE id = ?`, card);
+    }
+  },
+  SLOW
+);
+
+test(
   "a card already in conflict in a lot running here keeps its content, while its stored upstream row follows the upstream",
   async () => {
     forgetGestures();

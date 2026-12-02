@@ -1068,6 +1068,7 @@
   "toast.dispatchFailed": "Dispatch impossible (file vide ou broker injoignable)",
   "toast.dispatchPartial": "Envoi partiel : {sent} carte(s) envoyée(s), {n} modifiée(s) entre-temps.",
   "toast.orderCardChanged": "Carte(s) modifiée(s) entre-temps. Aucun ordre envoyé.",
+  "toast.orderCardLocked": "Une carte est tenue par une autre session. Aucun ordre envoyé.",
   "toast.orderUnconfirmed": "Livraison non confirmée. Vérifie le journal avant de renvoyer.",
   "toast.dispatchSkipped": "Envoi partiel : {sent} carte(s) prise(s) en charge, {n} annoncée(s) au team-lead puis fermée(s) entre-temps.",
   "toast.assignEarlierSent": "Rien n'a été envoyé : l'assignation précédente de cette carte, à {peer}, est maintenant confirmée. Arrête-la avant de réassigner la carte.",

@@ -6482,6 +6482,10 @@ function atomicDispatchDeps(author: RoadmapAuthor, runRef: unknown): AtomicDispa
         lot_id: row.lot_id,
         content_rev: row.content_rev,
         state_tag: dispatchStateTag(row, BROKER_ID),
+        locked: row.locked === 1,
+        locked_by: row.locked_by,
+        locked_group: row.locked_group,
+        lock_scope: row.lock_scope,
       };
     },
     headWaveIds: (projectKey, lotId) => {

@@ -1288,6 +1288,7 @@ export const EN_DEFAULTS: Record<string, string> = {
   'toast.dispatchFailed': 'Dispatch failed (empty queue or broker unreachable)',
   'toast.dispatchPartial': 'Partial dispatch: {sent} card(s) sent, {n} changed meanwhile.',
   'toast.orderCardChanged': 'Card(s) changed meanwhile. No order sent.',
+  'toast.orderCardLocked': 'A card is held by another session. No order sent.',
   'toast.orderUnconfirmed': 'Delivery not confirmed. Check the journal before sending again.',
   'toast.dispatchSkipped': 'Partial dispatch: {sent} card(s) taken on, {n} announced to the team-lead but closed meanwhile.',
   'toast.assignEarlierSent':

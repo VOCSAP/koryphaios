@@ -98,6 +98,7 @@ describe("selection", () => {
     ["empty-queue", { sent: false, reason: "empty-queue" }, "toast.dispatchFailed", "info"],
     ["no-lead", { sent: false, reason: "no-lead" }, "toast.dispatchNoLead", "info"],
     ["a directive in a lot wave", { sent: false, delivery: "not-sent", reason: "lot_directive" }, "toast.lotDirective", "info"],
+    ["a card another session holds", { sent: false, delivery: "not-sent", reason: "card-locked" }, "toast.orderCardLocked", "info"],
     ["a lot card from a paired companion", { sent: false, delivery: "not-sent", reason: "lot_remote" }, "toast.orderNotSent", "info"],
   ];
   for (const [name, result, key, level, params] of dispatchCases) {
@@ -111,6 +112,7 @@ describe("selection", () => {
     ["unknown", { sent: false, delivery: "unknown", reason: "unconfirmed" }, "toast.orderUnconfirmed", "info"],
     ["card-changed", { sent: false, delivery: "not-sent", reason: "card-changed" }, "toast.orderCardChanged", "info"],
     ["ineligible", { sent: false, delivery: "not-sent", reason: "ineligible" }, "toast.orderCardChanged", "info"],
+    ["a card another session holds", { sent: false, delivery: "not-sent", reason: "card-locked" }, "toast.orderCardLocked", "info"],
     ["pre-atomic, card closed after the announce", { sent: true, writeSkipped: true }, "toast.assignSkipped", "info"],
     ["write-failed", { sent: false, delivery: "not-sent", reason: "write-failed" }, "toast.orderNotSent", "info"],
     ["cancelled-before-execution", { sent: false, delivery: "not-sent", reason: "cancelled-before-execution" }, "toast.orderNotSent", "info"],

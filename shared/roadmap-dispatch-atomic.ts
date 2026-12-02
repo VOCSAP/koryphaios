@@ -327,6 +327,10 @@ export interface AtomicDispatchMemberRow {
   lot_id: string | null;
   content_rev: number;
   state_tag: string;
+  locked: boolean;
+  locked_by: string | null;
+  locked_group: string | null;
+  lock_scope: string | null;
 }
 
 export interface AtomicDispatchPatch {
@@ -416,6 +420,18 @@ function isEligible(row: AtomicDispatchMemberRow, lotId: string | null): boolean
     row.status !== "archived" &&
     row.kind !== "directive" &&
     (lotId === null ? !isNamedRoadmapLot(row.lot_id) : row.lot_id === lotId)
+  );
+}
+
+/**
+ * A lock the target itself holds, as a (peer id, group) pair, is its own work; a lock mirrored from the
+ * upstream judges nothing here. Any other holder, the operator included, keeps the card.
+ */
+function heldByAnother(row: AtomicDispatchMemberRow, intent: AtomicDispatchIntent): boolean {
+  return (
+    row.locked &&
+    row.lock_scope !== "remote" &&
+    !(row.locked_by === intent.to_peer_id && row.locked_group === intent.group_id)
   );
 }
 
@@ -549,6 +565,9 @@ export function runAtomicDispatch(
         })
         .map((member) => member.id);
       if (changed.length > 0) throw new DispatchRefusal("card-changed", changed);
+
+      const locked = rows.filter((row) => heldByAnother(row, intent)).map((row) => row.id);
+      if (locked.length > 0) throw new DispatchRefusal("card-locked", locked);
 
       const lotId = intent.lot?.lot_id ?? DEFAULT_ROADMAP_LOT_ID;
       const memberIds = intent.members.map((m) => m.id);

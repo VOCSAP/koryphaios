@@ -2324,6 +2324,7 @@ export interface AtomicDispatchCard {
 export type AtomicDispatchRefusal =
   | "no-target"
   | "card-changed"
+  | "card-locked"
   | "queue-changed"
   | "ineligible"
   | "cancelled-before-execution"

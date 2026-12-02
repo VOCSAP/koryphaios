@@ -1019,6 +1019,7 @@ test("postAtomicDispatch returns the broker's recorded outcome, sent or not-sent
 });
 
 test.each([
+  "card-locked",
   "lot_execution_held",
   "lot_execution_interrupted",
   "lot_execution_not_started",

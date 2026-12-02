@@ -577,6 +577,7 @@ export async function upsertRoadmap(
 const ATOMIC_REFUSALS: readonly AtomicDispatchRefusal[] = [
   'no-target',
   'card-changed',
+  'card-locked',
   'queue-changed',
   'ineligible',
   'cancelled-before-execution',

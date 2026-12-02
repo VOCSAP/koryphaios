@@ -226,6 +226,36 @@ test("replaying the same operation with a fresh proof returns the stored result 
   expect(messagesTo(s.worker.instance_token)).toHaveLength(0);
 });
 
+test("a card a worker claimed is refused as card-locked to the lead, and goes to that worker itself", async () => {
+  const s = await scenario();
+  const [item] = await queuedWave(s, 1);
+  const claim = await post<{ item: RoadmapItem }>(`${broker.url}/roadmap/upsert`, {
+    project_key: s.project,
+    id: item!.id,
+    status: "in_progress",
+    by: s.worker.peer_id,
+    instance_token: s.worker.instance_token,
+  });
+  expect([claim.status, claim.body.item.locked]).toEqual([200, true]);
+  const [claimed] = await reread(s, [item!.id]);
+
+  const refused = await dispatch(s, "execute", intentFor(s, [claimed!]));
+  expect([refused.status, refused.body.delivery, refused.body.reason, refused.body.card_ids]).toEqual([
+    409,
+    "not-sent",
+    "card-locked",
+    [item!.id],
+  ]);
+  expect([messagesTo(s.lead.instance_token), readDb("SELECT 1 FROM roadmap_lot_dispatched WHERE card_id = ?", item!.id)]).toEqual([[], []]);
+
+  const toHolder = await dispatch(
+    s,
+    "execute",
+    intentFor(s, [claimed!], { mode: "assign", target_kind: "assignee", to_peer_id: s.worker.peer_id })
+  );
+  expect(toHolder.body.delivery, JSON.stringify(toHolder.body)).toBe("sent");
+});
+
 test("an assignment reaches the chosen peer, moves the card to in_progress and claims no lock", async () => {
   const s = await scenario();
   const [item] = await queuedWave(s, 1);

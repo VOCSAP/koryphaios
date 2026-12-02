@@ -307,6 +307,10 @@ function seed(db: Database): void {
   add("card-aaaa-0007", "planned", null, { project: "github.com/example/other" });
   add("card-bbbb-0001", "planned", 1, { lot: LOT });
   add("card-bbbb-0002", "planned", 2, { lot: LOT });
+  db.run("ALTER TABLE cards ADD COLUMN locked INTEGER NOT NULL DEFAULT 0");
+  db.run("ALTER TABLE cards ADD COLUMN locked_by TEXT");
+  db.run("ALTER TABLE cards ADD COLUMN locked_group TEXT");
+  db.run("ALTER TABLE cards ADD COLUMN lock_scope TEXT");
 }
 
 function world(db: Database = new Database(":memory:"), onPush?: AtomicDispatchDeps["push"]): World {
@@ -326,6 +330,7 @@ function world(db: Database = new Database(":memory:"), onPush?: AtomicDispatchD
       return {
         id: r.id, project_key: r.project_key, kind: r.kind, status: r.status, inactive: r.inactive === 1,
         deleted_at: r.deleted_at, queue: r.queue, lot_id: r.lot_id, content_rev: r.content_rev, state_tag: r.tag,
+        locked: r.locked === 1, locked_by: r.locked_by, locked_group: r.locked_group, lock_scope: r.lock_scope,
       } as AtomicDispatchMemberRow;
     },
     headWaveIds: (project, lotId) => {
@@ -541,6 +546,39 @@ describe("runAtomicDispatch: execute", () => {
     w.db.run("UPDATE cards SET queue = 1, lot_id = 'default' WHERE id = 'card-aaaa-0006'");
     expect(outcome(run(w, "execute", i))).toMatchObject({ reason: "queue-changed" });
     expect(w.messageCount()).toBe(0);
+  });
+
+  const locks: [string, string | null, string | null, string | null, "card-locked" | "sent"][] = [
+    ["another worker's local lock is refused", "worker-2", GROUP, "local", "card-locked"],
+    ["a lock with no scope, as the principal holds its own, is refused", "worker-2", GROUP, null, "card-locked"],
+    ["a lock the operator took is refused", "deck", null, null, "card-locked"],
+    ["the target's peer id held in another group is refused", "lead-1", "group-two", "local", "card-locked"],
+    ["a lock mirrored from the principal is sent", "worker-2", "group-two", "remote", "sent"],
+    ["the target's own lock is sent", "lead-1", GROUP, "local", "sent"],
+    ["a contested lock is refused", "worker-2", GROUP, "contested", "card-locked"],
+    ["a global lock is refused", "worker-2", GROUP, "global", "card-locked"],
+  ];
+  test.each(locks)("a member under %s", (_name, by, group, scope, expected) => {
+    const w = world();
+    w.db.run("UPDATE cards SET locked = 1, locked_by = ?, locked_group = ?, lock_scope = ? WHERE id = 'card-aaaa-0002'", [by, group, scope]);
+    const before = JSON.stringify(w.cardRows());
+    const answer = outcome(run(w, "execute", wave(w, ["card-aaaa-0001", "card-aaaa-0002"])));
+    if (expected === "sent") {
+      expect(answer.delivery).toBe("sent");
+    } else {
+      expect(answer).toMatchObject({ delivery: "not-sent", reason: "card-locked", card_ids: ["card-aaaa-0002"] });
+      expect([JSON.stringify(w.cardRows()), w.messageCount(), w.pushes.length]).toEqual([before, 0, 0]);
+    }
+  });
+
+  test("a locked member of a wave that is not the head answers card-locked, not queue-changed", () => {
+    const w = world();
+    w.db.run("UPDATE cards SET locked = 1, locked_by = 'worker-2', locked_group = ?, lock_scope = 'local' WHERE id = 'card-aaaa-0002'", [GROUP]);
+    expect(outcome(run(w, "execute", wave(w, ["card-aaaa-0002"])))).toMatchObject({
+      delivery: "not-sent",
+      reason: "card-locked",
+      card_ids: ["card-aaaa-0002"],
+    });
   });
 
   test("a member refused only after another passed validation leaves the first untouched", () => {
