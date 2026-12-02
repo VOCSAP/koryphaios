@@ -20,7 +20,19 @@ import {
 } from "../shared/roadmap-lot-sync.ts";
 import { ROADMAP_FILE_FORMAT, ROADMAP_LOT_NAME_MAX } from "../shared/roadmap-lot.ts";
 import { reachedWithin } from "./_bounded-await.ts";
-import { deckAuthored, openBrokerDb, startBroker, stopBroker, type TestBroker } from "./_helper.ts";
+import {
+  deckAuthored,
+  groupId,
+  mintRunCredential,
+  openBrokerDb,
+  registerAttestedInstance,
+  sha256Hex,
+  startBroker,
+  stopBroker,
+  type PostFn,
+  type RunCredential,
+  type TestBroker,
+} from "./_helper.ts";
 import { ROW_LOG_ENV } from "./_query-count.ts";
 
 const bearer = randomUUID();
@@ -2301,6 +2313,305 @@ test(
     ).toEqual([{ lock_scope: "release_pending", lock_release_owner: "another-holder" }]);
     lockAnswer = null;
     await until("the bound upstream takes that release", () => scopeOf(replica, card) === null);
+  },
+  SLOW
+);
+
+// --- A named lot processed on the replica ---
+
+interface SendWorld {
+  lot: string;
+  cards: string[];
+  group: { id: string; hash: string };
+  run: RunCredential;
+  lead: { peer_id: string; instance_token: string };
+}
+
+let sendWorlds = 0;
+
+/** The helpers' request, under the Bearer both replicas of this file demand. */
+const withBearer: PostFn = async (url, body) => {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+    body: JSON.stringify(body),
+  });
+  return { status: res.status, body: (await res.json()) as never };
+};
+
+/** Ranked cards of an upstream lot, an operator run on `at` and its attested lead; `at` holds the lot first. */
+async function sendWorld(at: TestBroker, ...titles: string[]): Promise<SendWorld> {
+  const lot = upstreamLot();
+  const cards: string[] = [];
+  for (const [rank, title] of titles.entries()) {
+    const { item } = await call("/roadmap/upsert", { project_key: PK, title, status: "planned", by: "offline-seeder" });
+    move(upstream, item.id as string, lot, rank + 1);
+    cards.push(item.id as string);
+  }
+  await rankedOn(at, lot, cards);
+  if (at === replica) await adoptedBase(lot, cards);
+  return { lot, cards, ...(await leadOn(at)) };
+}
+
+/** Waits for the replica to adopt the base of the lot with these members: a send writes its entry over that base. */
+const adoptedBase = (lot: string, cards: string[]): Promise<void> =>
+  until("the replica adopts the base of the lot", () => {
+    const base = stateOf(lot)?.base;
+    return base?.kind === "known" && [...base.snapshot.members].sort().join() === [...cards].sort().join();
+  });
+
+/** Waits for `at` to hold the cards in the lot, one rank each in the order given. */
+const rankedOn = (at: TestBroker, lot: string, cards: string[]): Promise<void> =>
+  until("the cards are ranked in the lot", () =>
+    cards.every((id, rank) => {
+      const row = rows<{ lot_id: string | null; queue: number | null }>(
+        at,
+        "SELECT lot_id, queue FROM roadmap_items WHERE id = ?",
+        id
+      )[0];
+      return row?.lot_id === lot && row.queue === rank + 1;
+    })
+  );
+
+/** An operator run on `at` and the lead it attests. */
+async function leadOn(at: TestBroker): Promise<Pick<SendWorld, "group" | "run" | "lead">> {
+  const secret = `offline-send-${randomUUID()}`;
+  const group = { id: await groupId(secret), hash: await sha256Hex(secret) };
+  const run = await mintRunCredential(at, group, PK, withBearer);
+  const lead = await registerAttestedInstance(
+    at,
+    run,
+    "offline-host",
+    `/offline/lead-${++sendWorlds}`,
+    { project_key: PK },
+    withBearer
+  );
+  expect(lead.status, JSON.stringify(lead.body)).toBe(200);
+  return { group, run, lead: lead.body };
+}
+
+/** The operator's signed send of the given cards of a lot to its lead; `epoch` null starts the lot. */
+async function sendCards(at: TestBroker, world: SendWorld, ids: string[], epoch: number | null) {
+  const listed = await fetch(`${at.url}/roadmap/list`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+    body: JSON.stringify({ project_key: PK }),
+  });
+  const items = ((await listed.json()) as { items: Answer[] }).items;
+  const intent = {
+    broker_id: meta(at, "broker_id"),
+    operation_id: `${Date.now() + 60_000}:${randomUUID()}`,
+    project_key: PK,
+    group_id: world.group.id,
+    mode: "wave",
+    target_kind: "lead",
+    to_peer_id: world.lead.peer_id,
+    members: ids.map((id) => {
+      const item = items.find((candidate) => candidate.id === id)!;
+      return {
+        id,
+        expected_content_rev: item.content_rev,
+        expected_dispatch_state_tag: item.dispatch_state_tag,
+      };
+    }),
+    lot: epoch === null ? { lot_id: world.lot, epoch, closed_epoch: 0 } : { lot_id: world.lot, epoch },
+  };
+  const res = await fetch(`${at.url}/roadmap/dispatch-atomic`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+    body: JSON.stringify(deckAuthored({ action: "execute", intent, group_secret_hash: world.group.hash, run_ref: world.run.run })),
+  });
+  return { status: res.status, body: (await res.json()) as Answer };
+}
+
+const executionsOf = (at: TestBroker, lot: string) =>
+  rows(at, "SELECT epoch, state FROM roadmap_lot_executions WHERE lot_id = ?", lot);
+const sendsOf = (at: TestBroker, lot: string) => rows(at, "SELECT card_id FROM roadmap_lot_dispatched WHERE lot_id = ?", lot);
+
+test(
+  "a flagged replica starts a named lot, and the rank the sent card leaves is a version 3 entry written with the send",
+  async () => {
+    forgetGestures();
+    const world = await sendWorld(replica, "sent first", "sent second");
+    const [first, second] = world.cards as [string, string];
+
+    const sent = await sendCards(replica, world, [first], null);
+
+    expect([sent.status, sent.body.delivery], JSON.stringify(sent.body)).toEqual([200, "sent"]);
+    expect(executionsOf(replica, world.lot)).toEqual([{ epoch: 1, state: "running" }]);
+    expect(sendsOf(replica, world.lot)).toEqual([{ card_id: first }]);
+    expect(
+      journal().map((entry) => [entry.version, entry.lots, entry.sent_at]),
+      "the send leaves one entry the principal has not seen"
+    ).toEqual([[3, [world.lot], null]]);
+    expect(journal()[0]!.ops, "the entry takes the card out of its wave").toContainEqual(
+      expect.objectContaining({ ids: [first] })
+    );
+    expect([placed(first)?.queue, placed(second)?.queue]).toEqual([null, 2]);
+  },
+  SLOW
+);
+
+test(
+  "after a send the pull leaves the rank out, and the next wave still goes",
+  async () => {
+    forgetGestures();
+    const world = await sendWorld(replica, "wave one", "wave two");
+    const [first, second] = world.cards as [string, string];
+    expect((await sendCards(replica, world, [first], null)).body.delivery).toBe("sent");
+
+    // The principal knows nothing of the send and serves the card with its rank once more.
+    await call("/roadmap/upsert", { project_key: PK, id: first, description: "edited upstream", by: "offline-seeder" });
+    await until("the edit reaches the replica", () =>
+      rows<{ description: string }>(replica, "SELECT description FROM roadmap_items WHERE id = ?", first)[0]?.description ===
+      "edited upstream"
+    );
+    await replicaPasses(2);
+
+    expect(placed(first)?.queue, "the pull does not give the sent card its rank back").toBeNull();
+    const next = await sendCards(replica, world, [second], 1);
+    expect([next.status, next.body.delivery], JSON.stringify(next.body)).toEqual([200, "sent"]);
+  },
+  SLOW
+);
+
+test(
+  "a send whose journal entry cannot be written is refused whole",
+  async () => {
+    forgetGestures();
+    const world = await sendWorld(replica, "not journaled");
+    sql(
+      replica,
+      "CREATE TRIGGER refuse_journal BEFORE INSERT ON roadmap_queue_outbox BEGIN SELECT RAISE(ABORT, 'journal refused by the test'); END"
+    );
+    try {
+      const sent = await sendCards(replica, world, world.cards, null);
+      expect(sent.body.delivery, JSON.stringify(sent.body)).not.toBe("sent");
+    } finally {
+      sql(replica, "DROP TRIGGER refuse_journal");
+    }
+
+    expect([executionsOf(replica, world.lot), sendsOf(replica, world.lot), journal()]).toEqual([[], [], []]);
+    expect(placed(world.cards[0]!)?.queue).toBe(1);
+
+    const retried = await sendCards(replica, world, world.cards, null);
+    expect(retried.body.delivery, JSON.stringify(retried.body)).toBe("sent");
+    expect(journal()).toHaveLength(1);
+  },
+  SLOW
+);
+
+test(
+  "without the flag a replica refuses to start a named lot and journals nothing",
+  async () => {
+    const world = await sendWorld(plain, "plain start");
+    const sent = await sendCards(plain, world, world.cards, null);
+
+    expect([sent.status, sent.body.delivery, sent.body.reason], JSON.stringify(sent.body)).toEqual([
+      409,
+      "not-sent",
+      "lot_execution_replica",
+    ]);
+    expect([executionsOf(plain, world.lot), sendsOf(plain, world.lot)]).toEqual([[], []]);
+    expect(rows(plain, "SELECT 1 FROM roadmap_queue_outbox WHERE version = 3")).toEqual([]);
+  },
+  SLOW
+);
+
+test(
+  "a lot with an execution of its own is left as it is by the pull until the execution closes",
+  async () => {
+    forgetGestures();
+    const world = await sendWorld(replica, "held one", "held two");
+    const [first, second] = world.cards as [string, string];
+    const sent = await sendCards(replica, world, [first], null);
+    expect(sent.body.delivery, JSON.stringify(sent.body)).toBe("sent");
+    // Only the execution holds the lot once the principal has taken the entry the send wrote.
+    sendLots();
+    await until("the principal takes the entry of the send", () => journal().length === 0 && proposalOf(world.lot) === null);
+
+    const elsewhere = upstreamLot();
+    sql(upstream, "UPDATE roadmap_lots SET name = 'renamed upstream' WHERE id = ?", world.lot);
+    move(upstream, second, elsewhere, 1);
+    await call("/roadmap/upsert", { project_key: PK, id: second, description: "touched upstream", by: "offline-seeder" });
+    await until("the touched card reaches the replica", () =>
+      rows<{ description: string }>(replica, "SELECT description FROM roadmap_items WHERE id = ?", second)[0]?.description ===
+      "touched upstream"
+    );
+    await replicaPasses(2);
+
+    expect(rows(replica, "SELECT name FROM roadmap_lots WHERE id = ?", world.lot)).toEqual([{ name: "lot" }]);
+    expect([placed(second)?.lot_id, placed(second)?.queue]).toEqual([world.lot, 1]);
+
+    sql(replica, "UPDATE roadmap_lot_executions SET state = 'interrupted' WHERE lot_id = ?", world.lot);
+    sql(upstream, "UPDATE roadmap_lots SET name = 'renamed again' WHERE id = ?", world.lot);
+    await call("/roadmap/upsert", { project_key: PK, id: second, description: "touched again", by: "offline-seeder" });
+    await until("the card touched again reaches the replica", () =>
+      rows<{ description: string }>(replica, "SELECT description FROM roadmap_items WHERE id = ?", second)[0]?.description ===
+      "touched again"
+    );
+    await replicaPasses(2);
+    expect(
+      [rows(replica, "SELECT name FROM roadmap_lots WHERE id = ?", world.lot), placed(second)?.lot_id],
+      "an interrupted execution holds its lot as a running one does"
+    ).toEqual([[{ name: "lot" }], world.lot]);
+
+    const closed = await post(
+      replica,
+      "/roadmap/lot/execution/close",
+      deckAuthored({
+        project_key: PK,
+        lot_id: world.lot,
+        expected_epoch: 1,
+        confirm_card_ids: [first],
+        broker_id: meta(replica, "broker_id"),
+      })
+    );
+    expect(closed.error).toBeUndefined();
+    await until("the lot is taken as the upstream holds it", () =>
+      placed(second)?.lot_id === elsewhere &&
+      rows<{ name: string }>(replica, "SELECT name FROM roadmap_lots WHERE id = ?", world.lot)[0]?.name === "renamed again"
+    );
+  },
+  SLOW
+);
+
+test(
+  "a close signed for the principal is refused by a replica holding the same lot and epoch, and changes nothing there",
+  async () => {
+    forgetGestures();
+    const principal = await sendWorld(upstream, "replayed one", "replayed two");
+    const [first] = principal.cards as [string, string];
+    await rankedOn(replica, principal.lot, principal.cards);
+    const here = { ...principal, ...(await leadOn(replica)) };
+    expect((await sendCards(upstream, principal, [first], null)).body.delivery).toBe("sent");
+    expect((await sendCards(replica, here, [first], null)).body.delivery).toBe("sent");
+
+    const envelope = JSON.stringify(
+      deckAuthored({
+        project_key: PK,
+        lot_id: principal.lot,
+        expected_epoch: 1,
+        confirm_card_ids: [first],
+        broker_id: upstreamBrokerId,
+      })
+    );
+    const closeAt = async (at: TestBroker) => {
+      const res = await fetch(`${at.url}/roadmap/lot/execution/close`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+        body: envelope,
+      });
+      return [res.status, ((await res.json()) as Answer).code ?? null];
+    };
+
+    expect(await closeAt(upstream)).toEqual([200, null]);
+    expect(await closeAt(replica), "the same bytes, on the replica").toEqual([409, "lot_broker_mismatch"]);
+    expect(executionsOf(replica, principal.lot)).toEqual([{ epoch: 1, state: "running" }]);
+    expect(rows(replica, "SELECT settled_as FROM roadmap_lot_dispatched WHERE lot_id = ?", principal.lot)).toEqual([
+      { settled_as: null },
+    ]);
+    forgetGestures();
   },
   SLOW
 );
@@ -5410,6 +5721,7 @@ test(
     const fact = stickReading();
     try {
       await until("the reading stops before the row", readingStuck);
+      await replicaPasses(1);
       sql(
         replica,
         `INSERT INTO roadmap_queue_outbox (project_key, mutation_id, version, lots, ops) VALUES (?, ?, 2, '["default"]', ?)`,

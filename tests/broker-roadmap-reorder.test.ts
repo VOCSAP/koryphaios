@@ -3,7 +3,7 @@
 import { test, expect, beforeAll, beforeEach, afterAll } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { startBroker, stopBroker, post, livePid, type TestBroker , deckAuthored, openBrokerDb } from "./_helper.ts";
+import { startBroker, stopBroker, post, get, livePid, type TestBroker , deckAuthored, openBrokerDb } from "./_helper.ts";
 import type { RoadmapItem } from "../shared/types.ts";
 import type { RoadmapLot } from "../shared/roadmap-lot.ts";
 import { queuedItems } from "../desktop/src/shared/workflow.ts";
@@ -1148,6 +1148,7 @@ test("a rename changes the name of an open named lot and nothing else", async ()
 test("every lot route answers a refusal with a stable code", async () => {
   const lot = await createLot(KEY);
   const base = { project_key: KEY, lot_id: lot.id };
+  const { broker_id } = (await get<{ atomic_dispatch: { broker_id: string } }>(`${broker.url}/health`)).body.atomic_dispatch;
   const refusals: [string, Record<string, unknown>, number, string][] = [
     ["create", { project_key: KEY, name: "" }, 400, "lot_invalid_request"],
     ["list", {}, 400, "lot_invalid_request"],
@@ -1157,9 +1158,9 @@ test("every lot route answers a refusal with a stable code", async () => {
     ["order", { ...base, waves: [] }, 400, "lot_invalid_request"],
     ["execution/grant", { ...base, to_peer_id: "nobody" }, 409, "lot_execution_not_started"],
     ["execution/state", { ...base, lot_id: "no-such-lot" }, 404, "lot_unknown"],
-    ["execution/resume", { ...base, expected_epoch: 0 }, 400, "lot_invalid_request"],
-    ["execution/close", { ...base, expected_epoch: 1 }, 409, "lot_execution_not_started"],
-    ["execution/remove-send", { ...base, lot_id: "default", expected_epoch: 0, card_id: "x" }, 404, "lot_unknown_send"],
+    ["execution/resume", { ...base, broker_id, expected_epoch: 0 }, 400, "lot_invalid_request"],
+    ["execution/close", { ...base, broker_id, expected_epoch: 1 }, 409, "lot_execution_not_started"],
+    ["execution/remove-send", { ...base, broker_id, lot_id: "default", expected_epoch: 0, card_id: "x" }, 404, "lot_unknown_send"],
   ];
   const source = readFileSync(join(import.meta.dir, "..", "broker.ts"), "utf8");
   const routes = [...source.matchAll(/case "\/roadmap\/lot\/([a-z/-]+)"/g)].map((m) => m[1]!);

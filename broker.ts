@@ -3613,6 +3613,7 @@ function closeLotExecution(projectKey: string, lotId: string, epoch: number): vo
     epoch,
   ]);
   recordLotEnd(projectKey, lotId, epoch, { kind: "close", payload: {} });
+  if (LOT_OFFLINE_REPLICA) restartUpstreamPull(`the execution of lot ${lotId} closed`);
 }
 
 /** Persists the interruption of a running execution whose holder is gone, and returns the row as it now stands. */
@@ -3803,7 +3804,7 @@ function judgeNamedLot(
     subject,
     act,
     participants: new Set(participants.map((p) => p.instance_ref)),
-    replica: BROKER_MODE === "replica",
+    replica: BROKER_MODE === "replica" && !LOT_OFFLINE_REPLICA,
   });
   if (verdict.ok) return { execution };
   const lot = db
@@ -6526,19 +6527,29 @@ function atomicDispatchDeps(author: RoadmapAuthor, runRef: unknown): AtomicDispa
     },
     writeMember: (member, patch, expectedContentRev, intent) => {
       // The run and group the operator signed: the lot door takes a claim from the holding window alone.
-      const result = handleRoadmapUpsert(
-        {
-          id: member.id,
-          by: author.by,
-          status: patch.status,
-          queue: patch.queue,
-          expected_content_rev: expectedContentRev,
-          run_ref: runRef,
-          group_id: intent.group_id,
-        } as RoadmapUpsertRequest,
-        author,
-        true
-      );
+      const upsert = () =>
+        handleRoadmapUpsert(
+          {
+            id: member.id,
+            by: author.by,
+            status: patch.status,
+            queue: patch.queue,
+            expected_content_rev: expectedContentRev,
+            run_ref: runRef,
+            group_id: intent.group_id,
+          } as RoadmapUpsertRequest,
+          author,
+          true
+        );
+      let result!: ReturnType<typeof upsert>;
+      // The rank a sent card leaves is a gesture of its lot, journaled with the send.
+      if (LOT_OFFLINE_REPLICA && member.lot_id !== null && isNamedRoadmapLot(member.lot_id)) {
+        journaledLotWrite(member.project_key, [member.lot_id], [], () => {
+          result = upsert();
+        });
+      } else {
+        result = upsert();
+      }
       if ("error" in result) {
         return {
           ok: false,
@@ -9120,6 +9131,15 @@ function resolveExecutionRequest(
   return { operatorId: author.operator_id, author, projectKey, lotId };
 }
 
+/**
+ * A signed proof carries no audience, so the gestures on an execution name the broker they are for and
+ * every other broker refuses them, before anything of the execution changes.
+ */
+function refuseUnlessThisBroker(route: string, named: unknown): LotRouteRefusal | null {
+  if (typeof named !== "string" || named === "") return invalidLotRequest("broker_id is required");
+  return refuseOtherBroker(route, named);
+}
+
 /** The head of an operator write on a named lot itself. */
 function resolveNamedLotWrite(
   body: { by?: unknown; instance_token?: unknown; project_key?: unknown; lot_id?: unknown },
@@ -9384,6 +9404,8 @@ function handleRoadmapLotExecutionResume(
   const route = "/roadmap/lot/execution/resume";
   const request = resolveExecutionRequest(body, route);
   if ("error" in request) return request;
+  const elsewhere = refuseUnlessThisBroker(route, body.broker_id);
+  if (elsewhere !== null) return elsewhere;
   const { author, projectKey, lotId } = request;
   if (!isNamedRoadmapLot(lotId)) return invalidLotRequest("lot_id must name a lot other than the default one");
   const { expected_epoch: epoch, to_peer_id: toPeerId, group_id: groupId } = body;
@@ -9437,6 +9459,8 @@ function handleRoadmapLotExecutionClose(
   const route = "/roadmap/lot/execution/close";
   const request = resolveExecutionRequest(body, route);
   if ("error" in request) return request;
+  const elsewhere = refuseUnlessThisBroker(route, body.broker_id);
+  if (elsewhere !== null) return elsewhere;
   const { author, projectKey, lotId } = request;
   if (!isNamedRoadmapLot(lotId)) return invalidLotRequest("lot_id must name a lot other than the default one");
   const { expected_epoch: epoch, confirm_card_ids: confirmed } = body;
@@ -9492,6 +9516,8 @@ function handleRoadmapLotExecutionRemoveSend(
   const route = "/roadmap/lot/execution/remove-send";
   const request = resolveExecutionRequest(body, route);
   if ("error" in request) return request;
+  const elsewhere = refuseUnlessThisBroker(route, body.broker_id);
+  if (elsewhere !== null) return elsewhere;
   const { operatorId, author, projectKey, lotId } = request;
   const named = isNamedRoadmapLot(lotId);
   const { expected_epoch: epoch, card_id: cardId } = body;
@@ -14635,7 +14661,9 @@ function loadHeldLots(): void {
   const rows = LOT_OFFLINE_REPLICA
     ? (db
         .query(
-          "SELECT project_key, lot_id FROM roadmap_lot_sync_state WHERE local_state IS NOT NULL OR conflict_id IS NOT NULL"
+          `SELECT project_key, lot_id FROM roadmap_lot_sync_state WHERE local_state IS NOT NULL OR conflict_id IS NOT NULL
+           UNION
+           SELECT project_key, lot_id FROM roadmap_lot_executions WHERE state <> 'closed'`
         )
         .all() as { project_key: string; lot_id: string }[])
     : [];

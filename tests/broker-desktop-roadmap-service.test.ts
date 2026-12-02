@@ -1755,8 +1755,15 @@ const gestures: [string, (endpoint: { url: string; token: null }) => Promise<unk
 ];
 const RUN_REF = "99999999-aaaa-4bbb-8ccc-000000000001";
 
+const STUB_HEALTH = {
+  atomic_dispatch: { version: 1, broker_id: "broker-under-test", max_operation_ms: 60_000, max_members: 20, registry_capacity: 100 }
+};
+
 async function against<T>(respond: () => Response, run: (endpoint: { url: string; token: null }) => Promise<T>) {
-  const stub = Bun.serve({ port: 0, fetch: respond });
+  const stub = Bun.serve({
+    port: 0,
+    fetch: (req) => (new URL(req.url).pathname === "/health" ? Response.json(STUB_HEALTH) : respond())
+  });
   try {
     return await run({ url: `http://127.0.0.1:${stub.port}`, token: null }).catch((e: Error) => e);
   } finally {

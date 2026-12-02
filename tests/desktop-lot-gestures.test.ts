@@ -30,6 +30,12 @@ const ANSWERS: Record<string, unknown> = {
   "/roadmap/lot/execution/remove-send": { lot_id: "lot-1", card_id: "card-1", settled: 1 }
 };
 
+const BROKER_ID = "broker-under-test";
+const HEALTH = {
+  atomic_dispatch: { version: 1, broker_id: BROKER_ID, max_operation_ms: 60_000, max_members: 20, registry_capacity: 100 }
+};
+
+let health: unknown = HEALTH;
 let requests: { path: string; body: Record<string, unknown> }[] = [];
 let respond: (path: string) => Response = (path) => Response.json(ANSWERS[path]);
 let stub: ReturnType<typeof Bun.serve>;
@@ -40,6 +46,7 @@ beforeAll(() => {
     port: 0,
     fetch: async (req) => {
       const path = new URL(req.url).pathname;
+      if (path === "/health") return Response.json(health);
       requests.push({ path, body: (await req.json()) as Record<string, unknown> });
       return respond(path);
     }
@@ -50,6 +57,7 @@ afterAll(() => {
   resetRoadmapSigner();
 });
 beforeEach(() => {
+  health = HEALTH;
   requests = [];
   respond = (path) => Response.json(ANSWERS[path]);
 });
@@ -96,18 +104,23 @@ const CHANNELS: [string, unknown[], string, Record<string, unknown>][] = [
     "/roadmap/lot/order",
     { lot_id: "lot-1", waves: [["card-1", "card-2"]], expected_queue_rev: 2 }
   ],
-  ["roadmapLot:resume", ["lot-1", 4], "/roadmap/lot/execution/resume", { lot_id: "lot-1", expected_epoch: 4 }],
+  [
+    "roadmapLot:resume",
+    ["lot-1", 4],
+    "/roadmap/lot/execution/resume",
+    { lot_id: "lot-1", expected_epoch: 4, broker_id: BROKER_ID }
+  ],
   [
     "roadmapLot:close-execution",
     ["lot-1", 4, ["card-1"]],
     "/roadmap/lot/execution/close",
-    { lot_id: "lot-1", expected_epoch: 4, confirm_card_ids: ["card-1"] }
+    { lot_id: "lot-1", expected_epoch: 4, confirm_card_ids: ["card-1"], broker_id: BROKER_ID }
   ],
   [
     "roadmapLot:remove-send",
     ["default", 0, "card-1"],
     "/roadmap/lot/execution/remove-send",
-    { lot_id: "default", expected_epoch: 0, card_id: "card-1" }
+    { lot_id: "default", expected_epoch: 0, card_id: "card-1", broker_id: BROKER_ID }
   ]
 ];
 
@@ -125,6 +138,16 @@ test.each(CHANNELS)("%s carries the renderer's own arguments to its route", asyn
   expect(result).toMatchObject({ ok: true });
   expect(requests.map((r) => r.path)).toEqual([path]);
   expect(requests[0]!.body).toMatchObject(fields);
+});
+
+test.each([
+  ["resume", (g: LotGestures) => g.resume("lot-1", 4)],
+  ["close-execution", (g: LotGestures) => g.closeExecution("lot-1", 4, undefined)],
+  ["remove-send", (g: LotGestures) => g.removeSend("lot-1", 4, "card-1")]
+])("a %s to a broker that names no id is not sent", async (_name, gesture) => {
+  health = {};
+  expect(await gesture(harness().gestures)).toEqual({ ok: false, code: "failed" });
+  expect(requests).toEqual([]);
 });
 
 test("roadmapLot:dispatch dispatches the lot named, and no other", async () => {

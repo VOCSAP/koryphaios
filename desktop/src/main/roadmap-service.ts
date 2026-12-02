@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process'
 import { BrokerAnswerError, reportError } from './log'
 import { normalizeRemoteUrl, resolveProjectKey } from '../../../shared/project-key'
 import { INBOX_GATES } from '../../../shared/approval'
-import type { BrokerEndpoint, WindowSigner } from './broker-client'
+import { fetchAtomicDispatchCapability, type BrokerEndpoint, type WindowSigner } from './broker-client'
 import type {
   AtomicDispatchDelivery,
   AtomicDispatchIntent,
@@ -974,7 +974,10 @@ export async function moveRoadmapLot(
   )
 }
 
-/** One operator-signed gesture on a lot's execution; an answer about another lot throws. */
+/**
+ * One operator-signed gesture on a lot's execution; an answer about another lot throws. The proof names no
+ * audience, so the body names the broker read from /health, as a dispatch does.
+ */
 async function lotGesture<T>(
   endpoint: BrokerEndpoint,
   path: string,
@@ -982,8 +985,14 @@ async function lotGesture<T>(
   fields: Record<string, unknown>,
   read: (answer: Record<string, unknown>) => T | null
 ): Promise<T> {
+  const capability = await fetchAtomicDispatchCapability(endpoint)
+  if (capability === null) throw new Error(`${path}: the broker names no id, the gesture is not sent`)
   const res = recordOf(
-    await roadmapPost<unknown>(endpoint, path, await signedAsOperator({ by: DECK_AUTHOR, lot_id: lotId, ...fields }))
+    await roadmapPost<unknown>(
+      endpoint,
+      path,
+      await signedAsOperator({ by: DECK_AUTHOR, lot_id: lotId, broker_id: capability.broker_id, ...fields })
+    )
   )
   const clean = res && res.lot_id === lotId ? read(res) : null
   if (clean === null) throw new Error(`${path}: the answer for lot "${lotId}" is not readable`)

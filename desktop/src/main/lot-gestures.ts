@@ -54,7 +54,8 @@ const BROKER_CODES: Record<BrokerLotCode, LotGestureCode> = {
   lot_execution_controller: 'lot_execution_controller',
   lot_execution_stale: 'lot_execution_stale',
   lot_execution_replica: 'lot_execution_replica',
-  lot_frontier_too_wide: 'lot_frontier_too_wide'
+  lot_frontier_too_wide: 'lot_frontier_too_wide',
+  lot_broker_mismatch: 'lot_broker_mismatch'
 }
 
 const MAX_IDS = 500

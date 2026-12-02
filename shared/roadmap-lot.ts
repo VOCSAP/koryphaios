@@ -89,7 +89,8 @@ export type RoadmapLotRefusalCode =
   | "lot_queue_stale"
   | "lot_open_send"
   | "lot_execution_open_sends"
-  | "lot_frontier_too_wide";
+  | "lot_frontier_too_wide"
+  | "lot_broker_mismatch";
 
 /** Rename and close take an operator-signed body naming a lot other than the default one. */
 export interface RoadmapLotRenameRequest extends RoadmapLotAuthorFields {
@@ -202,7 +203,15 @@ export interface RoadmapLotExecutionStateResponse {
   queue_rev?: number;
 }
 
-export interface RoadmapLotResumeRequest extends RoadmapLotAuthorFields {
+/**
+ * A signed proof names no audience, so the three gestures on an execution name the broker they are for:
+ * another broker refuses them, 409 `lot_broker_mismatch`.
+ */
+export interface RoadmapLotExecutionGesture extends RoadmapLotAuthorFields {
+  broker_id: string;
+}
+
+export interface RoadmapLotResumeRequest extends RoadmapLotExecutionGesture {
   project_key: string;
   lot_id: string;
   /** The interrupted epoch the operator read. */
@@ -219,7 +228,7 @@ export interface RoadmapLotResumeResponse {
   epoch: number;
 }
 
-export interface RoadmapLotCloseRequest extends RoadmapLotAuthorFields {
+export interface RoadmapLotCloseRequest extends RoadmapLotExecutionGesture {
   project_key: string;
   lot_id: string;
   expected_epoch: number;
@@ -234,7 +243,7 @@ export interface RoadmapLotCloseResponse {
   settled: string[];
 }
 
-export interface RoadmapLotRemoveSendRequest extends RoadmapLotAuthorFields {
+export interface RoadmapLotRemoveSendRequest extends RoadmapLotExecutionGesture {
   project_key: string;
   /** The default queue is accepted: the operator sets aside a send of its own. */
   lot_id: string;
