@@ -894,11 +894,19 @@ export type RoadmapSyncPushItem = RoadmapSyncContent &
     content_updated_at?: string | null;
   };
 
+/** The structure of a card's lot as the replica held it at the gesture that changed the card's work. */
+export interface RoadmapSyncLotBase {
+  lot_id: string;
+  base: LotBase | null;
+}
+
 export interface RoadmapSyncPushRequest {
   replica_id: string;
   item: RoadmapSyncPushItem;
   /** Upstream `content_rev` the replica's copy derives from; null for a card the upstream has never seen. */
   expected_content_rev: number | null;
+  /** Required by a principal with offline lots for a change of work on a card of a named lot. */
+  lot_base?: RoadmapSyncLotBase;
 }
 
 export interface RoadmapSyncPushResponse {
@@ -910,6 +918,8 @@ export interface RoadmapSyncPushResponse {
   item: RoadmapSyncRow;
   rev: number;
   content_rev: number;
+  /** After an accepted change of work on a card of a named lot: that lot as the upstream holds it now. */
+  lot_base?: RoadmapSyncLotBase;
 }
 
 /**
@@ -921,7 +931,8 @@ export interface RoadmapSyncPushResponse {
  */
 export interface RoadmapSyncPushConflict {
   error: "conflict";
-  reason: "content" | "locked_upstream" | "missing";
+  /** 'coordination': a change of work on a card of a named lot names a lot structure other than the upstream's, or none. */
+  reason: "content" | "locked_upstream" | "missing" | "coordination";
   item: RoadmapSyncRow | null;
 }
 

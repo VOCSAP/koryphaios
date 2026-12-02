@@ -48,6 +48,7 @@ import {
   lotResolutionSizeRefusal,
   lotSendDelayPasses,
   lotStartFrontier,
+  lotStructureHolds,
   mergeLotDeltas,
   parseAutonomousDelta,
   pickLotConflictSummary,
@@ -190,6 +191,7 @@ import {
   lotQueueDeltaMovedIds,
   parseLotQueueDelta,
   parseQueueDeltaOps,
+  QUEUE_DELTA_MAX_IDS,
   queueDeltaCardIds,
   queueDeltaMovedIds,
   queueToWaves,
@@ -472,6 +474,7 @@ import type {
   RoadmapSyncLockRequest,
   RoadmapSyncPullRequest,
   RoadmapSyncPullResponse,
+  RoadmapSyncLotBase,
   RoadmapSyncPushConflict,
   RoadmapSyncPushItem,
   RoadmapSyncPushRequest,
@@ -1466,6 +1469,15 @@ db.run(`
     PRIMARY KEY (project_key, lot_id)
   )
 `);
+// On a replica, the base of its lot a pending change of a card's work was decided over: sent with its push.
+db.run(`
+  CREATE TABLE IF NOT EXISTS roadmap_card_lot_bases (
+    card_id TEXT PRIMARY KEY,
+    project_key TEXT NOT NULL,
+    lot_id TEXT NOT NULL,
+    base TEXT
+  )
+`);
 // Public observations of executions: they grant nothing here. `seq` is this
 // database's own cursor, `fact_id` the identity shared between brokers.
 db.run(`
@@ -2284,6 +2296,29 @@ db.run(`
      WHERE rowid = new.rowid;
   END
 `);
+
+// The first change of work on a clean card of a named lot freezes the base its lot holds here, whatever
+// the pull adopts before the push; a card already pending keeps the base it was first changed over.
+db.run("DROP TRIGGER IF EXISTS roadmap_card_lot_base_au");
+if (LOT_OFFLINE_REPLICA) {
+  db.run(`
+    CREATE TRIGGER roadmap_card_lot_base_au
+    AFTER UPDATE OF status, kind, inactive, directive, target_peer_ids, depends_on, deleted_at ON roadmap_items
+    WHEN ${IS_REPLICA}
+     AND NOT ${IS_APPLYING}
+     AND new.lot_id IS NOT NULL AND new.lot_id <> '${DEFAULT_ROADMAP_LOT_ID}'
+     AND (old.status IS NOT new.status OR old.kind IS NOT new.kind OR old.inactive IS NOT new.inactive
+          OR old.directive IS NOT new.directive OR old.target_peer_ids IS NOT new.target_peer_ids
+          OR old.depends_on IS NOT new.depends_on OR (old.deleted_at IS NULL) <> (new.deleted_at IS NULL))
+     AND ((old.sync_dirty = 0 AND old.sync_state = 'clean')
+          OR NOT EXISTS (SELECT 1 FROM roadmap_card_lot_bases WHERE card_id = new.id))
+    BEGIN
+      INSERT OR REPLACE INTO roadmap_card_lot_bases (card_id, project_key, lot_id, base)
+      VALUES (new.id, new.project_key, new.lot_id,
+        (SELECT base FROM roadmap_lot_sync_state WHERE project_key = new.project_key AND lot_id = new.lot_id));
+    END
+  `);
+}
 
 db.run(`
   CREATE TRIGGER roadmap_context_document_sync_rev_ai AFTER INSERT ON roadmap_context_documents BEGIN
@@ -12048,11 +12083,14 @@ function handleRoadmapSyncPush(body: RoadmapSyncPushRequest): SyncPushResult {
   }
   const validated = validatePushItem(body.item);
   if ("error" in validated) return validated;
+  const lotBase = readPushLotBase(body.lot_base);
+  if (lotBase !== undefined && "error" in lotBase) return lotBase;
   const item = {
     ...validated.item,
     created_by: relayedAuthor(validated.item.created_by, replicaId),
     updated_by: relayedAuthor(validated.item.updated_by, replicaId),
   };
+  let answeredLot: string | null = null;
 
   const existing = getRoadmapRow(item.id);
   // Only the fields this push actually WRITES are checked for a forged
@@ -12129,6 +12167,20 @@ function handleRoadmapSyncPush(body: RoadmapSyncPushRequest): SyncPushResult {
         conflict: { error: "conflict", reason: "locked_upstream", item: rowToSyncRow(existing) },
       };
     }
+    if (LOT_OFFLINE_UPSTREAM && changesWork && isNamedRoadmapLot(existing.lot_id)) {
+      const lotId = existing.lot_id!;
+      const current = storedLotSnapshots(existing.project_key, [lotId]).get(lotId) ?? null;
+      if (lotBase === undefined || !lotStructureHolds(lotBase.lot_id, lotBase.base, lotId, current)) {
+        log.info(
+          `/roadmap/sync/push: card ${item.id} changes its work over ${lotBase === undefined ? "no" : "another"} structure of lot ${lotId}, replica ${replicaId} refused`
+        );
+        return {
+          ok: false,
+          conflict: { error: "conflict", reason: "coordination", item: rowToSyncRow(existing) },
+        };
+      }
+      answeredLot = lotId;
+    }
     // An omitted `queue` key leaves the upstream rank alone (older replicas never
     // send it), except on a terminal status, which always clears it. A rank, null
     // included, sent for a live card this broker holds in a named lot is dropped
@@ -12196,7 +12248,38 @@ function handleRoadmapSyncPush(body: RoadmapSyncPushRequest): SyncPushResult {
   }
   const stored = getRoadmapRow(item.id)!;
   const row = rowToSyncRow(stored);
-  return { ok: true, response: { item: row, rev: row.rev, content_rev: row.content_rev } };
+  const after = answeredLot === null ? null : lotMutationStates(stored.project_key, [answeredLot])[0]!;
+  const lot_base: RoadmapSyncLotBase | undefined =
+    after?.snapshot == null
+      ? undefined
+      : { lot_id: after.lot_id, base: { kind: "known", upstream_rev: after.upstream_rev, snapshot: after.snapshot } };
+  return { ok: true, response: { item: row, rev: row.rev, content_rev: row.content_rev, ...(lot_base ? { lot_base } : {}) } };
+}
+
+/** The lot base a push carries, read by the grammar of the lot protocol; undefined when the push carries none. */
+function readPushLotBase(raw: unknown): RoadmapSyncLotBase | undefined | { error: string; status: number } {
+  if (raw === undefined) return undefined;
+  const refuse = (why: string) => {
+    log.warn(`/roadmap/sync/push: refused a lot_base, ${why}`);
+    return { error: `lot_base ${why}`, status: 400 };
+  };
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return refuse("must be an object");
+  const { lot_id: lotId, base, ...rest } = raw as Record<string, unknown>;
+  if (Object.keys(rest).length > 0) return refuse("takes lot_id and base alone");
+  if (typeof lotId !== "string" || !ROADMAP_ID_REGEX.test(lotId) || !isNamedRoadmapLot(lotId)) {
+    return refuse("lot_id must name a lot other than the default one");
+  }
+  // Counted before the grammar walks the lists, as the v3 door bounds the same snapshots.
+  const snapshot = Object(Object(base).snapshot) as { members?: unknown; execution_refs?: unknown };
+  const size = (list: unknown): number => (Array.isArray(list) ? list.length : 0);
+  if (size(snapshot.members) + size(snapshot.execution_refs) > QUEUE_DELTA_MAX_IDS) {
+    return refuse(`base lists more than ${QUEUE_DELTA_MAX_IDS} cards and executions`);
+  }
+  try {
+    return { lot_id: lotId, base: canonicalLotBase(base) };
+  } catch (e) {
+    return refuse(`base is invalid: ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 type QueueDeltaResult =
@@ -14101,6 +14184,16 @@ function handleRoadmapSyncResolve(
       if (refused) return refused;
     }
     clearSyncConflict(row.id, remote, dirty);
+    // The operator decided over the lot as this replica holds it now: the card goes over that base, or none.
+    if (!dirty) db.run("DELETE FROM roadmap_card_lot_bases WHERE card_id = ?", [row.id]);
+    else {
+      db.run(
+        `UPDATE roadmap_card_lot_bases SET base = (SELECT s.base FROM roadmap_lot_sync_state s
+           WHERE s.project_key = roadmap_card_lot_bases.project_key AND s.lot_id = roadmap_card_lot_bases.lot_id)
+         WHERE card_id = ?`,
+        [row.id]
+      );
+    }
     // A pending card kept its named lot, and a clean one is served again only to a pull that starts over.
     const upstreamLot = remote.lot_id === undefined ? row.lot_id : storedNullableText(remote.lot_id);
     if (LOT_OFFLINE_REPLICA && !dirty && namedLotOf(row.lot_id) !== namedLotOf(upstreamLot)) {
@@ -16733,6 +16826,7 @@ function applyLotMutationAck(entry: QueueOutboxRow, receipt: LotMutationReceipt)
       const pending = stuck.has(lotId) ? state.local : proposals.get(lotId) ?? null;
       const next = taken ? adoptAck(state, taken, pending) : { ...state, local: pending };
       const base = next.base?.kind === "known" ? next.base : null;
+      if (taken && base) advanceCardLotBases(projectKey, lotId, state.base, base);
       db.run(
         `UPDATE roadmap_lot_sync_state SET upstream_rev = COALESCE(?, upstream_rev), base = ?, local_state = ?,
            remote_state = ? WHERE project_key = ? AND lot_id = ?`,
@@ -17043,9 +17137,10 @@ async function syncPushPass(): Promise<void> {
       // content fields -- no table column can ride along.
       ...content,
     };
+    const lotBase = frozenCardLotBase(row.id);
     const res = await upstreamPost<RoadmapSyncPushResponse | RoadmapSyncPushConflict>(
       "/roadmap/sync/push",
-      { replica_id: REPLICA_ID, item, expected_content_rev: row.sync_base_rev }
+      { replica_id: REPLICA_ID, item, expected_content_rev: row.sync_base_rev, ...(lotBase ? { lot_base: lotBase } : {}) }
     );
     if (res.status === 200) {
       clearRefusedPush(row.id);
@@ -17067,6 +17162,7 @@ async function syncPushPass(): Promise<void> {
         const current = getRoadmapRow(row.id);
         if (rankSent && current !== null && current.queue !== sentQueue) pushedQueueEcho.set(row.id, sentQueue);
         else pushedQueueEcho.delete(row.id);
+        if (lotBase) settleCardLotBases(row.project_key, row.id, lotBase, accepted.lot_base);
       });
       continue;
     }
@@ -17123,6 +17219,54 @@ async function syncContextDocumentPushPass(): Promise<void> {
   }
 }
 
+/** The lot base a card's pending change of work goes with, under offline lots. */
+function frozenCardLotBase(cardId: string): RoadmapSyncLotBase | undefined {
+  if (!LOT_OFFLINE_REPLICA) return undefined;
+  const frozen = db.query("SELECT lot_id, base FROM roadmap_card_lot_bases WHERE card_id = ?").get(cardId) as
+    | { lot_id: string; base: string | null }
+    | null;
+  return frozen ? { lot_id: frozen.lot_id, base: frozen.base === null ? null : (JSON.parse(frozen.base) as LotBase) } : undefined;
+}
+
+/** Bases a frozen card base may be carried across: the same structure, or both a lot the upstream does not know yet. */
+function sameLotBase(lotId: string, a: LotBase | null, b: LotBase | null): boolean {
+  if (a?.kind === "new" || b?.kind === "new") return a?.kind === b?.kind;
+  return b?.kind === "known" && lotStructureHolds(lotId, a, lotId, b.snapshot);
+}
+
+/**
+ * The upstream took a gesture of this replica on a lot: the cards still pending over the base it held before
+ * now stand over the one it holds after, so that this replica's own changes never conflict with each other.
+ */
+function advanceCardLotBases(projectKey: string, lotId: string, before: LotBase | null, after: LotBase): void {
+  const rows = db
+    .query("SELECT card_id, base FROM roadmap_card_lot_bases WHERE project_key = ? AND lot_id = ?")
+    .all(projectKey, lotId) as { card_id: string; base: string | null }[];
+  for (const row of rows) {
+    const frozen = row.base === null ? null : (JSON.parse(row.base) as LotBase);
+    if (sameLotBase(lotId, frozen, before)) {
+      db.run("UPDATE roadmap_card_lot_bases SET base = ? WHERE card_id = ?", [JSON.stringify(after), row.card_id]);
+    }
+  }
+}
+
+/** After an accepted push: the lot it answered with carries the other pending cards, and a clean card keeps no base. */
+function settleCardLotBases(projectKey: string, cardId: string, sent: RoadmapSyncLotBase, answered: unknown): void {
+  const lot = Object(answered) as { lot_id?: unknown; base?: unknown };
+  if (lot.lot_id === sent.lot_id && !lotPlacesWithheld()) {
+    try {
+      const after = canonicalLotBase(lot.base);
+      if (after?.kind === "known") advanceCardLotBases(projectKey, sent.lot_id, sent.base, after);
+    } catch (e) {
+      log.warn(`roadmap sync: the upstream answered card ${cardId} with an unreadable lot base, none carried`, e);
+    }
+  }
+  db.run(
+    "DELETE FROM roadmap_card_lot_bases WHERE card_id = ? AND EXISTS (SELECT 1 FROM roadmap_items WHERE id = ? AND sync_dirty = 0)",
+    [cardId, cardId]
+  );
+}
+
 /**
  * `item: null` drops the base rather than retrying a fast-forward without an
  * upstream row. A work-lock refusal is never auto-resolved because the
@@ -17154,7 +17298,7 @@ function recordPushDivergence(
     return;
   }
   if (
-    reason !== "locked_upstream" &&
+    reason === "content" &&
     remote.updated_by === SWEEP_AUTHOR &&
     isSweepOnlyStatusChange(parseSyncContent(row.sync_base), pickSyncContent(remote))
   ) {

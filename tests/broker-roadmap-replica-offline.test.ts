@@ -3623,6 +3623,131 @@ test(
   SLOW
 );
 
+const syncStateOf = (cardId: string) =>
+  rows<{ sync_state: string }>(replica, "SELECT sync_state FROM roadmap_items WHERE id = ?", cardId)[0]?.sync_state;
+
+test(
+  "a card finished over a lot the principal reordered meanwhile comes back as a card conflict, and a local resolve sends it over the new order",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const { lot, cards } = await rankedLot("finished over an old order", "moved up meanwhile");
+    const [done, other] = cards as [string, string];
+    try {
+      refusedPushes.add(done);
+      await finish(done);
+      await until("the first push is held back", () => contentPushed.some(([id]) => id === done));
+      move(upstream, other, lot, 1);
+      await caughtUp(lot);
+      refusedPushes.delete(done);
+      await until("the card conflict comes back", () => syncStateOf(done) === "conflict");
+      expect(closedUpstream(done), "the base adopted since the gesture is not the one sent").toBe(false);
+
+      await post(replica, "/roadmap/sync/resolve", deckAuthored({ id: done, choice: "local" }));
+      await until("the closure leaves over the order it now knows", () => closedUpstream(done));
+    } finally {
+      refusedPushes.delete(done);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a card the lock sweep last wrote upstream still comes back as a card conflict when its lot moved under its change",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const { lot, cards } = await rankedLot("swept then finished", "moved up past it");
+    const [done, other] = cards as [string, string];
+    // What the sweep writes on a card whose holder went quiet, written without a lock for the sweep to find.
+    sql(upstream, "UPDATE roadmap_items SET status = 'planned', updated_by = 'lock-sweep' WHERE id = ?", done);
+    await until("the swept card is pulled clean", () =>
+      rows<{ status: string; sync_dirty: number }>(replica, "SELECT status, sync_dirty FROM roadmap_items WHERE id = ?", done)[0]
+        ?.status === "planned"
+    );
+    try {
+      refusedPushes.add(done);
+      await finish(done);
+      await until("the first push is held back", () => contentPushed.some(([id]) => id === done));
+      move(upstream, other, lot, 1);
+      await caughtUp(lot);
+      refusedPushes.delete(done);
+      await until("the card conflict comes back", () => syncStateOf(done) === "conflict");
+      expect(closedUpstream(done)).toBe(false);
+    } finally {
+      refusedPushes.delete(done);
+      sql(replica, "UPDATE roadmap_items SET sync_state = 'clean', sync_remote = NULL, sync_dirty = 0 WHERE id = ?", done);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a second change of work on a pending card keeps the base its first change froze, whatever the pull adopted since",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const { lot, cards } = await rankedLot("finished, then changed again", "moved up meanwhile, again");
+    const [done, other] = cards as [string, string];
+    try {
+      refusedPushes.add(done);
+      await finish(done);
+      await until("the first push is held back", () => contentPushed.some(([id]) => id === done));
+      move(upstream, other, lot, 1);
+      await caughtUp(lot);
+      await post(replica, "/roadmap/upsert", { project_key: PK, id: done, kind: "bug", by: "offline-seeder" });
+      refusedPushes.delete(done);
+      await until("the card conflict comes back", () => syncStateOf(done) === "conflict");
+      expect(closedUpstream(done)).toBe(false);
+    } finally {
+      refusedPushes.delete(done);
+      sql(replica, "UPDATE roadmap_items SET sync_state = 'clean', sync_remote = NULL, sync_dirty = 0 WHERE id = ?", done);
+    }
+  },
+  SLOW
+);
+
+test(
+  "two cards of one lot finished away both reach the principal, the second over the order the first left",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const { cards } = await rankedLot("finished first", "finished second", "left open");
+    const [first, second] = cards as [string, string];
+
+    await whileCutOff(async () => {
+      await finish(first);
+      await finish(second);
+    });
+    await until("both closures reach the principal", () => closedUpstream(first) && closedUpstream(second));
+    expect([syncStateOf(first), syncStateOf(second)]).toEqual(["clean", "clean"]);
+  },
+  SLOW
+);
+
+test(
+  "a card clean again keeps no base of an earlier change: its next one freezes the lot as it stands",
+  async () => {
+    forgetGestures();
+    sendLots();
+    const { lot, cards } = await rankedLot("finished over a fresh base", "beside it");
+    const [done] = cards as [string, string];
+    sql(
+      replica,
+      "INSERT INTO roadmap_card_lot_bases (card_id, project_key, lot_id, base) VALUES (?, ?, ?, ?)",
+      done,
+      PK,
+      lot,
+      JSON.stringify({ kind: "new" })
+    );
+
+    await finish(done);
+    await until("the closure reaches the principal", () => closedUpstream(done));
+    expect(rows(replica, "SELECT 1 FROM roadmap_card_lot_bases WHERE card_id = ?", done)).toEqual([]);
+  },
+  SLOW
+);
+
 test(
   "while lot entries are unsent, the closures they depend on wait for them and every other one leaves",
   async () => {

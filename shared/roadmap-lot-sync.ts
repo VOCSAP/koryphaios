@@ -338,6 +338,26 @@ export function samePlan(a: readonly (readonly string[])[], b: readonly (readonl
   return JSON.stringify(normalizeWaves(a)) === JSON.stringify(normalizeWaves(b));
 }
 
+/**
+ * Whether a change of work decided over `seen`, a base of lot `seenLotId`, still stands on the card's lot `lotId`
+ * as `current` holds it: the card's lot, the lot's closure, its members and its waves. The coordination revision
+ * is not compared, since every fact of the lot moves it; name, color and executions steer no card's work.
+ */
+export function lotStructureHolds(
+  seenLotId: string,
+  seen: LotBase | null,
+  lotId: string,
+  current: LotSnapshot | null
+): boolean {
+  if (seen?.kind !== "known" || current === null || seenLotId !== lotId) return false;
+  const was = seen.snapshot;
+  return (
+    was.closed_at === current.closed_at &&
+    JSON.stringify(sortedSet(was.members)) === JSON.stringify(sortedSet(current.members)) &&
+    samePlan(was.waves, current.waves)
+  );
+}
+
 export type LotConflictReason =
   | "identity"
   | "unknown_base"

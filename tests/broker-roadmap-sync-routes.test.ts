@@ -32,7 +32,7 @@ import {
   type LotBase,
   type LotFact,
 } from "../shared/roadmap-lot-sync.ts";
-import { queueToWaves } from "../shared/roadmap-queue-delta.ts";
+import { QUEUE_DELTA_MAX_IDS, queueToWaves } from "../shared/roadmap-queue-delta.ts";
 import type { RoadmapLot } from "../shared/roadmap-lot.ts";
 import type {
   RoadmapLotConflictDetail,
@@ -3874,6 +3874,169 @@ test("push: a card of a named lot never becomes a directive, and one already sto
   expect(placeIn(b, stored)).toMatchObject({ title: "stored directive retitled", lot_id: "dp-lot" });
   expect((await push(loose, directive)).status).toBe(200);
   expect((await push(ranked, { ...directive, queue: 1 })).status).toBe(200);
+}, 30_000);
+
+// --- The structure a replica decided a card's work over, judged by a flagged principal ---
+
+const LOT_CREATED_AT = "2026-01-01T00:00:00.000Z";
+
+/** A named lot of three cards on the flagged upstream: a then b ranked, c an unranked member. */
+async function coordinationLot(name: string) {
+  const b = offline;
+  const project = queueProject(`coord-${name}`);
+  const lot = `coord-${name}-lot`;
+  const [a, second, c] = [`coord-${name}-a`, `coord-${name}-b`, `coord-${name}-c`];
+  await seedQueue(b, project, [[a, null], [second, null], [c, null]]);
+  lotSql(
+    b,
+    "INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at) VALUES (?, ?, 'lot', 'deck', ?, NULL)",
+    project,
+    lot,
+    LOT_CREATED_AT
+  );
+  for (const [id, rank] of [[a, 1], [second, 2], [c, null]] as const) {
+    lotSql(b, "UPDATE roadmap_items SET lot_id = ?, queue = ? WHERE id = ?", lot, rank, id);
+  }
+  const base = (over: { lot_id?: string; closed_at?: string | null; members?: string[]; waves?: string[][] } = {}) => ({
+    lot_id: over.lot_id ?? lot,
+    base: {
+      kind: "known",
+      upstream_rev: 1,
+      snapshot: {
+        name: "lot",
+        color: null,
+        closed_at: over.closed_at ?? null,
+        created_by: "deck",
+        created_at: LOT_CREATED_AT,
+        members: over.members ?? [a, second, c],
+        waves: over.waves ?? [[a], [second]],
+        execution_refs: [],
+      },
+    },
+  });
+  const push = (id: string, fields: Partial<RoadmapSyncPushItem>, lotBase?: unknown) => {
+    const db = openBrokerDb(b.dbPath, { readonly: true });
+    const { content_rev } = db.query("SELECT content_rev FROM roadmap_items WHERE id = ?").get(id) as { content_rev: number };
+    db.close();
+    return post<Partial<RoadmapSyncPushConflict> & Partial<RoadmapSyncPushResponse> & { error?: string }>(
+      `${b.url}/roadmap/sync/push`,
+      {
+        replica_id: R1,
+        item: pushItem({ id, project_key: project, ...fields }),
+        expected_content_rev: content_rev,
+        ...(lotBase === undefined ? {} : { lot_base: lotBase }),
+      }
+    );
+  };
+  const statusOf = (id: string) => {
+    const db = openBrokerDb(b.dbPath, { readonly: true });
+    try {
+      return (db.query("SELECT status FROM roadmap_items WHERE id = ?").get(id) as { status: string }).status;
+    } finally {
+      db.close();
+    }
+  };
+  return { b, project, lot, cards: { a, b: second, c }, base, push, statusOf };
+}
+
+test("push: a change of work over a lot structure that no longer holds is a card conflict, and writes nothing", async () => {
+  const reordered = await coordinationLot("reordered");
+  lotSql(reordered.b, "UPDATE roadmap_items SET queue = 3 WHERE id = ?", reordered.cards.a);
+  const closed = await coordinationLot("closed");
+  lotSql(closed.b, "UPDATE roadmap_lots SET closed_at = ? WHERE id = ?", "2026-02-01T00:00:00.000Z", closed.lot);
+  const moved = await coordinationLot("moved");
+  const joined = await coordinationLot("joined");
+  const stray = "coord-joined-stray";
+  await seedQueue(joined.b, joined.project, [[stray, null]]);
+  lotSql(joined.b, "UPDATE roadmap_items SET lot_id = ? WHERE id = ?", joined.lot, stray);
+
+  const cases: [string, Awaited<ReturnType<typeof coordinationLot>>, unknown][] = [
+    ["waves reordered", reordered, reordered.base()],
+    ["lot closed", closed, closed.base()],
+    ["card of another lot", moved, moved.base({ lot_id: "coord-moved-elsewhere" })],
+    ["a member joined", joined, joined.base()],
+  ];
+  for (const [name, world, lotBase] of cases) {
+    const refused = await world.push(world.cards.a, { status: "done" }, lotBase);
+    expect([name, refused.status, refused.body.reason, refused.body.item?.id]).toEqual([name, 409, "coordination", world.cards.a]);
+    expect([name, world.statusOf(world.cards.a)]).toEqual([name, "planned"]);
+  }
+}, 30_000);
+
+test("push: a change of work over a lot structure that holds is taken whatever moved besides, and answers the lot after the write", async () => {
+  const world = await coordinationLot("holds");
+  lotSql(world.b, "UPDATE roadmap_lots SET name = 'renamed', color = 3 WHERE id = ?", world.lot);
+  lotSql(
+    world.b,
+    `INSERT INTO roadmap_lot_executions (project_key, lot_id, epoch, state, operator_id, group_id, run_ref,
+       controller_ref, controller_peer_id, started_at, execution_ref)
+     VALUES (?, ?, 1, 'closed', 'operator', 'group', 'run', 'controller', 'lead', datetime('now'), ?)`,
+    world.project,
+    world.lot,
+    `run-${crypto.randomUUID()}`
+  );
+
+  const taken = await world.push(world.cards.a, { status: "done" }, world.base());
+  expect([taken.status, taken.body.item?.status], JSON.stringify(taken.body)).toEqual([200, "done"]);
+  const after = taken.body.lot_base as { lot_id: string; base: { kind: string; snapshot: { members: string[]; waves: string[][] } } };
+  expect([after.lot_id, after.base.kind, after.base.snapshot.waves]).toEqual([world.lot, "known", [[world.cards.b]]]);
+}, 30_000);
+
+test("push: text alone needs no lot structure, a change of work without one is refused by a flagged principal, and a malformed one by any", async () => {
+  const world = await coordinationLot("writers");
+  const stale = world.base({ waves: [[world.cards.b], [world.cards.a]] });
+
+  expect((await world.push(world.cards.a, { title: "retitled" }, stale)).status).toBe(200);
+  expect((await world.push(world.cards.a, { title: "retitled again" })).status).toBe(200);
+  const old = await world.push(world.cards.a, { status: "done" });
+  expect([old.status, old.body.reason]).toEqual([409, "coordination"]);
+  const malformed = await world.push(world.cards.a, { status: "done" }, { lot_id: world.lot, base: { kind: "known" } });
+  expect(malformed.status, JSON.stringify(malformed.body)).toBe(400);
+  expect(world.statusOf(world.cards.a)).toBe("planned");
+}, 30_000);
+
+test("push: the lot structure is asked of named lots on a flagged principal alone, bounded, and read on every broker", async () => {
+  const world = await coordinationLot("gates");
+  const created = world.base();
+  const oversized = {
+    ...created,
+    base: {
+      ...created.base,
+      snapshot: {
+        ...created.base.snapshot,
+        members: Array.from({ length: QUEUE_DELTA_MAX_IDS + 1 }, (_, n) => `coord-gates-m${n}`),
+        waves: [],
+      },
+    },
+  };
+  const tooLarge = await world.push(world.cards.a, { status: "done" }, oversized);
+  expect([tooLarge.status, tooLarge.body.error ?? ""], "a base past the bound of the v3 door").toEqual([400, expect.stringContaining(String(QUEUE_DELTA_MAX_IDS))]);
+  const unknown = await world.push(world.cards.a, { status: "done" }, { lot_id: world.lot, base: { kind: "new" } });
+  expect([unknown.status, unknown.body.reason, world.statusOf(world.cards.a)]).toEqual([409, "coordination", "planned"]);
+
+  const loose = "coord-gates-default";
+  await seedQueue(world.b, world.project, [[loose, 1]]);
+  expect((await world.push(loose, { status: "done" })).status, "a card of the default queue").toBe(200);
+
+  const plain = shared;
+  const project = queueProject("coord-unflagged");
+  const member = "coord-unflagged-member";
+  await seedQueue(plain, project, [[member, null]]);
+  lotSql(plain, "UPDATE roadmap_items SET lot_id = 'coord-unflagged-lot' WHERE id = ?", member);
+  const pushPlain = (lotBase?: unknown) => {
+    const db = openBrokerDb(plain.dbPath, { readonly: true });
+    const { content_rev } = db.query("SELECT content_rev FROM roadmap_items WHERE id = ?").get(member) as { content_rev: number };
+    db.close();
+    return post<{ error?: string }>(`${plain.url}/roadmap/sync/push`, {
+      replica_id: R1,
+      item: pushItem({ id: member, project_key: project, status: "done" }),
+      expected_content_rev: content_rev,
+      ...(lotBase === undefined ? {} : { lot_base: lotBase }),
+    });
+  };
+  const malformedPlain = await pushPlain({ lot_id: "coord-unflagged-lot", base: { kind: "known" } });
+  expect(malformedPlain.status, "an unflagged broker still reads the field").toBe(400);
+  expect((await pushPlain()).status, "an unflagged principal asks no structure").toBe(200);
 }, 30_000);
 
 test("lock relay: no replica takes a card of a named lot or re-asserts on a held one, and still gives its lock back", async () => {

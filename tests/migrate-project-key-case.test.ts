@@ -96,6 +96,7 @@ const EXPECTED_PROJECT_KEY_TABLES = [
   "inbox_message_entries",
   "peers",
   "pending_approvals",
+  "roadmap_card_lot_bases",
   "roadmap_context_documents",
   "roadmap_items",
   "roadmap_lot_dispatched",
@@ -244,10 +245,12 @@ test("the offline lot tables are lowered with the others", () => {
      VALUES (?, 'conflict', 'pending-resolution', 'digest', '{}')`,
     [mixed]
   );
+  db.run("INSERT INTO roadmap_card_lot_bases (card_id, project_key, lot_id, base) VALUES ('frozen-card', ?, 'lot', NULL)", [mixed]);
 
   expect(migrateAll(db, true).status).toBe("written");
 
   for (const table of [
+    "roadmap_card_lot_bases",
     "roadmap_lot_pending_resolutions",
     "roadmap_lot_upstream_places",
     "roadmap_lot_upstream_conflicts",
