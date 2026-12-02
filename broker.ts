@@ -14501,12 +14501,10 @@ function applyPulledRow(remote: RoadmapSyncRow, takesPlaces: boolean): boolean {
   // sweep against its own peers table, on that sweep's own schedule -- a
   // pulled row is never the release path for it.
   const localScope = readLockScope(local.lock_scope);
+  // A release waiting for the upstream is held here with the lock already cleared.
   const heldLocally =
-    local.locked === 1 &&
-    (localScope === "local" ||
-      localScope === "global" ||
-      localScope === "contested" ||
-      localScope === "release_pending");
+    localScope === "release_pending" ||
+    (local.locked === 1 && (localScope === "local" || localScope === "global" || localScope === "contested"));
   if (readSyncState(local.sync_state) === "conflict") {
     // Already waiting on the operator: keep the arbitration material current.
     db.run("UPDATE roadmap_items SET sync_remote = ? WHERE id = ?", [
@@ -17145,6 +17143,29 @@ function setLockScope(id: string, scope: RoadmapLockScope | null): void {
   });
 }
 
+/** The row still holds the claim as it was sent: a release or a new holder since makes its answer stale. */
+function claimStands(claim: { id: string; locked_by: string | null; locked_group: string | null }): boolean {
+  return (
+    db
+      .query(
+        `SELECT 1 FROM roadmap_items WHERE id = ? AND locked = 1 AND locked_by IS ? AND locked_group IS ?
+            AND lock_scope IN ('local', 'global', 'contested')`
+      )
+      .get(claim.id, claim.locked_by, claim.locked_group) !== null
+  );
+}
+
+/** The row still awaits the release as it was sent. */
+function releaseStands(release: { id: string; lock_release_owner: string | null }): boolean {
+  return (
+    db
+      .query(
+        "SELECT 1 FROM roadmap_items WHERE id = ? AND locked = 0 AND lock_scope = 'release_pending' AND lock_release_owner IS ?"
+      )
+      .get(release.id, release.lock_release_owner) !== null
+  );
+}
+
 async function syncLockPass(): Promise<void> {
   const claims = db
     .query(
@@ -17187,7 +17208,7 @@ async function syncLockPass(): Promise<void> {
     if (heldAnswer(claim.id, "claim", res)) continue;
     if (res.status === 200) {
       syncRefusedLocks.delete(claim.id);
-      setLockScope(claim.id, "global");
+      if (claimStands(claim)) setLockScope(claim.id, "global");
     } else if (res.status === 409) {
       // Two different refusals share this status: a card held by someone else
       // (the body names the contested scope) and a card the operator set aside
@@ -17196,7 +17217,7 @@ async function syncLockPass(): Promise<void> {
       const refusal = res.body as Partial<RoadmapSyncLockClaimResponse & { error?: string }> | null;
       if (refusal?.scope === "contested") {
         syncRefusedLocks.delete(claim.id);
-        setLockScope(claim.id, "contested");
+        if (claimStands(claim)) setLockScope(claim.id, "contested");
       } else {
         noteRefusedLock(
           claim.id,
@@ -17241,7 +17262,7 @@ async function syncLockPass(): Promise<void> {
     if (heldAnswer(pending.id, "release", res)) continue;
     if (res.status === 200 || res.status === 404) {
       syncRefusedLocks.delete(pending.id);
-      setLockScope(pending.id, null);
+      if (releaseStands(pending)) setLockScope(pending.id, null);
     } else if (res.status >= 400 && res.status < 500) {
       noteRefusedLock(
         pending.id,

@@ -55,7 +55,7 @@ let beforePull: (() => void | Promise<void>) | null = null;
 /** Answers the queue mutations of the flagged replica in place of the upstream. */
 let queueDeltaAnswer: ((request: Answer) => Response) | null = null;
 /** The same for its lock claims and releases. */
-let lockAnswer: ((request: Answer) => Response) | null = null;
+let lockAnswer: ((request: Answer) => Response | Promise<Response>) | null = null;
 /** The raw body of every queue mutation and lock request either replica sent. */
 const relayed: { path: string; body: string }[] = [];
 /** Run before the proxy forwards a queue mutation of the flagged replica. */
@@ -2110,8 +2110,6 @@ test(
     expect(readFileSync(join(replica.env.CLAUDE_PEERS_LOG_DIR!, "broker.log"), "utf8")).not.toContain("held, the answer (503)");
     lockAnswer = null;
     await until("the bound upstream grants the claim", () => scopeOf(replica, card) === "global");
-    // A release made before the claimed row is pulled back would be overwritten by it.
-    await answeredAgain("/roadmap/sync/lock", card);
 
     const releases: [string, () => Response][] = [
       ["a release answered by another broker", answer(200, { released: true, item: null, broker_id: OTHER_BROKER })],
@@ -2166,6 +2164,143 @@ test(
     } finally {
       sql(plain, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
     }
+  },
+  SLOW
+);
+
+/** A release the upstream seems to take but names another broker for: it stays pending, the pass goes on. */
+const heldRelease = () => Response.json({ released: true, item: null, broker_id: OTHER_BROKER });
+
+test(
+  "a release made while a pull of the claimed row travels stays pending, and the upstream takes it",
+  async () => {
+    const [card] = (await pulledCards("release under a travelling pull")) as [string];
+    localLock(replica, card);
+    await until("the claim is granted", () => scopeOf(replica, card) === "global");
+    lockAnswer = heldRelease;
+
+    // A rank move serves the claimed row again, to this very pull.
+    await whileAPullTravels(async () => {
+      awaitRelease(replica, card);
+      move(upstream, card, "default", 9);
+    });
+    await atPassStart();
+
+    expect(scopeOf(replica, card), "the claimed row it brings does not take the release back").toBe("release_pending");
+    lockAnswer = null;
+    await until("the bound upstream takes the release", () => scopeOf(replica, card) === null);
+    expect(rows(upstream, "SELECT locked FROM roadmap_items WHERE id = ?", card)).toEqual([{ locked: 0 }]);
+    move(upstream, card, null, null);
+  },
+  SLOW
+);
+
+test.each<[string, () => Response]>([
+  ["granted", () => Response.json({ scope: "global", broker_id: upstreamBrokerId })],
+  ["contested", () => Response.json({ scope: "contested", broker_id: upstreamBrokerId }, { status: 409 })],
+])(
+  "a release made while the answer to a claim, %s, is on its way stays pending, and the upstream takes it",
+  async (_, answer) => {
+    const [card] = (await pulledCards("release under a travelling claim")) as [string];
+    let letGo!: (response: Response) => void;
+    const travelling = new Promise<Response>((resolve) => (letGo = resolve));
+    let claimed = false;
+    lockAnswer = (request) => {
+      if (request.action !== "claim") return heldRelease();
+      claimed = true;
+      return travelling;
+    };
+    localLock(replica, card);
+    await until("the claim is sent", () => claimed);
+    awaitRelease(replica, card);
+    letGo(answer());
+    await atPassStart();
+
+    expect(scopeOf(replica, card), "the answer to the claim does not overwrite the release").toBe("release_pending");
+    expect(rows(replica, "SELECT lock_release_owner FROM roadmap_items WHERE id = ?", card)).toEqual([{ lock_release_owner: "deck" }]);
+    lockAnswer = null;
+    await until("the bound upstream takes the release", () => scopeOf(replica, card) === null);
+    expect(rows(upstream, "SELECT locked FROM roadmap_items WHERE id = ?", card)).toEqual([{ locked: 0 }]);
+  },
+  SLOW
+);
+
+test(
+  "the answer to a claim is not taken for a lock that another group holds since",
+  async () => {
+    const [card] = (await pulledCards("claim under a changed lock")) as [string];
+    let letGo!: (response: Response) => void;
+    const travelling = new Promise<Response>((resolve) => (letGo = resolve));
+    let claimed = false;
+    lockAnswer = (request) => {
+      if (request.action !== "claim" || claimed) return heldRelease();
+      claimed = true;
+      return travelling;
+    };
+    localLock(replica, card);
+    await until("the claim is sent", () => claimed);
+    sql(replica, "UPDATE roadmap_items SET locked_group = 'another-group' WHERE id = ?", card);
+    letGo(Response.json({ scope: "global", broker_id: upstreamBrokerId }));
+    await atPassStart();
+
+    expect(scopeOf(replica, card), "the lock is no longer the one the answer is about").toBe("local");
+    awaitRelease(replica, card);
+    lockAnswer = null;
+    await until("the bound upstream takes the release", () => scopeOf(replica, card) === null);
+  },
+  SLOW
+);
+
+test(
+  "the answer to a claim is not taken for a lock that another peer of the group holds since",
+  async () => {
+    const [card] = (await pulledCards("claim under another holder")) as [string];
+    let letGo!: (response: Response) => void;
+    const travelling = new Promise<Response>((resolve) => (letGo = resolve));
+    let claimed = false;
+    lockAnswer = (request) => {
+      if (request.action !== "claim" || claimed) return heldRelease();
+      claimed = true;
+      return travelling;
+    };
+    localLock(replica, card);
+    await until("the claim is sent", () => claimed);
+    sql(replica, "UPDATE roadmap_items SET locked_by = 'another-holder' WHERE id = ?", card);
+    letGo(Response.json({ scope: "global", broker_id: upstreamBrokerId }));
+    await atPassStart();
+
+    expect(scopeOf(replica, card), "the lock is no longer the one the answer is about").toBe("local");
+    awaitRelease(replica, card);
+    lockAnswer = null;
+    await until("the bound upstream takes the release", () => scopeOf(replica, card) === null);
+  },
+  SLOW
+);
+
+test(
+  "the answer to a release is not taken for a release of another owner made since",
+  async () => {
+    const [card] = (await pulledCards("release under a changed owner")) as [string];
+    let letGo!: (response: Response) => void;
+    const travelling = new Promise<Response>((resolve) => (letGo = resolve));
+    let asked = false;
+    lockAnswer = (request) => {
+      if (request.action !== "release" || asked) return heldRelease();
+      asked = true;
+      return travelling;
+    };
+    awaitRelease(replica, card);
+    await until("the release is sent", () => asked);
+    sql(replica, "UPDATE roadmap_items SET lock_release_owner = 'another-holder' WHERE id = ?", card);
+    letGo(Response.json({ released: true, item: null, broker_id: upstreamBrokerId }));
+    await atPassStart();
+
+    expect(
+      rows(replica, "SELECT lock_scope, lock_release_owner FROM roadmap_items WHERE id = ?", card),
+      "the release of the other owner still waits"
+    ).toEqual([{ lock_scope: "release_pending", lock_release_owner: "another-holder" }]);
+    lockAnswer = null;
+    await until("the bound upstream takes that release", () => scopeOf(replica, card) === null);
   },
   SLOW
 );
