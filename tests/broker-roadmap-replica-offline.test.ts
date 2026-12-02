@@ -210,6 +210,8 @@ beforeAll(async () => {
     CLAUDE_PEERS_BROKER_TOKEN: bearer,
     CLAUDE_PEERS_SERVE_REPLICAS: "1",
     CLAUDE_PEERS_LOT_OFFLINE: "1",
+    // A fabricated lock owned by no peer here is freed by the next sweep unless it is parked: a 1 s sweep makes a missed park fail every time.
+    CLAUDE_PEERS_LOCK_SWEEP_SEC: "1",
   });
   upstreamBrokerId = meta(upstream, "broker_id")!;
   proxy = Bun.serve({
@@ -277,6 +279,7 @@ beforeAll(async () => {
     CLAUDE_PEERS_BROKER_TOKEN: bearer,
     CLAUDE_PEERS_OFFLINE_REPLICA: "1",
     CLAUDE_PEERS_SYNC_TICK_MS: "200",
+    CLAUDE_PEERS_LOCK_SWEEP_SEC: "1",
   };
   replica = await startBroker(
     { ...replicaEnv, CLAUDE_PEERS_LOT_OFFLINE: "1", [ROW_LOG_ENV]: rowLog },
@@ -914,6 +917,7 @@ test(
       sql(
         upstream,
         `UPDATE roadmap_items SET locked = 1, locked_by = 'deck', locked_at = datetime('now'), title = ?,
+           lock_parked_at = datetime('now'), lock_parked_by = 'deck',
            lock_contested_by = '["agent@another-replica"]' WHERE id = ?`,
         title,
         id
@@ -936,7 +940,7 @@ test(
     sql(
       upstream,
       `UPDATE roadmap_items SET locked = 0, locked_by = NULL, locked_at = NULL, lock_contested_by = '[]',
-         title = 'freed away' WHERE id = ?`,
+         lock_parked_at = NULL, lock_parked_by = NULL, title = 'freed away' WHERE id = ?`,
       freed
     );
     const born = await upstreamCard("born unlocked");
@@ -976,7 +980,8 @@ test(
       lockAnswer = () => Response.json({ scope: "global" });
       sql(
         replica,
-        "UPDATE roadmap_items SET locked = 1, locked_by = 'deck', locked_at = datetime('now'), lock_scope = 'local' WHERE id = ?",
+        `UPDATE roadmap_items SET locked = 1, locked_by = 'deck', locked_at = datetime('now'), lock_scope = 'local',
+           lock_parked_at = datetime('now'), lock_parked_by = 'deck' WHERE id = ?`,
         card
       );
       await until("an answer naming none is taken", () =>
@@ -984,7 +989,11 @@ test(
       );
       expect(lockBodies(card)).toContain(claimBody(replicaId, card));
     } finally {
-      sql(replica, "UPDATE roadmap_items SET locked = 0, locked_by = NULL, locked_at = NULL, lock_scope = NULL WHERE id = ?", card);
+      sql(
+        replica,
+        "UPDATE roadmap_items SET locked = 0, locked_by = NULL, locked_at = NULL, lock_scope = NULL, lock_parked_at = NULL, lock_parked_by = NULL WHERE id = ?",
+        card
+      );
       lockAnswer = null;
       rewrite = null;
     }
@@ -2099,14 +2108,15 @@ test(
 const localLock = (broker: TestBroker, id: string) =>
   sql(
     broker,
-    "UPDATE roadmap_items SET locked = 1, locked_by = 'deck', locked_at = datetime('now'), lock_scope = 'local' WHERE id = ?",
+    `UPDATE roadmap_items SET locked = 1, locked_by = 'deck', locked_at = datetime('now'), lock_scope = 'local',
+       lock_parked_at = datetime('now'), lock_parked_by = 'deck' WHERE id = ?`,
     id
   );
 const awaitRelease = (broker: TestBroker, id: string) =>
   sql(
     broker,
     `UPDATE roadmap_items SET locked = 0, locked_by = NULL, locked_at = NULL, lock_scope = 'release_pending',
-       lock_release_owner = 'deck' WHERE id = ?`,
+       lock_parked_at = NULL, lock_parked_by = NULL, lock_release_owner = 'deck' WHERE id = ?`,
     id
   );
 const scopeOf = (broker: TestBroker, id: string) =>
@@ -2678,7 +2688,8 @@ test(
     sql(
       upstream,
       `UPDATE roadmap_items SET locked = 1, locked_by = 'principal-worker', locked_group = 'principal-group',
-         locked_at = datetime('now'), title = 'locked upstream' WHERE id = ?`,
+         locked_at = datetime('now'), lock_parked_at = datetime('now'), lock_parked_by = 'principal-worker',
+         title = 'locked upstream' WHERE id = ?`,
       second
     );
     await pulledPastNow();
@@ -2718,7 +2729,8 @@ test(
     sql(
       upstream,
       `UPDATE roadmap_items SET locked = 1, locked_by = 'principal-worker', locked_group = 'principal-group',
-         locked_at = datetime('now'), title = 'locked on the principal' WHERE id = ?`,
+         locked_at = datetime('now'), lock_parked_at = datetime('now'), lock_parked_by = 'principal-worker',
+         title = 'locked on the principal' WHERE id = ?`,
       remote
     );
     await until("the lock reaches the replica", () => lockOf(remote)?.lock_scope === "remote");
@@ -2749,7 +2761,8 @@ test(
     sql(
       replica,
       `UPDATE roadmap_items SET locked = 1, locked_by = 'local-worker', locked_group = 'local-group',
-         locked_at = datetime('now'), lock_scope = 'local' WHERE id = ?`,
+         locked_at = datetime('now'), lock_scope = 'local', lock_parked_at = datetime('now'),
+         lock_parked_by = 'local-worker' WHERE id = ?`,
       card
     );
     try {
@@ -2757,7 +2770,12 @@ test(
       expect([refused.body.delivery, refused.body.reason], JSON.stringify(refused.body)).toEqual(["not-sent", "card-locked"]);
       expect([executionsOf(replica, world.lot), sendsOf(replica, world.lot)]).toEqual([[], []]);
     } finally {
-      sql(replica, `UPDATE roadmap_items SET locked = 0, locked_by = NULL, locked_group = NULL, locked_at = NULL, lock_scope = NULL WHERE id = ?`, card);
+      sql(
+        replica,
+        `UPDATE roadmap_items SET locked = 0, locked_by = NULL, locked_group = NULL, locked_at = NULL, lock_scope = NULL,
+           lock_parked_at = NULL, lock_parked_by = NULL WHERE id = ?`,
+        card
+      );
     }
   },
   SLOW
@@ -2828,7 +2846,9 @@ test(
       sql(
         upstream,
         `UPDATE roadmap_items SET locked = ?1, locked_by = CASE ?1 WHEN 1 THEN 'deck' END,
-           locked_at = CASE ?1 WHEN 1 THEN datetime('now') END WHERE id = ?2`,
+           locked_at = CASE ?1 WHEN 1 THEN datetime('now') END,
+           lock_parked_at = CASE ?1 WHEN 1 THEN datetime('now') END,
+           lock_parked_by = CASE ?1 WHEN 1 THEN 'deck' END WHERE id = ?2`,
         locked,
         card
       );
