@@ -338,6 +338,11 @@ export function samePlan(a: readonly (readonly string[])[], b: readonly (readonl
   return JSON.stringify(normalizeWaves(a)) === JSON.stringify(normalizeWaves(b));
 }
 
+/** The plan of a lot as a confirmation signs it: its cards and its waves in order, no name, colour or execution. */
+export function lotPlanText(plan: Pick<LotSnapshot, "members" | "waves">): string {
+  return JSON.stringify({ members: sortedSet(plan.members), waves: normalizeWaves(plan.waves) });
+}
+
 /**
  * Whether a change of work decided over `seen`, a base of lot `seenLotId`, still stands on the card's lot `lotId`
  * as `current` holds it: the card's lot, the lot's closure, its members and its waves. The coordination revision

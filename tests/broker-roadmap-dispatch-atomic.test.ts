@@ -1862,21 +1862,20 @@ describe("dispatching a named lot", () => {
         expect(await branchesOf(s)).toMatchObject({ confirmed: false, suspended: true });
       });
 
-      /** One foreign execution under one ref in two lots: the digest the operator reads is the same for both. */
+      /** The row of one lot holds the very digest the other lot reads: only the other lot's own key may confirm it. */
       async function confirmedBesideASameBranch(first: LotScenario, second: LotScenario): Promise<void> {
         const tag = crypto.randomUUID();
         writeDb(
           foreignStart(first, `apart-first-${tag}`, { ref: "run-apart" }),
           foreignStart(second, `apart-second-${tag}`, { ref: "run-apart" })
         );
-        const { digest } = await branchesOf(first);
-        expect((await branchesOf(second)).digest).toBe(digest);
+        await ok(confirmBranch(first, (await branchesOf(first)).digest));
+        const { digest } = await branchesOf(second);
+        writeDb(
+          `UPDATE roadmap_lot_branch_confirmations SET digest = '${digest}' WHERE project_key = '${first.project}' AND lot_id = '${first.lot.lotId}'`
+        );
 
-        await ok(confirmBranch(first, digest));
-
-        const sent = await send(first, 1, 1);
-        expect(sent.body.delivery, JSON.stringify(sent.body)).toBe("sent");
-        await expectRefused([["a wave of the other lot beside the same branch", () => send(second, 1, 1), "lot_execution_concurrent"]]);
+        await expectRefused([["a wave of the other lot under a confirmation recorded for another lot", () => send(second, 1, 1), "lot_execution_concurrent"]]);
         expect(await branchesOf(second)).toMatchObject({ confirmed: false, suspended: true });
       }
 
@@ -1955,6 +1954,158 @@ describe("dispatching a named lot", () => {
         expect((await send(s, 0, null)).body.delivery).toBe("sent");
         const start = written(s).find((fact) => fact.kind === "start" && fact.origin_broker_id === brokerId) as LotStartFact;
         expect(start.frontier).toEqual({ seen_facts: ["still-open"], accepted_closed_predecessors: [] });
+      });
+
+      test("a start beside an open start of another broker is refused until its digest is confirmed, and the next wave then needs no second confirmation", async () => {
+        const s = await lotScenario();
+        writeDb(foreignStart(s, "open-over-there"));
+        const [cards, heldFacts] = [traces(s), written(s)];
+
+        await expectRefused([["a start beside an execution open over there", () => send(s, 0, null), "lot_execution_concurrent"]]);
+
+        expect([traces(s), written(s), refs(s)], "a refused start opens no execution, sends nothing and writes no fact").toEqual([cards, heldFacts, []]);
+        const { digest } = await branchesOf(s);
+        await ok(confirmBranch(s, digest));
+
+        const started = await send(s, 0, null);
+        expect(started.body.delivery, JSON.stringify(started.body)).toBe("sent");
+        const next = await send(s, 1, 1);
+        expect(next.body.delivery, JSON.stringify(next.body)).toBe("sent");
+        expect(await branchesOf(s)).toMatchObject({ confirmed: true, suspended: false });
+      });
+
+      const lotRoute = async (s: LotScenario, path: string, body: Record<string, unknown>) => {
+        const res = await post<Record<string, unknown>>(
+          `${broker.url}/roadmap/lot/${path}`,
+          deckAuthored({ project_key: s.project, ...body })
+        );
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+      };
+      const orderWaves = async (s: LotScenario, waves: string[][]) =>
+        lotRoute(s, "order", { lot_id: s.lot.lotId, waves, expected_queue_rev: (await stateOf(s)).queue_rev });
+      /** The same lot with its cards in another order, so that `send(view, 0, ...)` sends the card now at its head. */
+      const headedBy = (s: LotScenario, ids: string[]): LotScenario => ({ ...s, lot: { ...s.lot, ids } });
+      const confirmCurrent = async (s: LotScenario) => ok(confirmBranch(s, (await branchesOf(s)).digest));
+      const storedDigest = (s: LotScenario) =>
+        readDb<{ digest: string }>(
+          "SELECT digest FROM roadmap_lot_branch_confirmations WHERE project_key = ? AND lot_id = ?",
+          s.project,
+          s.lot.lotId
+        )[0]?.digest;
+      /** A lot of four cards in four waves, with a start of another broker held open beside it. */
+      async function plannedBesideAForeignStart(): Promise<LotScenario> {
+        const s = await lotScenario();
+        const more = [(await card(s)).id, (await card(s)).id];
+        await lotRoute(s, "move", { ids: more, from: null, to: s.lot.lotId });
+        const planned = headedBy(s, [...s.lot.ids, ...more]);
+        await orderWaves(planned, planned.lot.ids.map((id) => [id]));
+        writeDb(foreignStart(planned, `plan-open-${crypto.randomUUID()}`));
+        return planned;
+      }
+
+      test("a confirmation does not cover a reordering of the waves, and the operator confirms again", async () => {
+        const s = await plannedBesideAForeignStart();
+        const [a, b, c, d] = s.lot.ids as [string, string, string, string];
+        await confirmCurrent(s);
+        await orderWaves(s, [[b], [a], [c], [d]]);
+        const reordered = headedBy(s, [b, a, c, d]);
+
+        await expectRefused([["a start over waves reordered since the confirmation", () => send(reordered, 0, null), "lot_execution_concurrent"]]);
+        expect(await branchesOf(s)).toMatchObject({ confirmed: false, suspended: false });
+
+        await confirmCurrent(s);
+        const started = await send(reordered, 0, null);
+        expect(started.body.delivery, JSON.stringify(started.body)).toBe("sent");
+      });
+
+      test("a confirmation does not cover a card added to the lot, and the operator confirms again", async () => {
+        const s = await plannedBesideAForeignStart();
+        await confirmCurrent(s);
+        const added = await card(s);
+        await lotRoute(s, "move", { ids: [added.id], from: null, to: s.lot.lotId });
+
+        await expectRefused([["a start over a lot that gained a card since the confirmation", () => send(s, 0, null), "lot_execution_concurrent"]]);
+
+        await confirmCurrent(s);
+        const started = await send(s, 0, null);
+        expect(started.body.delivery, JSON.stringify(started.body)).toBe("sent");
+      });
+
+      test("a confirmation still covers the lot after its name and its colour changed", async () => {
+        const s = await plannedBesideAForeignStart();
+        await confirmCurrent(s);
+        const digest = (await branchesOf(s)).digest;
+        await lotRoute(s, "rename", { lot_id: s.lot.lotId, name: "renamed after the confirmation" });
+        writeDb(`UPDATE roadmap_lots SET color = 5 WHERE project_key = '${s.project}' AND id = '${s.lot.lotId}'`);
+
+        expect(await branchesOf(s)).toMatchObject({ digest, confirmed: true });
+        const started = await send(s, 0, null);
+        expect(started.body.delivery, JSON.stringify(started.body)).toBe("sent");
+      });
+
+      test("each send made here under a confirmation keeps it valid, and moves the digest stored with the plan it leaves", async () => {
+        const s = await plannedBesideAForeignStart();
+        await confirmCurrent(s);
+        const digests = [storedDigest(s)];
+
+        for (const [index, epoch] of [[0, null], [1, 1]] as const) {
+          const sent = await send(headedBy(s, s.lot.ids.slice(index)), 0, epoch);
+          expect(sent.body.delivery, JSON.stringify(sent.body)).toBe("sent");
+          digests.push(storedDigest(s));
+          expect(await branchesOf(s)).toMatchObject({ digest: digests.at(-1), confirmed: true, suspended: false });
+        }
+        expect(new Set(digests).size, "each send moved the stored digest").toBe(3);
+      });
+
+      test("a confirmation that did not match the lot before a send is not renewed by it", async () => {
+        const s = await plannedBesideAForeignStart();
+        await confirmCurrent(s);
+        const confirmedDigest = storedDigest(s);
+        // With no foreign start held the lot is not suspended, while the stored digest names one.
+        writeDb(`DELETE FROM roadmap_lot_facts WHERE project_key = '${s.project}' AND fact_id LIKE 'plan-open-%'`);
+        expect(await branchesOf(s)).toMatchObject({ confirmed: false, suspended: false });
+
+        const sent = await send(s, 0, null);
+
+        expect(sent.body.delivery, JSON.stringify(sent.body)).toBe("sent");
+        expect(storedDigest(s), "the stored confirmation is left as it was").toBe(confirmedDigest);
+      });
+
+      test("the renewal of a confirmation is undone with the send that failed after it", async () => {
+        const s = await plannedBesideAForeignStart();
+        await confirmCurrent(s);
+        expect((await send(s, 0, null)).body.delivery).toBe("sent");
+        const [kept, before] = [storedDigest(s), traces(s)];
+        const next = headedBy(s, s.lot.ids.slice(1));
+        writeDb(
+          `CREATE TRIGGER inject_fault BEFORE INSERT ON messages WHEN NEW.to_token = '${s.lead.instance_token}' BEGIN SELECT RAISE(ABORT, 'injected'); END`
+        );
+        try {
+          await expectRefused([["a wave whose message cannot be stored", () => send(next, 0, 1), "write-failed"]]);
+        } finally {
+          writeDb("DROP TRIGGER inject_fault");
+        }
+
+        expect([storedDigest(s), traces(s)]).toEqual([kept, before]);
+        expect(await branchesOf(s)).toMatchObject({ digest: kept, confirmed: true });
+        expect((await send(next, 0, 1)).body.delivery).toBe("sent");
+        expect(storedDigest(s)).not.toBe(kept);
+      });
+
+      test("the renewal of one lot's confirmation leaves the row of another lot of the project alone", async () => {
+        const s = await plannedBesideAForeignStart();
+        await confirmCurrent(s);
+        const before = storedDigest(s)!;
+        const other = await createNamedLot(broker, s.project, "bystander", [{ title: "bystander" }]);
+        writeDb(
+          `INSERT INTO roadmap_lot_branch_confirmations (project_key, lot_id, digest, operator_id, confirmed_at)
+           VALUES ('${s.project}', '${other.lotId}', '${before}', 'operator', '2026-01-01T00:00:00.000Z')`
+        );
+
+        expect((await send(s, 0, null)).body.delivery).toBe("sent");
+
+        expect(storedDigest(s)).not.toBe(before);
+        expect(storedDigest({ ...s, lot: other })).toBe(before);
       });
 
       test("a lot holding more heads than one fact may cite takes no start", async () => {

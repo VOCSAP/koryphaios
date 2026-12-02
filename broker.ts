@@ -46,6 +46,7 @@ import {
   linkedLots,
   lotFactHeads,
   lotGestureDelta,
+  lotPlanText,
   lotResolutionSizeRefusal,
   lotSendDelayPasses,
   lotStartFrontier,
@@ -6487,7 +6488,10 @@ function lotBranchesOver(projectKey: string, lotId: string, facts: readonly LotF
   const closed = new Set(facts.filter((fact) => fact.kind === "close").map((fact) => fact.execution_ref));
   const open = facts.filter((fact) => fact.kind === "start" && !closed.has(fact.execution_ref)).map((fact) => fact.execution_ref);
   const foreign = [...new Set([...branches.executions, ...open])].filter((ref) => !own.has(ref)).sort();
-  const digest = createHash("sha256").update(JSON.stringify(foreign)).digest("hex");
+  const plan = storedLotSnapshots(projectKey, [lotId]).get(lotId);
+  const digest = createHash("sha256")
+    .update(JSON.stringify({ foreign, plan: plan ? lotPlanText(plan) : null }))
+    .digest("hex");
   const stored = db
     .query("SELECT digest FROM roadmap_lot_branch_confirmations WHERE project_key = ? AND lot_id = ?")
     .get(projectKey, lotId) as { digest: string } | null;
@@ -6512,6 +6516,21 @@ function startNeedsConfirmation(projectKey: string, lotId: string): boolean {
   const closed = new Set(facts.filter((fact) => fact.kind === "close").map((fact) => fact.execution_ref));
   const open = facts.some((fact) => fact.kind === "start" && !closed.has(fact.execution_ref));
   return state.awaiting.length > 0 || (open && !state.confirmed);
+}
+
+/**
+ * A send made here moves the plan a confirmation signed, so one that held before the send is carried to the plan
+ * after it; one that did not match the lot is left as it was. Runs inside the transaction of the send.
+ */
+function renewBranchConfirmation(projectKey: string, lotId: string, before: string): void {
+  const after = lotBranchState(projectKey, lotId)?.digest;
+  if (after === undefined || after === before) return;
+  db.run("UPDATE roadmap_lot_branch_confirmations SET digest = ? WHERE project_key = ? AND lot_id = ? AND digest = ?", [
+    after,
+    projectKey,
+    lotId,
+    before,
+  ]);
 }
 
 /**
@@ -6563,6 +6582,7 @@ function admitNamedLotSend(
 }
 
 function atomicDispatchDeps(author: RoadmapAuthor, runRef: unknown): AtomicDispatchDeps {
+  let renewal: { projectKey: string; lotId: string; before: string } | null = null;
   return {
     db,
     now: () => Date.now(),
@@ -6609,7 +6629,19 @@ function atomicDispatchDeps(author: RoadmapAuthor, runRef: unknown): AtomicDispa
       return rows.filter((r) => r.queue === head).map((r) => r.id);
     },
     settleLot: (projectKey, lotId) => void openLotExecution(projectKey, lotId),
-    admitLotSend: (intent, targetToken) => admitNamedLotSend(author, runRef, intent, targetToken),
+    admitLotSend: (intent, targetToken) => {
+      const admitted = admitNamedLotSend(author, runRef, intent, targetToken);
+      const [projectKey, lotId] = [intent.project_key, intent.lot!.lot_id];
+      const confirmed = db
+        .query("SELECT 1 FROM roadmap_lot_branch_confirmations WHERE project_key = ? AND lot_id = ?")
+        .get(projectKey, lotId);
+      const before = "epoch" in admitted && confirmed ? lotBranchState(projectKey, lotId)?.digest : undefined;
+      renewal = before === undefined ? null : { projectKey, lotId, before };
+      return admitted;
+    },
+    afterMembers: () => {
+      if (renewal) renewBranchConfirmation(renewal.projectKey, renewal.lotId, renewal.before);
+    },
     recordSends: (sends) => {
       for (const send of sends) {
         // A card sent again is waited on through its new send alone.

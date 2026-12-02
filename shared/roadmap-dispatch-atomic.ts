@@ -383,6 +383,8 @@ export interface AtomicDispatchDeps {
     expectedContentRev: number,
     intent: AtomicDispatchIntent
   ) => AtomicDispatchMemberWrite;
+  /** Runs inside the effects once every member is written, before the message is stored: a throw rolls the operation back. */
+  afterMembers?: (intent: AtomicDispatchIntent) => void;
   insertMessage: (targetToken: string, groupId: string, text: string, sentAt: string) => number;
   /** Runs only after the commit; a failure never changes the recorded outcome. */
   push: (frame: { token: string; messageId: number; text: string; sentAt: string }) => void;
@@ -606,6 +608,7 @@ export function runAtomicDispatch(
         if (!result.ok) throw new DispatchRefusal(result.reason, [row.id]);
         written.push(result.card);
       }
+      deps.afterMembers?.(intent);
 
       const text = composeAtomicDispatchText(intent.mode, intent.target_kind, written);
       const messageId = deps.insertMessage(target.token, intent.group_id, text, sentAt);

@@ -39,6 +39,7 @@ import {
   lotFactHeads,
   lotStartFrontier,
   concurrentLotBranches,
+  lotPlanText,
   LOT_FRONTIER_MAX,
   samePlan,
   takeLotPage,
@@ -417,6 +418,18 @@ describe("heads and branches of a lot's facts", () => {
     for (const order of [facts, [...facts].reverse(), [...facts.filter(isClosure), ...facts.filter((fact) => !isClosure(fact))]]) {
       expect(concurrentLotBranches(held(...order))).toEqual({ executions: [], awaiting: [], digest_text: "[]" });
     }
+  });
+
+  test("the plan a confirmation signs is the cards of the lot and its waves in order, whatever their spelling", () => {
+    const plan = { members: ["c", "a", "b"], waves: [["b", "a"], [], ["c"]] };
+
+    expect(lotPlanText(plan)).toBe(lotPlanText({ members: ["a", "b", "c", "b"], waves: [["a", "b"], ["c"]] }));
+    expect(lotPlanText(plan), "a wave moved").not.toBe(lotPlanText({ ...plan, waves: [["c"], ["a", "b"]] }));
+    expect(lotPlanText(plan), "a card moved between waves").not.toBe(lotPlanText({ ...plan, waves: [["a"], ["b", "c"]] }));
+    expect(lotPlanText(plan), "a card added").not.toBe(lotPlanText({ ...plan, members: [...plan.members, "d"] }));
+    expect(lotPlanText({ ...plan, name: "renamed", color: 4, execution_refs: ["run-x"], closed_at: "2026-01-01" } as typeof plan)).toBe(
+      lotPlanText(plan)
+    );
   });
 
   test("a start that follows an execution resting on a missing fact is awaiting its facts too", () => {
