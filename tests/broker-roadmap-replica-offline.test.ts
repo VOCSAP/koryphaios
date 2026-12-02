@@ -1511,15 +1511,25 @@ const tombstoneOf = (broker: TestBroker, lotId: string) =>
   rows(broker, "SELECT closed_at, final_queue_rev FROM roadmap_lot_tombstones WHERE lot_id = ?", lotId)[0];
 
 test(
-  "an upstream purge drops a clean lot and releases its cards, never a held one, a listed one or one never read there",
+  "an upstream purge drops a clean lot and releases its cards, never a held one, a listed one, one never read there or one running here until its execution closes",
   async () => {
     const gone = upstreamLot();
     const held = upstreamLot();
     const listed = upstreamLot();
+    const running = upstreamLot();
     const card = await upstreamMember("in the purged lot", gone, 1);
-    await caughtUp(gone, held, listed);
-    await until("the card is placed", () => placed(card)?.lot_id === gone);
+    const worked = await upstreamMember("in the lot running here", running, 1);
+    await caughtUp(gone, held, listed, running);
+    await until("the cards are placed", () => placed(card)?.lot_id === gone && placed(worked)?.lot_id === running);
     sql(replica, "UPDATE roadmap_lot_sync_state SET local_state = '{}' WHERE lot_id = ?", held);
+    sql(
+      replica,
+      `INSERT INTO roadmap_lot_executions (project_key, lot_id, epoch, state, operator_id, group_id, run_ref,
+         controller_ref, controller_peer_id, started_at)
+       VALUES (?, ?, 1, 'running', 'operator', 'group', 'run', 'controller', 'lead', datetime('now'))`,
+      PK,
+      running
+    );
     const local = randomUUID();
     sql(replica, INSERT_LOT, PK, local, CLOSED_AT);
     // The row a broker seeds at start for every lot it holds.
@@ -1548,11 +1558,19 @@ test(
     purge(held, true);
     // Left in its lot upstream, so that no pulled row releases the card here.
     purge(gone, false);
+    purge(running, false);
     await until("the clean lot is dropped", () => !replicaHasLot(gone));
     await furtherPulls(2);
 
     expect(places(card)).toEqual([[null, null]]);
     expect([replicaHasLot(held), replicaHasLot(listed), replicaHasLot(local)]).toEqual([true, true, true]);
+    expect([replicaHasLot(running), places(worked)], "a running execution keeps its lot").toEqual([true, [[running, 1]]]);
+    sql(replica, "UPDATE roadmap_lot_executions SET state = 'interrupted' WHERE lot_id = ?", running);
+    await furtherPulls(2);
+    expect([replicaHasLot(running), places(worked)], "an interrupted one too").toEqual([true, [[running, 1]]]);
+    sql(replica, "UPDATE roadmap_lot_executions SET state = 'closed' WHERE lot_id = ?", running);
+    await until("the lot is dropped once its execution is closed", () => !replicaHasLot(running));
+    expect(places(worked)).toEqual([[null, null]]);
     // A lot dropped and adopted again would be listed here with its state lost.
     expect(stateOf(listed)).toEqual(listedState);
     expect([stateOf(gone), replicaHasTombstone(held)]).toEqual([undefined, true]);
@@ -2428,6 +2446,20 @@ const executionsOf = (at: TestBroker, lot: string) =>
   rows(at, "SELECT epoch, state FROM roadmap_lot_executions WHERE lot_id = ?", lot);
 const sendsOf = (at: TestBroker, lot: string) => rows(at, "SELECT card_id FROM roadmap_lot_dispatched WHERE lot_id = ?", lot);
 
+/** The pull serves rows in revision order: a card born now upstream arrives after every change made before. */
+async function pulledPastNow(): Promise<void> {
+  const marker = await upstreamCard(`pulled past ${randomUUID()}`);
+  await until("the replica pulls past the upstream changes made so far", () => replicaHasCard(marker));
+}
+
+/** The operator's close of a lot's epoch 1 on the replica, confirming the cards whose sends are open. */
+const closeOnReplica = (lot: string, open: string[]) =>
+  post(
+    replica,
+    "/roadmap/lot/execution/close",
+    deckAuthored({ project_key: PK, lot_id: lot, expected_epoch: 1, confirm_card_ids: open, broker_id: meta(replica, "broker_id") })
+  );
+
 test(
   "a flagged replica starts a named lot, and the rank the sent card leaves is a version 3 entry written with the send",
   async () => {
@@ -2462,10 +2494,7 @@ test(
 
     // The principal knows nothing of the send and serves the card with its rank once more.
     await call("/roadmap/upsert", { project_key: PK, id: first, description: "edited upstream", by: "offline-seeder" });
-    await until("the edit reaches the replica", () =>
-      rows<{ description: string }>(replica, "SELECT description FROM roadmap_items WHERE id = ?", first)[0]?.description ===
-      "edited upstream"
-    );
+    await pulledPastNow();
     await replicaPasses(2);
 
     expect(placed(first)?.queue, "the pull does not give the sent card its rank back").toBeNull();
@@ -2514,6 +2543,21 @@ test(
     ]);
     expect([executionsOf(plain, world.lot), sendsOf(plain, world.lot)]).toEqual([[], []]);
     expect(rows(plain, "SELECT 1 FROM roadmap_queue_outbox WHERE version = 3")).toEqual([]);
+
+    // An execution row left by a flagged broker on the same database holds nothing once the flag is off.
+    sql(
+      plain,
+      `INSERT INTO roadmap_lot_executions (project_key, lot_id, epoch, state, operator_id, group_id, run_ref,
+         controller_ref, controller_peer_id, started_at)
+       VALUES (?, ?, 1, 'running', 'operator', 'group', 'run', 'controller', 'lead', datetime('now'))`,
+      PK,
+      world.lot
+    );
+    await call("/roadmap/upsert", { project_key: PK, id: world.cards[0]!, description: "edited for plain", by: "offline-seeder" });
+    await until("the flag-off replica applies the edit", () =>
+      rows<{ description: string }>(plain, "SELECT description FROM roadmap_items WHERE id = ?", world.cards[0]!)[0]
+        ?.description === "edited for plain"
+    );
   },
   SLOW
 );
@@ -2533,28 +2577,25 @@ test(
     const elsewhere = upstreamLot();
     sql(upstream, "UPDATE roadmap_lots SET name = 'renamed upstream' WHERE id = ?", world.lot);
     move(upstream, second, elsewhere, 1);
+    const description = () =>
+      rows<{ description: string }>(replica, "SELECT description FROM roadmap_items WHERE id = ?", second)[0]?.description;
+    const untouched = description();
     await call("/roadmap/upsert", { project_key: PK, id: second, description: "touched upstream", by: "offline-seeder" });
-    await until("the touched card reaches the replica", () =>
-      rows<{ description: string }>(replica, "SELECT description FROM roadmap_items WHERE id = ?", second)[0]?.description ===
-      "touched upstream"
-    );
+    await pulledPastNow();
     await replicaPasses(2);
 
     expect(rows(replica, "SELECT name FROM roadmap_lots WHERE id = ?", world.lot)).toEqual([{ name: "lot" }]);
-    expect([placed(second)?.lot_id, placed(second)?.queue]).toEqual([world.lot, 1]);
+    expect([placed(second)?.lot_id, placed(second)?.queue, description()]).toEqual([world.lot, 1, untouched]);
 
     sql(replica, "UPDATE roadmap_lot_executions SET state = 'interrupted' WHERE lot_id = ?", world.lot);
     sql(upstream, "UPDATE roadmap_lots SET name = 'renamed again' WHERE id = ?", world.lot);
     await call("/roadmap/upsert", { project_key: PK, id: second, description: "touched again", by: "offline-seeder" });
-    await until("the card touched again reaches the replica", () =>
-      rows<{ description: string }>(replica, "SELECT description FROM roadmap_items WHERE id = ?", second)[0]?.description ===
-      "touched again"
-    );
+    await pulledPastNow();
     await replicaPasses(2);
     expect(
-      [rows(replica, "SELECT name FROM roadmap_lots WHERE id = ?", world.lot), placed(second)?.lot_id],
+      [rows(replica, "SELECT name FROM roadmap_lots WHERE id = ?", world.lot), placed(second)?.lot_id, description()],
       "an interrupted execution holds its lot as a running one does"
-    ).toEqual([[{ name: "lot" }], world.lot]);
+    ).toEqual([[{ name: "lot" }], world.lot, untouched]);
 
     const closed = await post(
       replica,
@@ -2570,6 +2611,7 @@ test(
     expect(closed.error).toBeUndefined();
     await until("the lot is taken as the upstream holds it", () =>
       placed(second)?.lot_id === elsewhere &&
+      description() === "touched again" &&
       rows<{ name: string }>(replica, "SELECT name FROM roadmap_lots WHERE id = ?", world.lot)[0]?.name === "renamed again"
     );
   },
@@ -2612,6 +2654,144 @@ test(
       { settled_as: null },
     ]);
     forgetGestures();
+  },
+  SLOW
+);
+
+const cardOn = (at: TestBroker, id: string) =>
+  rows(at, "SELECT status, description, title, locked, locked_by, lock_scope FROM roadmap_items WHERE id = ?", id)[0];
+
+test(
+  "the pull writes no status, content or lock on the cards of a lot running here, and a card closed upstream keeps its send open until the local close",
+  async () => {
+    forgetGestures();
+    const world = await sendWorld(replica, "closed elsewhere", "edited elsewhere");
+    const [first, second] = world.cards as [string, string];
+    const sent = await sendCards(replica, world, [first], null);
+    expect(sent.body.delivery, JSON.stringify(sent.body)).toBe("sent");
+    sendLots();
+    await until("the principal takes the entry of the send", () => journal().length === 0 && proposalOf(world.lot) === null);
+    const before = [cardOn(replica, first), cardOn(replica, second)];
+
+    await call("/roadmap/upsert", { project_key: PK, id: first, status: "done", by: "offline-seeder" });
+    await call("/roadmap/upsert", { project_key: PK, id: second, description: "edited upstream", by: "offline-seeder" });
+    sql(
+      upstream,
+      `UPDATE roadmap_items SET locked = 1, locked_by = 'principal-worker', locked_group = 'principal-group',
+         locked_at = datetime('now'), title = 'locked upstream' WHERE id = ?`,
+      second
+    );
+    await pulledPastNow();
+    await replicaPasses(2);
+
+    expect(
+      rows(replica, "SELECT card_id, settled_at FROM roadmap_lot_dispatched WHERE lot_id = ?", world.lot),
+      "a done received settles no send of the lot"
+    ).toEqual([{ card_id: first, settled_at: null }]);
+    expect([cardOn(replica, first), cardOn(replica, second)], "status, content and lock stay as the execution left them").toEqual(
+      before
+    );
+
+    expect((await closeOnReplica(world.lot, [first])).error).toBeUndefined();
+    expect(rows(replica, "SELECT settled_as FROM roadmap_lot_dispatched WHERE lot_id = ?", world.lot)).toEqual([
+      { settled_as: "closed" },
+    ]);
+    await until("the closed execution lets the pull apply what it held", () => {
+      const [one, two] = [cardOn(replica, first), cardOn(replica, second)];
+      return (
+        one?.status === "done" &&
+        two?.description === "edited upstream" &&
+        two.title === "locked upstream" &&
+        two.lock_scope === "remote"
+      );
+    });
+  },
+  SLOW
+);
+
+test(
+  "a lock taken on the principal does not stop a signed start on the flagged replica, which relays no release of it",
+  async () => {
+    forgetGestures();
+    const world = await sendWorld(replica, "locked on the principal");
+    const [remote] = world.cards as [string];
+    sql(
+      upstream,
+      `UPDATE roadmap_items SET locked = 1, locked_by = 'principal-worker', locked_group = 'principal-group',
+         locked_at = datetime('now'), title = 'locked on the principal' WHERE id = ?`,
+      remote
+    );
+    await until("the lock reaches the replica", () => lockOf(remote)?.lock_scope === "remote");
+    const relayedBefore = relayed.length;
+
+    const sent = await sendCards(replica, world, [remote], null);
+    expect([sent.status, sent.body.delivery], JSON.stringify(sent.body)).toEqual([200, "sent"]);
+    await replicaPasses(2);
+
+    expect(
+      relayed.slice(relayedBefore).filter((entry) => entry.path === "/roadmap/sync/lock" && entry.body.includes(remote)),
+      "no release of the principal's lock leaves the replica"
+    ).toEqual([]);
+    expect(rows(upstream, "SELECT locked, locked_by FROM roadmap_items WHERE id = ?", remote)).toEqual([
+      { locked: 1, locked_by: "principal-worker" },
+    ]);
+    expect((await closeOnReplica(world.lot, [remote])).error).toBeUndefined();
+  },
+  SLOW
+);
+
+test(
+  "a card already in conflict in a lot running here keeps its content, while its stored upstream row follows the upstream",
+  async () => {
+    forgetGestures();
+    const world = await sendWorld(replica, "sent in conflict", "in conflict");
+    const [first, second] = world.cards as [string, string];
+    expect((await sendCards(replica, world, [first], null)).body.delivery).toBe("sent");
+    const local = cardOn(replica, second)!.description;
+    // An unreadable stored row, which no stale-conflict pass can resolve before the pull replaces it.
+    sql(replica, "UPDATE roadmap_items SET sync_state = 'conflict', sync_remote = '{}' WHERE id = ?", second);
+    const stored = () =>
+      (JSON.parse(rows<{ sync_remote: string }>(replica, "SELECT sync_remote FROM roadmap_items WHERE id = ?", second)[0]!.sync_remote) as Answer)
+        .description;
+    try {
+      await call("/roadmap/upsert", { project_key: PK, id: second, description: "first upstream", by: "offline-seeder" });
+      await call("/roadmap/upsert", { project_key: PK, id: second, description: "second upstream", by: "offline-seeder" });
+      await pulledPastNow();
+
+      expect([cardOn(replica, second)!.description, stored()]).toEqual([local, "second upstream"]);
+    } finally {
+      sql(replica, "UPDATE roadmap_items SET sync_state = 'clean', sync_remote = NULL WHERE id = ?", second);
+      expect((await closeOnReplica(world.lot, [first])).error).toBeUndefined();
+    }
+  },
+  SLOW
+);
+
+test(
+  "a lot running here holds its own project's cards alone, not those of another project's lot with the same id",
+  async () => {
+    const otherProject = "github.com/vocsap/replica-offline-other";
+    const lot = randomUUID();
+    sql(upstream, INSERT_LOT, otherProject, lot, null);
+    const { item } = await call("/roadmap/upsert", { project_key: otherProject, title: "elsewhere", by: "offline-seeder" });
+    const card = item.id as string;
+    move(upstream, card, lot, 1);
+    await until("the other project's card is placed", () => placed(card)?.lot_id === lot);
+    sql(
+      replica,
+      `INSERT INTO roadmap_lot_executions (project_key, lot_id, epoch, state, operator_id, group_id, run_ref,
+         controller_ref, controller_peer_id, started_at)
+       VALUES (?, ?, 1, 'running', 'operator', 'group', 'run', 'controller', 'lead', datetime('now'))`,
+      PK,
+      lot
+    );
+    try {
+      await call("/roadmap/upsert", { project_key: otherProject, id: card, description: "applied", by: "offline-seeder" });
+      await pulledPastNow();
+      expect(cardOn(replica, card)!.description).toBe("applied");
+    } finally {
+      sql(replica, "DELETE FROM roadmap_lot_executions WHERE project_key = ? AND lot_id = ?", PK, lot);
+    }
   },
   SLOW
 );

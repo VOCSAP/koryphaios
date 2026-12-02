@@ -14531,6 +14531,7 @@ function applyPulledRow(remote: RoadmapSyncRow, takesPlaces: boolean): boolean {
   const heldLocally =
     localScope === "release_pending" ||
     (local.locked === 1 && (localScope === "local" || localScope === "global" || localScope === "contested"));
+  const runningHere = local.lot_id !== null && runningHereLots.has(lotRefKey(local.project_key, local.lot_id));
   if (readSyncState(local.sync_state) === "conflict") {
     // Already waiting on the operator: keep the arbitration material current.
     db.run("UPDATE roadmap_items SET sync_remote = ? WHERE id = ?", [
@@ -14538,6 +14539,8 @@ function applyPulledRow(remote: RoadmapSyncRow, takesPlaces: boolean): boolean {
       remote.id,
     ]);
     if (isTerminalStatus(content.status)) unnameTerminalCard(local.project_key, remote.id);
+  } else if (runningHere) {
+    // A done applied here would settle the execution's send by trigger; the pull that follows the close applies it.
   } else if (
     // A lock replicated without a hitch leaves this row CLEAN, so without
     // this branch the sweep protection below is unreachable for it: the
@@ -14596,7 +14599,7 @@ function applyPulledRow(remote: RoadmapSyncRow, takesPlaces: boolean): boolean {
     if (isTerminalStatus(content.status)) unnameTerminalCard(local.project_key, remote.id);
   }
 
-  if (!takesPlaces) return false;
+  if (!takesPlaces || runningHere) return false;
 
   const pending = dirty || readSyncState(local.sync_state) === "conflict";
   const pulled: CardPlace = { lot_id: pulledLot, queue: pulledQueue };
@@ -14657,17 +14660,25 @@ const lotRefKey = (projectKey: string, lotId: string): string => JSON.stringify(
  */
 let heldLots: ReadonlySet<string> = new Set();
 
+/** The held lots an execution of this broker has not closed: the pull writes nothing of their cards. */
+let runningHereLots: ReadonlySet<string> = new Set();
+
 function loadHeldLots(): void {
-  const rows = LOT_OFFLINE_REPLICA
-    ? (db
-        .query(
-          `SELECT project_key, lot_id FROM roadmap_lot_sync_state WHERE local_state IS NOT NULL OR conflict_id IS NOT NULL
-           UNION
-           SELECT project_key, lot_id FROM roadmap_lot_executions WHERE state <> 'closed'`
-        )
-        .all() as { project_key: string; lot_id: string }[])
-    : [];
-  heldLots = new Set(rows.map((row) => lotRefKey(row.project_key, row.lot_id)));
+  const keys = (statement: string): Set<string> =>
+    new Set(
+      LOT_OFFLINE_REPLICA
+        ? (db.query(statement).all() as { project_key: string; lot_id: string }[]).map((row) =>
+            lotRefKey(row.project_key, row.lot_id)
+          )
+        : []
+    );
+  runningHereLots = keys("SELECT project_key, lot_id FROM roadmap_lot_executions WHERE state <> 'closed'");
+  heldLots = new Set([
+    ...keys(
+      "SELECT project_key, lot_id FROM roadmap_lot_sync_state WHERE local_state IS NOT NULL OR conflict_id IS NOT NULL"
+    ),
+    ...runningHereLots,
+  ]);
 }
 
 /**
@@ -14810,7 +14821,7 @@ function adoptLotStateBatch(batch: readonly RoadmapLotUpstreamRev[], lots: Reado
 /**
  * Drops each clean lot read from the upstream that it has since purged, cards
  * released first. A lot the reading still lists is not purged, whatever an older
- * tombstone says.
+ * tombstone says, and one with an execution here not closed waits for its close.
  */
 function dropPurgedUpstreamLots(listed: ReadonlyMap<string, RoadmapLot>): void {
   const purged = db
@@ -14818,7 +14829,9 @@ function dropPurgedUpstreamLots(listed: ReadonlyMap<string, RoadmapLot>): void {
       `SELECT t.project_key, t.lot_id, t.closed_at, t.final_queue_rev FROM roadmap_lot_tombstones t
          JOIN roadmap_lots l ON l.project_key = t.project_key AND l.id = t.lot_id
          JOIN roadmap_lot_sync_state s ON s.project_key = t.project_key AND s.lot_id = t.lot_id
-        WHERE s.upstream_rev IS NOT NULL AND s.local_state IS NULL AND s.conflict_id IS NULL`
+        WHERE s.upstream_rev IS NOT NULL AND s.local_state IS NULL AND s.conflict_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM roadmap_lot_executions e
+                           WHERE e.project_key = t.project_key AND e.lot_id = t.lot_id AND e.state <> 'closed')`
     )
     .all() as RoadmapLotTombstone[];
   for (const { project_key, lot_id, closed_at, final_queue_rev } of purged) {
