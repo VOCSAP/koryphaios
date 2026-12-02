@@ -483,11 +483,18 @@ export function linkedLots(
   return [...linked].sort();
 }
 
-/** The executions a start follows through recognised closures, and whether every fact it rests on is held. */
+type Lineage = { executions: Set<string>; complete: boolean };
+
+/**
+ * The executions a start follows through recognised closures, and whether every fact it rests on is held.
+ * `walked` keeps the finished lineage of each start, which a later walk reaching it takes whole.
+ */
 function predecessorsOf(
   start: LotStartFact,
-  facts: ReadonlyMap<string, LotFact>
-): { executions: Set<string>; complete: boolean } {
+  facts: ReadonlyMap<string, LotFact>,
+  startsOf: StartsByExecution,
+  walked: Map<string, Lineage> = new Map()
+): Lineage {
   const executions = new Set<string>();
   let complete = true;
   const held = (ids: readonly string[]) => ids.every((id) => facts.has(id));
@@ -500,14 +507,22 @@ function predecessorsOf(
       if (!closure || !held(closure.parents)) complete = false;
       if (closure?.kind !== "close" || executions.has(closure.execution_ref)) continue;
       executions.add(closure.execution_ref);
-      const earlier = [...facts.values()].filter(
-        (fact): fact is LotStartFact => fact.kind === "start" && fact.execution_ref === closure.execution_ref
-      );
+      const earlier = startsOf.get(closure.execution_ref) ?? [];
       if (earlier.length === 0) complete = false;
-      pending.push(...earlier);
+      for (const before of earlier) {
+        const known = walked.get(before.fact_id);
+        if (known === undefined) {
+          pending.push(before);
+          continue;
+        }
+        for (const ref of known.executions) executions.add(ref);
+        if (!known.complete) complete = false;
+      }
     }
   }
-  return { executions, complete };
+  const lineage = { executions, complete };
+  walked.set(start.fact_id, lineage);
+  return lineage;
 }
 
 export type StartRelation = "same" | "a_after_b" | "b_after_a" | "concurrent" | "awaiting_parents";
@@ -515,14 +530,28 @@ export type StartRelation = "same" | "a_after_b" | "b_after_a" | "concurrent" | 
 /** Causality between two starts of one lot, from their frontiers; epochs and dates play no part. */
 export function relateStarts(a: LotStartFact, b: LotStartFact, facts: ReadonlyMap<string, LotFact>): StartRelation {
   if (a.execution_ref === b.execution_ref) return "same";
-  const beforeA = predecessorsOf(a, facts);
-  const beforeB = predecessorsOf(b, facts);
+  const startsOf = startsByExecution(facts);
+  const beforeA = predecessorsOf(a, facts, startsOf);
+  const beforeB = predecessorsOf(b, facts, startsOf);
   if (!beforeA.complete || !beforeB.complete) return "awaiting_parents";
   if (beforeA.executions.has(b.execution_ref)) return "a_after_b";
   return beforeB.executions.has(a.execution_ref) ? "b_after_a" : "concurrent";
 }
 
 const isStart = (fact: LotFact): fact is LotStartFact => fact.kind === "start";
+
+type StartsByExecution = ReadonlyMap<string, readonly LotStartFact[]>;
+
+function startsByExecution(facts: ReadonlyMap<string, LotFact>): StartsByExecution {
+  const index = new Map<string, LotStartFact[]>();
+  for (const fact of facts.values()) {
+    if (!isStart(fact)) continue;
+    const starts = index.get(fact.execution_ref);
+    if (starts) starts.push(fact);
+    else index.set(fact.execution_ref, [fact]);
+  }
+  return index;
+}
 
 export interface LotBranches {
   /** The executions that neither follow nor precede some other one, sorted. */
@@ -535,9 +564,11 @@ export interface LotBranches {
 
 /** The concurrent executions of one lot, from the facts held of it. */
 export function concurrentLotBranches(facts: ReadonlyMap<string, LotFact>): LotBranches {
+  const startsOf = startsByExecution(facts);
+  const walked = new Map<string, Lineage>();
   const lineages = [...facts.values()]
     .filter(isStart)
-    .map((start) => ({ ref: start.execution_ref, ...predecessorsOf(start, facts) }));
+    .map((start) => ({ ref: start.execution_ref, ...predecessorsOf(start, facts, startsOf, walked) }));
   const whole = lineages.filter((lineage) => lineage.complete);
   const apart = whole.filter((a) =>
     whole.some((b) => a.ref !== b.ref && !a.executions.has(b.ref) && !b.executions.has(a.ref))
@@ -588,11 +619,13 @@ export function lotStartFrontier(
     return closure;
   });
   const closed = new Set(closures.map((closure) => closure.execution_ref));
+  const startsOf = startsByExecution(facts);
+  const walked = new Map<string, Lineage>();
   const followed = new Set(
     [...facts.values()]
       .filter(isStart)
       .filter((start) => closed.has(start.execution_ref))
-      .flatMap((start) => [...predecessorsOf(start, facts).executions])
+      .flatMap((start) => [...predecessorsOf(start, facts, startsOf, walked).executions])
   );
   const latest = citation(closures.filter((c) => !followed.has(c.execution_ref)).map((c) => c.fact_id));
   if (!latest.ok) return latest;

@@ -1788,6 +1788,7 @@ const ROUTES_WITHOUT_CARD: Record<string, string> = {
   "/roadmap/lot/execution/grant": "returns the lot id, the epoch and a peer id, no card",
   "/roadmap/lot/execution/resume": "returns the lot id and an epoch, no card",
   "/roadmap/lot/execution/close": "returns the lot id, an epoch and card ids, no card",
+  "/roadmap/lot/execution/confirm-branch": "returns the lot id and a digest, no card",
   "/roadmap/lot/execution/remove-send": "returns the lot id, a card id and a count, no card",
   "/roadmap/lot/list": "returns lot records, no card",
   "/roadmap/sync/status": "returns counters",

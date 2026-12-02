@@ -1028,6 +1028,7 @@ test.each([
   "lot_execution_controller",
   "lot_execution_stale",
   "lot_execution_replica",
+  "lot_execution_concurrent",
   "lot_frontier_too_wide"
 ])("postAtomicDispatch reads the %s refusal as not sent", async (reason) => {
   const refused = { delivery: "not-sent", operation_id: POST_OP, reason, card_ids: ["a"] };

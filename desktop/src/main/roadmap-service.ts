@@ -590,7 +590,8 @@ const ATOMIC_REFUSALS: readonly AtomicDispatchRefusal[] = [
   'lot_execution_grantee',
   'lot_execution_controller',
   'lot_execution_stale',
-  'lot_execution_replica'
+  'lot_execution_replica',
+  'lot_execution_concurrent'
 ]
 
 function atomicOutcome(raw: Record<string, unknown>, operationId: string, memberIds: string[]): AtomicDispatchOutcome | null {

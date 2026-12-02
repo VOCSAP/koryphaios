@@ -378,6 +378,56 @@ describe("heads and branches of a lot's facts", () => {
     expect(forward.digest_text).toBe(JSON.stringify(["run-a", "run-b", "run-c"]));
     expect(concurrentLotBranches(held(...facts, start("start-d", "run-d"))).digest_text).not.toBe(forward.digest_text);
   });
+
+  class CountingFacts extends Map<string, LotFact> {
+    scans = 0;
+    override values() {
+      this.scans++;
+      return super.values();
+    }
+  }
+  const isClosure = (fact: LotFact) => fact.kind === "close";
+  const chain = (length: number, first: Partial<StartFrontier> = {}, firstParents: string[] = []): LotFact[] =>
+    Array.from({ length }, (_, n): LotFact[] => {
+      const before = n === 0 ? [] : [`close-${n - 1}`];
+      return [
+        n === 0
+          ? start("start-0", "run-0", first, firstParents)
+          : start(`start-${n}`, `run-${n}`, { seen_facts: before, accepted_closed_predecessors: before }, before),
+        closure(`close-${n}`, `run-${n}`, [`start-${n}`]),
+      ];
+    }).flat();
+
+  test("the facts of a chain of executions are scanned the same number of times whatever its length", () => {
+    const scansOver = (length: number) => {
+      const facts = new CountingFacts(held(...chain(length), blind));
+      const branches = concurrentLotBranches(facts);
+      expect(branches.executions, `${length} executions`).toEqual(
+        [...Array.from({ length }, (_, n) => `run-${n}`), "run-c"].sort()
+      );
+      return facts.scans;
+    };
+
+    expect(scansOver(400)).toBe(scansOver(5));
+  });
+
+  test("the executions of a chain follow one another, in whatever order its facts are held", () => {
+    const facts = chain(6);
+
+    for (const order of [facts, [...facts].reverse(), [...facts.filter(isClosure), ...facts.filter((fact) => !isClosure(fact))]]) {
+      expect(concurrentLotBranches(held(...order))).toEqual({ executions: [], awaiting: [], digest_text: "[]" });
+    }
+  });
+
+  test("a start that follows an execution resting on a missing fact is awaiting its facts too", () => {
+    const facts = held(...chain(3, {}, ["gone"]));
+
+    expect(concurrentLotBranches(facts)).toEqual({
+      executions: [],
+      awaiting: ["run-0", "run-1", "run-2"],
+      digest_text: "[]",
+    });
+  });
 });
 
 describe("causality of starts", () => {

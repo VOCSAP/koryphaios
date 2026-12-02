@@ -38,6 +38,7 @@ import {
   canonicalLotFact,
   canonicalLotResolution,
   compareLot,
+  concurrentLotBranches,
   defaultQueueDelta,
   freezeBase,
   judgeFact,
@@ -225,8 +226,11 @@ import {
   type RoadmapLotListResponse,
   type RoadmapLotMoveRequest,
   type RoadmapLotMoveResponse,
+  type RoadmapLotBranches,
   type RoadmapLotCloseRequest,
   type RoadmapLotCloseResponse,
+  type RoadmapLotConfirmBranchRequest,
+  type RoadmapLotConfirmBranchResponse,
   type RoadmapLotExecutionStateRequest,
   type RoadmapLotExecutionStateResponse,
   type RoadmapLotRemoveSendRequest,
@@ -1476,6 +1480,17 @@ db.run(`
     project_key TEXT NOT NULL,
     lot_id TEXT NOT NULL,
     base TEXT
+  )
+`);
+// The digest of concurrent executions of a lot the operator let it go on beside, kept across restarts.
+db.run(`
+  CREATE TABLE IF NOT EXISTS roadmap_lot_branch_confirmations (
+    project_key TEXT NOT NULL,
+    lot_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    operator_id TEXT NOT NULL,
+    confirmed_at TEXT NOT NULL,
+    PRIMARY KEY (project_key, lot_id)
   )
 `);
 // Public observations of executions: they grant nothing here. `seq` is this
@@ -3500,14 +3515,15 @@ function wholeCitation<T extends { ok: true }>(citation: T | Extract<LotCitation
 }
 
 /**
- * The start of a new execution. It follows this broker's latest closure, and through it the earlier ones;
- * another broker's closure is only seen, no gesture here having accepted it. The caller holds the transaction.
+ * The start of a new execution. It follows every closure held of the lot, another broker's included: a
+ * closure settles its sends, so having seen it is knowing the execution ended. A start held without its
+ * closure is only seen. The caller holds the transaction.
  */
 function recordLotStart(projectKey: string, lotId: string, executionRef: string, epoch: number): void {
   const held = heldLotFacts(projectKey, lotId);
-  const closed = heldLotFacts(projectKey, lotId, true).filter((fact) => fact.kind === "close").at(-1);
+  const closed = held.filter((fact) => fact.kind === "close").map((fact) => fact.fact_id);
   const { parents, frontier } = wholeCitation(
-    lotStartFrontier(new Map(held.map((fact) => [fact.fact_id, fact])), closed ? [closed.fact_id] : []),
+    lotStartFrontier(new Map(held.map((fact) => [fact.fact_id, fact])), closed),
     lotId
   );
   writeOwnLotFact({
@@ -6446,6 +6462,59 @@ function openNextLotExecution(
 }
 
 /**
+ * What this broker can tell of the executions of a lot from the facts it holds of it; null without offline
+ * lots. The digest names the executions of other brokers it cannot order with its own, so that its own next
+ * start leaves a confirmation standing.
+ */
+function lotBranchState(projectKey: string, lotId: string): RoadmapLotBranches | null {
+  if (!LOT_OFFLINE_UPSTREAM && !LOT_OFFLINE_REPLICA) return null;
+  return lotBranchesOver(projectKey, lotId, heldLotFacts(projectKey, lotId));
+}
+
+/** `lotBranchState` over the facts a caller has read of the lot, so that a request reads them once. */
+function lotBranchesOver(projectKey: string, lotId: string, facts: readonly LotFact[]): RoadmapLotBranches {
+  const branches = concurrentLotBranches(new Map(facts.map((fact) => [fact.fact_id, fact])));
+  const writtenHere = new Set(
+    (
+      db
+        .query(
+          "SELECT fact_id FROM roadmap_lot_facts WHERE project_key = ? AND lot_id = ? AND written_here >= 1 AND kind = 'start'"
+        )
+        .all(projectKey, lotId) as { fact_id: string }[]
+    ).map((row) => row.fact_id)
+  );
+  const own = new Set(facts.filter((fact) => writtenHere.has(fact.fact_id)).map((fact) => fact.execution_ref));
+  const closed = new Set(facts.filter((fact) => fact.kind === "close").map((fact) => fact.execution_ref));
+  const open = facts.filter((fact) => fact.kind === "start" && !closed.has(fact.execution_ref)).map((fact) => fact.execution_ref);
+  const foreign = [...new Set([...branches.executions, ...open])].filter((ref) => !own.has(ref)).sort();
+  const digest = createHash("sha256").update(JSON.stringify(foreign)).digest("hex");
+  const stored = db
+    .query("SELECT digest FROM roadmap_lot_branch_confirmations WHERE project_key = ? AND lot_id = ?")
+    .get(projectKey, lotId) as { digest: string } | null;
+  const confirmed = foreign.length > 0 && stored?.digest === digest;
+  return {
+    concurrent: branches.executions,
+    awaiting: branches.awaiting,
+    digest,
+    confirmed,
+    suspended: branches.awaiting.length > 0 || (branches.executions.length >= 2 && !confirmed),
+  };
+}
+
+/**
+ * Whether a start, which sends its first wave in the same transaction, waits for the operator: an execution
+ * of another broker it would not follow, or one awaiting its facts, and no confirmation of what is known.
+ */
+function startNeedsConfirmation(projectKey: string, lotId: string): boolean {
+  if (!LOT_OFFLINE_UPSTREAM && !LOT_OFFLINE_REPLICA) return false;
+  const facts = heldLotFacts(projectKey, lotId);
+  const state = lotBranchesOver(projectKey, lotId, facts);
+  const closed = new Set(facts.filter((fact) => fact.kind === "close").map((fact) => fact.execution_ref));
+  const open = facts.some((fact) => fact.kind === "start" && !closed.has(fact.execution_ref));
+  return state.awaiting.length > 0 || (open && !state.confirmed);
+}
+
+/**
  * Judges the operator's send of a named lot, the receiving session read from the
  * binding of its own token, and writes the execution a start opens. The caller
  * holds the transaction.
@@ -6479,7 +6548,11 @@ function admitNamedLotSend(
     `a send to '${intent.to_peer_id}'`
   );
   if ("error" in judged) return { refusal: judged.code };
-  if (judged.execution) return { epoch: judged.execution.epoch };
+  if (judged.execution) {
+    if (lotBranchState(intent.project_key, lotId)?.suspended) return { refusal: "lot_execution_concurrent" };
+    return { epoch: judged.execution.epoch };
+  }
+  if (startNeedsConfirmation(intent.project_key, lotId)) return { refusal: "lot_execution_concurrent" };
   try {
     return { epoch: openNextLotExecution(intent.project_key, lotId, target!, intent.to_peer_id) };
   } catch (error) {
@@ -9398,6 +9471,7 @@ function handleRoadmapLotExecutionState(
           ORDER BY queue, id`
       )
       .all(projectKey, lotId) as RoadmapRow[];
+    const branches = isNamedRoadmapLot(lotId) ? lotBranchState(projectKey, lotId) : null;
     return {
       lot_id: lotId,
       closed_epoch: lastClosedEpoch(projectKey, lotId),
@@ -9431,9 +9505,51 @@ function handleRoadmapLotExecutionState(
         dispatch_state_tag: dispatchStateTag(row, BROKER_ID),
       })),
       queue_rev: lotQueueRev(projectKey, lotId),
+      ...(branches ? { branches } : {}),
     };
   });
   return read();
+}
+
+/**
+ * The operator lets a lot go on beside the executions of other brokers this broker cannot order with its
+ * own, as it read them: a digest that moved since is refused, and a new branch moves it.
+ */
+function handleRoadmapLotExecutionConfirmBranch(
+  body: RoadmapLotConfirmBranchRequest
+): RoadmapLotConfirmBranchResponse | LotRouteRefusal {
+  const route = "/roadmap/lot/execution/confirm-branch";
+  const request = resolveExecutionRequest(body, route);
+  if ("error" in request) return request;
+  const elsewhere = refuseUnlessThisBroker(route, body.broker_id);
+  if (elsewhere !== null) return elsewhere;
+  const { operatorId, projectKey, lotId } = request;
+  if (!isNamedRoadmapLot(lotId)) return invalidLotRequest("lot_id must name a lot other than the default one");
+  if (typeof body.digest !== "string" || !/^[0-9a-f]{64}$/.test(body.digest)) {
+    return invalidLotRequest("digest must be the 64 hex characters the execution state gave");
+  }
+  const digest = body.digest;
+  const confirm = db.transaction((): RoadmapLotConfirmBranchResponse | LotRouteRefusal => {
+    const state = lotBranchState(projectKey, lotId);
+    if (state === null) return invalidLotRequest("branches are read on a broker with offline lots only");
+    if (state.digest !== digest) {
+      return {
+        error: `lot_execution_stale: the executions of lot ${lotId} changed since the digest was read`,
+        status: 409,
+        code: "lot_execution_stale",
+      };
+    }
+    db.run(
+      `INSERT INTO roadmap_lot_branch_confirmations (project_key, lot_id, digest, operator_id, confirmed_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(project_key, lot_id) DO UPDATE SET digest = excluded.digest, operator_id = excluded.operator_id,
+         confirmed_at = excluded.confirmed_at`,
+      [projectKey, lotId, digest, operatorId, new Date().toISOString()]
+    );
+    log.info(`${route}: lot ${lotId} goes on beside the executions of digest ${digest.slice(0, 12)}`);
+    return { lot_id: lotId, digest };
+  });
+  return confirm();
 }
 
 /** Hands an interrupted execution to a session of the signing run, under the next epoch. It sends nothing. */
@@ -22258,6 +22374,14 @@ const server = Bun.serve<WsData>({
         }
         case "/roadmap/lot/execution/close": {
           const result = handleRoadmapLotExecutionClose(body as RoadmapLotCloseRequest);
+          if ("error" in result) {
+            const { status, ...errorBody } = result;
+            return Response.json(errorBody, { status });
+          }
+          return Response.json(result);
+        }
+        case "/roadmap/lot/execution/confirm-branch": {
+          const result = handleRoadmapLotExecutionConfirmBranch(body as RoadmapLotConfirmBranchRequest);
           if ("error" in result) {
             const { status, ...errorBody } = result;
             return Response.json(errorBody, { status });

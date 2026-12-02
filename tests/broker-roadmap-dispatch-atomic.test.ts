@@ -1649,11 +1649,11 @@ describe("dispatching a named lot", () => {
       const foreignClose = (
         s: LotScenario,
         id: string,
-        { project = s.project, lot = s.lot.lotId, ref = `run-${id}`, origin = ELSEWHERE } = {}
+        { project = s.project, lot = s.lot.lotId, ref = `run-${id}`, origin = ELSEWHERE, parents = [] as string[] } = {}
       ) =>
         `INSERT INTO roadmap_lot_facts
            (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload)
-         VALUES ('${id}', '${"0".repeat(64)}', '${origin}', '${project}', '${lot}', '${ref}', 'close', '[]', '{}')`;
+         VALUES ('${id}', '${"0".repeat(64)}', '${origin}', '${project}', '${lot}', '${ref}', 'close', '${JSON.stringify(parents)}', '{}')`;
       const refuseFact = (s: LotScenario, kind: LotFact["kind"]) =>
         writeDb(
           `CREATE TRIGGER inject_fault BEFORE INSERT ON roadmap_lot_facts
@@ -1767,7 +1767,7 @@ describe("dispatching a named lot", () => {
         expect([refs(s)[1]![1], settlements(s), written(s).length]).toEqual(["running", [null], 5]);
       });
 
-      test("a start sees what another broker wrote of the lot without accepting it, and an end cites only its own chain", async () => {
+      test("a start accepts every closure it holds of the lot, another broker's included, and an end cites only its own chain", async () => {
         const s = await lotScenario();
         writeDb(
           foreignClose(s, "foreign-close"),
@@ -1783,7 +1783,10 @@ describe("dispatching a named lot", () => {
         expect(start).toMatchObject({
           kind: "start",
           parents: ["claimed-close", "foreign-close"],
-          frontier: { seen_facts: ["claimed-close", "foreign-close"], accepted_closed_predecessors: [] },
+          frontier: {
+            seen_facts: ["claimed-close", "foreign-close"],
+            accepted_closed_predecessors: ["claimed-close", "foreign-close"],
+          },
         });
 
         writeDb(
@@ -1799,6 +1802,159 @@ describe("dispatching a named lot", () => {
           ["settle", [own[1]!.fact_id]],
           ["close", [own[2]!.fact_id]],
         ]);
+      });
+
+      const foreignStart = (
+        s: LotScenario,
+        id: string,
+        { ref = `run-${id}`, epoch = 1, seen = [] as string[], accepted = [] as string[] } = {}
+      ) =>
+        `INSERT INTO roadmap_lot_facts
+           (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload)
+         VALUES ('${id}', '${"0".repeat(64)}', '${ELSEWHERE}', '${s.project}', '${s.lot.lotId}', '${ref}', 'start',
+           '${JSON.stringify(seen)}', '${JSON.stringify({ seen_facts: seen, accepted_closed_predecessors: accepted })}',
+           '{"epoch":${epoch}}')`;
+      const branchesOf = async (s: LotScenario) => (await stateOf(s)).branches!;
+      const confirmBranch = (s: LotScenario, digest: string, extra: Record<string, unknown> = {}) =>
+        route("confirm-branch", { ...named(s), digest, ...extra });
+
+      test("a send of a lot another broker started apart is refused as concurrent, and the execution stays running", async () => {
+        const s = await started();
+        const local = refs(s)[0]![2]!;
+        // A later epoch over there orders nothing: only the frontiers do.
+        writeDb(foreignStart(s, "apart", { epoch: 5 }));
+
+        await expectRefused([["a wave beside another execution", () => send(s, 1, 1), "lot_execution_concurrent"]]);
+
+        const view = await stateOf(s);
+        expect([view.execution?.state, refs(s)[0]![1]]).toEqual(["running", "running"]);
+        expect(view.branches).toMatchObject({
+          concurrent: [local, "run-apart"].sort(),
+          awaiting: [],
+          confirmed: false,
+          suspended: true,
+        });
+      });
+
+      test("a confirmed digest lets the lot go on, and a new branch holds it back again", async () => {
+        const s = await started();
+        writeDb(foreignStart(s, "apart-once"));
+        const { digest } = await branchesOf(s);
+
+        await ok(confirmBranch(s, digest));
+        const sent = await send(s, 1, 1);
+        expect(sent.body.delivery, JSON.stringify(sent.body)).toBe("sent");
+        expect(await branchesOf(s)).toMatchObject({ confirmed: true, suspended: false });
+
+        writeDb(foreignStart(s, "apart-twice"));
+        expect(await branchesOf(s)).toMatchObject({ confirmed: false, suspended: true });
+      });
+
+      test("a confirmation answers only for its broker and the digest the operator read", async () => {
+        const s = await started();
+        writeDb(foreignStart(s, "apart-signed"));
+        const { digest } = await branchesOf(s);
+
+        const elsewhere = await confirmBranch(s, digest, { broker_id: "another-broker-01" });
+        expect([elsewhere.status, elsewhere.body.code]).toEqual([409, "lot_broker_mismatch"]);
+        const stale = await confirmBranch(s, "0".repeat(64));
+        expect([stale.status, stale.body.code]).toEqual([409, "lot_execution_stale"]);
+        expect(await branchesOf(s)).toMatchObject({ confirmed: false, suspended: true });
+      });
+
+      /** One foreign execution under one ref in two lots: the digest the operator reads is the same for both. */
+      async function confirmedBesideASameBranch(first: LotScenario, second: LotScenario): Promise<void> {
+        const tag = crypto.randomUUID();
+        writeDb(
+          foreignStart(first, `apart-first-${tag}`, { ref: "run-apart" }),
+          foreignStart(second, `apart-second-${tag}`, { ref: "run-apart" })
+        );
+        const { digest } = await branchesOf(first);
+        expect((await branchesOf(second)).digest).toBe(digest);
+
+        await ok(confirmBranch(first, digest));
+
+        const sent = await send(first, 1, 1);
+        expect(sent.body.delivery, JSON.stringify(sent.body)).toBe("sent");
+        await expectRefused([["a wave of the other lot beside the same branch", () => send(second, 1, 1), "lot_execution_concurrent"]]);
+        expect(await branchesOf(second)).toMatchObject({ confirmed: false, suspended: true });
+      }
+
+      test("a confirmation covers its own lot, not the other lot of the project that rests on the same branch", async () => {
+        const first = await started();
+        const lot = await createNamedLot(broker, first.project, "second", [{ title: "first" }, { title: "second" }]);
+        lot.ids.forEach((id, n) => writeDb(`UPDATE roadmap_items SET queue = ${n + 1} WHERE id = '${id}'`));
+        const second: LotScenario = { ...first, lot };
+        expect((await send(second, 0, null)).body.delivery).toBe("sent");
+
+        await confirmedBesideASameBranch(first, second);
+      });
+
+      test("a confirmation covers its own project, not the lot of that id in another project", async () => {
+        const first = await started();
+        const elsewhere = await lotScenario();
+        writeDb(
+          `UPDATE roadmap_lots SET id = '${first.lot.lotId}' WHERE project_key = '${elsewhere.project}' AND id = '${elsewhere.lot.lotId}'`,
+          `UPDATE roadmap_items SET lot_id = '${first.lot.lotId}' WHERE project_key = '${elsewhere.project}' AND lot_id = '${elsewhere.lot.lotId}'`
+        );
+        const second: LotScenario = { ...elsewhere, lot: { ...elsewhere.lot, lotId: first.lot.lotId } };
+        expect((await send(second, 0, null)).body.delivery).toBe("sent");
+
+        await confirmedBesideASameBranch(first, second);
+      });
+
+      test("a start another broker wrote under this broker's id is a branch to confirm, not an execution of this one", async () => {
+        const s = await started();
+        writeDb(foreignStart(s, "claims-ours"), `UPDATE roadmap_lot_facts SET origin_broker_id = '${brokerId}' WHERE fact_id = 'claims-ours'`);
+        const { digest } = await branchesOf(s);
+
+        await ok(confirmBranch(s, digest));
+
+        expect(await branchesOf(s)).toMatchObject({ concurrent: expect.arrayContaining(["run-claims-ours"]), confirmed: true, suspended: false });
+        const sent = await send(s, 1, 1);
+        expect(sent.body.delivery, JSON.stringify(sent.body)).toBe("sent");
+      });
+
+      test("a start beside an execution that rests on a fact not held is refused, even once its digest is confirmed", async () => {
+        const s = await lotScenario();
+        writeDb(foreignStart(s, "rests-on-gone", { seen: ["gone"] }));
+        const view = await branchesOf(s);
+        expect(view).toMatchObject({ awaiting: ["run-rests-on-gone"], suspended: true });
+
+        await ok(confirmBranch(s, view.digest));
+
+        expect(await branchesOf(s)).toMatchObject({ confirmed: true, suspended: true });
+        await expectRefused([["a start beside an execution awaiting its facts", () => send(s, 0, null), "lot_execution_concurrent"]]);
+        expect(refs(s)).toEqual([]);
+      });
+
+      test("an execution started over there after this one closed follows it, and holds nothing back", async () => {
+        const s = await started();
+        await ok(close(s, 1, { confirm_card_ids: [s.lot.ids[0]] }));
+        const shut = written(s).find((fact) => fact.kind === "close")!.fact_id;
+        writeDb(foreignStart(s, "after-ours", { seen: [shut], accepted: [shut] }));
+
+        expect(await branchesOf(s)).toMatchObject({ concurrent: [], awaiting: [], suspended: false });
+      });
+
+      test("a lot closed over there and started here goes on without a confirmation", async () => {
+        const s = await lotScenario();
+        writeDb(foreignStart(s, "ran-before"), foreignClose(s, "closed-before", { ref: "run-ran-before", parents: ["ran-before"] }));
+
+        expect((await send(s, 0, null)).body.delivery).toBe("sent");
+        const next = await send(s, 1, 1);
+        expect(next.body.delivery, JSON.stringify(next.body)).toBe("sent");
+        expect(await branchesOf(s)).toMatchObject({ concurrent: [], suspended: false });
+      });
+
+      test("a start observed over there and still open is seen by a start here, never accepted", async () => {
+        const s = await lotScenario();
+        writeDb(foreignStart(s, "still-open"));
+        await ok(confirmBranch(s, (await branchesOf(s)).digest));
+
+        expect((await send(s, 0, null)).body.delivery).toBe("sent");
+        const start = written(s).find((fact) => fact.kind === "start" && fact.origin_broker_id === brokerId) as LotStartFact;
+        expect(start.frontier).toEqual({ seen_facts: ["still-open"], accepted_closed_predecessors: [] });
       });
 
       test("a lot holding more heads than one fact may cite takes no start", async () => {

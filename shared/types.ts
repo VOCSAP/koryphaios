@@ -2348,7 +2348,8 @@ export type AtomicDispatchRefusal =
   | "lot_execution_grantee"
   | "lot_execution_controller"
   | "lot_execution_stale"
-  | "lot_execution_replica";
+  | "lot_execution_replica"
+  | "lot_execution_concurrent";
 
 /** What the broker recorded for one operation; `unknown` is never stored. */
 export type AtomicDispatchOutcome =

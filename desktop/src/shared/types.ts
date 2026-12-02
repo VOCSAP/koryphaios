@@ -1562,6 +1562,7 @@ export type LotGestureCode =
   | 'lot_execution_controller'
   | 'lot_execution_stale'
   | 'lot_execution_replica'
+  | 'lot_execution_concurrent'
   | 'lot_frontier_too_wide'
   | 'lot_broker_mismatch'
   | 'no_lead'

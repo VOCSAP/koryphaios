@@ -192,6 +192,19 @@ export interface RoadmapLotQueuedCard {
   dispatch_state_tag: string;
 }
 
+/** The executions of a lot this broker cannot order, from the facts it holds of it. */
+export interface RoadmapLotBranches {
+  /** Executions that neither follow nor precede some other one. */
+  concurrent: string[];
+  /** Executions resting on a fact not held: nothing is concluded of them, and they hold every send back. */
+  awaiting: string[];
+  /** What a confirmation signs: the executions of other brokers this one cannot order. */
+  digest: string;
+  confirmed: boolean;
+  /** No send of the lot goes: concurrent executions the operator has not confirmed, or one awaiting. */
+  suspended: boolean;
+}
+
 export interface RoadmapLotExecutionStateResponse {
   lot_id: string;
   /** What a start signs: the lot's last closed epoch, 0 when none. */
@@ -201,6 +214,8 @@ export interface RoadmapLotExecutionStateResponse {
   queue: RoadmapLotQueuedCard[];
   /** What an order of the lot signs; absent from a broker without the order route. */
   queue_rev?: number;
+  /** Absent from a broker without offline lots. */
+  branches?: RoadmapLotBranches;
 }
 
 /**
@@ -256,6 +271,18 @@ export interface RoadmapLotRemoveSendResponse {
   lot_id: string;
   card_id: string;
   settled: number;
+}
+
+/** The operator lets a lot go on beside the executions of other brokers it read: refused once the digest moved. */
+export interface RoadmapLotConfirmBranchRequest extends RoadmapLotExecutionGesture {
+  project_key: string;
+  lot_id: string;
+  digest: string;
+}
+
+export interface RoadmapLotConfirmBranchResponse {
+  lot_id: string;
+  digest: string;
 }
 
 export interface RoadmapLotMoveRequest extends RoadmapLotAuthorFields, RoadmapLotMove {

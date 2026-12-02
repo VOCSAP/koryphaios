@@ -54,6 +54,7 @@ const BROKER_CODES: Record<BrokerLotCode, LotGestureCode> = {
   lot_execution_controller: 'lot_execution_controller',
   lot_execution_stale: 'lot_execution_stale',
   lot_execution_replica: 'lot_execution_replica',
+  lot_execution_concurrent: 'lot_execution_concurrent',
   lot_frontier_too_wide: 'lot_frontier_too_wide',
   lot_broker_mismatch: 'lot_broker_mismatch'
 }

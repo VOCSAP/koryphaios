@@ -1160,6 +1160,7 @@ test("every lot route answers a refusal with a stable code", async () => {
     ["execution/state", { ...base, lot_id: "no-such-lot" }, 404, "lot_unknown"],
     ["execution/resume", { ...base, broker_id, expected_epoch: 0 }, 400, "lot_invalid_request"],
     ["execution/close", { ...base, broker_id, expected_epoch: 1 }, 409, "lot_execution_not_started"],
+    ["execution/confirm-branch", { ...base, broker_id, digest: "not a digest" }, 400, "lot_invalid_request"],
     ["execution/remove-send", { ...base, broker_id, lot_id: "default", expected_epoch: 0, card_id: "x" }, 404, "lot_unknown_send"],
   ];
   const source = readFileSync(join(import.meta.dir, "..", "broker.ts"), "utf8");

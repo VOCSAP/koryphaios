@@ -2515,6 +2515,24 @@ test(
 );
 
 test(
+  "a replica cut off from the principal starts a lot and sends its next wave: no network alone holds a lot back",
+  async () => {
+    forgetGestures();
+    const world = await sendWorld(replica, "started cut off", "sent cut off");
+    const [first, second] = world.cards as [string, string];
+
+    await whileCutOff(async () => {
+      const started = await sendCards(replica, world, [first], null);
+      expect(started.body.delivery, JSON.stringify(started.body)).toBe("sent");
+      const next = await sendCards(replica, world, [second], 1);
+      expect(next.body.delivery, JSON.stringify(next.body)).toBe("sent");
+    });
+    expect((await closeOnReplica(world.lot, [first, second])).error).toBeUndefined();
+  },
+  SLOW
+);
+
+test(
   "a send whose journal entry cannot be written is refused whole",
   async () => {
     forgetGestures();
