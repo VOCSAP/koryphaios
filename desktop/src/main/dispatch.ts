@@ -772,7 +772,7 @@ export interface BarrierSource {
   state: (
     lotId: string,
     signal: AbortSignal
-  ) => Promise<Pick<RoadmapLotExecutionStateResponse, 'open_sends' | 'execution' | 'queue'>>
+  ) => Promise<Pick<RoadmapLotExecutionStateResponse, 'open_sends' | 'execution' | 'queue' | 'branches'>>
   /** Archived cards included. */
   list: (signal: AbortSignal) => Promise<RoadmapItem[]>
   /** Read for the journal lines of a named lot alone. */
@@ -788,9 +788,12 @@ export function waitingSends(openSends: RoadmapLotOpenSend[], items: RoadmapItem
 /** Under the watch interval, so a broker that stops answering costs one tick. */
 const BARRIER_READ_TIMEOUT_MS = 10_000
 
+const BRANCHES_UNCONFIRMED = 'the lot also ran on another broker and the operator has not confirmed the branch'
+
 interface BarrierRead {
   openSends: RoadmapLotOpenSend[]
   execution: RoadmapLotExecutionStateResponse['execution']
+  branches: RoadmapLotExecutionStateResponse['branches']
   /** Queued as the lot read here orders them. */
   items: RoadmapItem[]
 }
@@ -799,11 +802,12 @@ interface BarrierRead {
 async function readBarrier(source: BarrierSource, lotId: string, signal: AbortSignal): Promise<BarrierRead | null> {
   if ((await source.capability(signal))?.lots !== 1) return null
   // Sends before cards: a card sent after an older list would read as absent.
-  const { open_sends, execution, queue } = await source.state(lotId, signal)
+  const { open_sends, execution, queue, branches } = await source.state(lotId, signal)
   const items = await source.list(signal)
   return {
     openSends: open_sends,
     execution,
+    branches,
     items: isNamedRoadmapLot(lotId) ? overlayLotQueue(items, queue) : items
   }
 }
@@ -918,6 +922,8 @@ interface LotBarrier {
   tracked: number
   ticking: boolean
   blockers: string
+  // The last read found the lot suspended by branches of other brokers; told once, not on every tick.
+  suspended: boolean
   failures: ReturnType<typeof createFailureReporter>
 }
 
@@ -953,6 +959,7 @@ export function createDispatchWatcher(deps: DispatchWatcherDeps): DispatchWatche
       tracked: 0,
       ticking: false,
       blockers: '',
+      suspended: false,
       failures: createFailureReporter((e) => reportFailure(lotId, e))
     }
     barriers.set(lotId, barrier)
@@ -1054,7 +1061,7 @@ export function createDispatchWatcher(deps: DispatchWatcherDeps): DispatchWatche
     suspensionTraced = false
     // A send tracked during this read may be missing from it.
     if (barrier.tracked !== trackedBefore) return
-    const { openSends, execution, items } = answer
+    const { openSends, execution, items, branches } = answer
     const byId = new Map(items.map((i) => [i.id, i]))
     const blocking = waitingSends(openSends, items)
     const blockingIds = new Set(blocking.map((s) => s.card_id))
@@ -1078,8 +1085,14 @@ export function createDispatchWatcher(deps: DispatchWatcherDeps): DispatchWatche
     barrier.blockers = blockers
     const say = speaker(lotId, source)
     for (const line of lines) await say(line)
-    // A named lot that is interrupted, closed or held by another window is the operator's to move.
-    if (isNamedRoadmapLot(lotId) && !(execution?.state === 'running' && execution.held_by_window === true)) {
+    const suspended = isNamedRoadmapLot(lotId) && branches?.suspended === true
+    if (suspended && !barrier.suspended) await say(`wave barrier: advance held, ${BRANCHES_UNCONFIRMED}`)
+    barrier.suspended = suspended
+    if (suspended) {
+      // Read again on every tick, so that the confirmation lets the head go without a gesture of its own.
+      barrier.pending = firstQueued(items) !== null
+    } else if (isNamedRoadmapLot(lotId) && !(execution?.state === 'running' && execution.held_by_window === true)) {
+      // Interrupted, closed or held by another window: the operator's to move.
       barrier.pending = false
     } else {
       await advance(lotId, barrier, items, released.length > 0, say)
@@ -1494,6 +1507,7 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
       if (!manual && state.execution?.state !== 'running') {
         return refuse('lot_execution_interrupted', 'its execution is interrupted until the operator resumes it')
       }
+      if (state.execution && state.branches?.suspended === true) return refuse('lot_execution_concurrent', BRANCHES_UNCONFIRMED)
       const lot: AtomicDispatchLot = state.execution
         ? { lot_id: lotId, epoch: state.execution.epoch }
         : { lot_id: lotId, epoch: null, closed_epoch: state.closed_epoch }

@@ -136,7 +136,7 @@ test('a paired phone reads the lots and reaches no gesture on one', () => {
     .map((s) => s.channel)
     .filter((ch) => ch.startsWith('roadmapLot:'))
   const reads = ['roadmapLot:list', 'roadmapLot:state']
-  expect(lotChannels).toEqual(expect.arrayContaining([...reads, 'roadmapLot:dispatch', 'roadmapLot:delete']))
+  expect(lotChannels).toEqual(expect.arrayContaining([...reads, 'roadmapLot:dispatch', 'roadmapLot:delete', 'roadmapLot:confirm-branch']))
   expect(lotChannels.filter((ch) => !REMOTE_BLOCKED_CHANNELS.has(ch)).sort()).toEqual(reads)
 })
 

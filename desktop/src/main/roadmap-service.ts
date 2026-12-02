@@ -18,6 +18,8 @@ import type {
 import {
   ROADMAP_LOT_COLOR_COUNT,
   type RoadmapLot,
+  type RoadmapLotBranches,
+  type RoadmapLotConfirmBranchResponse,
   type RoadmapLotExecutionStateResponse,
   type RoadmapLotExecutionView,
   type RoadmapLotListResponse,
@@ -777,6 +779,29 @@ function lotOpenSend(s: Record<string, unknown>): RoadmapLotOpenSend | null {
   }
 }
 
+/** What a branch confirmation signs: the sha-256 the broker read, in lowercase hex. */
+export const LOT_BRANCH_DIGEST = /^[0-9a-f]{64}$/
+
+const textList = (v: unknown): string[] | null => (Array.isArray(v) && v.every(isText) ? v : null)
+
+function lotBranches(raw: unknown): RoadmapLotBranches | null {
+  const b = recordOf(raw)
+  const concurrent = b ? textList(b.concurrent) : null
+  const awaiting = b ? textList(b.awaiting) : null
+  if (
+    !b ||
+    !concurrent ||
+    !awaiting ||
+    typeof b.digest !== 'string' ||
+    !LOT_BRANCH_DIGEST.test(b.digest) ||
+    typeof b.confirmed !== 'boolean' ||
+    typeof b.suspended !== 'boolean'
+  ) {
+    return null
+  }
+  return { concurrent, awaiting, digest: b.digest, confirmed: b.confirmed, suspended: b.suspended }
+}
+
 function lotQueuedCard(q: Record<string, unknown>): RoadmapLotQueuedCard | null {
   if (
     !isText(q.card_id) ||
@@ -823,6 +848,7 @@ export async function fetchLotExecutionState(
   const openSends = res ? wholeList(res.open_sends, lotOpenSend) : null
   const queue = res ? wholeList(res.queue, lotQueuedCard) : null
   const queueRev = res?.queue_rev
+  const branches = res && res.branches !== undefined ? lotBranches(res.branches) : undefined
   if (
     !res ||
     res.lot_id !== lotId ||
@@ -830,7 +856,8 @@ export async function fetchLotExecutionState(
     (res.execution !== null && !execution) ||
     !openSends ||
     !queue ||
-    (queueRev !== undefined && !isCount(queueRev, 0))
+    (queueRev !== undefined && !isCount(queueRev, 0)) ||
+    branches === null
   ) {
     throw new Error(`${path}: the answer for lot "${lotId}" is not readable`)
   }
@@ -840,7 +867,8 @@ export async function fetchLotExecutionState(
     execution,
     open_sends: openSends,
     queue,
-    ...(queueRev === undefined ? {} : { queue_rev: queueRev })
+    ...(queueRev === undefined ? {} : { queue_rev: queueRev }),
+    ...(branches === undefined ? {} : { branches })
   }
 }
 
@@ -1075,6 +1103,23 @@ export async function removeLotSend(
       res.card_id === request.cardId && isCount(res.settled, 1)
         ? { lot_id: request.lotId, card_id: request.cardId, settled: res.settled }
         : null
+  )
+}
+
+/**
+ * Lets a lot go on beside the executions of other brokers, as the operator read them: `digest` is the one of the
+ * state he was shown, never one read here, and the broker refuses it once it moved.
+ */
+export async function confirmLotBranch(
+  endpoint: BrokerEndpoint,
+  request: { projectKey: string; lotId: string; digest: string }
+): Promise<RoadmapLotConfirmBranchResponse> {
+  return lotGesture(
+    endpoint,
+    '/roadmap/lot/execution/confirm-branch',
+    request.lotId,
+    { project_key: request.projectKey, digest: request.digest },
+    (res) => (res.digest === request.digest ? { lot_id: request.lotId, digest: request.digest } : null)
   )
 }
 

@@ -1529,6 +1529,17 @@ export interface RoadmapLotState {
   queue: RoadmapLotQueuedCard[]
   /** What an order of the lot signs; absent from a broker without the order route. */
   queue_rev?: number
+  /** Absent from a broker without offline lots. */
+  branches?: RoadmapLotBranches
+}
+
+/** The executions of a lot this broker cannot order; `digest` is what a confirmation signs. */
+export interface RoadmapLotBranches {
+  concurrent: string[]
+  awaiting: string[]
+  digest: string
+  confirmed: boolean
+  suspended: boolean
 }
 
 /**
@@ -2725,6 +2736,8 @@ export interface DeckApi {
   ): Promise<LotGestureResult<{ settled: string[] }>>
   /** Sets one card's open send aside; epoch 0 on the default queue. */
   roadmapLotRemoveSend(lotId: string, expectedEpoch: number, cardId: string): Promise<LotGestureResult<{ settled: number }>>
+  /** Lets a lot go on beside the executions of other brokers; `digest` is the one of the state the operator read. */
+  roadmapLotConfirmBranch(lotId: string, digest: string): Promise<LotGestureResult<{ digest: string }>>
   /** Sends the lot's head wave to the lead, starting its execution when none is open. */
   roadmapLotDispatch(lotId: string): Promise<DispatchResult>
   /** Context wand (PLAN C21): read-only haiku pass drafting the context field. */

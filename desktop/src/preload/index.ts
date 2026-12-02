@@ -196,6 +196,8 @@ const api: DeckApi = {
     ipcRenderer.invoke('roadmapLot:close-execution', lotId, expectedEpoch, confirmCardIds),
   roadmapLotRemoveSend: (lotId: string, expectedEpoch: number, cardId: string) =>
     ipcRenderer.invoke('roadmapLot:remove-send', lotId, expectedEpoch, cardId),
+  roadmapLotConfirmBranch: (lotId: string, digest: string) =>
+    ipcRenderer.invoke('roadmapLot:confirm-branch', lotId, digest),
   roadmapLotDispatch: (lotId: string) => ipcRenderer.invoke('roadmapLot:dispatch', lotId),
   roadmapWand: (draft) => ipcRenderer.invoke('roadmap:wand', draft),
   roadmapStop: (id: string) => ipcRenderer.invoke('roadmap:stop', id),

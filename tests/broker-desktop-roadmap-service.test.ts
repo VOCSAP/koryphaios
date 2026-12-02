@@ -1309,6 +1309,46 @@ test("fetchLotExecutionState keeps the queue revision an order signs", async () 
   expect(answer as unknown).toEqual({ ...REGISTER_ANSWER, queue_rev: 0 });
 });
 
+const BRANCHES = {
+  concurrent: ["run-a", "run-b"],
+  awaiting: ["run-c"],
+  digest: "0f".repeat(32),
+  confirmed: false,
+  suspended: true
+};
+
+test("fetchLotExecutionState keeps the branches a broker with offline lots tells of the lot", async () => {
+  const { answer } = await readRegisterFrom({ ...REGISTER_ANSWER, branches: BRANCHES });
+  expect(answer as unknown).toEqual({ ...REGISTER_ANSWER, branches: BRANCHES });
+  const confirmed = { ...BRANCHES, concurrent: [], awaiting: [], confirmed: true, suspended: false };
+  expect(((await readRegisterFrom({ ...REGISTER_ANSWER, branches: confirmed })).answer as { branches: unknown }).branches).toEqual(confirmed);
+});
+
+test("fetchLotExecutionState keeps no branches a broker did not tell", async () => {
+  const { answer } = await readRegisterFrom(REGISTER_ANSWER);
+  expect(answer).not.toHaveProperty("branches");
+});
+
+test.each<[string, unknown]>([
+  ["a null object", null],
+  ["a list", []],
+  ["no digest", { ...BRANCHES, digest: undefined }],
+  ["a digest of 63 characters", { ...BRANCHES, digest: BRANCHES.digest.slice(1) }],
+  ["a digest in capitals", { ...BRANCHES, digest: BRANCHES.digest.toUpperCase() }],
+  ["a digest that is not hex", { ...BRANCHES, digest: "g".repeat(64) }],
+  ["a textual suspension flag", { ...BRANCHES, suspended: "true" }],
+  ["a numeric confirmation flag", { ...BRANCHES, confirmed: 1 }],
+  ["no suspension flag", { ...BRANCHES, suspended: undefined }],
+  ["no list of concurrent executions", { ...BRANCHES, concurrent: undefined }],
+  ["a concurrent execution that is no text", { ...BRANCHES, concurrent: ["run-a", 3] }],
+  ["an awaiting execution that is empty", { ...BRANCHES, awaiting: [""] }],
+  ["an awaiting list that is a text", { ...BRANCHES, awaiting: "run-c" }]
+])("fetchLotExecutionState rejects an answer with branches made of %s as a whole", async (_name, branches) => {
+  const { answer } = await readRegisterFrom({ ...REGISTER_ANSWER, branches });
+  expect(answer).toBeInstanceOf(Error);
+  expect((answer as Error).message).toContain("is not readable");
+});
+
 const sendsWith = (bad: unknown) => ({ ...REGISTER_ANSWER, open_sends: [REGISTER_SEND, bad] });
 
 test.each<[string, unknown]>([
@@ -1362,6 +1402,30 @@ test("each broker read the Deck lends the watcher rejects when the broker refuse
     await expect(source.state("default", signal)).rejects.toThrow("refused");
     await expect(source.list(signal)).rejects.toThrow("refused");
     await expect(source.lotName("lot-1", signal)).rejects.toThrow("refused");
+  } finally {
+    stub.stop(true);
+  }
+});
+
+test("the read the Deck lends the watcher carries the branches, and rejects a suspension flag that is text", async () => {
+  let branches: unknown = BRANCHES;
+  const stub = Bun.serve({ port: 0, fetch: () => Response.json({ ...REGISTER_ANSWER, branches }) });
+  try {
+    const source = deckWatcherDeps({
+      endpoint: () => ({ url: `http://127.0.0.1:${stub.port}`, token: null }),
+      projectKey: () => "p",
+      window: () => null,
+      dispatch: async () => ({ sent: false }),
+      journal: { add: () => {} },
+      warn: () => {},
+      reportError: () => {},
+      traceError: () => {}
+    }).openRead();
+    const { signal } = new AbortController();
+    expect((await source.state("lot-1", signal)).branches).toEqual(BRANCHES);
+
+    branches = { ...BRANCHES, suspended: "true" };
+    await expect(source.state("lot-1", signal)).rejects.toThrow("is not readable");
   } finally {
     stub.stop(true);
   }

@@ -52,6 +52,7 @@ test("a lot request answered with a lot code says that nothing ran and why", () 
     ["lot_execution_not_started", "the execution it was made to is closed"],
     ["lot_execution_stale", "a new execution replaced the one it was made to"],
     ["lot_execution_interrupted", "the execution is interrupted until the operator resumes it"],
+    ["lot_execution_concurrent", "the lot also ran on another broker and the operator has not confirmed the branch"],
     ["lot_execution_held", "the broker refused it"],
   ] as const) {
     const text = renderDispatchOutcome({ ...request({ cards: [], note: code }), lot_id: "lot-7" });

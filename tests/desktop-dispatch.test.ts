@@ -2940,6 +2940,46 @@ test.each([true, false])("a dispatch of a lot under execution (manual: %p) sends
   expect(posted.map((p) => p.intent.lot)).toEqual([{ lot_id: LOT, epoch: 4 }]);
 });
 
+const SUSPENDED = {
+  concurrent: ["run-a", "run-b"],
+  awaiting: [] as string[],
+  digest: "a".repeat(64),
+  confirmed: false,
+  suspended: true
+};
+
+test.each([true, false])(
+  "a dispatch of a lot under execution whose branches are suspended (manual: %p) is refused before any send",
+  async (manual) => {
+    const { port, posted } = lotPort([(_a, i) => sentOf(i)]);
+    const h = lotDispatch(port, lotState({ execution: openExecution(4), branches: SUSPENDED }));
+    expect(await h.dispatcher.dispatch(manual, LOT)).toEqual({
+      sent: false,
+      delivery: "not-sent",
+      reason: "lot_execution_concurrent"
+    });
+    expect(posted).toEqual([]);
+    expect(h.journal).toEqual([
+      `lot "${LOT}" not sent: the lot also ran on another broker and the operator has not confirmed the branch`
+    ]);
+    expect(h.tracked).toEqual([]);
+  }
+);
+
+test("a dispatch of a lot under execution whose branches are confirmed sends under its open epoch", async () => {
+  const { port, posted } = lotPort([(_a, i) => sentOf(i)]);
+  const h = lotDispatch(port, lotState({ execution: openExecution(4), branches: { ...SUSPENDED, confirmed: true, suspended: false } }));
+  await h.dispatcher.dispatch(true, LOT);
+  expect(posted.map((p) => p.intent.lot)).toEqual([{ lot_id: LOT, epoch: 4 }]);
+});
+
+test("a start beside a suspended branch is left to the broker, which judges it alone", async () => {
+  const { port, posted } = lotPort([(_a, i) => notSentOf(i, "lot_execution_concurrent")]);
+  const h = lotDispatch(port, lotState({ execution: null, branches: SUSPENDED }));
+  expect(await h.dispatcher.dispatch(true, LOT)).toMatchObject({ sent: false, reason: "lot_execution_concurrent" });
+  expect(posted.map((p) => p.intent.lot)).toEqual([{ lot_id: LOT, epoch: null, closed_epoch: 3 }]);
+});
+
 test("an automatic dispatch never starts a lot", async () => {
   const { port, posted } = lotPort([]);
   const h = lotDispatch(port);
@@ -3538,6 +3578,7 @@ function lotWorld(readTimeoutMs?: number) {
     queue: [rankOf(NAMED_FIRST, 1), rankOf(NAMED_SECOND, 2)],
     cards: [NAMED_FIRST, NAMED_SECOND, OLD_SEND] as RoadmapItem[],
     capable: true,
+    branches: undefined as RoadmapLotExecutionStateResponse["branches"],
     failure: null as Error | null,
     gate: null as Promise<void> | null,
     onRead: () => {}
@@ -3545,7 +3586,12 @@ function lotWorld(readTimeoutMs?: number) {
   const log = { sent: [] as string[], journal: [] as string[], traced: [] as string[], reads: [] as string[] };
   const stateOf = (lotId: string) =>
     lotId === LOT
-      ? lotState({ execution: broker.execution, open_sends: [...broker.open], queue: [...broker.queue] })
+      ? lotState({
+          execution: broker.execution,
+          open_sends: [...broker.open],
+          queue: [...broker.queue],
+          ...(broker.branches ? { branches: broker.branches } : {})
+        })
       : lotState({ lot_id: lotId, queue: [] });
   const list = async () => broker.cards.map((c) => ({ ...c }));
   const { port } = lotPort([]);
@@ -3694,6 +3740,41 @@ test("an execution closed between the watcher's read and its dispatch is not sta
   await w.watcher.tick();
   expect(w.log.sent).toEqual([FIRST_ID]);
   expect(w.log.journal).toContain(`${LOT_TAG} not sent: only the operator starts a lot`);
+});
+
+const SUSPENSION_LINE = "wave barrier: advance held, the lot also ran on another broker and the operator has not confirmed the branch";
+
+test("a lot whose branches are suspended is not advanced, still releases its settled sends and says why once", async () => {
+  const w = lotWorld();
+  await w.dispatcher.dispatch(true, LOT);
+  await w.watcher.tick();
+  w.broker.branches = SUSPENDED;
+  w.settle(FIRST_ID);
+  await w.watcher.tick();
+  await w.watcher.tick();
+  await w.watcher.tick();
+
+  expect(w.log.sent).toEqual([FIRST_ID]);
+  expect(w.log.journal).toContain(`${LOT_TAG}: dispatched item done: "Named first"`);
+  expect(w.log.journal.filter((line) => line.includes(SUSPENSION_LINE))).toHaveLength(1);
+  expect(w.log.journal.filter((line) => line.includes(" not sent: "))).toEqual([]);
+
+  w.broker.branches = { ...SUSPENDED, confirmed: true, suspended: false };
+  await w.watcher.tick();
+  expect(w.log.sent).toEqual([FIRST_ID, SECOND_ID]);
+});
+
+test("a lot whose branches are not suspended, or not told, advances as before", async () => {
+  for (const branches of [undefined, { ...SUSPENDED, concurrent: [], suspended: false }]) {
+    const w = lotWorld();
+    w.broker.branches = branches;
+    await w.dispatcher.dispatch(true, LOT);
+    await w.watcher.tick();
+    w.settle(FIRST_ID);
+    await w.watcher.tick();
+    expect(w.log.sent).toEqual([FIRST_ID, SECOND_ID]);
+    expect(w.log.journal.filter((line) => line.includes(SUSPENSION_LINE))).toEqual([]);
+  }
 });
 
 test("a lot never sent nor requested is not read by the watcher, nor started", async () => {

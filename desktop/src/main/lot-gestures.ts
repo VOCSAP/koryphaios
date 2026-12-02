@@ -4,8 +4,10 @@ import type { BrokerEndpoint } from './broker-client'
 import { oneLine, windowRunRef } from './dispatch'
 import { validateReorderWaves } from './roadmap-reorder-validate'
 import {
+  LOT_BRANCH_DIGEST,
   RoadmapRequestError,
   closeLotExecution,
+  confirmLotBranch,
   createRoadmapLot,
   deleteRoadmapLot,
   fetchLotExecutionState,
@@ -106,6 +108,8 @@ export interface LotGestures {
     confirmCardIds: unknown
   ) => Promise<LotGestureResult<{ settled: string[] }>>
   removeSend: (lotId: unknown, expectedEpoch: unknown, cardId: unknown) => Promise<LotGestureResult<{ settled: number }>>
+  /** `digest` is the one of the branch state the operator read. */
+  confirmBranch: (lotId: unknown, digest: unknown) => Promise<LotGestureResult<{ digest: string }>>
   dispatch: (lotId: unknown) => Promise<DispatchResult>
 }
 
@@ -139,6 +143,9 @@ const idList = (v: unknown): string[] =>
 
 const countArg = (v: unknown, min: number): number =>
   typeof v === 'number' && Number.isSafeInteger(v) && v >= min ? v : invalid(`an integer of at least ${min} is required`)
+
+const digestArg = (v: unknown): string =>
+  typeof v === 'string' && LOT_BRANCH_DIGEST.test(v) ? v : invalid('the digest of a branch state is 64 lowercase hex characters')
 
 function nameArg(v: unknown): string {
   const name = typeof v === 'string' && oneLine(v) === v ? v.trim() : ''
@@ -292,6 +299,13 @@ export function createLotGestures(deps: LotGestureDeps): LotGestures {
         const { settled } = await removeLotSend(endpoint, { projectKey, ...request })
         return { settled }
       }),
+    confirmBranch: (lotId, digest) =>
+      attempt('confirm branch', lotId, async () => {
+        const request = { lotId: namedLot(lotId), digest: digestArg(digest) }
+        const { endpoint, projectKey } = deps.open()
+        const { digest: confirmed } = await confirmLotBranch(endpoint, { projectKey, ...request })
+        return { digest: confirmed }
+      }),
     dispatch: async (lotId) => {
       if (!isId(lotId) || !isNamedRoadmapLot(lotId)) {
         deps.trace('lot dispatch refused: lot_invalid_request', new Error('a lot id other than the default one is required'))
@@ -316,5 +330,6 @@ export function registerLotChannels(
   regHandle('roadmapLot:resume', (_e, lotId, epoch) => lots.resume(lotId, epoch))
   regHandle('roadmapLot:close-execution', (_e, lotId, epoch, confirmed) => lots.closeExecution(lotId, epoch, confirmed))
   regHandle('roadmapLot:remove-send', (_e, lotId, epoch, cardId) => lots.removeSend(lotId, epoch, cardId))
+  regHandle('roadmapLot:confirm-branch', (_e, lotId, digest) => lots.confirmBranch(lotId, digest))
   regHandle('roadmapLot:dispatch', (_e, lotId) => lots.dispatch(lotId))
 }

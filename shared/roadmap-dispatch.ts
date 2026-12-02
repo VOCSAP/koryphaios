@@ -43,6 +43,7 @@ const LOT_NOTHING_RAN: Record<string, string> = {
   lot_execution_not_started: "the execution it was made to is closed",
   lot_execution_stale: "a new execution replaced the one it was made to",
   lot_execution_interrupted: "the execution is interrupted until the operator resumes it",
+  lot_execution_concurrent: "the lot also ran on another broker and the operator has not confirmed the branch",
 };
 
 export function renderDispatchOutcome(request: DispatchRequest): string {

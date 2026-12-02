@@ -88,6 +88,7 @@ export const COMPANION_MANIFEST = {
   roadmapLotResume: { kind: 'invoke', channel: 'roadmapLot:resume' },
   roadmapLotCloseExecution: { kind: 'invoke', channel: 'roadmapLot:close-execution' },
   roadmapLotRemoveSend: { kind: 'invoke', channel: 'roadmapLot:remove-send' },
+  roadmapLotConfirmBranch: { kind: 'invoke', channel: 'roadmapLot:confirm-branch' },
   roadmapLotDispatch: { kind: 'invoke', channel: 'roadmapLot:dispatch' },
   roadmapWand: { kind: 'invoke', channel: 'roadmap:wand' },
   roadmapStop: { kind: 'invoke', channel: 'roadmap:stop' },
@@ -567,6 +568,7 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   'roadmapLot:resume': 3,
   'roadmapLot:close-execution': 3,
   'roadmapLot:remove-send': 3,
+  'roadmapLot:confirm-branch': 3,
   'roadmapLot:dispatch': 3,
 
   'config:set': 3,

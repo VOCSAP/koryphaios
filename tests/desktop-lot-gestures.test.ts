@@ -27,8 +27,11 @@ const ANSWERS: Record<string, unknown> = {
   "/roadmap/lot/order": { lot_id: "lot-1", queue_rev: 3, items: [] },
   "/roadmap/lot/execution/resume": { lot_id: "lot-1", epoch: 5 },
   "/roadmap/lot/execution/close": { lot_id: "lot-1", settled: ["card-1"] },
-  "/roadmap/lot/execution/remove-send": { lot_id: "lot-1", card_id: "card-1", settled: 1 }
+  "/roadmap/lot/execution/remove-send": { lot_id: "lot-1", card_id: "card-1", settled: 1 },
+  "/roadmap/lot/execution/confirm-branch": { lot_id: "lot-1", digest: "ab".repeat(32) }
 };
+
+const DIGEST = "ab".repeat(32);
 
 const BROKER_ID = "broker-under-test";
 const HEALTH = {
@@ -121,6 +124,12 @@ const CHANNELS: [string, unknown[], string, Record<string, unknown>][] = [
     ["default", 0, "card-1"],
     "/roadmap/lot/execution/remove-send",
     { lot_id: "default", expected_epoch: 0, card_id: "card-1", broker_id: BROKER_ID }
+  ],
+  [
+    "roadmapLot:confirm-branch",
+    ["lot-1", DIGEST],
+    "/roadmap/lot/execution/confirm-branch",
+    { lot_id: "lot-1", digest: DIGEST, project_key: "project", broker_id: BROKER_ID }
   ]
 ];
 
@@ -143,7 +152,8 @@ test.each(CHANNELS)("%s carries the renderer's own arguments to its route", asyn
 test.each([
   ["resume", (g: LotGestures) => g.resume("lot-1", 4)],
   ["close-execution", (g: LotGestures) => g.closeExecution("lot-1", 4, undefined)],
-  ["remove-send", (g: LotGestures) => g.removeSend("lot-1", 4, "card-1")]
+  ["remove-send", (g: LotGestures) => g.removeSend("lot-1", 4, "card-1")],
+  ["confirm-branch", (g: LotGestures) => g.confirmBranch("lot-1", DIGEST)]
 ])("a %s to a broker that names no id is not sent", async (_name, gesture) => {
   health = {};
   expect(await gesture(harness().gestures)).toEqual({ ok: false, code: "failed" });
@@ -183,6 +193,35 @@ test("a resume takes its project, target, group and run from main, whatever else
     group_secret_hash: "secret-hash",
     run_ref: "run-of-this-window"
   });
+});
+
+test("a confirmation signs the digest the renderer read, and takes its project and broker from main", async () => {
+  const handler = channels(harness().gestures).get("roadmapLot:confirm-branch")!;
+  expect(await handler(null, "lot-1", DIGEST, { project_key: "other", broker_id: "forged", digest: "0".repeat(64) })).toEqual({
+    ok: true,
+    digest: DIGEST
+  });
+  expect(requests).toHaveLength(1);
+  expect(requests[0]!.body).toMatchObject({ by: "deck", project_key: "project", broker_id: BROKER_ID, lot_id: "lot-1", digest: DIGEST });
+});
+
+test("a confirmation names no run and reads no state: the digest alone is signed", async () => {
+  await harness().gestures.confirmBranch("lot-1", DIGEST);
+  expect(requests.map((r) => r.path)).toEqual(["/roadmap/lot/execution/confirm-branch"]);
+  expect(requests[0]!.body).not.toHaveProperty("run_ref");
+});
+
+test.each<[string, number, string]>([
+  ["a digest that moved since it was read", 409, "lot_execution_stale"],
+  ["a broker that is not the one the gesture was signed for", 409, "lot_broker_mismatch"]
+])("a confirmation refused for %s answers its code", async (_name, status, code) => {
+  respond = () => Response.json({ error: DETAIL, code }, { status });
+  expect(await harness().gestures.confirmBranch("lot-1", DIGEST)).toStrictEqual({ ok: false, code } as never);
+});
+
+test("a confirmation the broker answers with another digest is not taken as done", async () => {
+  respond = () => Response.json({ lot_id: "lot-1", digest: "cd".repeat(32) });
+  expect(await harness().gestures.confirmBranch("lot-1", DIGEST)).toEqual({ ok: false, code: "failed" });
 });
 
 test.each<[string, Parameters<typeof harness>[0], string]>([
@@ -321,7 +360,17 @@ test.each<[string, Call]>([
   ["a close of the default queue", (g) => g.closeExecution("default", 1, undefined)],
   ["a confirmation that is not a list", (g) => g.closeExecution("lot-1", 1, true)],
   ["a negative epoch of a send", (g) => g.removeSend("lot-1", -1, "card-1")],
-  ["a send of no card", (g) => g.removeSend("lot-1", 1, "")]
+  ["a send of no card", (g) => g.removeSend("lot-1", 1, "")],
+  ["a confirmation of the default queue", (g) => g.confirmBranch("default", DIGEST)],
+  ["a confirmation of a numeric lot", (g) => g.confirmBranch(7, DIGEST)],
+  ["a confirmation of no digest", (g) => g.confirmBranch("lot-1", undefined)],
+  ["a confirmation of an empty digest", (g) => g.confirmBranch("lot-1", "")],
+  ["a confirmation of a digest that is not text", (g) => g.confirmBranch("lot-1", 7)],
+  ["a confirmation of a digest of 63 characters", (g) => g.confirmBranch("lot-1", DIGEST.slice(1))],
+  ["a confirmation of a digest of 65 characters", (g) => g.confirmBranch("lot-1", `${DIGEST}a`)],
+  ["a confirmation of a digest in capitals", (g) => g.confirmBranch("lot-1", DIGEST.toUpperCase())],
+  ["a confirmation of a digest that is not hex", (g) => g.confirmBranch("lot-1", "g".repeat(64))],
+  ["a confirmation of a digest ending in a line feed", (g) => g.confirmBranch("lot-1", `${DIGEST.slice(1)}\n`)]
 ])("%s is refused main-side with no request", async (_name, call) => {
   const h = harness();
   expect(await call(h.gestures)).toEqual({ ok: false, code: "lot_invalid_request" });
