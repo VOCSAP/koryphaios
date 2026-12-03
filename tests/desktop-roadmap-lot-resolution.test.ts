@@ -1,0 +1,416 @@
+import { createHash } from "node:crypto";
+import { describe, expect, test } from "bun:test";
+import {
+  composeLotResolution,
+  type LotResolutionCard,
+  type LotResolutionChoice,
+  type LotResolutionComposition,
+  type LotResolutionRequest
+} from "../desktop/src/main/roadmap-lot-resolution.ts";
+import {
+  lotConflictChoices,
+  lotConflictModel,
+  type LotConflictBranch,
+  type LotConflictBranchLot,
+  type LotConflictCurrent,
+  type LotConflictInput,
+  type LotConflictSnapshot,
+  type LotEffectsReading
+} from "../desktop/src/shared/roadmap-lot-conflict.ts";
+import { canonicalLotResolution, normalizeWaves, validateResolution, type LotPlanCard } from "../shared/roadmap-lot-sync.ts";
+import { QUEUE_MUTATION_ID_REGEX } from "../shared/roadmap-lot-sync.ts";
+
+const PROJECT = "github.com/vocsap/demo";
+const L = "11111111-aaaa-4bbb-8ccc-222222222222";
+const M = "33333333-aaaa-4bbb-8ccc-444444444444";
+const OUTSIDE = "55555555-aaaa-4bbb-8ccc-666666666666";
+const CLOSED = "2026-12-01T10:00:00.000Z";
+
+const snapshot = (over: Partial<LotConflictSnapshot> = {}): LotConflictSnapshot => ({
+  name: "Release",
+  color: 2,
+  closed_at: null,
+  created_by: "deck",
+  created_at: "2026-11-01T10:00:00.000Z",
+  members: ["a", "b", "c"],
+  waves: [["a"], ["b"]],
+  execution_refs: [],
+  ...over
+});
+const shut = (over: Partial<LotConflictSnapshot> = {}) => snapshot({ closed_at: CLOSED, color: null, members: [], waves: [], ...over });
+const known = (held: LotConflictSnapshot) => ({ kind: "known" as const, upstream_rev: 3, snapshot: held });
+
+const held = (lot_id: string, now: LotConflictSnapshot | null, purged: string | null = null): LotConflictCurrent => ({
+  lot_id,
+  upstream_rev: lot_id === L ? 7 : 8,
+  queue_rev: 4,
+  snapshot: now,
+  purged: purged === null ? null : { closed_at: purged }
+});
+
+const offline = (proposed: LotConflictSnapshot, base: LotConflictSnapshot = snapshot(), lot_id = L): LotConflictBranchLot => ({
+  lot_id,
+  base: known(base),
+  proposed
+});
+
+interface World {
+  current: LotConflictCurrent[];
+  branch: LotConflictBranchLot[];
+  bases?: LotConflictInput["bases"];
+  cards?: Record<string, Partial<LotResolutionCard>>;
+  conflict_id?: string;
+  revision?: number;
+  effects?: LotEffectsReading;
+}
+
+const READ: LotEffectsReading = { kind: "read", effects: { facts_seq: 12, unreadable: 0, executions_total: 0, executions: [] } };
+
+/** Cards default to the lot whose snapshot holds them, else to no lot, open and active. */
+function world(over: World): LotResolutionRequest {
+  const branches: LotConflictBranch[] = [
+    { kind: "mutation", replica_id: "replica-0001", mutation_id: "mutation-0001", proposal: "replayed", lots: over.branch }
+  ];
+  const cards = new Map<string, LotResolutionCard>();
+  const mentioned = [
+    ...over.current.flatMap((lot) => lot.snapshot?.members ?? []),
+    ...over.branch.flatMap((lot) => [...(lot.proposed?.members ?? []), ...(lot.base?.kind === "known" ? lot.base.snapshot.members : [])])
+  ];
+  for (const id of [...mentioned, ...Object.keys(over.cards ?? {})]) {
+    const lot_id = over.current.find((lot) => lot.snapshot?.members.includes(id))?.lot_id ?? null;
+    cards.set(id, { lot_id, terminal: false, inactive: false, ...over.cards?.[id] });
+  }
+  const input: LotConflictInput = {
+    conflict_id: over.conflict_id ?? "conflict-0001",
+    project_key: PROJECT,
+    revision: over.revision ?? 2,
+    lot_ids: over.current.map((lot) => lot.lot_id),
+    card_ids: [...new Set(mentioned)],
+    reasons: ["waves"],
+    state: "open",
+    merged_into: null,
+    resolution_id: null,
+    bases: over.bases ?? over.branch.map((lot) => ({ lot_id: lot.lot_id, base: lot.base })),
+    branches,
+    unreadable: 0,
+    current: over.current,
+    default_queue_rev: 9
+  };
+  const effects = over.effects ?? READ;
+  const model = lotConflictModel(input, effects);
+  return {
+    input,
+    model,
+    choices: lotConflictChoices(model),
+    choice: { kind: "keep" },
+    cards,
+    broker_id: "broker-principal-0001",
+    seen: { revision: input.revision, facts_seq: effects.kind === "read" ? effects.effects.facts_seq : null }
+  };
+}
+
+const compose = (request: LotResolutionRequest, choice: LotResolutionChoice, over: Partial<LotResolutionRequest> = {}) =>
+  composeLotResolution({ ...request, choice, ...over });
+
+const plan = (lot: LotConflictSnapshot) => ({
+  name: lot.name,
+  color: lot.color,
+  closed_at: lot.closed_at,
+  members: [...lot.members].sort(),
+  waves: normalizeWaves(lot.waves)
+});
+
+function accepted(request: LotResolutionRequest, composition: LotResolutionComposition) {
+  if (!composition.ok) throw new Error(JSON.stringify(composition.refusal));
+  const { body, writes, restored } = composition;
+  const { input, cards } = request;
+  canonicalLotResolution(body);
+  expect(body.resolution_id).toMatch(QUEUE_MUTATION_ID_REGEX);
+  const rank = (id: string): number | null => {
+    for (const lot of input.current) {
+      const at = lot.snapshot?.waves.findIndex((wave) => wave.includes(id)) ?? -1;
+      if (at >= 0) return at + 1;
+    }
+    return cards.get(id)?.lot_id === "default" ? 1 : null;
+  };
+  const planCards = new Map<string, LotPlanCard>(
+    [...cards].map(([id, card]) => [id, { lot_id: card.lot_id, queue: rank(id), terminal: card.terminal, inactive: card.inactive, directive: false }])
+  );
+  const outcome = validateResolution(body.resolution, {
+    conflict: input,
+    lot: (id) => {
+      const now = input.current.find((lot) => lot.lot_id === id);
+      return { upstream_rev: now?.upstream_rev ?? 0, snapshot: now?.snapshot ?? null, tombstone: now?.purged ?? null };
+    },
+    default_queue: {
+      rev: input.default_queue_rev,
+      waves: [[...cards].filter(([, card]) => card.lot_id === "default").map(([id]) => id)]
+    },
+    cards: () => planCards
+  });
+  if (!outcome.ok) throw new Error(`${outcome.code}: ${outcome.error}`);
+  const announced = new Map([...writes.map((one) => [one.lot_id, plan(one.after)] as const)]);
+  const judged = new Map([...outcome.writes].filter(([id]) => !outcome.restored.includes(id)).map(([id, lot]) => [id, plan(lot)] as const));
+  expect(judged).toEqual(announced);
+  expect(outcome.restored).toEqual(restored.map((one) => one.lot_id));
+  return { body, writes: announced, restored, moves: outcome.moves, resolution: body.resolution as Record<string, unknown> };
+}
+
+const refusal = (composition: LotResolutionComposition) => (composition.ok ? "composed" : composition.refusal);
+
+describe("keeping the principal", () => {
+  const request = world({ current: [held(L, snapshot()), held(M, snapshot({ members: ["d"], waves: [["d"]] }))], branch: [offline(snapshot({ name: "Offline" }))] });
+
+  test("the signed body names every lot at the revision read and changes nothing", () => {
+    const done = accepted(request, compose(request, { kind: "keep" }));
+    expect(done.body).toEqual({
+      target: "lot_conflict",
+      route: "/roadmap/sync/resolve",
+      broker_id: "broker-principal-0001",
+      project_key: PROJECT,
+      conflict_id: "conflict-0001",
+      revision: 2,
+      resolution_id: done.body.resolution_id,
+      resolution: { lots: [{ lot_id: L, expected_upstream_rev: 7 }, { lot_id: M, expected_upstream_rev: 8 }], meta: [], ops: [] },
+      by: "deck"
+    });
+    expect([done.writes.size, done.moves]).toEqual([0, []]);
+  });
+
+  test("a provenance conflict is kept and nothing of it adopted", () => {
+    const fact = world({ conflict_id: "fact:fact-0001", current: [held(L, snapshot())], branch: [offline(snapshot({ name: "Offline" }))] });
+    accepted(fact, compose(fact, { kind: "keep" }));
+    expect(refusal(compose(fact, { kind: "adopt", branch: 0 }))).toEqual({ code: "refused_by_choices", reasons: ["fact_conflict"] });
+    expect(refusal(compose(fact, { kind: "new_lot", branch: 0 }))).toEqual({ code: "refused_by_choices", reasons: ["fact_conflict"] });
+  });
+
+  test.each([
+    ["the conflict revision", { revision: 1, facts_seq: 12 }],
+    ["the facts", { revision: 2, facts_seq: 11 }],
+    ["facts that were not read", { revision: 2, facts_seq: null }]
+  ])("nothing is composed once %s moved since the read", (_what, seen) => {
+    expect(refusal(compose(request, { kind: "keep" }, { seen }))).toEqual({ code: "read_moved" });
+  });
+
+  test("a detail without effects is composed from its revision alone", () => {
+    const blind = world({ current: [held(L, snapshot())], branch: [offline(snapshot())], effects: { kind: "unsupported" } });
+    accepted(blind, compose(blind, { kind: "keep" }));
+  });
+});
+
+describe("adopting a branch", () => {
+  const adopt: LotResolutionChoice = { kind: "adopt", branch: 0 };
+
+  test("a plan changed offline replaces the principal's, whose rename and colour stay", () => {
+    const request = world({
+      current: [held(L, snapshot({ name: "Principal name", color: 5 })), held(M, snapshot({ members: ["d"], waves: [["d"]] }))],
+      branch: [offline(snapshot({ waves: [["b"], ["a", "c"]] }))]
+    });
+    const done = accepted(request, compose(request, adopt));
+    expect([...done.writes.keys()]).toEqual([L]);
+    expect(done.writes.get(L)).toEqual({
+      name: "Principal name",
+      color: 5,
+      closed_at: null,
+      members: ["a", "b", "c"],
+      waves: [["b"], ["a", "c"]]
+    });
+  });
+
+  test("a rename made offline is taken without undoing the principal's plan", () => {
+    const moved = snapshot({ members: ["a", "b", "c", "d"], waves: [["d"], ["a"], ["b"]] });
+    const request = world({ current: [held(L, moved)], branch: [offline(snapshot({ name: "Offline name" }))] });
+    expect(accepted(request, compose(request, adopt)).writes.get(L)).toEqual(plan({ ...moved, name: "Offline name" }));
+  });
+
+  test("a card finished or set aside since never enters a wave", () => {
+    const request = world({
+      current: [held(L, snapshot({ waves: [] }))],
+      branch: [offline(snapshot({ waves: [["a"], ["b"], ["c"]] }))],
+      cards: { a: { terminal: true }, c: { inactive: true } }
+    });
+    expect(accepted(request, compose(request, adopt)).writes.get(L)!.waves).toEqual([["b"]]);
+  });
+
+  test("a card taken from the default queue lists it at the revision read", () => {
+    const request = world({
+      current: [held(L, snapshot())],
+      branch: [offline(snapshot({ members: ["a", "b", "c", "x"], waves: [["a"], ["b"], ["x"]] }))],
+      cards: { x: { lot_id: "default" } }
+    });
+    request.input.card_ids.push("x");
+    const done = accepted(request, compose(request, adopt));
+    expect((done.resolution.lots as unknown[])[1]).toEqual({ lot_id: "default", expected_upstream_rev: 9 });
+    expect(done.writes.get(L)!.members).toEqual(["a", "b", "c", "x"]);
+  });
+
+  test.each([
+    ["held by a lot outside the conflict", { x: { lot_id: OUTSIDE } }, "card_elsewhere"],
+    ["the board does not hold", {}, "card_unknown"]
+  ])("a card %s is not taken", (_what, cards, code) => {
+    const request = world({ current: [held(L, snapshot())], branch: [offline(snapshot({ members: ["a", "b", "c", "x"] }))], cards });
+    if (code === "card_unknown") (request.cards as Map<string, unknown>).delete("x");
+    expect(refusal(compose(request, adopt))).toEqual({ code: code as "card_elsewhere", card_ids: ["x"] });
+  });
+
+  test("a card the branch brought into a lot leaves the lot of the conflict that holds it now", () => {
+    const request = world({
+      current: [held(L, snapshot()), held(M, snapshot({ members: ["d", "e"], waves: [["d"], ["e"]] }))],
+      branch: [offline(snapshot({ members: ["a", "b", "c", "d"], waves: [["a"], ["b"], ["d"]] }))]
+    });
+    const done = accepted(request, compose(request, adopt));
+    expect(done.writes.get(M)).toMatchObject({ members: ["e"], waves: [["e"]] });
+    expect(done.writes.get(L)!.members).toEqual(["a", "b", "c", "d"]);
+  });
+
+  test("a branch that closed an open lot closes it at its own date and releases the open cards", () => {
+    const closedAt = "2026-11-20T08:00:00.000Z";
+    const request = world({
+      current: [held(L, snapshot())],
+      branch: [offline(shut({ closed_at: closedAt, members: ["c"] }))],
+      cards: { c: { terminal: true } }
+    });
+    const done = accepted(request, compose(request, adopt));
+    expect(done.resolution.meta).toEqual([{ op: "close", lot_id: L, closed_at: closedAt }]);
+    expect(done.writes.get(L)).toEqual({ name: "Release", color: null, closed_at: closedAt, members: ["c"], waves: [] });
+  });
+
+  test("a close made offline also releases a card the principal ranked in the lot since", () => {
+    const bare = snapshot({ members: ["c"], waves: [] });
+    const request = world({
+      current: [held(L, snapshot({ members: ["c", "d"], waves: [["d"]] }))],
+      branch: [offline(shut({ members: ["c"] }), bare)],
+      cards: { c: { terminal: true } }
+    });
+    expect(accepted(request, compose(request, adopt)).writes.get(L)).toMatchObject({ closed_at: CLOSED, members: ["c"], waves: [] });
+  });
+
+  test("a card the branch released from a lot goes to no lot", () => {
+    const request = world({ current: [held(L, snapshot())], branch: [offline(snapshot({ members: ["a", "b"] }))] });
+    const done = accepted(request, compose(request, adopt));
+    expect(done.writes.get(L)!.members).toEqual(["a", "b"]);
+    expect(done.resolution.ops).toContainEqual({ op: "move_members", ids: ["c"], from: L, to: null });
+  });
+
+  test("a branch closing a lot with open work and waves keeps its finished cards and no wave", () => {
+    const request = world({
+      current: [held(L, snapshot())],
+      branch: [offline(shut({ members: ["b", "c"], waves: [["b"]] }))],
+      cards: { c: { terminal: true } }
+    });
+    const done = accepted(request, compose(request, adopt));
+    expect(done.writes.get(L)).toEqual({ name: "Release", color: null, closed_at: CLOSED, members: ["c"], waves: [] });
+  });
+
+  test("a lot the branch made and the principal never held is created with its colour", () => {
+    const made = snapshot({ name: "Offline lot", color: 6, members: ["x"], waves: [["x"]] });
+    const request = world({ current: [held(L, null)], branch: [{ lot_id: L, base: { kind: "new" }, proposed: made }] });
+    request.input.current[0]!.upstream_rev = 0;
+    expect(accepted(request, compose(request, adopt)).writes.get(L)).toEqual(plan(made));
+  });
+});
+
+describe("a lot closed on the principal", () => {
+  const work = snapshot({ name: "Offline name", color: 4, members: ["a", "b", "c"], waves: [["b"], ["a"]] });
+  const newLot: LotResolutionChoice = { kind: "new_lot", branch: 0 };
+  const stranded = (over: Partial<World> = {}) =>
+    world({ current: [held(L, shut({ members: ["c"] }))], branch: [offline(work)], cards: { c: { terminal: true } }, ...over });
+
+  test("adopting is refused: it takes no change", () => {
+    expect(refusal(compose(stranded(), { kind: "adopt", branch: 0 }))).toEqual({ code: "principal_closed", lot_ids: [L] });
+  });
+
+  test("the open work goes to a new lot named as offline and the closed one is left alone", () => {
+    const request = stranded();
+    const done = accepted(request, compose(request, newLot));
+    const [[made, lot]] = [...done.writes] as [[string, unknown]];
+    expect(done.writes.size).toBe(1);
+    expect(made).not.toBe(L);
+    expect(lot).toEqual({ name: "Offline name", color: 4, closed_at: null, members: ["a", "b"], waves: [["b"], ["a"]] });
+    expect(done.restored).toEqual([]);
+  });
+
+  test("the open lots of the same branch are adopted with it", () => {
+    const other = snapshot({ members: ["d", "e"], waves: [["d"], ["e"]] });
+    const request = stranded({
+      current: [held(L, shut({ members: ["c"] })), held(M, other)],
+      branch: [offline(work), offline({ ...other, waves: [["e"], ["d"]] }, other, M)]
+    });
+    expect(accepted(request, compose(request, newLot)).writes.get(M)!.waves).toEqual([["e"], ["d"]]);
+  });
+
+  test("a purged lot comes back closed with its finished cards when the common base names it", () => {
+    const request = stranded({ current: [held(L, null, CLOSED)] });
+    const done = accepted(request, compose(request, newLot));
+    expect(done.restored).toEqual([{ lot_id: L, members: ["c"] }]);
+    expect([...done.writes.values()].map((lot) => lot.members)).toEqual([["a", "b"]]);
+    expect(refusal(compose(request, { kind: "adopt", branch: 0 }))).toEqual({ code: "principal_closed", lot_ids: [L] });
+  });
+
+  test("a purged lot no common base names is not restored, and its work still moves", () => {
+    const request = stranded({ current: [held(L, null, CLOSED)], bases: [{ lot_id: L, base: null }] });
+    const done = accepted(request, compose(request, newLot));
+    expect([done.restored, done.writes.size]).toEqual([[], 1]);
+  });
+
+  test("a purged lot with no open work is restored alone", () => {
+    const request = stranded({ current: [held(L, null, CLOSED)], cards: { a: { terminal: true }, b: { terminal: true }, c: { terminal: true } } });
+    const done = accepted(request, compose(request, newLot));
+    expect([done.restored, done.writes.size]).toEqual([[{ lot_id: L, members: ["a", "b", "c"] }], 0]);
+  });
+
+  test("a lot closed on both sides is adopted without a write", () => {
+    const both = shut({ members: ["c"] });
+    const request = world({ current: [held(L, both)], branch: [offline(both)], cards: { c: { terminal: true } } });
+    const done = accepted(request, compose(request, { kind: "adopt", branch: 0 }));
+    expect([done.writes.size, done.resolution.meta, done.resolution.ops, done.restored]).toEqual([0, [], [], []]);
+  });
+
+  test("keeping the principal brings no purged lot back", () => {
+    const request = stranded({ current: [held(L, null, CLOSED)] });
+    const done = accepted(request, compose(request, { kind: "keep" }));
+    expect([done.restored, "restore" in done.resolution, done.writes.size]).toEqual([[], false, 0]);
+  });
+
+  test("an open lot has no closed work to move", () => {
+    const request = world({ current: [held(L, snapshot())], branch: [offline(work)] });
+    expect(refusal(compose(request, newLot))).toEqual({ code: "nothing_closed" });
+  });
+
+  test("a decision read twice is the same body, and a moved conflict gives other ids", () => {
+    const once = accepted(stranded(), compose(stranded(), newLot));
+    const twice = accepted(stranded(), compose(stranded(), newLot));
+    expect(twice.body).toEqual(once.body);
+    const later = stranded({ revision: 3 });
+    const moved = accepted(later, compose(later, newLot));
+    expect(moved.body.resolution_id).not.toBe(once.body.resolution_id);
+    expect([...moved.writes.keys()]).not.toEqual([...once.writes.keys()]);
+    expect(accepted(stranded(), compose(stranded(), { kind: "keep" })).body.resolution_id).not.toBe(once.body.resolution_id);
+  });
+
+  test("two decisions that differ by one name alone take two ids, each the whole hash of its content", () => {
+    const renamed = (name: string) => {
+      const request = world({ current: [held(L, snapshot())], branch: [offline(snapshot({ name }))] });
+      return accepted(request, compose(request, { kind: "adopt", branch: 0 })).body;
+    };
+    const [one, two] = [renamed("One"), renamed("Two")];
+    expect(one.resolution_id).not.toBe(two.resolution_id);
+    expect(one.resolution_id).toBe(createHash("sha256").update(canonicalLotResolution(one)).digest("hex"));
+  });
+});
+
+describe("wire bounds", () => {
+  test("more lots changed than a resolution takes is refused", () => {
+    const lots = Array.from({ length: 501 }, (_, i) => `lot-${i}`);
+    const bare = snapshot({ members: [], waves: [] });
+    const request = world({ current: lots.map((id) => held(id, bare)), branch: lots.map((id) => offline({ ...bare, name: "Offline" }, bare, id)) });
+    expect(refusal(compose(request, { kind: "adopt", branch: 0 }))).toEqual({ code: "too_large" });
+  });
+
+  test("more cards moved than a resolution names is refused", () => {
+    const many = Array.from({ length: 5001 }, (_, i) => `card-${i}`);
+    const bare = snapshot({ members: [], waves: [] });
+    const request = world({ current: [held(L, bare)], branch: [offline({ ...bare, members: many }, bare)] });
+    expect(refusal(compose(request, { kind: "adopt", branch: 0 }))).toEqual({ code: "too_large" });
+  });
+});
