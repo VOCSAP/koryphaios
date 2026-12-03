@@ -5417,8 +5417,27 @@ test(
     const [read] = genuine.lot_conflicts as Answer[];
     const altered = (over: Answer) => () => Response.json({ ...genuine, lot_conflicts: [{ ...read, ...over }] });
     const summary = (await conflictsHere()).lot_conflicts.find((one: Answer) => one.conflict_id === conflict);
+    const execution = {
+      lot_id: read!.lot_ids[0],
+      execution_ref: "relayed-run",
+      origin_broker_id: "relayed-broker",
+      relayed_by: null,
+      controller: null,
+      state: "running",
+      interrupt_reason: null,
+      sends_total: 0,
+      sends: [],
+      last_fact: { kind: "start", seq: 1, received_at: null },
+    };
+    const telling = (over: Answer = {}, entry: Answer = {}) =>
+      altered({ effects: { ...read!.effects, executions_total: 1, executions: [{ ...execution, ...entry }], ...over } });
 
     for (const [what, answer] of [
+      ["null effects", altered({ effects: null })],
+      ["effects out of grammar", telling({ facts_seq: -1 })],
+      ["an operator in an execution", telling({}, { operator_id: "leaked" })],
+      ["an execution of a lot outside the conflict", telling({}, { lot_id: randomUUID() })],
+      ["one of two executions outside the conflict", telling({ executions_total: 2, executions: [execution, { ...execution, lot_id: randomUUID() }] })],
       ["no answer", later],
       ["another broker", () => Response.json({ ...genuine, broker_id: "broker-somebody-else" })],
       ["another conflict", altered({ conflict_id: randomUUID() })],
@@ -5435,6 +5454,12 @@ test(
     const served = await conflictsHere({ conflict_id: conflict });
     expect(served.lot_conflicts_source).toBe("upstream");
     expect(JSON.stringify(served)).not.toContain("leaked");
+    conflictAnswer = telling();
+    const told = await conflictsHere({ conflict_id: conflict });
+    expect([told.lot_conflicts_source, told.lot_conflicts[0].effects.executions]).toEqual(["upstream", [execution]]);
+    conflictAnswer = altered({ effects: undefined });
+    const older = await conflictsHere({ conflict_id: conflict });
+    expect([older.lot_conflicts_source, "effects" in older.lot_conflicts[0]]).toEqual(["upstream", false]);
     conflictAnswer = null;
 
     await expect(conflictsHere({ conflict_id: randomUUID() })).rejects.toThrow("answered 404");

@@ -2,6 +2,7 @@ import type { DelegationPolicy, DelegationTaskAction, DelegationTaskStatus } fro
 import type { PeerTelemetrySnapshot } from "./peer-telemetry.ts";
 import type { LotQueueDeltaOp, LotQueueRev, QueueDeltaOp } from "./roadmap-queue-delta.ts";
 import type { RoadmapLot } from "./roadmap-lot.ts";
+import type { LotExecutionState, LotInterruptionReason } from "./roadmap-execution.ts";
 import type { LotBase, LotConflictReason, LotDeltaEntry, LotDeltaMeta, LotFact, LotSnapshot } from "./roadmap-lot-sync.ts";
 
 // Display name for a peer, mutable via set_id, unique per (peer_id, group_id).
@@ -793,7 +794,45 @@ export interface RoadmapLotFactBranch {
   fact: object | null;
 }
 
+/** One send of an execution; a card sent twice has two. */
+export interface RoadmapLotEffectSend {
+  card_id: string;
+  operation_id: string;
+  claimed: boolean;
+  settled: boolean;
+}
+
+/** What the facts held tell of one execution as one broker declares it: no operator, run or instance digest. */
+export interface RoadmapLotEffectExecution {
+  lot_id: string;
+  execution_ref: string;
+  origin_broker_id: string;
+  /** The replica that relayed the first fact held of it; null for one pulled or written here. */
+  relayed_by: string | null;
+  /** Its controlling peer, known for an execution of the serving broker alone. */
+  controller: string | null;
+  /** As last observed: another broker's execution said running may have ended there. */
+  state: LotExecutionState;
+  interrupt_reason: LotInterruptionReason | null;
+  sends_total: number;
+  sends: RoadmapLotEffectSend[];
+  /** `received_at` is when the serving broker stored it, null for a fact stored without a date. */
+  last_fact: { kind: LotFact["kind"]; seq: number; received_at: string | null };
+}
+
+/** The executions of the lots of a conflict, both lists cut and their totals counted before. */
+export interface RoadmapLotConflictEffects {
+  /** The serving broker's number of the latest fact held of these lots, 0 without one. */
+  facts_seq: number;
+  /** Facts and waiting rows of these lots that the entries leave out, wholly or in part. */
+  unreadable: number;
+  executions_total: number;
+  executions: RoadmapLotEffectExecution[];
+}
+
 export interface RoadmapLotConflictDetail extends RoadmapLotConflictSummary {
+  /** Absent from an answer relayed for a broker that does not serve it. */
+  effects?: RoadmapLotConflictEffects;
   bases: { lot_id: string; base: LotBase | null }[];
   branches: (RoadmapLotMutationBranch | RoadmapLotFactBranch)[];
   /** How many stored bases and branches are left out because their grammar refuses them. */

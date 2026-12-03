@@ -6103,6 +6103,123 @@ test("a conflict in detail is rebuilt from its grammar, never copied from what i
   expect(facts.branches[1]).toMatchObject({ fact: { kind: "send", payload: { card_id: "another-card" } } });
 }, 30_000);
 
+test("a conflict in detail tells the executions the held facts of its lots show, waiting rows turned into facts first", async () => {
+  const { project, lot } = await offlineProject("effects", ["a", "b"]);
+  const shape = (await unseen(project, [lot("a")])).body.conflict_id!;
+  const fact = (id: string, lotId: string, over: Record<string, unknown> = {}) => ({
+    ...sendFact(project, id),
+    lot_id: lotId,
+    execution_ref: "effects-far",
+    ...over,
+  });
+  const start = fact("effects-start", lot("a"), {
+    kind: "start",
+    payload: { epoch: 1 },
+    frontier: { seen_facts: [], accepted_closed_predecessors: [] },
+  });
+  const sent = fact("effects-send", lot("a"));
+  const apart = fact("effects-apart", lot("b"), { execution_ref: "effects-apart-run" });
+  const elsewhere = { ...fact("effects-elsewhere", lot("a")), project_key: queueProject("effects-elsewhere"), execution_ref: "effects-elsewhere-run" };
+  const before = new Date().toISOString();
+  expect((await pushFacts(offline, [start, sent, apart, elsewhere])).body.accepted).toHaveLength(4);
+  const own = [project, lot("a")];
+  const now = new Date().toISOString();
+  lotSql(
+    offline,
+    `INSERT INTO roadmap_lot_executions (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref,
+       controller_peer_id, started_at, execution_ref)
+     VALUES (?, ?, 1, 'closed', 'effects-operator', 'effects-group', 'effects-run-ref', 'effects-instance', 'effects-peer', ?, 'effects-own')`,
+    ...own,
+    now
+  );
+  lotSql(
+    offline,
+    `INSERT INTO roadmap_lot_dispatched (project_key, lot_id, epoch, card_id, operator_id, operation_id, mode, target_peer_id, sent_at)
+     VALUES (?, ?, 1, 'own-card', 'effects-operator', '1:own', 'wave', 'effects-peer', ?)`,
+    ...own,
+    now
+  );
+  const waiting = "INSERT INTO roadmap_lot_pending_facts (kind, operator_id, operation_id, card_id, blocked_code) VALUES (?, 'effects-operator', '1:own', 'own-card', ?)";
+  lotSql(offline, waiting, "claim", null);
+  lotSql(offline, waiting, "settle", "effects-blocked");
+  lotSql(
+    offline,
+    `INSERT INTO roadmap_lot_dispatched (project_key, lot_id, epoch, card_id, operator_id, operation_id, mode, target_peer_id, sent_at)
+     VALUES (?, ?, 1, 'apart-card', 'effects-operator', '1:apart', 'wave', 'effects-peer', ?)`,
+    project,
+    lot("b"),
+    now
+  );
+  lotSql(offline, waiting.replace("'1:own', 'own-card'", "'1:apart', 'apart-card'"), "settle", "effects-blocked");
+  const detail = async (conflict_id: string) =>
+    (await readConflicts(offline, { project_key: project, lot_offline_protocol: 1, conflict_id })).body
+      .lot_conflicts![0] as RoadmapLotConflictDetail;
+
+  const { effects, unreadable } = await detail(shape);
+
+  const held = offlineRows<{ seq: number; origin_broker_id: string; execution_ref: string }>(
+    offline,
+    "SELECT seq, origin_broker_id, execution_ref FROM roadmap_lot_facts WHERE project_key = ? AND lot_id = ? ORDER BY seq",
+    ...own
+  );
+  const claim = held.find((row) => row.execution_ref === "effects-own")!;
+  expect([effects!.facts_seq, effects!.unreadable, effects!.executions_total, unreadable]).toEqual([claim.seq, 1, 2, 0]);
+  expect(effects!.executions).toEqual([
+    {
+      lot_id: lot("a"),
+      execution_ref: "effects-own",
+      origin_broker_id: claim.origin_broker_id,
+      relayed_by: null,
+      controller: "effects-peer",
+      state: "running",
+      interrupt_reason: null,
+      sends_total: 1,
+      sends: [{ card_id: "own-card", operation_id: "1:own", claimed: true, settled: false }],
+      last_fact: { kind: "claim", seq: claim.seq, received_at: expect.any(String) },
+    },
+    {
+      lot_id: lot("a"),
+      execution_ref: "effects-far",
+      origin_broker_id: "replica-broker-one",
+      relayed_by: R1,
+      controller: null,
+      state: "running",
+      interrupt_reason: null,
+      sends_total: 1,
+      sends: [{ card_id: "fact-card", operation_id: "operation", claimed: false, settled: false }],
+      last_fact: { kind: "send", seq: held[1]!.seq, received_at: expect.any(String) },
+    },
+  ]);
+  const received = effects!.executions[1]!.last_fact.received_at!;
+  expect([received >= before, received <= now, new Date(received).toISOString() === received]).toEqual([true, true, true]);
+  expect(JSON.stringify(effects)).not.toMatch(/effects-(operator|group|run-ref|instance)/);
+
+  const payload = "UPDATE roadmap_lot_facts SET payload = ? WHERE fact_id = 'effects-start'";
+  lotSql(offline, payload, "{}");
+  const spoiled = await detail(shape);
+  lotSql(offline, payload, JSON.stringify(start.payload));
+  const mended = await detail(shape);
+  expect([spoiled.effects!.unreadable, spoiled.unreadable, mended.effects!.unreadable]).toEqual([2, 0, 1]);
+
+  expect((await pushFacts(offline, [sent])).body.replayed).toEqual(["effects-send"]);
+  expect((await pushFacts(offline, [{ ...sent, lot_id: lot("b") }])).body.diverged).toHaveLength(1);
+  const copies = await detail("fact:effects-send");
+  expect(copies.effects!.unreadable).toBe(2);
+  expect(copies.effects!.executions.map((e) => [e.lot_id, e.execution_ref])).toEqual([
+    [lot("a"), "effects-own"],
+    [lot("b"), "effects-apart-run"],
+    [lot("a"), "effects-far"],
+  ]);
+
+  const borrowed = fact("effects-borrowed", lot("a"), { execution_ref: "effects-own" });
+  expect((await pushFacts(offline, [borrowed])).body.accepted).toEqual(["effects-borrowed"]);
+  const named = (await detail(shape)).effects!.executions.filter((e) => e.execution_ref === "effects-own");
+  expect(named.map((e) => [e.origin_broker_id, e.controller])).toEqual([
+    ["replica-broker-one", null],
+    [claim.origin_broker_id, "effects-peer"],
+  ]);
+}, 30_000);
+
 test("a replayed copy and a copy past a bound are judged without loading the branches of their conflict", async () => {
   const project = queueProject("fingerprints");
   const [held, copy] = twice(project, "fingerprint-fact");

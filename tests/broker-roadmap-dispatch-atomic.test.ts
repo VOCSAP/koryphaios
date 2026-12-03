@@ -1593,7 +1593,7 @@ describe("dispatching a named lot", () => {
         "SELECT * FROM roadmap_lot_facts WHERE project_key = ? AND lot_id = ? ORDER BY seq",
         s.project,
         s.lot.lotId
-      ).map(({ seq: _seq, fingerprint, replica_id, written_here, parents, frontier, payload, ...row }) => ({
+      ).map(({ seq: _seq, received_at: _received, fingerprint, replica_id, written_here, parents, frontier, payload, ...row }) => ({
         fingerprint,
         replica_id,
         written_here,

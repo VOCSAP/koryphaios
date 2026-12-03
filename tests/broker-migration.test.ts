@@ -252,7 +252,7 @@ test("the offline lot tables, columns and index are added to an older database, 
   }
 }, 30_000);
 
-test("the open conflicts of an older database are indexed by lot, sized and given their creating replica, twice over", async () => {
+test("the open conflicts of an older database are indexed by lot, sized and given their creating replica, its facts left undated, twice over", async () => {
   const dir = mkdtempSync(join(tmpdir(), "cp-legacy-conflict-index-"));
   seededDirs.push(dir);
   const dbPath = join(dir, "peers.db");
@@ -301,6 +301,11 @@ test("the open conflicts of an older database are indexed by lot, sized and give
       [id, lots, branches, mergedInto]
     );
   }
+  downgrade.run("ALTER TABLE roadmap_lot_facts DROP COLUMN received_at");
+  downgrade.run(
+    `INSERT INTO roadmap_lot_facts (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload)
+     VALUES ('held', 'f', 'broker', 'github.com/test/legacy', 'a', 'run-a', 'close', '[]', '{}')`
+  );
   downgrade.close();
 
   const b1 = await startBroker({ CLAUDE_PEERS_DB: dbPath });
@@ -347,6 +352,7 @@ test("the open conflicts of an older database are indexed by lot, sized and give
       },
     ];
     expect(derived()).toEqual(expected);
+    expect(db.query("SELECT fact_id, received_at FROM roadmap_lot_facts").all()).toEqual([{ fact_id: "held", received_at: null }]);
 
     expect(db.query("SELECT conflict_id, change_seq FROM roadmap_sync_conflicts ORDER BY change_seq").all()).toEqual([
       { conflict_id: "open-shape", change_seq: 1 },

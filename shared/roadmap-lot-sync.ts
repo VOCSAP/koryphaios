@@ -26,9 +26,12 @@ import {
   type QueueDeltaOp,
 } from "./roadmap-queue-delta.ts";
 import { projectKeyCaseRefusal, validateProjectKey } from "./project-key-rules.ts";
-import type { LotInterruptionReason } from "./roadmap-execution.ts";
+import type { LotExecutionState, LotInterruptionReason } from "./roadmap-execution.ts";
 import type {
+  RoadmapLotConflictEffects,
   RoadmapLotConflictSummary,
+  RoadmapLotEffectExecution,
+  RoadmapLotEffectSend,
   RoadmapLotMutationResponse,
   RoadmapLotTombstone,
   RoadmapLotUpstreamRev,
@@ -1927,4 +1930,201 @@ export function readLotPullPage(
     if (!(error instanceof TypeError)) throw error;
     return { ok: false, error: `unreadable lot page: ${error.message}` };
   }
+}
+
+// --- What the facts held of some lots tell of their executions ---
+
+export const LOT_EFFECT_EXECUTIONS_MAX = 32;
+export const LOT_EFFECT_SENDS_MAX = 32;
+/** The most sends the entries of one answer list together. */
+export const LOT_EFFECT_SENDS_TOTAL_MAX = 256;
+const LOT_EFFECT_OPERATION_REGEX = /^[A-Za-z0-9:_-]{1,128}$/;
+
+/** One stored fact with what its database alone knows of it; `fact` is null for one it cannot serve. */
+export interface HeldLotFact {
+  seq: number;
+  fact: LotFact | null;
+  written_here: boolean;
+  relayed_by: string | null;
+  received_at: string | null;
+}
+
+/** The sends a fact speaks of. */
+function sendsNamed(fact: LotFact): readonly SendKey[] {
+  if (fact.kind === "send") return [{ origin_broker_id: fact.origin_broker_id, ...fact.payload }];
+  if (fact.kind === "claim") return [fact.payload];
+  return fact.kind === "settle" ? fact.payload.sends : [];
+}
+
+type HeldExecution = Omit<RoadmapLotEffectExecution, "controller" | "state" | "sends" | "sends_total"> & {
+  own: boolean;
+  closed: boolean;
+  sends: Map<string, RoadmapLotEffectSend>;
+};
+
+/**
+ * The executions told by the facts held of some lots, given in the order they were stored. Two origins naming
+ * one execution make two entries, and an entry takes the sends of its own origin alone. `controllers` names
+ * the controlling peer of the executions run on the serving broker, `waiting` the rows of these lots not yet
+ * facts. Open executions come first, then the latest heard of; unsettled sends first, then the oldest.
+ */
+export function foldLotEffects(
+  held: readonly HeldLotFact[],
+  controllers: ReadonlyMap<string, string>,
+  waiting: number
+): RoadmapLotConflictEffects {
+  let facts_seq = 0;
+  let unreadable = waiting;
+  const entries = new Map<string, HeldExecution>();
+  for (const { seq, fact, written_here, relayed_by, received_at } of held) {
+    facts_seq = Math.max(facts_seq, seq);
+    if (fact === null) {
+      unreadable += 1;
+      continue;
+    }
+    const { lot_id, execution_ref, origin_broker_id } = fact;
+    const last_fact = { kind: fact.kind, seq, received_at };
+    const name = JSON.stringify([lot_id, execution_ref, origin_broker_id]);
+    let entry = entries.get(name);
+    if (!entry) {
+      const named = { lot_id, execution_ref, origin_broker_id, relayed_by };
+      entry = { ...named, interrupt_reason: null, last_fact, own: false, closed: false, sends: new Map() };
+      entries.set(name, entry);
+    }
+    entry.last_fact = last_fact;
+    entry.own ||= written_here;
+    if (fact.kind === "close") entry.closed = true;
+    if (fact.kind === "interrupt") entry.interrupt_reason ??= fact.payload.reason;
+    let leftOut = false;
+    for (const key of sendsNamed(fact)) {
+      const { card_id, operation_id } = key;
+      const grammatical = ROADMAP_ID_REGEX.test(card_id) && LOT_EFFECT_OPERATION_REGEX.test(operation_id);
+      if (key.origin_broker_id !== origin_broker_id || !grammatical) {
+        leftOut = true;
+        continue;
+      }
+      const sendName = JSON.stringify([key.operator_id, operation_id, card_id]);
+      let send = entry.sends.get(sendName);
+      if (!send) entry.sends.set(sendName, (send = { card_id, operation_id, claimed: false, settled: false }));
+      if (fact.kind === "claim") send.claimed = true;
+      if (fact.kind === "settle") send.settled = true;
+    }
+    if (leftOut) unreadable += 1;
+  }
+  const ordered = [...entries.values()].sort((a, b) => Number(a.closed) - Number(b.closed) || b.last_fact.seq - a.last_fact.seq);
+  let room = LOT_EFFECT_SENDS_TOTAL_MAX;
+  const executions = ordered.slice(0, LOT_EFFECT_EXECUTIONS_MAX).map((entry): RoadmapLotEffectExecution => {
+    const { own, closed, sends, interrupt_reason, last_fact, ...named } = entry;
+    const all = [...sends.values()].sort((a, b) => Number(a.settled) - Number(b.settled));
+    const listed = all.slice(0, Math.min(LOT_EFFECT_SENDS_MAX, room));
+    room -= listed.length;
+    return {
+      ...named,
+      controller: own ? controllers.get(named.execution_ref) ?? null : null,
+      state: closed ? "closed" : interrupt_reason === null ? "running" : "interrupted",
+      interrupt_reason,
+      sends_total: all.length,
+      sends: listed,
+      last_fact,
+    };
+  });
+  return { facts_seq, unreadable, executions_total: ordered.length, executions };
+}
+
+const EXECUTION_STATES: Record<LotExecutionState, true> = { running: true, interrupted: true, closed: true };
+const EFFECTS_KEYS = keysOf<RoadmapLotConflictEffects>({
+  facts_seq: true,
+  unreadable: true,
+  executions_total: true,
+  executions: true,
+});
+const EFFECT_EXECUTION_KEYS = keysOf<RoadmapLotEffectExecution>({
+  lot_id: true,
+  execution_ref: true,
+  origin_broker_id: true,
+  relayed_by: true,
+  controller: true,
+  state: true,
+  interrupt_reason: true,
+  sends_total: true,
+  sends: true,
+  last_fact: true,
+});
+const EFFECT_SEND_KEYS = keysOf<RoadmapLotEffectSend>({ card_id: true, operation_id: true, claimed: true, settled: true });
+const LAST_FACT_KEYS = keysOf<RoadmapLotEffectExecution["last_fact"]>({ kind: true, seq: true, received_at: true });
+
+function readListed<T extends string>(value: unknown, table: Record<T, unknown>, where: string): T {
+  const name = text(value, where);
+  if (!Object.hasOwn(table, name)) throw new TypeError(`${where} is not a listed one`);
+  return name as T;
+}
+
+/** A peer id or a replica id, or null. */
+function readHolder(value: unknown, where: string): string | null {
+  if (value === null) return null;
+  const holder = text(value, where);
+  if (!ROADMAP_LOT_AUTHOR_REGEX.test(holder)) throw new TypeError(`${where} is malformed`);
+  return holder;
+}
+
+function readFlag(value: unknown, where: string): boolean {
+  if (typeof value !== "boolean") throw new TypeError(`${where} must be a boolean`);
+  return value;
+}
+
+function readEffectSend(raw: unknown): RoadmapLotEffectSend {
+  const o = exactly(raw, EFFECT_SEND_KEYS, "send");
+  const operation_id = text(o.operation_id, "operation_id");
+  if (!LOT_EFFECT_OPERATION_REGEX.test(operation_id)) throw new TypeError("operation_id is malformed");
+  return {
+    card_id: readId(o.card_id, "card_id"),
+    operation_id,
+    claimed: readFlag(o.claimed, "claimed"),
+    settled: readFlag(o.settled, "settled"),
+  };
+}
+
+function readEffectExecution(raw: unknown): RoadmapLotEffectExecution {
+  const o = exactly(raw, EFFECT_EXECUTION_KEYS, "execution");
+  const origin_broker_id = text(o.origin_broker_id, "origin_broker_id");
+  if (!BROKER_ID_REGEX.test(origin_broker_id)) throw new TypeError("origin_broker_id is malformed");
+  const sends_total = readCursor(o.sends_total, 0, "sends_total");
+  const sends = boundedList(o.sends, Math.min(sends_total, LOT_EFFECT_SENDS_MAX), "sends").map(readEffectSend);
+  const last = exactly(o.last_fact, LAST_FACT_KEYS, "last_fact");
+  return {
+    lot_id: readNamedLotId(o.lot_id),
+    execution_ref: readId(o.execution_ref, "execution_ref"),
+    origin_broker_id,
+    relayed_by: readHolder(o.relayed_by, "relayed_by"),
+    controller: readHolder(o.controller, "controller"),
+    state: readListed(o.state, EXECUTION_STATES, "state"),
+    interrupt_reason:
+      o.interrupt_reason === null ? null : readListed(o.interrupt_reason, INTERRUPTION_REASONS, "interrupt_reason"),
+    sends_total,
+    sends,
+    last_fact: {
+      kind: readListed<LotFact["kind"]>(last.kind, PAYLOAD_KEYS, "last_fact kind"),
+      seq: readCursor(last.seq, 1, "last_fact seq"),
+      received_at: last.received_at === null ? null : readDate(last.received_at, "received_at"),
+    },
+  };
+}
+
+/** The effects of a conflict as another broker serves them, rebuilt and refused whole on the first fault. Throws TypeError. */
+export function readLotEffects(raw: unknown): RoadmapLotConflictEffects {
+  const o = exactly(raw, EFFECTS_KEYS, "effects");
+  const executions_total = readCursor(o.executions_total, 0, "executions_total");
+  const executions = boundedList(o.executions, LOT_EFFECT_EXECUTIONS_MAX, "executions").map(readEffectExecution);
+  if (executions.length !== Math.min(executions_total, LOT_EFFECT_EXECUTIONS_MAX)) {
+    throw new TypeError("executions does not list what executions_total counts");
+  }
+  if (executions.reduce((sends, execution) => sends + execution.sends.length, 0) > LOT_EFFECT_SENDS_TOTAL_MAX) {
+    throw new TypeError(`the executions list more than ${LOT_EFFECT_SENDS_TOTAL_MAX} sends`);
+  }
+  return {
+    facts_seq: readCursor(o.facts_seq, 0, "facts_seq"),
+    unreadable: readCursor(o.unreadable, 0, "unreadable"),
+    executions_total,
+    executions: distinct(executions, (e) => JSON.stringify([e.lot_id, e.execution_ref, e.origin_broker_id]), "executions"),
+  };
 }

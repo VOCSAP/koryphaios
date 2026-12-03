@@ -45,6 +45,9 @@ import {
   takeLotPage,
   unionLots,
   validateResolution,
+  foldLotEffects,
+  readLotEffects,
+  type HeldLotFact,
   type AutonomousDelta,
   type LotResolutionHeld,
   type LotResolutionState,
@@ -2146,5 +2149,228 @@ describe("a lot gesture as a mutation", () => {
     });
     expect(parses(delta)).toMatchObject({ ok: true });
     expect(defaultQueueDelta([{ op: "clear" }], new Set(), null).default_queue).toEqual({});
+  });
+});
+
+describe("what the held facts tell of executions", () => {
+  const of = (execution_ref: string, origin_broker_id = "broker-a") => ({
+    ...base,
+    origin_broker_id,
+    fact_id: "f",
+    execution_ref,
+  });
+  const key = (card_id: string, operation_id = "op-1", origin_broker_id = "broker-a", operator_id = "operator-secret") => ({
+    origin_broker_id,
+    operator_id,
+    operation_id,
+    card_id,
+  });
+  const opened = (ref: string, origin?: string): LotFact => ({ ...start("f", ref), ...of(ref, origin), payload: { epoch: 1 } });
+  const sent = (ref: string, card_id: string, operation_id = "op-1", operator_id = "operator-secret"): LotFact => ({
+    ...of(ref),
+    kind: "send",
+    payload: { card_id, operation_id, operator_id },
+  });
+  const claimed = (ref: string, card_id: string, operation_id = "op-1"): LotFact => ({
+    ...of(ref),
+    kind: "claim",
+    payload: key(card_id, operation_id),
+  });
+  const settled = (ref: string, ...sends: ReturnType<typeof key>[]): LotFact => ({ ...of(ref), kind: "settle", payload: { sends } });
+  const interrupted = (ref: string, reason: "run-ended" | "controller-gone"): LotFact => ({
+    ...of(ref),
+    kind: "interrupt",
+    payload: { reason },
+  });
+  const ended = (ref: string): LotFact => ({ ...of(ref), kind: "close", payload: {} });
+
+  const row = (seq: number, fact: LotFact | null, over: Partial<HeldLotFact> = {}): HeldLotFact => ({
+    seq,
+    fact,
+    written_here: false,
+    relayed_by: null,
+    received_at: null,
+    ...over,
+  });
+  const told = (...facts: LotFact[]) => foldLotEffects(facts.map((fact, i) => row(i + 1, fact)), new Map(), 0);
+  const cards = (count: number) => Array.from({ length: count }, (_, i) => `card-${i}`);
+  const running = (ref: string, count: number) => cards(count).map((card) => sent(ref, card));
+  const line = (card_id: string, operation_id: string, claim: boolean, settle: boolean) => ({
+    card_id,
+    operation_id,
+    claimed: claim,
+    settled: settle,
+  });
+
+  test("two sends of one card are two entries, a claim or a settlement marks the send it names alone, unsettled first", () => {
+    const effects = told(
+      sent("run", "x", "op-1"),
+      sent("run", "x", "op-2"),
+      sent("run", "x", "op-1", "operator-other"),
+      claimed("run", "x", "op-2"),
+      settled("run", key("x", "op-1")),
+      claimed("run", "y")
+    );
+
+    expect(effects.executions[0]!.sends).toEqual([
+      line("x", "op-2", true, false),
+      line("x", "op-1", false, false),
+      line("y", "op-1", true, false),
+      line("x", "op-1", false, true),
+    ]);
+    expect([effects.executions[0]!.sends_total, effects.unreadable]).toEqual([4, 0]);
+    expect(JSON.stringify(effects)).not.toContain("operator-");
+  });
+
+  test("a close outweighs an interruption and keeps its reason; open executions come first, then the latest heard of", () => {
+    const effects = told(
+      opened("stopped"),
+      opened("going"),
+      opened("over"),
+      interrupted("stopped", "run-ended"),
+      interrupted("over", "controller-gone"),
+      ended("over")
+    );
+
+    expect(effects.executions.map((e) => [e.execution_ref, e.state, e.interrupt_reason, e.last_fact.kind, e.last_fact.seq])).toEqual([
+      ["stopped", "interrupted", "run-ended", "interrupt", 4],
+      ["going", "running", null, "start", 2],
+      ["over", "closed", "controller-gone", "close", 6],
+    ]);
+  });
+
+  test("two origins naming one execution are two entries, each with its own sends, relay, date and controller", () => {
+    const effects = foldLotEffects(
+      [
+        row(3, opened("run"), { written_here: true }),
+        row(4, opened("run", "broker-b"), { relayed_by: "replica-first-01" }),
+        row(7, settled("run", key("x")), { written_here: true, received_at: "2026-03-01T00:00:00.000Z" }),
+        row(9, { ...settled("run", key("z")), origin_broker_id: "broker-b" }, { relayed_by: "replica-second-2" }),
+      ],
+      new Map([["run", "peer-here"]]),
+      0
+    );
+
+    expect(effects.executions).toMatchObject([
+      { origin_broker_id: "broker-b", controller: null, relayed_by: "replica-first-01", state: "running", sends: [] },
+      {
+        origin_broker_id: "broker-a",
+        controller: "peer-here",
+        relayed_by: null,
+        sends: [line("x", "op-1", false, true)],
+        last_fact: { kind: "settle", seq: 7, received_at: "2026-03-01T00:00:00.000Z" },
+      },
+    ]);
+    // The settlement of broker-b names a send of broker-a.
+    expect([effects.executions_total, effects.facts_seq, effects.unreadable]).toEqual([2, 9, 1]);
+  });
+
+  test("one execution ref of one origin under two lots makes two entries, read back as two", () => {
+    const effects = told(opened("run"), { ...sent("run", "x"), lot_id: "two" });
+
+    expect(effects.executions.map((e) => [e.lot_id, e.sends_total])).toEqual([
+      ["two", 1],
+      ["one", 0],
+    ]);
+    expect(readLotEffects(structuredClone(effects))).toEqual(effects);
+  });
+
+  test("unservable facts, facts naming a send out of grammar and waiting rows are counted, and the first move the number", () => {
+    const longest = "o".repeat(128);
+    const effects = foldLotEffects(
+      [
+        row(1, sent("run", "x", longest)),
+        row(2, sent("run", "no card")),
+        row(3, sent("run", "x", `${longest}o`)),
+        row(4, settled("run", key("a b"), key("c d"), key("y", "op 2"), key("z"))),
+        row(8, null),
+      ],
+      new Map(),
+      5
+    );
+
+    expect([effects.unreadable, effects.facts_seq]).toEqual([9, 8]);
+    expect(effects.executions[0]!.sends).toEqual([line("x", longest, false, false), line("z", "op-1", false, true)]);
+    expect(foldLotEffects([], new Map(), 0)).toEqual({ facts_seq: 0, unreadable: 0, executions_total: 0, executions: [] });
+  });
+
+  test("32 executions and 32 sends of each are listed, every total counted before the cut", () => {
+    const wideRun = told(...running("run", 33), settled("run", key("card-0")));
+    const [only] = wideRun.executions;
+    expect([only!.sends_total, only!.sends.length, only!.sends.at(-1)!.card_id]).toEqual([33, 32, "card-32"]);
+    expect(told(...running("run", 32)).executions[0]!.sends).toHaveLength(32);
+
+    const many = told(...cards(33).map((ref) => opened(ref)));
+    expect([many.executions_total, many.executions.length, many.executions.at(-1)!.execution_ref]).toEqual([33, 32, "card-1"]);
+  });
+
+  test("256 sends are listed across the executions, taken in their order", () => {
+    const effects = told(...cards(10).flatMap((ref) => running(ref, 30)));
+
+    expect(effects.executions.map((e) => e.sends.length)).toEqual([30, 30, 30, 30, 30, 30, 30, 30, 16, 0]);
+    expect(effects.executions.map((e) => e.sends_total)).toEqual(Array(10).fill(30));
+    expect(readLotEffects(structuredClone(effects))).toEqual(effects);
+  });
+
+  test("served effects read back as folded, and any value outside the grammar or the bounds refuses them whole", () => {
+    const effects = foldLotEffects(
+      [
+        row(1, opened("run"), { written_here: true }),
+        row(2, sent("run", "x"), { written_here: true, received_at: "2026-03-01T00:00:00.000Z" }),
+        row(3, interrupted("other", "run-ended"), { relayed_by: "replica-first-01" }),
+      ],
+      new Map([["run", "peer-here"]]),
+      1
+    );
+    expect(readLotEffects(structuredClone(effects))).toEqual(effects);
+    expect(readLotEffects({ ...effects, executions: [], executions_total: 0 }).executions).toEqual([]);
+
+    type Loose = Record<string, any>;
+    const spoiled = (spoil: (all: Loose, run: Loose) => void) => () => {
+      const copy = structuredClone(effects) as Loose;
+      spoil(copy, copy.executions.find((e: Loose) => e.execution_ref === "run"));
+      return readLotEffects(copy);
+    };
+    const listing = (sends: number[]) => () => {
+      const executions = sends.map((count, i) => ({ ...told(...running("run", count)).executions[0]!, execution_ref: `run-${i}` }));
+      return readLotEffects({ facts_seq: 1, unreadable: 0, executions_total: sends.length, executions });
+    };
+    const full: number[] = Array(8).fill(32);
+    const refused: [string, () => unknown][] = [
+      ["nothing", () => readLotEffects(null)],
+      ["an unknown key", spoiled((all) => (all.extra = 1))],
+      ["an operator on an execution", spoiled((_, run) => (run.operator_id = "o"))],
+      ["a run on a send", spoiled((_, run) => (run.sends[0].run_ref = "r"))],
+      ["an unknown key of the last fact", spoiled((_, run) => (run.last_fact.extra = 1))],
+      ["a negative number", spoiled((all) => (all.facts_seq = -1))],
+      ["a count that is no number", spoiled((all) => (all.unreadable = Number.NaN))],
+      ["a count that is a text", spoiled((all) => (all.executions_total = "2"))],
+      ["a total over its list", spoiled((all) => (all.executions_total = 3))],
+      ["a total under its list", spoiled((all) => (all.executions_total = 1))],
+      ["executions that are no list", spoiled((all) => (all.executions = {}))],
+      ["an entry twice", spoiled((all, run) => (all.executions = [run, run]))],
+      ["33 executions", listing(Array(33).fill(1))],
+      ["257 sends", listing([...full, 1])],
+      ["a send total under its list", spoiled((_, run) => (run.sends_total = 0))],
+      ["33 sends", spoiled((_, run) => ((run.sends_total = 33), (run.sends = Array(33).fill(run.sends[0]))))],
+      ["a send total that is no number", spoiled((_, run) => (run.sends_total = Number.NaN))],
+      ["the default queue", spoiled((_, run) => (run.lot_id = "default"))],
+      ["an execution ref", spoiled((_, run) => (run.execution_ref = "a b"))],
+      ["an origin", spoiled((_, run) => (run.origin_broker_id = "short"))],
+      ["a relay", spoiled((_, run) => (run.relayed_by = "No One"))],
+      ["a controller", spoiled((_, run) => (run.controller = 5))],
+      ["a state", spoiled((_, run) => (run.state = "paused"))],
+      ["a reason", spoiled((_, run) => (run.interrupt_reason = "toString"))],
+      ["a card", spoiled((_, run) => (run.sends[0].card_id = "a b"))],
+      ["an operation", spoiled((_, run) => (run.sends[0].operation_id = "o".repeat(129)))],
+      ["a claim", spoiled((_, run) => (run.sends[0].claimed = "true"))],
+      ["a settlement", spoiled((_, run) => delete run.sends[0].settled)],
+      ["no last fact", spoiled((_, run) => (run.last_fact = null))],
+      ["a kind", spoiled((_, run) => (run.last_fact.kind = "resume"))],
+      ["a fact number of 0", spoiled((_, run) => (run.last_fact.seq = 0))],
+      ["a date", spoiled((_, run) => (run.last_fact.received_at = "2026-03-01"))],
+    ];
+    for (const [what, read] of refused) expect(read, what).toThrow(TypeError);
+    expect(listing(full)).not.toThrow();
   });
 });

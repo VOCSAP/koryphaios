@@ -40,6 +40,7 @@ import {
   compareLot,
   concurrentLotBranches,
   defaultQueueDelta,
+  foldLotEffects,
   freezeBase,
   judgeFact,
   judgeTombstone,
@@ -56,6 +57,7 @@ import {
   pickLotConflictSummary,
   planApply,
   proposeLots,
+  readLotEffects,
   readLotMutationReceipt,
   readLotPullPage,
   readWireLotFact,
@@ -493,6 +495,7 @@ import type {
   RoadmapLotMutationResponse,
   RoadmapLotMutationState,
   RoadmapLotConflictDetail,
+  RoadmapLotConflictEffects,
   RoadmapLotConflictSummary,
   RoadmapLotFactBranch,
   RoadmapLotMutationBranch,
@@ -1600,6 +1603,8 @@ for (const ddl of [
   "ALTER TABLE roadmap_lot_sync_state ADD COLUMN kept_at TEXT",
   // The upstream conflict holding a lot of a replica, null outside one.
   "ALTER TABLE roadmap_lot_sync_state ADD COLUMN conflict_id TEXT",
+  // When this broker stored the fact: no part of the fact, so no part of its fingerprint.
+  "ALTER TABLE roadmap_lot_facts ADD COLUMN received_at TEXT",
 ]) {
   try {
     db.run(ddl);
@@ -11291,6 +11296,39 @@ function projectFactBranch(raw: unknown): RoadmapLotFactBranch {
   return { fingerprint, fact: JSON.parse(text, (key, value) => (key === "operator_id" ? undefined : value)) as object };
 }
 
+/** What the facts held of these lots tell of their executions. The waiting rows are drained before a request is read. */
+function lotConflictEffects(projectKey: string, lotIds: readonly string[]): RoadmapLotConflictEffects {
+  const asked = JSON.stringify(lotIds);
+  const rows = db
+    .query(`SELECT * FROM roadmap_lot_facts WHERE project_key = ?1 AND lot_id ${AMONG_LOTS} ORDER BY seq`)
+    .all(projectKey, asked) as (LotFactRow & { written_here: number; replica_id: string | null; received_at: string | null })[];
+  const controllers = db
+    .query(
+      `SELECT execution_ref, controller_peer_id FROM roadmap_lot_executions
+        WHERE project_key = ?1 AND lot_id ${AMONG_LOTS} AND execution_ref IS NOT NULL`
+    )
+    .all(projectKey, asked) as { execution_ref: string; controller_peer_id: string }[];
+  const { waiting } = db
+    .query(
+      `SELECT COUNT(*) AS waiting FROM roadmap_lot_pending_facts p
+         JOIN roadmap_lot_dispatched s
+           ON s.operator_id = p.operator_id AND s.operation_id = p.operation_id AND s.card_id = p.card_id
+        WHERE s.project_key = ?1 AND s.lot_id ${AMONG_LOTS}`
+    )
+    .get(projectKey, asked) as { waiting: number };
+  return foldLotEffects(
+    rows.map((row) => ({
+      seq: row.seq,
+      fact: storedLotFact(row),
+      written_here: row.written_here === 1,
+      relayed_by: row.replica_id,
+      received_at: row.received_at,
+    })),
+    new Map(controllers.map((execution) => [execution.execution_ref, execution.controller_peer_id])),
+    waiting
+  );
+}
+
 function lotConflictDetail(row: LotConflictSummaryRow & { bases: string; branches: string }): RoadmapLotConflictDetail {
   const id = row.conflict_id;
   const storedBases = JSON.parse(row.bases) as unknown[];
@@ -11307,6 +11345,7 @@ function lotConflictDetail(row: LotConflictSummaryRow & { bases: string; branche
   const purged = standingTombstones(row.project_key, summary.lot_ids, snapshots);
   return {
     ...summary,
+    effects: lotConflictEffects(row.project_key, summary.lot_ids),
     bases,
     branches,
     unreadable: storedBases.length - bases.length + storedBranches.length - branches.length,
@@ -11439,8 +11478,13 @@ function readUpstreamConflictDetail(raw: unknown): RoadmapLotConflictDetail {
     };
   });
   const dropped = storedBases.length - bases.length + storedBranches.length - branches.length;
+  const effects = o.effects === undefined ? undefined : readLotEffects(o.effects);
+  if (effects?.executions.some((execution) => !summary.lot_ids.includes(execution.lot_id))) {
+    throw new TypeError("effects names a lot outside the conflict");
+  }
   return {
     ...summary,
+    ...(effects === undefined ? {} : { effects }),
     bases,
     branches,
     unreadable: count(o.unreadable, "unreadable") + dropped,
@@ -11682,13 +11726,13 @@ function insertLotFact(fact: LotFact, fingerprint: string, replicaId: string | n
     db.run(
       `INSERT INTO roadmap_lot_facts
          (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload,
-          replica_id, written_here)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          replica_id, written_here, received_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         fact_id, fingerprint, fact.origin_broker_id, project_key, lot_id, fact.execution_ref,
         fact.kind, JSON.stringify(fact.parents),
         fact.kind === "start" ? JSON.stringify(fact.frontier) : null, JSON.stringify(fact.payload),
-        replicaId, writtenHere ? 1 : 0,
+        replicaId, writtenHere ? 1 : 0, new Date().toISOString(),
       ]
     );
     db.run("INSERT OR IGNORE INTO roadmap_lot_fact_cites SELECT ?1, ?2, value FROM json_each(?3)", [project_key, lot_id, cited]);
