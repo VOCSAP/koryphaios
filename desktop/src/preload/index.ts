@@ -205,6 +205,7 @@ const api: DeckApi = {
   importPlan: () => ipcRenderer.invoke('roadmap:import-plan'),
   resolveRoadmapConflict: (id: string, choice: RoadmapSyncResolution) =>
     ipcRenderer.invoke('roadmapSync:resolve', id, choice),
+  roadmapLotConflict: (conflictId: string) => ipcRenderer.invoke('roadmapSync:lotConflict', conflictId),
   agentsStop: (mode: StopMode, peerIds?: string[]) => ipcRenderer.invoke('agents:stop', { mode, peerIds }),
   agentsStopState: () => ipcRenderer.invoke('agents:stop-state'),
   removeWorktree: (path: string) => ipcRenderer.invoke('worktree:remove', path),

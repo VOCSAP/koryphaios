@@ -97,6 +97,7 @@ export const COMPANION_MANIFEST = {
   // Offline replica: arbitrating a conflict IS a roadmap write, so it takes
   // roadmap:upsert's tier and, like it, stays reachable remotely.
   resolveRoadmapConflict: { kind: 'invoke', channel: 'roadmapSync:resolve' },
+  roadmapLotConflict: { kind: 'invoke', channel: 'roadmapSync:lotConflict' },
 
   // agent stop broadcast (aaf4537d lot 3): stopping every tile at once is
   // trust-changing (agents:stop), reading the current stop state is not.
@@ -410,6 +411,7 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   'roadmap:search': 0,
   'roadmapLot:list': 0,
   'roadmapLot:state': 0,
+  'roadmapSync:lotConflict': 0,
   // Reading whether any tile is currently paused is a read, same tier as
   // sessions:list -- a Stream Deck key needs this to render its own state.
   'agents:stop-state': 0,

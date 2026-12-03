@@ -13,6 +13,7 @@ import {
   RoadmapRequestError,
   sanitizeSyncConflicts,
   sanitizeSyncStatus,
+  fetchLotConflictDetail,
   fetchLotConflicts,
   LOT_CONFLICT_LIST_MAX,
   LOT_CONFLICT_PAGES_MAX,
@@ -276,6 +277,43 @@ test("the lot conflict list follows the cursor to the complete page, a conflict 
   );
   expect(outcome).toEqual({ supported: true, conflicts: [summary("c-1", { revision: 2 }), summary("c-2")], complete: true });
   expect(asked).toEqual([0, 5].map((conflicts_since) => ({ project_key: LOT_PROJECT, lot_offline_protocol: 1, conflicts_since })));
+});
+
+async function lotDetailFrom(answer: { status: number; body: unknown }) {
+  const asked: unknown[] = [];
+  const stub = Bun.serve({
+    port: 0,
+    fetch: async (req) => {
+      asked.push([new URL(req.url).pathname, await req.json()]);
+      return Response.json(answer.body, { status: answer.status });
+    },
+  });
+  try {
+    const outcome = await reachedWithin(
+      fetchLotConflictDetail({ url: `http://127.0.0.1:${stub.port}`, token: null }, LOT_PROJECT, "c-1").catch((e: unknown) => e),
+      "the lot conflict detail",
+    );
+    return { outcome, asked };
+  } finally {
+    stub.stop(true);
+  }
+}
+
+test.each<[string, { status: number; body: unknown }, unknown]>([
+  ["an unknown conflict", { status: 404, body: { error: "unknown lot conflict" } }, { kind: "unknown" }],
+  ["a conflict too wide", { status: 409, body: { error: "wide", code: "lot_conflict_too_wide" } }, { kind: "too_wide" }],
+])("the detail of %s is an answer", async (_name, answer, expected) => {
+  const { outcome, asked } = await lotDetailFrom(answer);
+  expect(outcome).toEqual(expected as never);
+  expect(asked).toEqual([["/roadmap/sync/conflicts", { project_key: LOT_PROJECT, lot_offline_protocol: 1, conflict_id: "c-1" }]]);
+});
+
+test.each<[string, { status: number; body: unknown }]>([
+  ["another refusal", { status: 409, body: { error: "exists on a replica broker only" } }],
+  ["a server failure", { status: 500, body: { error: "boom" } }],
+  ["no detail", { status: 200, body: { items: [] } }],
+])("a detail answered with %s throws", async (_name, answer) => {
+  expect((await lotDetailFrom(answer)).outcome).toBeInstanceOf(Error);
 });
 
 test.each<[string, { status: number; body: unknown }]>([

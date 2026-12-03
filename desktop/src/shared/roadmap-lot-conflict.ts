@@ -35,7 +35,7 @@ export type LotConflictBranch =
       kind: 'mutation'
       replica_id: string
       mutation_id: string
-      proposal: 'replayed' | 'unknown_base' | 'invalid'
+      proposal: 'replayed' | 'unknown_base' | 'invalid' | 'touches_default_queue'
       lots: LotConflictBranchLot[]
     }
   /** One of the diverging copies of a fact; `origin_broker_id` is null for a copy the broker could not serve. */

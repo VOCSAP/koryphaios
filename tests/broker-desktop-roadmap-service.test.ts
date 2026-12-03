@@ -67,6 +67,7 @@ import {
   resumeLotExecution,
   setRoadmapRequestTimeout,
   fetchLotExecutionState,
+  fetchLotConflictDetail,
   fetchLotConflicts,
   fetchRoadmapSyncStatus,
   LOT_BRANCH_LIST_MAX,
@@ -92,6 +93,7 @@ import {
 } from "../desktop/src/main/roadmap-guarded-write.ts";
 import type { RoadmapItem, RoadmapUpsertFields } from "../desktop/src/shared/types";
 import { isRoadmapStaleSaveError } from "../shared/roadmap-append.ts";
+import { canonicalAutonomousDelta, parseAutonomousDelta } from "../shared/roadmap-lot-sync.ts";
 import { normalizeRemoteUrl as coreNormalize } from "../shared/summarize.ts";
 import { buildAuthProof, deriveOperatorId, generateCredential, INBOX_GATES } from "../shared/approval.ts";
 
@@ -1561,6 +1563,94 @@ test("the Deck reads the lot conflicts and the offline lot status a flag-on prin
     await stopBroker(principal);
   }
 }, 30_000);
+
+test("the lot conflict detail a flagged principal serves, and the one its replica relays, pass the Deck reader", async () => {
+  const bearer = "c3b-bearer";
+  const flags = { CLAUDE_PEERS_BROKER_TOKEN: bearer, CLAUDE_PEERS_LOT_OFFLINE: "1" };
+  const project = "github.com/vocsap/lot-conflict-detail";
+  const lot = randomUUID();
+  const created = "2026-11-01T10:00:00.000Z";
+  const principal = await startBroker({ ...flags, CLAUDE_PEERS_SERVE_REPLICAS: "1" });
+  let replica: TestBroker | undefined;
+  let principalUp = true;
+  try {
+    seedDb(
+      principal,
+      "INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, color) VALUES (?, ?, 'Release', 'deck', ?, 2)",
+      project,
+      lot,
+      created
+    );
+    const snapshot = { name: "Release", color: 2, closed_at: null, created_by: "deck", created_at: created, members: [], waves: [], execution_refs: [] };
+    const base = { kind: "known" as const, upstream_rev: 0, snapshot };
+    const delta = parseAutonomousDelta([{ lot_id: lot, base, execution_refs: [] }], [{ op: "rename", lot_id: lot, name: "Offline" }], []);
+    if (!delta.ok) throw new Error(delta.error);
+    const mutation = JSON.parse(canonicalAutonomousDelta(project, delta.delta)) as object;
+    seedDb(
+      principal,
+      `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
+       VALUES ('conflict-detail', ?, 1, ?, '["card-a"]', ?, ?, '["name"]')`,
+      project,
+      JSON.stringify([lot]),
+      JSON.stringify([{ lot_id: lot, base }]),
+      JSON.stringify([{ replica_id: "replica-0001", mutation_id: "mutation-0001", mutation }])
+    );
+    const send = {
+      fact_id: randomUUID(),
+      origin_broker_id: "origin-broker-0001",
+      project_key: project,
+      lot_id: lot,
+      execution_ref: randomUUID(),
+      kind: "send",
+      parents: [],
+      payload: { operator_id: "operator-1", operation_id: `${Date.now()}:${randomUUID()}`, card_id: "card-a" }
+    };
+    const pushed = await fetch(`${principal.url}/roadmap/sync/push`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ replica_id: "replica-facts-0001", facts: [send] })
+    });
+    expect(pushed.status).toBe(200);
+
+    const upstream = { url: principal.url, token: bearer };
+    const here = await fetchLotConflictDetail(upstream, project, "conflict-detail");
+    expect(here).toMatchObject({
+      kind: "read",
+      input: {
+        lot_ids: [lot],
+        bases: [{ lot_id: lot, base }],
+        branches: [{ kind: "mutation", proposal: "replayed", lots: [{ lot_id: lot, proposed: { name: "Offline" } }] }],
+        current: [{ lot_id: lot, snapshot: { name: "Release" }, purged: null }]
+      },
+      effects: { kind: "read", effects: { executions_total: 1, executions: [{ lot_id: lot, sends: [{ card_id: "card-a" }] }] } }
+    });
+    expect(await fetchLotConflictDetail(upstream, project, "conflict-missing")).toEqual({ kind: "unknown" });
+
+    replica = await startBroker({
+      ...flags,
+      CLAUDE_PEERS_BROKER_URL: principal.url,
+      CLAUDE_PEERS_OFFLINE_REPLICA: "1",
+      CLAUDE_PEERS_SYNC_TICK_MS: "200"
+    });
+    const local = { url: replica.url, token: bearer };
+    const deadline = Date.now() + 15_000;
+    let relayed = await fetchLotConflictDetail(local, project, "conflict-detail");
+    while (relayed.kind !== "read" && Date.now() < deadline) {
+      await Bun.sleep(50);
+      relayed = await fetchLotConflictDetail(local, project, "conflict-detail");
+    }
+    if (relayed.kind !== "read" || here.kind !== "read") throw new Error(`relayed detail: ${relayed.kind}`);
+    expect([relayed.input, relayed.effects]).toEqual([here.input, here.effects]);
+    expect(relayed.broker_id).not.toBe(here.broker_id);
+
+    await stopBroker(principal);
+    principalUp = false;
+    expect(await fetchLotConflictDetail(local, project, "conflict-detail")).toEqual({ kind: "unavailable" });
+  } finally {
+    if (replica) await stopBroker(replica);
+    if (principalUp) await stopBroker(principal);
+  }
+}, 40_000);
 
 test.each<[string, unknown]>([
   ["a null object", null],

@@ -70,6 +70,7 @@ import {
   archiveRoadmap,
   computeDeckProjectKey,
   listRoadmap,
+  fetchLotConflictDetail,
   lockPark,
   lockRelease,
   reorderRoadmap,
@@ -78,6 +79,7 @@ import {
   upsertRoadmap,
   withoutChangeOrigin
 } from './roadmap-service'
+import { registerLotConflictChannel } from './roadmap-lot-detail'
 import { validateReorderWaves } from './roadmap-reorder-validate'
 import { registerLotChannels, type LotGestures } from './lot-gestures'
 import { registerAssignChannel, type Assigner } from './dispatch'
@@ -804,6 +806,10 @@ export function registerIpc({
       throw new Error(`roadmapSync:resolve: unknown resolution ${JSON.stringify(choice)}`)
     }
     return resolveRoadmapConflict(endpoint, id, choice as RoadmapSyncResolution)
+  })
+  registerLotConflictChannel(regHandle, (conflictId) => {
+    const { endpoint, key } = roadmapCtx()
+    return fetchLotConflictDetail(endpoint, key, conflictId)
   })
   // Queue dispatch (PLAN C15): first queued item -> targeted announce to the
   // team-lead. The renderer greys the button when no lead is designated.

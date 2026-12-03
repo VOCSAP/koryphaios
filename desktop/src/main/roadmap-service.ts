@@ -15,6 +15,7 @@ import {
   QUEUE_MUTATION_ID_REGEX
 } from '../../../shared/roadmap-lot-sync'
 import { fetchAtomicDispatchCapability, type BrokerEndpoint, type WindowSigner } from './broker-client'
+import { readLotConflictDetailAnswer } from './roadmap-lot-detail'
 import type {
   AtomicDispatchDelivery,
   AtomicDispatchIntent,
@@ -42,6 +43,7 @@ import {
   type RoadmapLotShutResponse
 } from '../../../shared/roadmap-lot'
 import type {
+  LotConflictDetailRead,
   RoadmapArchiveResponse,
   RoadmapContextAppendResponse,
   RoadmapFacetBucket,
@@ -1748,6 +1750,26 @@ export async function fetchLotConflicts(
     since = answer.conflicts_next
   }
   return read(false)
+}
+
+/** The detail of one lot conflict. A conflict that is gone or too wide to serve is an answer, not a failure. */
+export async function fetchLotConflictDetail(
+  endpoint: BrokerEndpoint,
+  projectKey: string,
+  conflictId: string,
+  signal?: AbortSignal
+): Promise<LotConflictDetailRead> {
+  const asked = { project_key: projectKey, lot_offline_protocol: 1, conflict_id: conflictId }
+  let answer: unknown
+  try {
+    answer = await roadmapPost<unknown>(endpoint, '/roadmap/sync/conflicts', asked, signal)
+  } catch (e) {
+    if (!(e instanceof RoadmapRequestError)) throw e
+    if (e.status === 404) return { kind: 'unknown' }
+    if (e.status === 409 && recordOf(e.body)?.code === 'lot_conflict_too_wide') return { kind: 'too_wide' }
+    throw e
+  }
+  return readLotConflictDetailAnswer(answer, projectKey, conflictId)
 }
 
 /**

@@ -1,5 +1,6 @@
 // Types shared across the main, preload and renderer processes.
 
+import type { LotConflictInput, LotEffectsReading } from './roadmap-lot-conflict'
 import type { WindowsPtyInfo } from './windows-pty'
 
 export type SessionStatus = 'starting' | 'running' | 'exited'
@@ -1138,6 +1139,14 @@ export interface RoadmapSyncConflict {
 
 /** Operator arbitration of one conflict (mirror of core RoadmapSyncResolution). */
 export type RoadmapSyncResolution = 'remote' | 'local' | 'merge_reopen'
+
+export type LotConflictDetailRead =
+  | { kind: 'read'; input: LotConflictInput; effects: LotEffectsReading; broker_id: string }
+  /** A replica holding the summary alone: its principal gave no detail. */
+  | { kind: 'unavailable' }
+  /** The broker knows no such conflict. */
+  | { kind: 'unknown' }
+  | { kind: 'too_wide' }
 
 /** The open lot conflicts of the Deck's project, as last read. */
 export interface RoadmapLotListState {
@@ -2848,6 +2857,8 @@ export interface DeckApi {
    * reaches the broker. Returns the card as it stands after the arbitration.
    */
   resolveRoadmapConflict(id: string, choice: RoadmapSyncResolution): Promise<RoadmapItem>
+  /** The detail of one lot conflict of the Deck's project, for reading. */
+  roadmapLotConflict(conflictId: string): Promise<LotConflictDetailRead>
   /**
    * Fleet-wide stop broadcast (card aaf4537d lot 3): pause/soft/hard every
    * live tile at once. Companion-tier 3 (trust-changing, remote-blocked).
