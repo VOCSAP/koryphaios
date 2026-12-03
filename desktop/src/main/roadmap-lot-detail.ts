@@ -175,10 +175,10 @@ export function readLotConflictDetailAnswer(raw: unknown, projectKey: string, co
     }
   } catch (error) {
     if (!(error instanceof TypeError)) throw error
-    // The reason may quote the broker, and a paired phone reads the journal: it goes to the log file alone.
+    // The reason may quote the broker, and a paired phone reads the journal and this error: the log file alone gets it.
     logWarn('roadmap', 'the detail of a lot conflict is not readable', { conflict_id: conflictId, reason: error.message })
     reportError('roadmap', 'the detail of a lot conflict is not readable, detail in the Deck log file')
-    throw new Error(`the detail of lot conflict ${conflictId} is not readable (${error.message})`, { cause: error })
+    throw new Error(`the detail of lot conflict ${conflictId} is not readable`)
   }
 }
 

@@ -16,6 +16,7 @@ import { ConfirmDialog } from './ConfirmDialog'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
 import { CreateMenu } from './CreateMenu'
 import { KIND_ICONS, RoadmapItemModal } from './RoadmapItemModal'
+import { LotConflictEntry } from './LotConflictDialog'
 import { RoadmapBoard } from './RoadmapBoard'
 import { RoadmapFilterPanel } from './RoadmapFilterPanel'
 import { RoadmapFilterChips } from './RoadmapFilterChips'
@@ -917,6 +918,7 @@ export function RoadmapView(): React.JSX.Element {
       <header className="roadmap-head">
         <h2>{t('roadmap.title')}</h2>
         <span className="roadmap-spacer" />
+        <LotConflictEntry items={queue.all} />
         <button
           className="btn"
           onClick={() => {

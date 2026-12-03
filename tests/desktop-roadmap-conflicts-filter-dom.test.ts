@@ -459,6 +459,28 @@ test("conflicts counted by the banner but none on the board: the ONE empty state
   expect(shownTitles()).toEqual(["clean-card"]);
 });
 
+test("the roadmap view opens the lot conflict dialog on a conflict it knows", async () => {
+  const asked: string[] = [];
+  Object.assign((window as unknown as { api: object }).api, {
+    roadmapLotConflict: async (id: string) => {
+      asked.push(id);
+      return { kind: "unknown" };
+    }
+  });
+  const lot_list = { conflicts: [{ conflict_id: "lot-conflict-1", revision: 1 }], complete: true };
+  fakeUseDeck.setState({ view: "roadmap", roadmapSync: { status: { mode: "local" }, conflicts: [], lot_list } as FakeState["roadmapSync"] });
+  await act(async () => {
+    root.render(React.createElement(Shell));
+  });
+  await settle();
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>(".roadmap-head .rm-lc-open")!.click();
+  });
+  await settle();
+  expect(container.querySelector(".rm-lc-modal")).not.toBeNull();
+  expect(asked).toEqual(["lot-conflict-1"]);
+});
+
 test("the banner replaces the operator's search and keeps their archive toggle to restore it", async () => {
   cards = [
     card("clean-card", {}),

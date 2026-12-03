@@ -242,6 +242,21 @@ describe("the lot conflict channel", () => {
     expect([channels, asked]).toEqual([["roadmapSync:lotConflict"], ["fact:fact-0001"]]);
   });
 
+  test("a detail refused by its readers comes back with its conflict id and none of the broker's words", async () => {
+    const refusedLot = mutation() as { lots: object[] };
+    refusedLot.lots[0] = { ...refusedLot.lots[0], "marker-from-the-wire": 1 };
+    const served = answer({}, detail({ branches: [branch({ mutation: refusedLot })] }));
+    let answering: typeof handler = () => undefined;
+    registerLotConflictChannel(
+      (_channel, fn) => {
+        answering = fn;
+      },
+      async (conflictId) => readLotConflictDetailAnswer(served, PROJECT, conflictId)
+    );
+    const error = (await Promise.resolve(answering(null, CONFLICT)).catch((thrown: unknown) => thrown)) as Error;
+    expect([error.message, error.cause]).toEqual([`the detail of lot conflict ${CONFLICT} is not readable`, undefined]);
+  });
+
   test.each([[undefined], [3], [""], ["../x"], ["fact:"], ["a".repeat(65)], [["conflict-0001"]]])("refuses %p without reading", (id) => {
     const before = asked.length;
     expect(() => handler(null, id)).toThrow("requires a lot conflict id");

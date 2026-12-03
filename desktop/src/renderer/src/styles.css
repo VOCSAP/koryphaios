@@ -3834,6 +3834,130 @@ svg.glyph {
   cursor: pointer;
 }
 
+/* ----- Lot conflict dialog ----- */
+.rm-lc-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rm-lc-modal {
+  width: min(760px, 92vw);
+  max-height: min(86vh, calc(100vh - 40px - var(--banner-h)));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  font-size: 12.5px;
+}
+
+.rm-lc-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 96px;
+  overflow-y: auto;
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+  flex: none;
+}
+
+.rm-lc-pick[aria-pressed='true'] {
+  border-color: var(--accent);
+}
+
+/* The head, the notices and the picker stay put: the detail alone scrolls. */
+.rm-lc-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.rm-lc-body h3 {
+  margin: 14px 0 6px;
+  font-size: 13px;
+}
+
+.rm-lc-body h4 {
+  margin: 8px 0 4px;
+  font-size: 12.5px;
+}
+
+.rm-lc-body h5 {
+  margin: 6px 0 2px;
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+
+.rm-lc-body p,
+.rm-lc-body ul,
+.rm-lc-body ol {
+  margin: 2px 0;
+}
+
+.rm-lc-lot,
+.rm-lc-branch,
+.rm-lc-execution {
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.rm-lc-effects {
+  border-top: 1px solid var(--border);
+}
+
+.rm-lc-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.rm-lc-label {
+  flex: 0 0 120px;
+  color: var(--fg-dim);
+}
+
+.rm-lc-row > span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.rm-lc-snapshot,
+.rm-lc-change {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rm-lc-cards,
+.rm-lc-waves,
+.rm-lc-sends,
+.rm-lc-refused ul {
+  padding-left: 18px;
+}
+
+.rm-lc-sends li {
+  overflow-wrap: anywhere;
+}
+
+/* An identifier is compared character by character: shown entire, wrapped, never cut. */
+.rm-lc-wire {
+  overflow-wrap: anywhere;
+  font-size: 11.5px;
+}
+
+.rm-lc-note,
+.rm-lc-state {
+  color: var(--fg-dim);
+}
+
+.rm-lc-warn,
+.rm-lc-refused {
+  color: #e0b341;
+}
+
 /* ----- Replication conflict dialog ----- */
 .rm-conflict-modal {
   width: min(860px, 92vw);

@@ -725,6 +725,7 @@ const RAW_HEX_EXCEPTIONS: [string, string][] = [
   [".rm-card-contested :: border-color", STATE_HUE],
   [".rm-card-contested :: box-shadow", STATE_HUE],
   [".rm-conflict-nobase, .rm-conflict-nodiff :: color", STATE_HUE],
+  [".rm-lc-warn, .rm-lc-refused :: color", STATE_HUE],
   [".rm-stop-stuck :: color", STATE_HUE],
   [".rm-stop-stragglers :: border", STATE_HUE],
   [".rm-stop-stragglers :: background", STATE_HUE],

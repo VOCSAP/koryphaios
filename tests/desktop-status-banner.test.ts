@@ -1,7 +1,7 @@
 // The banner strip renders one state, so its priority must preserve the operator's next action.
 
 import { expect, test } from "bun:test";
-import { bannerKind, conflictBadge, conflictReading, lotFactsKey, lotFactsText, replicaOfflineTextKey } from "../desktop/src/shared/status-banner.ts";
+import { bannerKind, conflictBadge, conflictReading, knownLotConflicts, lotFactsKey, lotFactsText, replicaOfflineTextKey } from "../desktop/src/shared/status-banner.ts";
 import type { RoadmapLotOfflineView, RoadmapSyncEvent, RoadmapSyncStatus } from "../desktop/src/shared/types.ts";
 
 const LOCAL: RoadmapSyncStatus = { mode: "local" };
@@ -83,6 +83,18 @@ test("a lot conflict tying two lots counts once, whether the lot status, the lis
   expect(conflictReading(event({ status, lot_list: TOLD_ONCE }))).toEqual({ lots: 1, partial: false });
   const both = { conflicts: [...TOLD_ONCE.conflicts, { conflict_id: "fact:f-1", revision: 4 }], complete: true };
   expect(conflictReading(event({ status, lot_list: both }))).toEqual({ lots: 2, partial: false });
+});
+
+test("a lot conflict is known with the revision the list tells, none when the held lots alone tell it", () => {
+  const second = { project_key: "own", lot_id: "lot-c", conflict_id: "c-2" };
+  const status: RoadmapSyncStatus = { mode: "replica", lot_offline: { ...OFFLINE, conflicts: [...OFFLINE.conflicts, second], conflicts_total: 3 } };
+  expect(knownLotConflicts(event({ status, lot_list: TOLD_ONCE, conflicts_stale: true }))).toEqual({
+    entries: [
+      { conflict_id: "c-1", revision: 1 },
+      { conflict_id: "c-2", revision: null },
+    ],
+    partial: false,
+  });
 });
 
 test.each<[string, Partial<RoadmapSyncEvent>]>([

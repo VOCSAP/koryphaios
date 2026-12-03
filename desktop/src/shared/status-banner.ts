@@ -88,16 +88,32 @@ export interface ConflictReading {
   partial: boolean
 }
 
-export function conflictReading({ status, conflicts_stale, lot_list }: RoadmapSyncEvent): ConflictReading {
+export interface KnownLotConflict {
+  conflict_id: string
+  /** Null for a conflict the lot list does not hold. */
+  revision: number | null
+}
+
+export interface KnownLotConflicts {
+  /** Each conflict once however many lots it ties, those of the lot list first. */
+  entries: KnownLotConflict[]
+  /** A lot conflict may be missing: a read failed, a value was unreadable or a bound cut a list. */
+  partial: boolean
+}
+
+export function knownLotConflicts({ status, lot_list }: RoadmapSyncEvent): KnownLotConflicts {
   const offline = typeof status.lot_offline === 'object' ? status.lot_offline : null
-  const known = new Set([...(lot_list?.conflicts ?? []), ...(offline?.conflicts ?? [])].map((c) => c.conflict_id))
-  const unread =
-    conflicts_stale === true ||
-    lot_list?.stale === true ||
-    status.lot_offline === 'unreadable' ||
-    status.lot_conflicts === 'unreadable'
+  const revisions = new Map<string, number | null>()
+  for (const { conflict_id, revision } of lot_list?.conflicts ?? []) revisions.set(conflict_id, revision)
+  for (const { conflict_id } of offline?.conflicts ?? []) if (!revisions.has(conflict_id)) revisions.set(conflict_id, null)
+  const unread = lot_list?.stale === true || status.lot_offline === 'unreadable' || status.lot_conflicts === 'unreadable'
   const cut = lot_list?.complete === false || (offline !== null && offline.conflicts_total > offline.conflicts.length)
-  return { lots: known.size, partial: unread || cut }
+  return { entries: [...revisions].map(([conflict_id, revision]) => ({ conflict_id, revision })), partial: unread || cut }
+}
+
+export function conflictReading(event: RoadmapSyncEvent): ConflictReading {
+  const { entries, partial } = knownLotConflicts(event)
+  return { lots: entries.length, partial: partial || event.conflicts_stale === true }
 }
 
 /** The rail badge of the Roadmap view: "+" when conflicts may be missing, "!" when none is known then. */

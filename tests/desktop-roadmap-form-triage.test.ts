@@ -46,6 +46,7 @@ interface FakeState {
   roadmapSeed: null;
   clearRoadmapSeed: () => void;
   openRoadmapConflict: (id: string) => void;
+  roadmapSync: { status: Record<string, never>; conflicts: never[] };
 }
 
 const fakeUseDeck = create<FakeState>(() => ({
@@ -57,7 +58,8 @@ const fakeUseDeck = create<FakeState>(() => ({
   setRoadmapFiltersCollapsed: () => {},
   roadmapSeed: null,
   clearRoadmapSeed: () => {},
-  openRoadmapConflict: () => {}
+  openRoadmapConflict: () => {},
+  roadmapSync: { status: {}, conflicts: [] }
 }));
 mockStore({ useDeck: fakeUseDeck, ...storeMockStubs });
 

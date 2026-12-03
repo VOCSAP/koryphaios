@@ -60,7 +60,8 @@ const fakeUseDeck = create<FakeState>(() => ({
   setRoadmapFiltersCollapsed: () => {},
   roadmapSeed: null,
   clearRoadmapSeed: () => {},
-  openRoadmapConflict: () => {}
+  openRoadmapConflict: () => {},
+  roadmapSync: { status: {}, conflicts: [] }
 }));
 mockStore({ useDeck: fakeUseDeck, ...storeMockStubs });
 
