@@ -9,6 +9,7 @@ import { BrokerAnswerError, reportError } from './log'
 import { normalizeRemoteUrl, projectKeyCaseRefusal, resolveProjectKey, validateProjectKey } from '../../../shared/project-key'
 import { INBOX_GATES } from '../../../shared/approval'
 import {
+  BROKER_ID_REGEX,
   LOT_CONFLICT_LOTS_MAX,
   pickLotConflictSummary,
   QUEUE_MUTATION_ID_REGEX
@@ -27,6 +28,7 @@ import type {
   RoadmapSyncStatus as CoreSyncStatus
 } from '../../../shared/types'
 import {
+  LOT_BRANCH_LIST_MAX,
   ROADMAP_ID_REGEX,
   ROADMAP_LOT_COLOR_COUNT,
   type RoadmapLot,
@@ -50,6 +52,7 @@ import type {
   RoadmapLockScope,
   RoadmapLotBranches,
   RoadmapLotDoneElsewhere,
+  RoadmapLotForeignBranch,
   RoadmapLotOfflineView,
   RoadmapLotState,
   RoadmapQueueOutboxRefusal,
@@ -68,7 +71,7 @@ import type {
 } from '../shared/types'
 import { ROADMAP_QUEUE_OUTBOX_REASONS, ROADMAP_TRIAGE_ROLES } from '../shared/types'
 
-export { normalizeRemoteUrl }
+export { LOT_BRANCH_LIST_MAX, normalizeRemoteUrl }
 
 function gitOutput(args: string[], cwd: string): string | null {
   try {
@@ -796,23 +799,47 @@ function lotOpenSend(s: Record<string, unknown>): RoadmapLotOpenSend | null {
 /** What a branch confirmation signs: the sha-256 the broker read, in lowercase hex. */
 export const LOT_BRANCH_DIGEST = /^[0-9a-f]{64}$/
 
-/** Executions kept of each branch list; the totals say how many the broker told. */
-export const LOT_BRANCH_LIST_MAX = 32
+const isExecutionRef = (v: unknown): v is string => typeof v === 'string' && ROADMAP_ID_REGEX.test(v)
 
-const executionList = (v: unknown): string[] | null =>
-  Array.isArray(v) && v.every((ref) => typeof ref === 'string' && ROADMAP_ID_REGEX.test(ref)) ? v : null
+const executionRef = (v: unknown): string | null => (isExecutionRef(v) ? v : null)
 
-const LOT_BRANCH_FIELDS: ReadonlySet<string> = new Set(['concurrent', 'awaiting', 'digest', 'confirmed', 'suspended'])
+function foreignBranch(v: unknown): RoadmapLotForeignBranch | null {
+  const f = recordOf(v)
+  return f && isExecutionRef(f.execution_ref) && typeof f.origin_broker_id === 'string' && BROKER_ID_REGEX.test(f.origin_broker_id)
+    ? { execution_ref: f.execution_ref, origin_broker_id: f.origin_broker_id }
+    : null
+}
 
-/** A long list is cut and an unknown field marked, never rejected: the watcher and every send read this same state. */
+/** A list the broker cut itself: null unless it holds exactly as many entries as its total leaves in an answer. */
+function cutList<T>(raw: unknown, total: unknown, read: (v: unknown) => T | null): { list: T[]; total: number } | null {
+  if (!isCount(total, 0) || !Array.isArray(raw) || raw.length !== Math.min(total, LOT_BRANCH_LIST_MAX)) return null
+  const list = raw.map(read)
+  return list.every((entry) => entry !== null) ? { list: list as T[], total } : null
+}
+
+const LOT_BRANCH_FIELDS: ReadonlySet<string> = new Set([
+  'concurrent',
+  'concurrent_total',
+  'awaiting',
+  'awaiting_total',
+  'foreign',
+  'foreign_total',
+  'digest',
+  'confirmed',
+  'suspended'
+])
+
+/** An unknown field is marked, never rejected: the watcher and every send read this same state. */
 function lotBranches(raw: unknown): RoadmapLotBranches | null {
   const b = recordOf(raw)
-  const concurrent = b ? executionList(b.concurrent) : null
-  const awaiting = b ? executionList(b.awaiting) : null
+  if (!b) return null
+  const concurrent = cutList(b.concurrent, b.concurrent_total, executionRef)
+  const awaiting = cutList(b.awaiting, b.awaiting_total, executionRef)
+  const foreign = cutList(b.foreign, b.foreign_total, foreignBranch)
   if (
-    !b ||
     !concurrent ||
     !awaiting ||
+    !foreign ||
     typeof b.digest !== 'string' ||
     !LOT_BRANCH_DIGEST.test(b.digest) ||
     typeof b.confirmed !== 'boolean' ||
@@ -821,10 +848,12 @@ function lotBranches(raw: unknown): RoadmapLotBranches | null {
     return null
   }
   return {
-    concurrent: concurrent.slice(0, LOT_BRANCH_LIST_MAX),
-    concurrent_total: concurrent.length,
-    awaiting: awaiting.slice(0, LOT_BRANCH_LIST_MAX),
-    awaiting_total: awaiting.length,
+    concurrent: concurrent.list,
+    concurrent_total: concurrent.total,
+    awaiting: awaiting.list,
+    awaiting_total: awaiting.total,
+    foreign: foreign.list,
+    foreign_total: foreign.total,
     digest: b.digest,
     confirmed: b.confirmed,
     suspended: b.suspended,

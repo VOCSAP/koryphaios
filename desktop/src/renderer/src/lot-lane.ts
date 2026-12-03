@@ -6,6 +6,7 @@ import type {
   LotGestureCode,
   RoadmapItem,
   RoadmapLot,
+  RoadmapLotBranches,
   RoadmapLotOpenSend,
   RoadmapLotState
 } from '@shared/types'
@@ -70,6 +71,17 @@ export function lotGates(input: {
     deleteLot: writable && !foreign,
     removeSend: (send) => writable && send.own && !foreign
   }
+}
+
+export type LotBranchView = 'none' | 'awaiting' | 'truncated' | 'remote' | 'confirm'
+
+/** A foreign execution left unconfirmed holds the next send or start back, whether or not the lot reads suspended. */
+export function lotBranchView(branches: RoadmapLotBranches | undefined, remote: boolean): LotBranchView {
+  if (!branches) return 'none'
+  if (branches.awaiting_total > 0) return 'awaiting'
+  if (branches.confirmed || branches.foreign_total === 0) return 'none'
+  if (branches.foreign_total > branches.foreign.length) return 'truncated'
+  return remote ? 'remote' : 'confirm'
 }
 
 /**
@@ -146,6 +158,7 @@ const REFUSAL_KEYS: Record<LotGestureCode, string> = {
   no_lead: 'roadmap.lot.refused.no_lead',
   branches_truncated: 'roadmap.lot.refused.branches_truncated',
   branches_unread: 'roadmap.lot.refused.branches_unread',
+  branches_awaiting: 'roadmap.lot.refused.branches_awaiting',
   unsupported: 'roadmap.lot.refused.unsupported',
   failed: 'roadmap.lot.refused.failed'
 }

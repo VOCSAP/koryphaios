@@ -312,8 +312,11 @@ export function createLotGestures(deps: LotGestureDeps): LotGestures {
         if (branches.unread_fields) {
           throw new LotRefused('branches_unread', 'the broker tells more of the branches than this Deck reads')
         }
-        if (branches.concurrent_total > branches.concurrent.length || branches.awaiting_total > branches.awaiting.length) {
-          throw new LotRefused('branches_truncated', 'the lot holds more executions than the operator is shown')
+        if (branches.awaiting_total > 0) {
+          throw new LotRefused('branches_awaiting', 'an execution of the lot rests on facts the broker does not hold')
+        }
+        if (branches.foreign_total > branches.foreign.length) {
+          throw new LotRefused('branches_truncated', 'the lot holds more foreign executions than the operator is shown')
         }
         const { digest: confirmed } = await confirmLotBranch(endpoint, { projectKey, ...request })
         return { digest: confirmed }

@@ -1607,13 +1607,22 @@ export interface RoadmapLotDoneElsewhere {
   status: 'done' | 'archived'
 }
 
+export interface RoadmapLotForeignBranch {
+  execution_ref: string
+  /** As its start fact declares it, unattested: shown as declared, never trusted nor filtered on. */
+  origin_broker_id: string
+}
+
 /** The executions of a lot this broker cannot order; `digest` is what a confirmation signs. */
 export interface RoadmapLotBranches {
   concurrent: string[]
-  /** Above the length of `concurrent` when the list was cut; the same holds for `awaiting`. */
+  /** The broker's count, above the list's length when it cut the list; the same holds for the two other lists. */
   concurrent_total: number
   awaiting: string[]
   awaiting_total: number
+  /** The executions of other brokers the digest names. */
+  foreign: RoadmapLotForeignBranch[]
+  foreign_total: number
   digest: string
   confirmed: boolean
   suspended: boolean
@@ -1625,9 +1634,10 @@ export interface RoadmapLotBranches {
  * Why a lot gesture did not happen. The `lot_*` codes are the broker's;
  * 'no_lead' (no session to hand the lot to), 'branches_truncated' and
  * 'branches_unread' (the lot holds more executions, or more fields, than the
- * operator is shown) and 'unsupported' (the broker has no such route) are the
- * Deck's; 'failed' covers everything else, a lost answer included, after which
- * the write may or may not be committed.
+ * operator is shown), 'branches_awaiting' (an execution rests on facts the
+ * broker does not hold) and 'unsupported' (the broker has no such route) are
+ * the Deck's; 'failed' covers everything else, a lost answer included, after
+ * which the write may or may not be committed.
  */
 export type LotGestureCode =
   | 'lot_invalid_request'
@@ -1660,6 +1670,7 @@ export type LotGestureCode =
   | 'no_lead'
   | 'branches_truncated'
   | 'branches_unread'
+  | 'branches_awaiting'
   | 'unsupported'
   | 'failed'
 

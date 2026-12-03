@@ -9,6 +9,8 @@ import type { Root } from "../desktop/tests-support/react-test-harness"; // type
 import type { RoadmapItem, RoadmapLot, RoadmapLotState } from "../desktop/src/shared/types";
 import { mockStore, storeMockStubs } from "./_store-mock";
 import * as workflow from "../desktop/src/shared/workflow.ts";
+import en from "../desktop/locales/en.json";
+import fr from "../desktop/locales/fr.json";
 
 // bun does not resolve the tsconfig-only `@shared/*` alias from the repo root.
 mock.module("@shared/workflow", () => ({ ...workflow }));
@@ -23,6 +25,7 @@ const { act, React, createRoot, create } = await import("../desktop/tests-suppor
 interface FakeDeckState {
   dict: Record<string, string>;
   config: null;
+  remote: boolean;
   toasts: [string, string | undefined, unknown][];
   showToast(key: string, variant?: string, opts?: unknown): boolean;
 }
@@ -30,6 +33,7 @@ interface FakeDeckState {
 const fakeUseDeck = create<FakeDeckState>((set) => ({
   dict: {},
   config: null,
+  remote: false,
   toasts: [],
   showToast: (key, variant, opts) => {
     set((s) => ({ toasts: [...s.toasts, [key, variant, opts]] }));
@@ -127,6 +131,7 @@ function installApi(): void {
     roadmapLotCloseExecution: rec("roadmapLotCloseExecution", () => ({ ok: true, settled: [] })),
     roadmapLotResume: rec("roadmapLotResume", () => ({ ok: true, epoch: 6 })),
     roadmapLotRemoveSend: rec("roadmapLotRemoveSend", () => ({ ok: true, settled: 1 })),
+    roadmapLotConfirmBranch: rec("roadmapLotConfirmBranch", () => ({ ok: true, digest: DIGEST })),
     roadmapLotCreate: rec("roadmapLotCreate", () => {
       const created = lot("new", { name: "Fresh" });
       fake.lots = [...fake.lots, created];
@@ -143,7 +148,10 @@ let root: Root;
 let lane: ReturnType<typeof useLotLane>;
 const defaults: Call[] = [];
 
+let onCommit: (() => void) | null = null;
+
 function Harness({ items }: { items: RoadmapItem[] }): React.JSX.Element {
+  React.useLayoutEffect(() => onCommit?.());
   lane = useLotLane({
     queue: queueSourceOf(items),
     refresh: async () => {},
@@ -204,7 +212,8 @@ beforeEach(() => {
     answers: {},
   };
   defaults.length = 0;
-  fakeUseDeck.setState({ toasts: [] });
+  onCommit = null;
+  fakeUseDeck.setState({ toasts: [], dict: {}, remote: false });
   installApi();
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -611,6 +620,132 @@ test("a refused state read reaches the operator: the lane says why and a reorder
   });
   expect(fake.calls.some((c) => c[0] === "roadmapLotOrder")).toBe(false);
   expect(toastKeys()).toEqual(["roadmap.lot.refused.lot_unauthorized"]);
+});
+
+const DIGEST = "ab".repeat(32);
+type Branches = NonNullable<RoadmapLotState["branches"]>;
+
+/** One open execution of another broker, beside none of this one: nothing is suspended yet. */
+function branches(over: Partial<Branches> = {}): Branches {
+  return {
+    concurrent: [],
+    concurrent_total: 0,
+    awaiting: [],
+    awaiting_total: 0,
+    foreign: [{ execution_ref: "run-beside-ours", origin_broker_id: "foreign-broker-01" }],
+    foreign_total: 1,
+    digest: DIGEST,
+    confirmed: false,
+    suspended: false,
+    ...over,
+  };
+}
+
+const headActions = (): Element => container.querySelector(".h-actions")!;
+const confirmCalls = (): Call[] => fake.calls.filter((c) => c[0] === "roadmapLotConfirmBranch");
+const dialog = (): Element | null => container.querySelector(".modal-confirm");
+
+async function openBranchLot(dict: Record<string, string>, told: Branches): Promise<void> {
+  fakeUseDeck.setState({ dict });
+  fake.state = { ...fake.state, branches: told };
+  await mount();
+  await selectLot("L1 name");
+}
+
+test.each<[string, Record<string, string>, string]>([
+  ["English", en, "run-beside-ours, declared by broker foreign-"],
+  ["French", fr, "run-beside-ours, origine déclarée : broker foreign-"],
+])("in %s the dialog presents an origin as declared, and signs the digest and list read when it opened", async (_name, dict, entry) => {
+  await openBranchLot(dict, branches());
+  await click(buttonWith(dict["roadmap.lot.branches.confirm"]!, headActions()));
+  const later = { execution_ref: "later-run", origin_broker_id: "other-broker-02" };
+  fake.state = { ...fake.state, branches: branches({ digest: "cd".repeat(32), foreign: [later] }) };
+  await mount([...ITEMS]);
+  expect([...dialog()!.querySelectorAll("li")].map((li) => li.textContent)).toEqual([entry]);
+  await click(buttonWith(dict["roadmap.lot.branches.confirm"]!, dialog()!));
+  expect(confirmCalls()).toEqual([["roadmapLotConfirmBranch", "L1", DIGEST]]);
+  expect(toastKeys()).toEqual(["roadmap.lot.branches.confirmed"]);
+});
+
+test("the dialog writes each signed reference whole, so two sharing a long prefix read apart", async () => {
+  const refs = [`aaaaaaaa${"1".repeat(56)}`, `aaaaaaaa${"2".repeat(56)}`];
+  const foreign = refs.map((execution_ref) => ({ execution_ref, origin_broker_id: "foreign-broker-01" }));
+  await openBranchLot(en, branches({ foreign, foreign_total: 2 }));
+  await click(buttonWith(en["roadmap.lot.branches.confirm"], headActions()));
+  expect([...dialog()!.querySelectorAll("li")].map((li) => li.textContent)).toEqual(
+    refs.map((ref) => `${ref}, declared by broker foreign-`),
+  );
+});
+
+test("a confirmation clicked as the lane turns to another lot still names the lot that was read", async () => {
+  await openBranchLot({}, branches());
+  await click(buttonWith("roadmap.lot.branches.confirm", headActions()));
+  let clicked = false;
+  // A layout effect runs after the other lot is committed and before the effect that closes the dialog.
+  onCommit = () => {
+    const confirm = dialog()?.querySelector<HTMLButtonElement>("button.primary");
+    if (clicked || lane.lotId !== "L2" || !confirm) return;
+    clicked = true;
+    confirm.click();
+  };
+  await selectLot("L2 name");
+  expect(clicked).toBe(true);
+  expect(confirmCalls()).toEqual([["roadmapLotConfirmBranch", "L1", DIGEST]]);
+});
+
+test("a confirmation activated twice while the first is unanswered is sent and announced once", async () => {
+  const pending = deferred<unknown>();
+  fake.answers.roadmapLotConfirmBranch = [pending.promise];
+  await openBranchLot({}, branches());
+  await click(buttonWith("roadmap.lot.branches.confirm", headActions()));
+  const confirm = buttonWith("roadmap.lot.branches.confirm", dialog()!);
+  await click(confirm);
+  await click(confirm);
+  await act(async () => {
+    pending.resolve({ ok: true, digest: DIGEST });
+    await pending.promise;
+  });
+  expect(confirmCalls()).toHaveLength(1);
+  expect(toastKeys()).toEqual(["roadmap.lot.branches.confirmed"]);
+});
+
+test.each<[string, Partial<Branches>]>([
+  ["branches_awaiting", { awaiting: ["run-c"], awaiting_total: 1 }],
+  ["branches_truncated", { foreign_total: 40 }],
+  ["branches_unread", { unread_fields: true }],
+])("a confirmation main refuses as %s under an open dialog announces the refusal alone", async (code, moved) => {
+  fake.answers.roadmapLotConfirmBranch = [{ ok: false, code }];
+  await openBranchLot({}, branches());
+  await click(buttonWith("roadmap.lot.branches.confirm", headActions()));
+  fake.state = { ...fake.state, branches: branches(moved) };
+  await mount([...ITEMS]);
+  await click(buttonWith("roadmap.lot.branches.confirm", dialog()!));
+  expect(confirmCalls()).toEqual([["roadmapLotConfirmBranch", "L1", DIGEST]]);
+  expect(toastKeys()).toEqual([`roadmap.lot.refused.${code}`]);
+});
+
+test.each<[string, Partial<Branches>, boolean, string]>([
+  ["an execution awaiting its facts", { awaiting: ["run-c"], awaiting_total: 1 }, false, "Waiting on facts (1)"],
+  ["more foreign executions than the broker lists", { foreign_total: 40 }, false, "Too many to confirm (40)"],
+  ["an unconfirmed execution, on a remote client", {}, true, "Confirm in the Deck (1)"],
+])("a lot with %s says so and offers no confirmation", async (_name, told, remote, chip) => {
+  fakeUseDeck.setState({ remote });
+  await openBranchLot(en, branches(told));
+  expect(headActions().textContent).toContain(chip);
+  expect(buttonWith(en["roadmap.lot.branches.confirm"]!, headActions())).toBeUndefined();
+});
+
+test("a lot whose branches are confirmed shows neither a branch badge nor a confirmation", async () => {
+  await openBranchLot({}, branches({ confirmed: true }));
+  expect(headActions().textContent).not.toContain("roadmap.lot.branches.");
+});
+
+test("showing another lot closes the confirmation of the previous one", async () => {
+  await openBranchLot({}, branches());
+  await click(buttonWith("roadmap.lot.branches.confirm", headActions()));
+  expect(dialog()).not.toBeNull();
+  await selectLot("L2 name");
+  expect(dialog()).toBeNull();
 });
 
 // Mutation: the empty-lot text shown while the lot's state is still loading.

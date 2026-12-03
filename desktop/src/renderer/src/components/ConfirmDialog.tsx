@@ -6,6 +6,7 @@ export function ConfirmDialog({
   confirmLabel,
   tone = 'danger',
   details,
+  monoDetails,
   onConfirm,
   onCancel
 }: {
@@ -14,6 +15,8 @@ export function ConfirmDialog({
   confirmLabel?: string
   /** The objects the confirmation acts on, listed under the message. */
   details?: string[]
+  /** For details that carry identifiers the operator compares character by character. */
+  monoDetails?: boolean
   // 'danger' (default) keeps every existing call site's red destructive
   // confirm button unchanged. 'neutral' is for confirmations that are
   // reversible / delete nothing (e.g. clearing a queue) -- it reuses the
@@ -30,7 +33,7 @@ export function ConfirmDialog({
         <h2>{title}</h2>
         <p className="confirm-msg">{message}</p>
         {details && details.length > 0 && (
-          <ul className="confirm-details">
+          <ul className={monoDetails ? 'confirm-details is-mono' : 'confirm-details'}>
             {details.map((d, i) => (
               <li key={i}>{d}</li>
             ))}

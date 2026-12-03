@@ -1974,6 +1974,83 @@ describe("dispatching a named lot", () => {
         expect(await branchesOf(s)).toMatchObject({ confirmed: true, suspended: false });
       });
 
+      const originOf = (id: string, origin: string) =>
+        `UPDATE roadmap_lot_facts SET origin_broker_id = '${origin}' WHERE fact_id = '${id}'`;
+
+      test("a branch state names what its digest signs, each with the origin its first held start declares", async () => {
+        const s = await lotScenario();
+        writeDb(foreignStart(s, "lone-open"));
+        expect(await branchesOf(s)).toMatchObject({
+          concurrent: [],
+          concurrent_total: 0,
+          awaiting: [],
+          awaiting_total: 0,
+          foreign: [{ execution_ref: "run-lone-open", origin_broker_id: ELSEWHERE }],
+          foreign_total: 1,
+        });
+        const alone = (await branchesOf(s)).digest;
+
+        writeDb(foreignStart(s, "waiting-open", { seen: ["gone"] }));
+        expect((await branchesOf(s)).digest, "an open start awaiting its facts is signed").not.toBe(alone);
+
+        writeDb(
+          foreignStart(s, "late-closed", { seen: ["gone"] }),
+          foreignClose(s, "shut-late", { ref: "run-late-closed", parents: ["late-closed"] }),
+          foreignStart(s, "twin-first", { ref: "run-twin" }),
+          foreignStart(s, "twin-second", { ref: "run-twin" }),
+          originOf("twin-first", "broker-twin-first"),
+          originOf("twin-second", "broker-twin-second")
+        );
+        const view = await branchesOf(s);
+        expect(view.awaiting, "awaiting its facts, closed or not").toEqual(["run-late-closed", "run-waiting-open"]);
+        expect(view.foreign, "the open one alone of the two awaiting").toEqual([
+          { execution_ref: "run-lone-open", origin_broker_id: ELSEWHERE },
+          { execution_ref: "run-twin", origin_broker_id: "broker-twin-first" },
+          { execution_ref: "run-waiting-open", origin_broker_id: ELSEWHERE },
+        ]);
+
+        writeDb(originOf("lone-open", "broker-renamed-one"));
+        expect((await branchesOf(s)).digest, "an origin is informative, outside the digest").toBe(view.digest);
+
+        const here = await started();
+        writeDb(foreignStart(here, "beside-ours"));
+        const beside = await branchesOf(here);
+        expect(beside.concurrent).toEqual([refs(here)[0]![2]!, "run-beside-ours"].sort());
+        expect(beside.foreign, "an execution of this broker is never foreign").toEqual([
+          { execution_ref: "run-beside-ours", origin_broker_id: ELSEWHERE },
+        ]);
+      });
+
+      test("each list of a branch state is cut to 32 in the answer, its total and the digest taken over the whole", async () => {
+        const s = await lotScenario();
+        const numbered = Array.from({ length: 33 }, (_, n) => String(n).padStart(2, "0"));
+        const openStart = (n: string) => foreignStart(s, `cut-open-${n}`);
+        /** An execution awaiting its facts and closed: in `awaiting`, outside what the digest signs. */
+        const closedLate = (n: string) => [
+          foreignStart(s, `cut-late-${n}`, { seen: ["gone"] }),
+          foreignClose(s, `cut-shut-${n}`, { ref: `run-cut-late-${n}`, parents: [`cut-late-${n}`] }),
+        ];
+        const first32 = (prefix: string) => numbered.slice(0, 32).map((n) => `${prefix}-${n}`);
+        const lists = async () => {
+          const view = await branchesOf(s);
+          const foreign = view.foreign.map((entry) => entry.execution_ref);
+          return {
+            digest: view.digest,
+            served: [view.concurrent, view.concurrent_total, view.awaiting, view.awaiting_total, foreign, view.foreign_total],
+          };
+        };
+        const [open, late] = [first32("run-cut-open"), first32("run-cut-late")];
+
+        writeDb(...numbered.slice(0, 32).flatMap((n) => [openStart(n), ...closedLate(n)]));
+        const full = await lists();
+        expect(full.served, "32 entries are served whole").toEqual([open, 32, late, 32, open, 32]);
+
+        writeDb(openStart("32"), ...closedLate("32"));
+        const over = await lists();
+        expect(over.served, "the 33rd is counted and not served").toEqual([open, 33, late, 33, open, 33]);
+        expect(over.digest, "the entry past the cut is signed").not.toBe(full.digest);
+      });
+
       const lotRoute = async (s: LotScenario, path: string, body: Record<string, unknown>) => {
         const res = await post<Record<string, unknown>>(
           `${broker.url}/roadmap/lot/${path}`,
@@ -2007,8 +2084,16 @@ describe("dispatching a named lot", () => {
         const s = await plannedBesideAForeignStart();
         const [a, b, c, d] = s.lot.ids as [string, string, string, string];
         await confirmCurrent(s);
+        const signed = await branchesOf(s);
         await orderWaves(s, [[b], [a], [c], [d]]);
         const reordered = headedBy(s, [b, a, c, d]);
+        const moved = await branchesOf(s);
+        expect(moved.digest, "the plan is signed").not.toBe(signed.digest);
+        expect([moved.concurrent, moved.awaiting, moved.foreign], "a new plan alone leaves the lists").toEqual([
+          signed.concurrent,
+          signed.awaiting,
+          signed.foreign,
+        ]);
 
         await expectRefused([["a start over waves reordered since the confirmation", () => send(reordered, 0, null), "lot_execution_concurrent"]]);
         expect(await branchesOf(s)).toMatchObject({ confirmed: false, suspended: false });
@@ -2484,6 +2569,56 @@ describe("dispatching a named lot", () => {
         } finally {
           await stopBroker(guarded);
           await use(shared);
+        }
+      }, 30_000);
+
+      test("a foreign origin of 8 or 64 characters is stored and served, one outside that grammar leaves nothing", async () => {
+        const guarded = await offlineBroker({ CLAUDE_PEERS_BROKER_TOKEN: "origin-bearer" });
+        try {
+          const replica = async (route: string, body: Record<string, unknown>) => {
+            const res = await fetch(`${guarded.url}${route}`, {
+              method: "POST",
+              headers: { "content-type": "application/json", authorization: "Bearer origin-bearer" },
+              body: JSON.stringify({ replica_id: "origin-replica-01", ...body }),
+            });
+            return { status: res.status, body: (await res.json()) as { code?: string; facts?: LotFact[] } };
+          };
+          const pushed = async (origin: string) => {
+            const id = `origin-${origin.length}-${origin.at(-1)}`;
+            const fact = {
+              fact_id: id,
+              origin_broker_id: origin,
+              project_key: "github.com/vocsap/origin",
+              lot_id: "origin-lot",
+              execution_ref: `run-${id}`,
+              kind: "start",
+              parents: [],
+              frontier: { seen_facts: [], accepted_closed_predecessors: [] },
+              payload: { epoch: 1 },
+            };
+            const res = await replica("/roadmap/sync/push", { facts: [fact] });
+            return [res.status, res.body.code];
+          };
+          const [shortest, widest] = ["a".repeat(8), "b".repeat(64)];
+
+          for (const origin of [shortest, widest]) expect([origin, await pushed(origin)]).toEqual([origin, [200, undefined]]);
+          for (const origin of ["c".repeat(7), "d".repeat(65), "origin_underscore"]) {
+            expect([origin, await pushed(origin)]).toEqual([origin, [400, "lot_fact_invalid"]]);
+          }
+
+          const db = openBrokerDb(guarded.dbPath, { readonly: true });
+          try {
+            expect(db.query("SELECT origin_broker_id AS origin FROM roadmap_lot_facts ORDER BY seq").all()).toEqual([
+              { origin: shortest },
+              { origin: widest },
+            ]);
+          } finally {
+            db.close();
+          }
+          const page = await replica("/roadmap/sync/pull", { since_rev: 0, lot_offline_protocol: 1 });
+          expect(page.body.facts?.map((fact) => fact.origin_broker_id)).toEqual([shortest, widest]);
+        } finally {
+          await stopBroker(guarded);
         }
       }, 30_000);
 

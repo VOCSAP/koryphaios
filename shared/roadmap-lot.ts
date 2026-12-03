@@ -192,13 +192,27 @@ export interface RoadmapLotQueuedCard {
   dispatch_state_tag: string;
 }
 
-/** The executions of a lot this broker cannot order, from the facts it holds of it. */
+/** Most entries of one branch list an answer carries; the list's total says how long it is. */
+export const LOT_BRANCH_LIST_MAX = 32;
+
+export interface RoadmapLotForeignBranch {
+  execution_ref: string;
+  /** As its start fact declares it, unattested. */
+  origin_broker_id: string;
+}
+
+/** The executions of a lot this broker cannot order, from the facts it holds of it. Lists are sorted by reference. */
 export interface RoadmapLotBranches {
   /** Executions that neither follow nor precede some other one. */
   concurrent: string[];
+  concurrent_total: number;
   /** Executions resting on a fact not held: nothing is concluded of them, and they hold every send back. */
   awaiting: string[];
-  /** What a confirmation signs: the executions of other brokers this one cannot order. */
+  awaiting_total: number;
+  /** The executions the digest names: those of other brokers that are concurrent or still open. */
+  foreign: RoadmapLotForeignBranch[];
+  foreign_total: number;
+  /** What a confirmation signs: the whole foreign list, past what an answer carries, and the lot's plan. */
   digest: string;
   confirmed: boolean;
   /** No send of the lot goes: concurrent executions the operator has not confirmed, or one awaiting. */

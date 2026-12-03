@@ -9,6 +9,7 @@ mock.module("@shared/workflow", () => ({ ...workflow }));
 
 const {
   effectiveLotId,
+  lotBranchView,
   lotColorOf,
   lotExec,
   lotGates,
@@ -203,4 +204,36 @@ test("taking a card out of a lot's queue drops the wave it leaves empty", () => 
 
 test("a refusal code reads its own locale key", () => {
   expect(lotRefusalKey("lot_directive")).toBe("roadmap.lot.refused.lot_directive");
+  expect(lotRefusalKey("branches_awaiting")).toBe("roadmap.lot.refused.branches_awaiting");
+});
+
+function branches(over: Partial<NonNullable<RoadmapLotState["branches"]>> = {}): NonNullable<RoadmapLotState["branches"]> {
+  return {
+    concurrent: ["run-a", "run-b"],
+    concurrent_total: 2,
+    awaiting: [],
+    awaiting_total: 0,
+    foreign: [{ execution_ref: "run-b", origin_broker_id: "foreign-broker-01" }],
+    foreign_total: 1,
+    digest: "ab".repeat(32),
+    confirmed: false,
+    suspended: true,
+    ...over,
+  };
+}
+
+const awaiting = { awaiting: ["run-c"], awaiting_total: 1 };
+
+test.each<[string, string, string, RoadmapLotState["branches"]]>([
+  ["no branches", "none", "none", undefined],
+  ["an unconfirmed foreign execution", "confirm", "remote", branches()],
+  ["an open foreign execution that suspends nothing yet", "confirm", "remote", branches({ concurrent: [], concurrent_total: 0, suspended: false })],
+  ["a concurrent list alone cut", "confirm", "remote", branches({ concurrent_total: 40 })],
+  ["confirmed branches", "none", "none", branches({ confirmed: true, suspended: false })],
+  ["no foreign execution", "none", "none", branches({ foreign: [], foreign_total: 0 })],
+  ["more foreign executions than listed", "truncated", "truncated", branches({ foreign_total: 33 })],
+  ["an execution awaiting its facts", "awaiting", "awaiting", branches(awaiting)],
+  ["an execution awaiting its facts beside confirmed ones", "awaiting", "awaiting", branches({ ...awaiting, confirmed: true })],
+])("a lot with %s offers %s in the Deck and %s on a remote client", (_name, deck, remote, told) => {
+  expect([lotBranchView(told, false), lotBranchView(told, true)] as string[]).toEqual([deck, remote]);
 });

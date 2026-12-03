@@ -20,7 +20,18 @@ const LOT = {
 const DIGEST = "ab".repeat(32);
 const STATE_ROUTE = "/roadmap/lot/execution/state";
 const CONFIRM_ROUTE = "/roadmap/lot/execution/confirm-branch";
-const BRANCHES = { concurrent: ["run-a", "run-b"], awaiting: [], digest: DIGEST, confirmed: false, suspended: true };
+const FOREIGN = { execution_ref: "run-b", origin_broker_id: "foreign-broker-01" };
+const BRANCHES = {
+  concurrent: ["run-a", "run-b"],
+  concurrent_total: 2,
+  awaiting: [],
+  awaiting_total: 0,
+  foreign: [FOREIGN],
+  foreign_total: 1,
+  digest: DIGEST,
+  confirmed: false,
+  suspended: true
+};
 const STATE = { lot_id: "lot-1", closed_epoch: 0, execution: null, open_sends: [], queue: [], queue_rev: 2, branches: BRANCHES };
 
 const ANSWERS: Record<string, unknown> = {
@@ -221,10 +232,19 @@ const lotReading = (branches: unknown) => (path: string) => Response.json(path =
 
 const executions = (count: number): string[] => Array.from({ length: count }, (_, i) => `run-${i}`);
 
-test.each(["concurrent", "awaiting"])("a confirmation of a lot whose %s list was cut is refused and not sent", async (list) => {
-  respond = lotReading({ ...BRANCHES, [list]: executions(LOT_BRANCH_LIST_MAX + 1) });
+const foreignExecutions = (count: number) => executions(count).map((execution_ref) => ({ ...FOREIGN, execution_ref }));
+
+test.each<[string, Record<string, unknown>, string]>([
+  [
+    "holds more foreign executions than are listed",
+    { foreign: foreignExecutions(LOT_BRANCH_LIST_MAX), foreign_total: LOT_BRANCH_LIST_MAX + 1 },
+    "branches_truncated"
+  ],
+  ["has an execution awaiting its facts", { awaiting: ["run-c"], awaiting_total: 1 }, "branches_awaiting"]
+])("a confirmation of a lot that %s is refused and not sent", async (_name, told, code) => {
+  respond = lotReading({ ...BRANCHES, ...told });
   const h = harness();
-  expect(await h.gestures.confirmBranch("lot-1", DIGEST)).toStrictEqual({ ok: false, code: "branches_truncated" });
+  expect(await h.gestures.confirmBranch("lot-1", DIGEST)).toStrictEqual({ ok: false, code } as never);
   expect(requests.map((r) => r.path)).toEqual([STATE_ROUTE]);
   expect([h.traced.length, h.journalled]).toEqual([1, []]);
 });
@@ -232,7 +252,7 @@ test.each(["concurrent", "awaiting"])("a confirmation of a lot whose %s list was
 test.each<[string, Record<string, unknown>]>([
   ["a third list longer than the bound", { abandoned: executions(LOT_BRANCH_LIST_MAX + 8) }],
   ["a third list that is empty", { abandoned: [] }],
-  ["a total of its own", { concurrent_total: 40 }]
+  ["a count it does not know", { abandoned_total: 40 }]
 ])("a confirmation of a lot whose branches tell %s is refused and not sent", async (_name, extra) => {
   respond = lotReading({ ...BRANCHES, ...extra });
   const h = harness();
@@ -241,8 +261,17 @@ test.each<[string, Record<string, unknown>]>([
   expect([h.traced.length, h.journalled]).toEqual([1, []]);
 });
 
-test("a confirmation of a lot listing exactly the bound in both lists is sent", async () => {
-  respond = lotReading({ ...BRANCHES, concurrent: executions(LOT_BRANCH_LIST_MAX), awaiting: executions(LOT_BRANCH_LIST_MAX) });
+test.each<[string, number]>([
+  ["exactly the bound of", LOT_BRANCH_LIST_MAX],
+  ["more than the bound of", LOT_BRANCH_LIST_MAX + 1]
+])("a confirmation of a lot listing every foreign execution beside %s concurrent ones is sent", async (_name, concurrent) => {
+  respond = lotReading({
+    ...BRANCHES,
+    concurrent: executions(LOT_BRANCH_LIST_MAX),
+    concurrent_total: concurrent,
+    foreign: foreignExecutions(LOT_BRANCH_LIST_MAX),
+    foreign_total: LOT_BRANCH_LIST_MAX
+  });
   expect(await harness().gestures.confirmBranch("lot-1", DIGEST)).toEqual({ ok: true, digest: DIGEST });
   expect(requests.map((r) => r.path)).toEqual([STATE_ROUTE, CONFIRM_ROUTE]);
 });
@@ -250,7 +279,8 @@ test("a confirmation of a lot listing exactly the bound in both lists is sent", 
 test.each<[string, unknown, string]>([
   ["another digest than the one the renderer read", { ...BRANCHES, digest: "cd".repeat(32) }, "lot_execution_stale"],
   ["no branches", undefined, "unsupported"],
-  ["an execution outside the id grammar", { ...BRANCHES, concurrent: ["run a"] }, "failed"]
+  ["an execution outside the id grammar", { ...BRANCHES, concurrent: ["run a", "run-b"] }, "failed"],
+  ["a total above a list under the bound", { ...BRANCHES, concurrent_total: 40 }, "failed"]
 ])("a confirmation of a lot that reads %s is not sent", async (_name, branches, code) => {
   respond = lotReading(branches);
   expect(await harness().gestures.confirmBranch("lot-1", DIGEST)).toStrictEqual({ ok: false, code } as never);

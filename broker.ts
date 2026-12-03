@@ -210,6 +210,7 @@ import {
   ROADMAP_ID_REGEX,
   ROADMAP_LOT_COLOR_COUNT,
   ROADMAP_LOT_NAME_MAX,
+  LOT_BRANCH_LIST_MAX,
   readRoadmapLotEntries,
   type RoadmapExportResponse,
   type RoadmapImportLotsRequest,
@@ -6474,6 +6475,16 @@ function lotBranchState(projectKey: string, lotId: string): RoadmapLotBranches |
   return lotBranchesOver(projectKey, lotId, heldLotFacts(projectKey, lotId));
 }
 
+/** What an answer carries of a branch state; every judgement reads the whole lists. */
+function servedLotBranches(state: RoadmapLotBranches): RoadmapLotBranches {
+  return {
+    ...state,
+    concurrent: state.concurrent.slice(0, LOT_BRANCH_LIST_MAX),
+    awaiting: state.awaiting.slice(0, LOT_BRANCH_LIST_MAX),
+    foreign: state.foreign.slice(0, LOT_BRANCH_LIST_MAX),
+  };
+}
+
 /** `lotBranchState` over the facts a caller has read of the lot, so that a request reads them once. */
 function lotBranchesOver(projectKey: string, lotId: string, facts: readonly LotFact[]): RoadmapLotBranches {
   const branches = concurrentLotBranches(new Map(facts.map((fact) => [fact.fact_id, fact])));
@@ -6488,8 +6499,11 @@ function lotBranchesOver(projectKey: string, lotId: string, facts: readonly LotF
   );
   const own = new Set(facts.filter((fact) => writtenHere.has(fact.fact_id)).map((fact) => fact.execution_ref));
   const closed = new Set(facts.filter((fact) => fact.kind === "close").map((fact) => fact.execution_ref));
-  const open = facts.filter((fact) => fact.kind === "start" && !closed.has(fact.execution_ref)).map((fact) => fact.execution_ref);
+  const starts = facts.filter((fact) => fact.kind === "start");
+  const open = starts.filter((fact) => !closed.has(fact.execution_ref)).map((fact) => fact.execution_ref);
   const foreign = [...new Set([...branches.executions, ...open])].filter((ref) => !own.has(ref)).sort();
+  // Reversed, so that of two starts naming one execution the first held names its origin.
+  const origins = new Map([...starts].reverse().map((fact) => [fact.execution_ref, fact.origin_broker_id]));
   const plan = storedLotSnapshots(projectKey, [lotId]).get(lotId);
   const digest = createHash("sha256")
     .update(JSON.stringify({ foreign, plan: plan ? lotPlanText(plan) : null }))
@@ -6500,7 +6514,11 @@ function lotBranchesOver(projectKey: string, lotId: string, facts: readonly LotF
   const confirmed = foreign.length > 0 && stored?.digest === digest;
   return {
     concurrent: branches.executions,
+    concurrent_total: branches.executions.length,
     awaiting: branches.awaiting,
+    awaiting_total: branches.awaiting.length,
+    foreign: foreign.map((ref) => ({ execution_ref: ref, origin_broker_id: origins.get(ref)! })),
+    foreign_total: foreign.length,
     digest,
     confirmed,
     suspended: branches.awaiting.length > 0 || (branches.executions.length >= 2 && !confirmed),
@@ -9563,7 +9581,7 @@ function handleRoadmapLotExecutionState(
         dispatch_state_tag: dispatchStateTag(row, BROKER_ID),
       })),
       queue_rev: lotQueueRev(projectKey, lotId),
-      ...(branches ? { branches } : {}),
+      ...(branches ? { branches: servedLotBranches(branches) } : {}),
       ...(doneElsewhere.length > 0 ? { done_elsewhere: doneElsewhere } : {}),
     };
   });

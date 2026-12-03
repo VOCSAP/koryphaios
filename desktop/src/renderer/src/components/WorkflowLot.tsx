@@ -6,6 +6,7 @@ import type {
   RoadmapItem,
   RoadmapLot,
   RoadmapLotDoneElsewhere,
+  RoadmapLotForeignBranch,
   RoadmapLotOpenSend,
   RoadmapLotState
 } from '@shared/types'
@@ -23,6 +24,7 @@ import { ContextMenu, type ContextMenuEntry, type ContextMenuItem } from './Cont
 import { dispatchFeedback } from '../dispatch-feedback'
 import {
   effectiveLotId,
+  lotBranchView,
   lotExec,
   lotGates,
   lotLabels,
@@ -30,6 +32,7 @@ import {
   lotWavesWithout,
   namedLotOf,
   openLots,
+  type LotBranchView,
   type LotExec
 } from '../lot-lane'
 
@@ -90,6 +93,13 @@ const EXEC_CHIP: Record<Exclude<LotExec, 'none'>, { label: string; hint: string 
   elsewhere: { label: 'roadmap.lot.state.elsewhere', hint: 'roadmap.lot.state.elsewhereHint' },
   other: { label: 'roadmap.lot.state.other', hint: 'roadmap.lot.state.otherHint' },
   interrupted: { label: 'roadmap.lot.state.interrupted', hint: 'roadmap.lot.state.interruptedHint' }
+}
+
+const BRANCH_CHIP: Record<Exclude<LotBranchView, 'none'>, { label: string; hint: string }> = {
+  awaiting: { label: 'roadmap.lot.branches.awaiting', hint: 'roadmap.lot.branches.awaitingHint' },
+  confirm: { label: 'roadmap.lot.branches.unconfirmed', hint: 'roadmap.lot.branches.unconfirmedHint' },
+  truncated: { label: 'roadmap.lot.branches.truncated', hint: 'roadmap.lot.branches.truncatedHint' },
+  remote: { label: 'roadmap.lot.branches.inDeck', hint: 'roadmap.lot.branches.unconfirmedHint' }
 }
 
 const ELSEWHERE_CHIP: Record<
@@ -180,6 +190,7 @@ export function useLotLane({
   const t = useT()
   const showToast = useDeck((s) => s.showToast)
   const locale = useDeck((s) => s.config?.locale) || undefined
+  const remote = useDeck((s) => s.remote)
   const [lots, setLots] = useState<RoadmapLot[]>([])
   const [supported, setSupported] = useState(false)
   const [writable, setWritable] = useState(true)
@@ -190,6 +201,12 @@ export function useLotLane({
   const [nameDialog, setNameDialog] = useState<NameDialog | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [closeRefused, setCloseRefused] = useState<string[] | null>(null)
+  // The lot, the digest and the list the operator reads, held as they were when the dialog opened.
+  const [branchDialog, setBranchDialog] = useState<{
+    lotId: string
+    digest: string
+    foreign: RoadmapLotForeignBranch[]
+  } | null>(null)
   const [readFailure, setReadFailure] = useState<{ lotId: string; code: LotGestureCode } | null>(null)
 
   const lotId = effectiveLotId(selected, lots)
@@ -233,6 +250,7 @@ export function useLotLane({
     setState(null)
     setConfirmDelete(false)
     setCloseRefused(null)
+    setBranchDialog(null)
     setNameDialog(null)
   }, [lotId])
 
@@ -264,6 +282,8 @@ export function useLotLane({
 
   const gates = lotGates({ state, leadPeerIds, writable, hasLead })
   const exec = named ? lotExec(state, leadPeerIds) : 'none'
+  const branches = named ? state?.branches : undefined
+  const branchView = lotBranchView(branches, remote)
   const epoch = state?.execution?.epoch
   const source = named ? lotQueueSource(queue, lotId, state?.queue ?? []) : queue
   const titleOf = (id: string): string => queue.all.find((i) => i.id === id)?.title ?? id.slice(0, 8)
@@ -472,6 +492,23 @@ export function useLotLane({
           {exec === 'interrupted' && GLYPH_BADGES.warning} {t(EXEC_CHIP[exec].label)}
         </span>
       )}
+      {branches && branchView !== 'none' && (
+        <span className="rm-badge wf-lot-state is-interrupted" title={t(BRANCH_CHIP[branchView].hint)}>
+          {GLYPH_BADGES.warning}{' '}
+          {t(BRANCH_CHIP[branchView].label, {
+            count: branchView === 'awaiting' ? branches.awaiting_total : branches.foreign_total
+          })}
+        </span>
+      )}
+      {branches && branchView === 'confirm' && (
+        <button
+          className="btn btn-sm"
+          title={t('roadmap.lot.branches.unconfirmedHint')}
+          onClick={() => setBranchDialog({ lotId, digest: branches.digest, foreign: branches.foreign })}
+        >
+          {GLYPH_ACTIONS.check} {t('roadmap.lot.branches.confirm')}
+        </button>
+      )}
       {exec === 'interrupted' && (
         <button
           className="btn btn-sm"
@@ -638,6 +675,27 @@ export function useLotLane({
                 setSelected(WF_DEFAULT_LOT_ID)
                 showToast('roadmap.lot.deleted', 'success', { params: { count: r.released.length } })
               }
+            )
+          }}
+        />
+      )}
+      {branchDialog && (
+        <ConfirmDialog
+          title={t('roadmap.lot.branches.title')}
+          message={t('roadmap.lot.branches.message')}
+          details={branchDialog.foreign.map((f) =>
+            t('roadmap.lot.branches.entry', { execution: f.execution_ref, origin: f.origin_broker_id.slice(0, 8) })
+          )}
+          monoDetails
+          confirmLabel={t('roadmap.lot.branches.confirm')}
+          tone="neutral"
+          onCancel={() => setBranchDialog(null)}
+          onConfirm={() => {
+            const { lotId: read, digest } = branchDialog
+            setBranchDialog(null)
+            void run(
+              () => window.api.roadmapLotConfirmBranch(read, digest),
+              () => showToast('roadmap.lot.branches.confirmed', 'success')
             )
           }}
         />

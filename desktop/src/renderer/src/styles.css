@@ -2449,6 +2449,10 @@ small.field-error {
   overflow-wrap: anywhere;
 }
 
+.confirm-details.is-mono {
+  font-family: var(--mono);
+}
+
 /* Pick-context dialog (PickContextDialog.tsx, `pickContextPrompt` flag): a
    flex column supplies the vertical rhythm between the summary, the reused
    .annotate-comment/-select-row/-selects (self-contained for size, but their
