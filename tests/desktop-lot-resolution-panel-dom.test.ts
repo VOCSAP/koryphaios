@@ -31,7 +31,10 @@ const CARD = "ca4d0001-aaaa-bbbb-cccc-dddddddddddd";
 const CLOSED = "2026-12-01T10:00:00.000Z";
 const HIDDEN = "‮";
 
-function sync(ids: string[], resolutions: { conflict_id: string; state: "pending" | "refused"; code: string | null }[] = []): RoadmapSyncEvent {
+function sync(
+  ids: string[],
+  resolutions: { conflict_id: string; state: "pending" | "refused"; code: string | null; resolution_id?: string }[] = [],
+): RoadmapSyncEvent {
   return {
     status: {
       mode: "replica",
@@ -39,6 +42,7 @@ function sync(ids: string[], resolutions: { conflict_id: string; state: "pending
         conflicts: [],
         conflicts_total: 0,
         resolutions: resolutions.map((one, index) => ({ project_key: "p", resolution_id: `resolution-${index}`, ...one })),
+        resolutions_total: resolutions.length,
       },
     },
     conflicts: [],
@@ -319,6 +323,7 @@ test("a composition read otherwise than the conflict shown is neither previewed 
         composed: composition({ seen: { revision: 1, facts_seq: 99 } }) as never,
         busy: null,
         unanswered: false,
+        sent: null,
         result: null,
       },
     },
@@ -332,15 +337,149 @@ test("a composition read otherwise than the conflict shown is neither previewed 
   }
 });
 
-test("a resolution the status holds as pending leaves the gestures open, and the broker's refusal is told", async () => {
+test("a resolution the status holds as pending locks the gestures until it leaves, and the broker's refusal is told", async () => {
   fakeUseDeck.setState({ roadmapSync: sync([A], [{ conflict_id: A, state: "pending", code: null }]) });
   signed = async () => ({ ok: false, code: "lot_resolution_pending" });
   await open();
-  await click(radio("keep"));
-  expect([radio("adopt:0")!.disabled, button(COMPOSE)!.disabled]).toEqual([false, false]);
-  await click(button(COMPOSE));
+  expect(gestures()).toEqual([true, true, true]);
+  await act(async () => fakeUseDeck.setState({ roadmapSync: sync([A]) }));
+  await compose();
   await click(button(SIGN));
   expect(panel()).toContain("roadmap.lotConflict.resolve.refused roadmap.lotConflict.failure.lot_resolution_pending");
+});
+
+const PENDING = "roadmap.lotConflict.resolve.pending";
+const REFUSED = "roadmap.lotConflict.resolve.shareRefused";
+const AFTER_REFUSAL = "roadmap.lotConflict.resolve.afterRefusal";
+const SENT = "roadmap.lotConflict.resolve.sent";
+const told = (key: string): number => panel().split(key).length - 1;
+const gestures = (): boolean[] => [radio("keep")!.disabled, radio("adopt:0")!.disabled, button(COMPOSE)!.disabled];
+const held = (state: "pending" | "refused", resolution_id = "resolution-0001"): RoadmapSyncEvent =>
+  sync([A], [{ conflict_id: A, state, resolution_id, code: state === "refused" ? "lot_resolution_blocked" : null }]);
+async function status(event: RoadmapSyncEvent): Promise<void> {
+  await act(async () => {
+    fakeUseDeck.setState({ roadmapSync: event });
+  });
+  await settle();
+}
+
+async function record(): Promise<void> {
+  signed = async () => ({ ok: true, outcome: "pending", replayed: false });
+  await compose();
+  await click(button(SIGN));
+}
+
+test("a decision just recorded waits once on screen with the gestures locked, an older refusal hidden", async () => {
+  fakeUseDeck.setState({ roadmapSync: held("refused", "resolution-older") });
+  await open();
+  await record();
+  expect([told(PENDING), told(REFUSED), gestures()]).toEqual([1, 0, [true, true, true]]);
+  await status(held("pending"));
+  expect([told(PENDING), told(REFUSED), gestures()]).toEqual([1, 0, [true, true, true]]);
+});
+
+test.each<[string, boolean, "pending" | "refused", number[], boolean]>([
+  ["over no line, now waiting", false, "pending", [1, 0], true],
+  ["over no line, now refused", false, "refused", [0, 1], false],
+  ["over an older refusal, now waiting", true, "pending", [1, 0], true],
+  ["over an older refusal, now refused", true, "refused", [0, 1], false],
+])("a decision another Deck replaced before the first poll gives way to its line: %s", async (_name, older, state, lines, locked) => {
+  if (older) fakeUseDeck.setState({ roadmapSync: held("refused", "resolution-older") });
+  await open();
+  await record();
+  await status(held(state, "resolution-other"));
+  expect([[told(PENDING), told(REFUSED)], gestures()]).toEqual([lines, [locked, locked, locked]]);
+});
+
+test("the operator's reread releases a recorded decision the status still does not name", async () => {
+  await open();
+  await record();
+  expect([told(PENDING), gestures()[0]]).toEqual([1, true]);
+  await click(button("roadmap.lotConflict.reread"));
+  expect([told(PENDING), gestures()]).toEqual([0, [false, false, false]]);
+});
+
+test("a reread over a status that left resolutions out releases nothing", async () => {
+  await open();
+  await record();
+  const cut = sync([A]);
+  (cut.status.lot_offline as { resolutions_total: number }).resolutions_total = 3;
+  await status(cut);
+  await click(button("roadmap.lotConflict.reread"));
+  expect([told(PENDING), gestures()[0]]).toEqual([1, true]);
+});
+
+test("a refusal of the recorded decision is told alone, with what remains possible and the gestures open", async () => {
+  await open();
+  await record();
+  await status(held("refused"));
+  expect([told(PENDING), told(REFUSED), told(AFTER_REFUSAL)]).toEqual([0, 1, 1]);
+  expect([radio("keep")!.disabled, radio("adopt:0")!.disabled]).toEqual([false, false]);
+});
+
+test("a recorded decision leaving the status is told sent, nothing waiting, and the conflict is read again once", async () => {
+  await open();
+  await record();
+  await status(held("pending"));
+  const before = reads.length;
+  await status(sync([A]));
+  expect([told(PENDING), told(SENT), reads.length - before]).toEqual([0, 1, 1]);
+  await status(sync([A]));
+  expect(reads.length - before).toBe(1);
+});
+
+test("a status that left resolutions out settles nothing", async () => {
+  await open();
+  await record();
+  await status(held("pending"));
+  const before = reads.length;
+  const cut = sync([A]);
+  (cut.status.lot_offline as { resolutions_total: number }).resolutions_total = 3;
+  await status(cut);
+  expect([told(SENT), reads.length - before]).toEqual([0, 0]);
+});
+
+test.each<[string, "pending" | "refused", number]>([
+  ["a decision the status still holds as pending", "pending", 0],
+  ["a refusal the status keeps", "refused", 1],
+])("on a conflict read resolved, %s says nothing waits and proposes nothing more", async (_name, state, refusals) => {
+  shape = { state: "resolved" };
+  fakeUseDeck.setState({ roadmapSync: held(state) });
+  await open();
+  expect([told(PENDING), told(REFUSED), told(AFTER_REFUSAL)]).toEqual([0, refusals, 0]);
+});
+
+test("a decision recorded on a conflict then read resolved is no longer told waiting", async () => {
+  await open();
+  await record();
+  shape = { state: "resolved" };
+  const moved = sync([A]);
+  moved.lot_list!.conflicts[0]!.revision = 2;
+  await status(moved);
+  expect([reads.length > 2, told(PENDING)]).toEqual([true, 0]);
+});
+
+test.each<[string, LotResolveResult[]]>([
+  ["on the first send", [{ ok: false, code: "refused", status: 403 }]],
+  ["on a send again", [{ ok: false, code: "no_answer" }, { ok: false, code: "refused", status: 403 }]],
+])("a 403 under no known code %s tells its status and leaves no Send again", async (_name, answers) => {
+  const queue = [...answers];
+  signed = async () => queue.shift()!;
+  await open();
+  await compose();
+  await click(button(SIGN));
+  if (queue.length > 0) await click(button(RESEND));
+  expect(panel()).toContain("roadmap.lotConflict.resolve.refused roadmap.lotConflict.failure.refused HTTP 403");
+  expect([button(RESEND) !== undefined, radio("keep")!.disabled]).toEqual([false, false]);
+});
+
+test("a paired client proposes nothing while a resolution of the conflict waits", async () => {
+  fakeUseDeck.setState({ remote: true });
+  await open();
+  await click(radio("keep"));
+  expect(button(PROPOSE)!.disabled).toBe(false);
+  await status(held("pending"));
+  expect(button(PROPOSE)!.disabled).toBe(true);
 });
 
 test("a composition of another reading is not offered for signature, and the conflict is read again", async () => {
@@ -487,6 +626,7 @@ const FAMILIES: Record<string, string[]> = {
     "lot_conflict_merged",
     "lot_conflict_stale",
     "lot_conflict_too_wide",
+    "refused",
   ],
   reason: ["fact_provenance", "unrecognised"],
   "deposit.refused": ["invalid_request", "conflict_unknown"],

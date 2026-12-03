@@ -304,7 +304,8 @@ function LotConflictDialog({
   const [nonce, setNonce] = useState(0)
   const [reading, setReading] = useState<Reading | null>(null)
   const selected = chosen ?? known.entries[0]?.conflict_id ?? null
-  const revision = known.entries.find((entry) => entry.conflict_id === selected)?.revision ?? null
+  const listed = known.entries.find((entry) => entry.conflict_id === selected)
+  const revision = listed ? listed.revision : 'left'
   const key = JSON.stringify([selected, revision, nonce])
 
   // A conflict being read stays the one read when the list moves under it.

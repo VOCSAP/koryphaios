@@ -15,6 +15,23 @@ export type LotDraftResult =
   /** The call itself failed: `error` may quote the broker, so it is shown and never traced. */
   | { ok: false; code: 'rejected'; error: unknown }
 
+/**
+ * A decision this broker recorded for its principal: `unreported` until the broker status names it, `settled` once
+ * the status that named it holds nothing of the conflict any more.
+ */
+export interface LotSentResolution {
+  resolution_id: string
+  phase: 'unreported' | 'reported' | 'settled'
+  /** The resolution lines of the conflict the status held at the send. */
+  shown: string
+  /** The operator asked for a reread: the next whole status that does not name the decision releases it. */
+  reread: boolean
+}
+
+export type LotHeldResolutions = readonly { resolution_id: string; state: 'pending' | 'refused' }[]
+
+const heldLines = (held: LotHeldResolutions): string => JSON.stringify(held.map((one) => [one.resolution_id, one.state]))
+
 export interface LotDraft {
   choice: LotDraftChoice | null
   /** What main composed for this choice; held while it may still be signed or sent again. */
@@ -22,20 +39,26 @@ export interface LotDraft {
   busy: 'composing' | 'signing' | null
   /** A decision left and no answer says what became of it. */
   unanswered: boolean
+  sent: LotSentResolution | null
   result: LotDraftResult | null
 }
 
 export interface LotDrafts {
   drafts: Record<string, LotDraft>
   choose: (conflictId: string, choice: LotDraftChoice) => void
-  /** For the operator's own reread alone: it opens a fresh draft once an unanswered send cannot be sent again. */
+  /**
+   * For the operator's own reread alone: it opens a fresh draft once an unanswered send cannot be sent again, and
+   * releases a recorded decision the status does not name.
+   */
   startOver: (conflictId: string) => void
   /** Drops a composition made from another reading than the conflict shown. */
   observe: (model: LotConflictModel) => void
   /** 'reread' when main composed from another reading than the one shown. */
   compose: (model: LotConflictModel) => Promise<'reread' | 'done'>
-  /** 'reread' when the answer says the conflict moved, resolved included. */
-  sign: (conflictId: string) => Promise<'reread' | 'done'>
+  /** `shown` is what the status holds of the conflict now. 'reread' when the answer says the conflict moved, resolved included. */
+  sign: (conflictId: string, shown?: LotHeldResolutions) => Promise<'reread' | 'done'>
+  /** `held` is what the broker status holds of the conflict, `whole` when it left none out. 'reread' once, on settlement. */
+  follow: (conflictId: string, held: LotHeldResolutions, whole: boolean) => 'reread' | 'done'
 }
 
 export interface LotDraftDeps {
@@ -44,7 +67,7 @@ export interface LotDraftDeps {
   report: (message: string) => void
 }
 
-export const EMPTY_LOT_DRAFT: LotDraft = { choice: null, composed: null, busy: null, unanswered: false, result: null }
+export const EMPTY_LOT_DRAFT: LotDraft = { choice: null, composed: null, busy: null, unanswered: false, sent: null, result: null }
 
 export const lotBranchKey = (branch: LotConflictBranchView): string =>
   JSON.stringify(branch.kind === 'fact' ? [branch.fingerprint] : [branch.replica_id, branch.mutation_id])
@@ -58,7 +81,7 @@ export const sameLotSeen = (one: LotResolutionSeen, other: LotResolutionSeen): b
   one.revision === other.revision && one.facts_seq === other.facts_seq
 
 /** A refusal of the broker, or a Deck with no route for it: either way the decision was answered. */
-const answeredForGood = (code: string): boolean => code === 'unsupported' || code.startsWith('lot_')
+const answeredForGood = (code: string): boolean => code === 'unsupported' || code === 'refused' || code.startsWith('lot_')
 
 const MOVED_CODES = ['lot_resolution_stale', 'lot_conflict_stale', 'lot_conflict_merged']
 
@@ -85,10 +108,11 @@ export function createLotDrafts(deps: LotDraftDeps) {
       choose: (id, choice) => {
         if (draft(id).busy === 'signing' || draft(id).unanswered) return
         takeTurn(id)
-        patch(id, { choice, composed: null, busy: null, result: null })
+        patch(id, { choice, composed: null, busy: null, sent: null, result: null })
       },
       startOver: (id) => {
-        const { unanswered, composed, busy } = draft(id)
+        const { unanswered, composed, busy, sent } = draft(id)
+        if (sent?.phase === 'unreported') patch(id, { sent: { ...sent, reread: true } })
         if (!unanswered || composed || busy !== null) return
         takeTurn(id)
         patch(id, EMPTY_LOT_DRAFT)
@@ -114,7 +138,7 @@ export function createLotDrafts(deps: LotDraftDeps) {
           wanted = { kind: choice.kind, branch }
         }
         const turn = takeTurn(id)
-        patch(id, { composed: null, busy: 'composing', result: null })
+        patch(id, { composed: null, busy: 'composing', sent: null, result: null })
         let answer: LotComposeResult
         try {
           answer = await deps.compose(id, wanted)
@@ -136,7 +160,7 @@ export function createLotDrafts(deps: LotDraftDeps) {
         patch(id, { composed: answer, busy: null })
         return 'done'
       },
-      sign: async (id) => {
+      sign: async (id, shown = []) => {
         const { composed, busy, unanswered } = draft(id)
         if (!composed || busy !== null) return 'done'
         patch(id, { busy: 'signing', result: null })
@@ -150,8 +174,34 @@ export function createLotDrafts(deps: LotDraftDeps) {
         }
         const stillOut = !answer.ok && (answer.code === 'no_answer' || (unanswered && !answeredForGood(answer.code)))
         const resendable = stillOut && !(!answer.ok && answer.code === 'preview_unknown')
-        patch(id, { busy: null, unanswered: stillOut, composed: resendable ? composed : null, result: answer })
+        const sent: LotSentResolution | null =
+          answer.ok && answer.outcome === 'pending'
+            ? { resolution_id: composed.resolution_id, phase: 'unreported', shown: heldLines(shown), reread: false }
+            : null
+        patch(id, { busy: null, unanswered: stillOut, composed: resendable ? composed : null, sent, result: answer })
         return saysMoved(answer) ? 'reread' : 'done'
+      },
+      follow: (id, held, whole) => {
+        const { sent } = draft(id)
+        if (!sent || sent.phase === 'settled') return 'done'
+        if (held.some((one) => one.resolution_id === sent.resolution_id)) {
+          if (sent.phase === 'unreported') patch(id, { sent: { ...sent, phase: 'reported' } })
+          return 'done'
+        }
+        if (sent.phase === 'unreported') {
+          // Lines other than those held at the send come from a later reading, which a poll in flight at the send is not.
+          const replaced = held.length > 0 && heldLines(held) !== sent.shown
+          if (whole && (replaced || sent.reread)) patch(id, { sent: null })
+          return 'done'
+        }
+        // Another decision took the line of the conflict: the status tells that one.
+        if (held.length > 0) {
+          patch(id, { sent: null })
+          return 'done'
+        }
+        if (!whole) return 'done'
+        patch(id, { sent: { ...sent, phase: 'settled' } })
+        return 'reread'
       }
     }
   })

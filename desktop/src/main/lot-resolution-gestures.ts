@@ -167,18 +167,19 @@ function refusal(
 
 /** What a failed send tells, and whether the broker has answered for good. */
 function sendFailure(error: unknown, strange: (raw: string) => void): { failure: LotResolutionFailure; answered: boolean } {
-  const lost = { failure: { ok: false, code: 'no_answer' } as const, answered: false }
-  if (!(error instanceof RoadmapRequestError) || error.status >= 500) return lost
+  if (!(error instanceof RoadmapRequestError) || error.status >= 500) {
+    return { failure: { ok: false, code: 'no_answer' }, answered: false }
+  }
   const body = record(error.body) ? error.body : {}
   const { code } = body
-  if (typeof code === 'string') {
-    const known = Object.hasOwn(REFUSALS, code)
-    const failure: LotResolutionFailure = known
-      ? refusal(body, code as RoadmapLotResolutionRefusalCode, strange)
-      : { ok: false, code: 'failed' }
-    return { failure, answered: true }
+  if (typeof code === 'string' && Object.hasOwn(REFUSALS, code)) {
+    return { failure: refusal(body, code as RoadmapLotResolutionRefusalCode, strange), answered: true }
   }
-  return error.status === 404 ? { failure: { ok: false, code: 'unsupported' }, answered: true } : lost
+  const missingRoute = error.status === 404 && typeof code !== 'string'
+  return {
+    failure: missingRoute ? { ok: false, code: 'unsupported' } : { ok: false, code: 'refused', status: error.status },
+    answered: true
+  }
 }
 
 export function createLotResolutionGestures(deps: LotResolutionGestureDeps): LotResolutionGestures {
@@ -243,7 +244,7 @@ export function createLotResolutionGestures(deps: LotResolutionGestureDeps): Lot
       )
       if (answered) consume(name, preview)
       deps.trace(`lot conflict resolution not confirmed: ${failure.code}`, error)
-      if (failure.code === 'failed' || failure.code === 'no_answer') deps.reportFailure()
+      if (failure.code === 'refused' || failure.code === 'no_answer') deps.reportFailure()
       return failure
     }
   }

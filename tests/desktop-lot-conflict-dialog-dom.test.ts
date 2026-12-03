@@ -50,6 +50,8 @@ function sync(
             lot_offline: {
               conflicts: patch.offline.map((conflict_id) => ({ project_key: "p", lot_id: LOT, conflict_id })),
               conflicts_total: patch.offline.length,
+              resolutions: [],
+              resolutions_total: 0,
             },
           }
         : {}),
@@ -288,6 +290,14 @@ test("a conflict that leaves the list is read again and the dialog stays", async
   expect(calls).toEqual([A, A]);
   expect(openButton()).toBeNull();
   expect(body()).toContain(A);
+});
+
+test("a conflict listed with no revision that leaves the list is read again", async () => {
+  fakeUseDeck.setState({ roadmapSync: sync([], { offline: [A] }) });
+  await openDialog();
+  expect(calls).toEqual([A]);
+  await list(sync([]));
+  expect(calls).toEqual([A, A]);
 });
 
 test("the late answer of an earlier read is dropped", async () => {

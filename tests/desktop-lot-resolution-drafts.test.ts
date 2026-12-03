@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createLotProposals } from "../desktop/src/main/lot-resolution-proposals.ts";
-import { createLotDrafts, lotBranchKey, type LotDraftChoice } from "../desktop/src/renderer/src/lot-resolution-drafts.ts";
+import { createLotDrafts, lotBranchKey, type LotDraftChoice, type LotHeldResolutions } from "../desktop/src/renderer/src/lot-resolution-drafts.ts";
 import { lotConflictModel, type LotConflictBranchView, type LotConflictModel } from "../desktop/src/shared/roadmap-lot-conflict.ts";
 import type { LotComposeResult, LotResolutionChoice, LotResolveResult } from "../desktop/src/shared/types.ts";
 
@@ -161,7 +161,7 @@ describe("signing a draft", () => {
     slow.resolve(RESOLVED);
     await Promise.all([first, second]);
     expect(w.signs).toEqual(["preview-1"]);
-    expect(w.draft()).toEqual({ choice: { kind: "keep" }, composed: null, busy: null, unanswered: false, result: RESOLVED });
+    expect(w.draft()).toEqual({ choice: { kind: "keep" }, composed: null, busy: null, unanswered: false, sent: null, result: RESOLVED });
   });
 
   test("a send without answer is sent again as it was, without composing, even once the conflict moved", async () => {
@@ -182,6 +182,7 @@ describe("signing a draft", () => {
     ["main failed", { ok: false, code: "failed" }, true, true],
     ["the broker refused it", { ok: false, code: "lot_resolution_pending" }, false, false],
     ["the broker has no such route", { ok: false, code: "unsupported" }, false, false],
+    ["the broker refused it under no known code", { ok: false, code: "refused", status: 403 }, false, false],
   ])("when %s on a resend, what is still out and what can be resent are told apart", async (_what, second, unanswered, held) => {
     const w = world();
     w.answers.sign = async () => NO_ANSWER;
@@ -205,6 +206,77 @@ describe("signing a draft", () => {
     w.answers.sign = async () => answer;
     await w.ready();
     expect(await w.store.getState().sign(ID)).toBe(said);
+  });
+
+  describe("a decision this broker recorded for its principal", () => {
+    const line = (resolution_id: string, state: "pending" | "refused" = "pending"): LotHeldResolutions => [{ resolution_id, state }];
+    const OWN = line("resolution-0001");
+    const OTHER = line("resolution-0002");
+    const OLDER = line("resolution-0000", "refused");
+    async function recorded(shown: LotHeldResolutions = OLDER) {
+      const w = world();
+      w.answers.sign = async () => ({ ok: true, outcome: "pending", replayed: false });
+      await w.ready();
+      await w.store.getState().sign(ID, shown);
+      const follow = (held: LotHeldResolutions, whole = true): (string | null)[] => [
+        w.store.getState().follow(ID, held, whole),
+        w.draft()!.sent?.phase ?? null,
+      ];
+      return { w, follow };
+    }
+    const waits = ["done", "unreported"];
+    const forgotten = ["done", null];
+
+    test("waits for the status to name it, and the lines held at the send or none settle nothing before", async () => {
+      const { w, follow } = await recorded();
+      expect(w.draft()!.sent).toMatchObject({ resolution_id: "resolution-0001", phase: "unreported" });
+      expect([follow([]), follow(OLDER)]).toEqual([waits, waits]);
+    });
+
+    test.each<[string, LotHeldResolutions, LotHeldResolutions]>([
+      ["over no line, another decision", [], OTHER],
+      ["over an older line, another decision", OLDER, OTHER],
+      ["over an older line, that line in another state", OLDER, line("resolution-0000")],
+    ])("gives way to a later reading: %s", async (_what, shown, later) => {
+      const { follow } = await recorded(shown);
+      expect([follow(later, false), follow(later)]).toEqual([waits, forgotten]);
+    });
+
+    test("is released by the operator's reread on a whole status that does not name it", async () => {
+      const { w, follow } = await recorded();
+      w.store.getState().startOver(ID);
+      expect([follow(OLDER, false), follow(OLDER), follow([])]).toEqual([waits, forgotten, forgotten]);
+    });
+
+    test("is kept through the operator's reread when the status then names it", async () => {
+      const { w, follow } = await recorded();
+      w.store.getState().startOver(ID);
+      expect([follow(OWN), follow([])]).toEqual([["done", "reported"], ["reread", "settled"]]);
+    });
+
+    test("is settled once, when a whole status that named it holds nothing of the conflict", async () => {
+      const { follow } = await recorded();
+      expect([follow(OWN), follow([], false), follow([]), follow([])]).toEqual([
+        ["done", "reported"],
+        ["done", "reported"],
+        ["reread", "settled"],
+        ["done", "settled"],
+      ]);
+    });
+
+    test("is forgotten once another decision takes its line", async () => {
+      const { follow } = await recorded();
+      expect([follow(OWN), follow(OTHER), follow([])]).toEqual([["done", "reported"], ["done", null], ["done", null]]);
+    });
+
+    test.each<[string, (w: ReturnType<typeof world>) => unknown]>([
+      ["another choice", (w) => w.store.getState().choose(ID, w.adopt("mutation-a"))],
+      ["another composition", (w) => w.store.getState().compose(model())],
+    ])("is forgotten on %s", async (_what, gesture) => {
+      const { w } = await recorded();
+      await gesture(w);
+      expect(w.draft()!.sent).toBeNull();
+    });
   });
 
   test("a first send refused before leaving leaves nothing out", async () => {
@@ -240,7 +312,7 @@ describe("signing a draft", () => {
     await w.store.getState().compose(model());
     expect([w.composes.length, w.draft()!.choice]).toEqual([1, { kind: "keep" }]);
     w.store.getState().startOver(ID);
-    expect(w.draft()).toEqual({ choice: null, composed: null, busy: null, unanswered: false, result: null });
+    expect(w.draft()).toEqual({ choice: null, composed: null, busy: null, unanswered: false, sent: null, result: null });
   });
 
   test("a reread of the operator leaves a draft with nothing out as it is", async () => {

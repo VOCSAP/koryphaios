@@ -381,14 +381,16 @@ describe("an answer that never came", () => {
 
   const FINAL: [string, () => Promise<unknown>, string][] = [
     ["a coded refusal", refusedBy(409, { code: "lot_conflict_stale" }), "lot_conflict_stale"],
-    ["a code this Deck does not know", refusedBy(400, { code: "toString" }), "failed"],
+    ["a code this Deck does not know", refusedBy(400, { code: "toString" }), "refused"],
+    ["a 404 naming a code this Deck does not know", refusedBy(404, { code: "new_code" }), "refused"],
+    ["a refusal without a code", refusedBy(413), "refused"],
+    ["a redirect naming a known code", refusedBy(307, { code: "lot_conflict_stale" }), "lot_conflict_stale"],
     ["a broker without the route", refusedBy(404), "unsupported"]
   ];
   const LOST: [string, (decision: RoadmapSyncLotResolveRequest) => Promise<unknown>, string][] = [
     ["a transport failure", lost, "no_answer"],
     ["a server failure", refusedBy(500, {}), "no_answer"],
     ["a server failure naming a code", refusedBy(502, { code: "lot_conflict_stale" }), "no_answer"],
-    ["a refusal without a code", refusedBy(413), "no_answer"],
     ["an answer naming another resolution", async (d) => answered(d, { resolution_id: "cd".repeat(32) }), "no_answer"],
     ["an answer naming another conflict", async (d) => answered(d, { conflict_id: "conflict-0002" }), "no_answer"],
     ["an outcome this Deck does not know", async (d) => answered(d, { outcome: "done" }), "no_answer"],
@@ -558,6 +560,25 @@ describe("what a refusal tells", () => {
     for (const body of [{ revision: 0 }, { revision: "3" }, { merged_into: "SECRET TEXT" }]) {
       expect([body, await told(body)]).toEqual([body, { ok: false, code: "lot_resolution_blocked" }]);
     }
+  });
+
+  test.each<[number, unknown]>([
+    [300, undefined],
+    [304, undefined],
+    [307, undefined],
+    [400, { error: "SECRET-TEXT" }],
+    [403, { error: "author 'deck' is a reserved identity (operator-not-trusted) SECRET-TEXT" }],
+    [408, undefined],
+    [429, { code: 7 }],
+    [499, undefined]
+  ])("a %i under no code refuses for good, telling its status alone", async (status, body) => {
+    const { gestures, script, sent, journalled } = harness();
+    script.send = refusedBy(status, body);
+
+    const { result, again } = await signed(gestures);
+
+    expect(result).toEqual({ ok: false, code: "refused", status } as LotResolveResult);
+    expect([code(await again()), sent.length, journalled]).toEqual(["preview_unknown", 1, ["failure"]]);
   });
 
   test("a broker's words stay out of the answer to the renderer", async () => {

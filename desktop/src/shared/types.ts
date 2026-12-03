@@ -1218,6 +1218,8 @@ export type LotResolutionFailure =
     }
   | { ok: false; code: 'composition'; refusal: LotResolutionComposeRefusal }
   | { ok: false; code: RoadmapLotResolutionRefusalCode; reasons?: LotResolutionBlockReason[]; revision?: number; merged_into?: string }
+  /** The decision was refused under no code this Deck knows; `status` is the HTTP status of that answer. */
+  | { ok: false; code: 'refused'; status: number }
 
 /** A resolution as it would be signed: what each lot it changes becomes, and the purged lots it brings back. */
 export type LotComposeResult =

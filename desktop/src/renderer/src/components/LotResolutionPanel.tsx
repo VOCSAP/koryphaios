@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { Fragment, useEffect } from 'react'
 import type { RoadmapLotOfflineView, RoadmapSyncStatus } from '@shared/types'
 import {
   releasedCards,
@@ -242,13 +242,9 @@ function Outcome({
   cards: Cards
   moves: LotDialogMoves
 }): React.JSX.Element | null {
+  // A recorded decision is told from the broker status, which follows it, and not from this answer.
   if (result.ok) {
-    if (result.outcome === 'resolved') return <p className="rm-lc-state">{t('roadmap.lotConflict.resolve.resolved')}</p>
-    return (
-      <p className="rm-lc-state">
-        {t('roadmap.lotConflict.resolve.pending')} {t('roadmap.lotConflict.resolve.notWithdrawable')}
-      </p>
-    )
+    return result.outcome === 'resolved' ? <p className="rm-lc-state">{t('roadmap.lotConflict.resolve.resolved')}</p> : null
   }
   const said = (key: string): React.JSX.Element => <p className="rm-lc-warn">{t(`roadmap.lotConflict.resolve.${key}`)}</p>
   switch (result.code) {
@@ -298,6 +294,7 @@ function Outcome({
         <div className="rm-lc-warn">
           <p>
             {t('roadmap.lotConflict.resolve.refused')} {t(`roadmap.lotConflict.failure.${result.code}`)}
+            {result.code === 'refused' && <code> HTTP {result.status}</code>}
           </p>
           {reasons && (
             <ul>
@@ -348,20 +345,37 @@ export function LotResolutionPanel({
   const remote = useDeck((s) => s.remote)
   const proposal = useLotProposals().find((one) => one.conflict_id === model.conflict_id)
   const draft: LotDraft = useLotDrafts((s) => s.drafts[model.conflict_id]) ?? EMPTY_LOT_DRAFT
-  const { choose, observe, compose, sign } = useLotDrafts.getState()
+  const { choose, observe, compose, sign, follow } = useLotDrafts.getState()
   const seen = lotSeen(model)
-  const { composed, unanswered, busy, result } = draft
+  const { composed, unanswered, busy, result, sent } = draft
 
   useEffect(() => {
     observe(model)
   }, [model.conflict_id, seen.revision, seen.facts_seq, composed])
 
+  const resolutions = held(status, model.conflict_id)
+  const offline = typeof status.lot_offline === 'object' ? status.lot_offline : null
+  const whole = offline !== null && offline.resolutions.length >= offline.resolutions_total
+  const heldKey = JSON.stringify(resolutions.map((one) => [one.resolution_id, one.state]))
+  useEffect(() => {
+    if (follow(model.conflict_id, resolutions, whole) === 'reread') moves.reread()
+  }, [model.conflict_id, heldKey, whole, sent?.resolution_id])
+
   const all = options(model, choices)
   const picked = all.find((option) => sameChoice(draft.choice, option.choice))
   const shown = composed && (unanswered || sameLotSeen(composed.seen, seen)) ? composed : null
   const then = (said: Promise<'reread' | 'done'>): void => void said.then((next) => next === 'reread' && moves.reread())
-  const locked = busy !== null || unanswered
-  const resolutions = held(status, model.conflict_id)
+  const open = model.state === 'open'
+  // Until the status names the decision just recorded, a line it still holds is an older one.
+  const unreported = sent?.phase === 'unreported' && !resolutions.some((one) => one.resolution_id === sent.resolution_id)
+  const told = unreported ? [] : resolutions
+  const waiting = open && (unreported || resolutions.some((one) => one.state === 'pending'))
+  const locked = busy !== null || unanswered || waiting
+  const pendingLine = (key: string): React.JSX.Element => (
+    <p key={key} className="rm-lc-state">
+      {t('roadmap.lotConflict.resolve.pending')} {t('roadmap.lotConflict.resolve.notWithdrawable')}
+    </p>
+  )
   const proposed = proposal && all.find((option) => sameChoice(proposal.choice, option.choice))
   const received: ShownProposal | null = proposal
     ? {
@@ -370,22 +384,24 @@ export function LotResolutionPanel({
         moved: !sameLotSeen(proposal.seen, seen)
       }
     : null
-  const unsettled = model.state === 'open' && !resolutions.some((one) => one.state === 'pending')
 
   return (
     <section className="rm-lc-resolve">
       <h3>{t('roadmap.lotConflict.resolve.title')}</h3>
-      {resolutions.map((one) =>
+      {open && unreported && pendingLine('recorded')}
+      {told.map((one) =>
         one.state === 'pending' ? (
-          <p key={one.resolution_id} className="rm-lc-state">
-            {t('roadmap.lotConflict.resolve.pending')} {t('roadmap.lotConflict.resolve.notWithdrawable')}
-          </p>
+          open && pendingLine(one.resolution_id)
         ) : (
-          <p key={one.resolution_id} className="rm-lc-warn">
-            {t('roadmap.lotConflict.resolve.shareRefused')} {one.code !== null && t(`roadmap.lotConflict.failure.${one.code}`)}
-          </p>
+          <Fragment key={one.resolution_id}>
+            <p className="rm-lc-warn">
+              {t('roadmap.lotConflict.resolve.shareRefused')} {one.code !== null && t(`roadmap.lotConflict.failure.${one.code}`)}
+            </p>
+            {open && <p className="rm-lc-note">{t('roadmap.lotConflict.resolve.afterRefusal')}</p>}
+          </Fragment>
         )
       )}
+      {sent?.phase === 'settled' && <p className="rm-lc-state">{t('roadmap.lotConflict.resolve.sent')}</p>}
       {!remote && received && (
         <ReceivedProposal
           key={received.proposal.id}
@@ -414,9 +430,9 @@ export function LotResolutionPanel({
           key={model.conflict_id}
           t={t}
           conflictId={model.conflict_id}
-          pick={picked && takeable(picked) ? picked.choice : null}
+          pick={picked && takeable(picked) && !waiting ? picked.choice : null}
           seen={seen}
-          awaiting={unsettled ? received : null}
+          awaiting={open && !waiting ? received : null}
         />
       ) : (
         <>
@@ -438,7 +454,7 @@ export function LotResolutionPanel({
                   type="button"
                   className={unanswered ? 'btn' : 'primary'}
                   disabled={busy !== null}
-                  onClick={() => then(sign(model.conflict_id))}
+                  onClick={() => then(sign(model.conflict_id, resolutions))}
                 >
                   {t(
                     busy === 'signing'
