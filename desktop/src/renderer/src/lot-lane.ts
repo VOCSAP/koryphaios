@@ -144,6 +144,8 @@ const REFUSAL_KEYS: Record<LotGestureCode, string> = {
   lot_frontier_too_wide: 'roadmap.lot.refused.lot_frontier_too_wide',
   lot_broker_mismatch: 'roadmap.lot.refused.lot_broker_mismatch',
   no_lead: 'roadmap.lot.refused.no_lead',
+  branches_truncated: 'roadmap.lot.refused.branches_truncated',
+  branches_unread: 'roadmap.lot.refused.branches_unread',
   unsupported: 'roadmap.lot.refused.unsupported',
   failed: 'roadmap.lot.refused.failed'
 }

@@ -16,11 +16,10 @@ import type {
   AtomicDispatchRefusal
 } from '../../../shared/types'
 import {
+  ROADMAP_ID_REGEX,
   ROADMAP_LOT_COLOR_COUNT,
   type RoadmapLot,
-  type RoadmapLotBranches,
   type RoadmapLotConfirmBranchResponse,
-  type RoadmapLotExecutionStateResponse,
   type RoadmapLotExecutionView,
   type RoadmapLotListResponse,
   type RoadmapLotOpenSend,
@@ -38,6 +37,8 @@ import type {
   RoadmapListFilters,
   RoadmapListResponse,
   RoadmapLockScope,
+  RoadmapLotBranches,
+  RoadmapLotState,
   RoadmapQueueOutboxRefusal,
   RoadmapQuery,
   RoadmapReorderResponse,
@@ -782,12 +783,19 @@ function lotOpenSend(s: Record<string, unknown>): RoadmapLotOpenSend | null {
 /** What a branch confirmation signs: the sha-256 the broker read, in lowercase hex. */
 export const LOT_BRANCH_DIGEST = /^[0-9a-f]{64}$/
 
-const textList = (v: unknown): string[] | null => (Array.isArray(v) && v.every(isText) ? v : null)
+/** Executions kept of each branch list; the totals say how many the broker told. */
+export const LOT_BRANCH_LIST_MAX = 32
 
+const executionList = (v: unknown): string[] | null =>
+  Array.isArray(v) && v.every((ref) => typeof ref === 'string' && ROADMAP_ID_REGEX.test(ref)) ? v : null
+
+const LOT_BRANCH_FIELDS: ReadonlySet<string> = new Set(['concurrent', 'awaiting', 'digest', 'confirmed', 'suspended'])
+
+/** A long list is cut and an unknown field marked, never rejected: the watcher and every send read this same state. */
 function lotBranches(raw: unknown): RoadmapLotBranches | null {
   const b = recordOf(raw)
-  const concurrent = b ? textList(b.concurrent) : null
-  const awaiting = b ? textList(b.awaiting) : null
+  const concurrent = b ? executionList(b.concurrent) : null
+  const awaiting = b ? executionList(b.awaiting) : null
   if (
     !b ||
     !concurrent ||
@@ -799,7 +807,16 @@ function lotBranches(raw: unknown): RoadmapLotBranches | null {
   ) {
     return null
   }
-  return { concurrent, awaiting, digest: b.digest, confirmed: b.confirmed, suspended: b.suspended }
+  return {
+    concurrent: concurrent.slice(0, LOT_BRANCH_LIST_MAX),
+    concurrent_total: concurrent.length,
+    awaiting: awaiting.slice(0, LOT_BRANCH_LIST_MAX),
+    awaiting_total: awaiting.length,
+    digest: b.digest,
+    confirmed: b.confirmed,
+    suspended: b.suspended,
+    ...(Object.keys(b).every((field) => LOT_BRANCH_FIELDS.has(field)) ? {} : { unread_fields: true as const })
+  }
 }
 
 function lotQueuedCard(q: Record<string, unknown>): RoadmapLotQueuedCard | null {
@@ -831,7 +848,7 @@ export async function fetchLotExecutionState(
   lotId: string,
   signal?: AbortSignal,
   window?: WindowSigner | null
-): Promise<RoadmapLotExecutionStateResponse> {
+): Promise<RoadmapLotState> {
   const path = '/roadmap/lot/execution/state'
   // The run proof covers these two fields alone, and the operator's proof covers it.
   const asked = { project_key: projectKey, lot_id: lotId }

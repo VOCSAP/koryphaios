@@ -67,6 +67,7 @@ import {
   resumeLotExecution,
   setRoadmapRequestTimeout,
   fetchLotExecutionState,
+  LOT_BRANCH_LIST_MAX,
   invalidateRoadmapSigner,
   resetRoadmapSigner,
   listRoadmap,
@@ -1316,12 +1317,50 @@ const BRANCHES = {
   confirmed: false,
   suspended: true
 };
+const READ_BRANCHES = { ...BRANCHES, concurrent_total: 2, awaiting_total: 1 };
 
 test("fetchLotExecutionState keeps the branches a broker with offline lots tells of the lot", async () => {
   const { answer } = await readRegisterFrom({ ...REGISTER_ANSWER, branches: BRANCHES });
-  expect(answer as unknown).toEqual({ ...REGISTER_ANSWER, branches: BRANCHES });
+  expect(answer as unknown).toEqual({ ...REGISTER_ANSWER, branches: READ_BRANCHES });
   const confirmed = { ...BRANCHES, concurrent: [], awaiting: [], confirmed: true, suspended: false };
-  expect(((await readRegisterFrom({ ...REGISTER_ANSWER, branches: confirmed })).answer as { branches: unknown }).branches).toEqual(confirmed);
+  expect(((await readRegisterFrom({ ...REGISTER_ANSWER, branches: confirmed })).answer as { branches: unknown }).branches).toEqual({
+    ...confirmed,
+    concurrent_total: 0,
+    awaiting_total: 0
+  });
+});
+
+const executions = (count: number): string[] => Array.from({ length: count }, (_, i) => `run-${i}`);
+
+test.each<[string, number, number]>([
+  ["exactly the bound", LOT_BRANCH_LIST_MAX, LOT_BRANCH_LIST_MAX],
+  ["one concurrent execution past the bound", LOT_BRANCH_LIST_MAX + 1, 1],
+  ["one awaiting execution past the bound", 1, LOT_BRANCH_LIST_MAX + 1],
+  ["thousands in both lists", 5000, 3000]
+])("fetchLotExecutionState reads a lot telling %s, each list cut to the bound beside its total", async (_name, concurrent, awaiting) => {
+  const told = { ...BRANCHES, concurrent: executions(concurrent), awaiting: executions(awaiting) };
+  const { answer } = await readRegisterFrom({ ...REGISTER_ANSWER, branches: told });
+  expect((answer as { branches: unknown }).branches).toEqual({
+    ...BRANCHES,
+    concurrent: told.concurrent.slice(0, LOT_BRANCH_LIST_MAX),
+    concurrent_total: concurrent,
+    awaiting: told.awaiting.slice(0, LOT_BRANCH_LIST_MAX),
+    awaiting_total: awaiting
+  });
+});
+
+test.each<[string, Record<string, unknown>]>([
+  ["a third list", { abandoned: executions(LOT_BRANCH_LIST_MAX + 1) }],
+  ["a total of its own", { concurrent_total: 40 }]
+])("fetchLotExecutionState marks branches holding %s as not wholly read, and still reads the lot's suspension", async (_name, extra) => {
+  const { answer } = await readRegisterFrom({ ...REGISTER_ANSWER, branches: { ...BRANCHES, ...extra } });
+  expect(answer as unknown).toEqual({ ...REGISTER_ANSWER, branches: { ...READ_BRANCHES, unread_fields: true } });
+});
+
+test("fetchLotExecutionState keeps an execution reference as long as the id grammar allows", async () => {
+  const longest = "r".repeat(64);
+  const { answer } = await readRegisterFrom({ ...REGISTER_ANSWER, branches: { ...BRANCHES, concurrent: [longest] } });
+  expect((answer as { branches: { concurrent: string[] } }).branches.concurrent).toEqual([longest]);
 });
 
 test("fetchLotExecutionState keeps no branches a broker did not tell", async () => {
@@ -1342,7 +1381,11 @@ test.each<[string, unknown]>([
   ["no list of concurrent executions", { ...BRANCHES, concurrent: undefined }],
   ["a concurrent execution that is no text", { ...BRANCHES, concurrent: ["run-a", 3] }],
   ["an awaiting execution that is empty", { ...BRANCHES, awaiting: [""] }],
-  ["an awaiting list that is a text", { ...BRANCHES, awaiting: "run-c" }]
+  ["an awaiting list that is a text", { ...BRANCHES, awaiting: "run-c" }],
+  ["a concurrent execution holding markup", { ...BRANCHES, concurrent: ["run-a", "<img src=x>"] }],
+  ["an awaiting execution of 65 characters", { ...BRANCHES, awaiting: ["r".repeat(65)] }],
+  ["an awaiting execution holding a line break", { ...BRANCHES, awaiting: ["run-c\nrun-d"] }],
+  ["a malformed concurrent execution past the bound", { ...BRANCHES, concurrent: [...executions(LOT_BRANCH_LIST_MAX + 8), "run x"] }]
 ])("fetchLotExecutionState rejects an answer with branches made of %s as a whole", async (_name, branches) => {
   const { answer } = await readRegisterFrom({ ...REGISTER_ANSWER, branches });
   expect(answer).toBeInstanceOf(Error);
@@ -1422,7 +1465,7 @@ test("the read the Deck lends the watcher carries the branches, and rejects a su
       traceError: () => {}
     }).openRead();
     const { signal } = new AbortController();
-    expect((await source.state("lot-1", signal)).branches).toEqual(BRANCHES);
+    expect((await source.state("lot-1", signal)).branches).toEqual(READ_BRANCHES);
 
     branches = { ...BRANCHES, suspended: "true" };
     await expect(source.state("lot-1", signal)).rejects.toThrow("is not readable");

@@ -1056,6 +1056,8 @@
   "roadmap.lot.refused.lot_frontier_too_wide": "Ce lot contient trop de faits non fusionnés pour redémarrer.",
   "roadmap.lot.refused.lot_broker_mismatch": "Ce broker n'est pas celui pour lequel le geste a été signé : réessayez.",
   "roadmap.lot.refused.no_lead": "Aucune session team-lead à qui confier le lot.",
+  "roadmap.lot.refused.branches_truncated": "Ce lot porte plus d'exécutions que le Deck n'en liste : il ne peut pas être confirmé ici.",
+  "roadmap.lot.refused.branches_unread": "Le broker décrit ce lot au-delà de ce que le Deck sait lire : mettez le Deck à jour pour le confirmer.",
   "roadmap.lot.refused.unsupported": "Le broker ne connaît pas encore les lots : mettez-le à jour.",
   "roadmap.lot.refused.failed": "Le lot n'a pas répondu : la modification est peut-être enregistrée, peut-être pas. Le tableau a été rafraîchi.",
   "roadmap.wf.clearQueueTitle": "Vider la file ?",

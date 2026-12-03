@@ -303,6 +303,18 @@ export function createLotGestures(deps: LotGestureDeps): LotGestures {
       attempt('confirm branch', lotId, async () => {
         const request = { lotId: namedLot(lotId), digest: digestArg(digest) }
         const { endpoint, projectKey } = deps.open()
+        // Read to refuse alone: the digest signed stays the one the renderer sent back.
+        const { branches } = await fetchLotExecutionState(endpoint, projectKey, request.lotId)
+        if (!branches) throw new LotRefused('unsupported', 'the broker tells no branch of this lot')
+        if (branches.digest !== request.digest) {
+          throw new LotRefused('lot_execution_stale', 'the branches moved since they were read')
+        }
+        if (branches.unread_fields) {
+          throw new LotRefused('branches_unread', 'the broker tells more of the branches than this Deck reads')
+        }
+        if (branches.concurrent_total > branches.concurrent.length || branches.awaiting_total > branches.awaiting.length) {
+          throw new LotRefused('branches_truncated', 'the lot holds more executions than the operator is shown')
+        }
         const { digest: confirmed } = await confirmLotBranch(endpoint, { projectKey, ...request })
         return { digest: confirmed }
       }),

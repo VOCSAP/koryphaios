@@ -1274,6 +1274,8 @@ export const EN_DEFAULTS: Record<string, string> = {
   'roadmap.lot.refused.lot_frontier_too_wide': 'This lot holds too many unmerged facts to start again.',
   'roadmap.lot.refused.lot_broker_mismatch': 'This broker is not the one the gesture was signed for: try again.',
   'roadmap.lot.refused.no_lead': 'No team-lead session to hand the lot to.',
+  'roadmap.lot.refused.branches_truncated': 'This lot holds more executions than the Deck lists: it cannot be confirmed here.',
+  'roadmap.lot.refused.branches_unread': 'The broker tells more of this lot than this Deck reads: update the Deck to confirm it.',
   'roadmap.lot.refused.unsupported': 'The broker does not know lots yet: update it.',
   'roadmap.lot.refused.failed': 'The lot did not answer: the change may or may not be saved, the board was refreshed.',
   'roadmap.wf.clearQueueTitle': 'Clear the queue?',

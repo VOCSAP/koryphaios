@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { createLotGestures, registerLotChannels, type LotGestureContext, type LotGestures } from "../desktop/src/main/lot-gestures.ts";
-import { configureRoadmapSigner, resetRoadmapSigner } from "../desktop/src/main/roadmap-service.ts";
+import { LOT_BRANCH_LIST_MAX, configureRoadmapSigner, resetRoadmapSigner } from "../desktop/src/main/roadmap-service.ts";
 import { initDeckLog, logWarn, onDeckError, reportError } from "../desktop/src/main/log.ts";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,9 +17,15 @@ const LOT = {
   color: 0
 };
 
+const DIGEST = "ab".repeat(32);
+const STATE_ROUTE = "/roadmap/lot/execution/state";
+const CONFIRM_ROUTE = "/roadmap/lot/execution/confirm-branch";
+const BRANCHES = { concurrent: ["run-a", "run-b"], awaiting: [], digest: DIGEST, confirmed: false, suspended: true };
+const STATE = { lot_id: "lot-1", closed_epoch: 0, execution: null, open_sends: [], queue: [], queue_rev: 2, branches: BRANCHES };
+
 const ANSWERS: Record<string, unknown> = {
   "/roadmap/lot/list": { lots: [LOT], writable: true },
-  "/roadmap/lot/execution/state": { lot_id: "lot-1", closed_epoch: 0, execution: null, open_sends: [], queue: [], queue_rev: 2 },
+  "/roadmap/lot/execution/state": STATE,
   "/roadmap/lot/create": { lot: LOT },
   "/roadmap/lot/rename": { lot: LOT },
   "/roadmap/lot/close": { lot: LOT, released: ["card-1"] },
@@ -28,10 +34,8 @@ const ANSWERS: Record<string, unknown> = {
   "/roadmap/lot/execution/resume": { lot_id: "lot-1", epoch: 5 },
   "/roadmap/lot/execution/close": { lot_id: "lot-1", settled: ["card-1"] },
   "/roadmap/lot/execution/remove-send": { lot_id: "lot-1", card_id: "card-1", settled: 1 },
-  "/roadmap/lot/execution/confirm-branch": { lot_id: "lot-1", digest: "ab".repeat(32) }
+  "/roadmap/lot/execution/confirm-branch": { lot_id: "lot-1", digest: DIGEST }
 };
-
-const DIGEST = "ab".repeat(32);
 
 const BROKER_ID = "broker-under-test";
 const HEALTH = {
@@ -145,19 +149,19 @@ test.each(CHANNELS)("%s carries the renderer's own arguments to its route", asyn
   }
   const result = await channels(harness().gestures).get(channel)!(null, ...args);
   expect(result).toMatchObject({ ok: true });
-  expect(requests.map((r) => r.path)).toEqual([path]);
-  expect(requests[0]!.body).toMatchObject(fields);
+  expect(requests.map((r) => r.path)).toEqual(path === CONFIRM_ROUTE ? [STATE_ROUTE, path] : [path]);
+  expect(requests.at(-1)!.body).toMatchObject(fields);
 });
 
-test.each([
-  ["resume", (g: LotGestures) => g.resume("lot-1", 4)],
-  ["close-execution", (g: LotGestures) => g.closeExecution("lot-1", 4, undefined)],
-  ["remove-send", (g: LotGestures) => g.removeSend("lot-1", 4, "card-1")],
-  ["confirm-branch", (g: LotGestures) => g.confirmBranch("lot-1", DIGEST)]
-])("a %s to a broker that names no id is not sent", async (_name, gesture) => {
+test.each<[string, (g: LotGestures) => Promise<unknown>, string[]]>([
+  ["resume", (g) => g.resume("lot-1", 4), []],
+  ["close-execution", (g) => g.closeExecution("lot-1", 4, undefined), []],
+  ["remove-send", (g) => g.removeSend("lot-1", 4, "card-1"), []],
+  ["confirm-branch", (g) => g.confirmBranch("lot-1", DIGEST), [STATE_ROUTE]]
+])("a %s to a broker that names no id is not sent", async (_name, gesture, reads) => {
   health = {};
   expect(await gesture(harness().gestures)).toEqual({ ok: false, code: "failed" });
-  expect(requests).toEqual([]);
+  expect(requests.map((r) => r.path)).toEqual(reads);
 });
 
 test("roadmapLot:dispatch dispatches the lot named, and no other", async () => {
@@ -201,27 +205,71 @@ test("a confirmation signs the digest the renderer read, and takes its project a
     ok: true,
     digest: DIGEST
   });
-  expect(requests).toHaveLength(1);
-  expect(requests[0]!.body).toMatchObject({ by: "deck", project_key: "project", broker_id: BROKER_ID, lot_id: "lot-1", digest: DIGEST });
+  expect(requests.map((r) => r.path)).toEqual([STATE_ROUTE, CONFIRM_ROUTE]);
+  expect(requests[1]!.body).toMatchObject({ by: "deck", project_key: "project", broker_id: BROKER_ID, lot_id: "lot-1", digest: DIGEST });
 });
 
-test("a confirmation names no run and reads no state: the digest alone is signed", async () => {
+test("a confirmation names no run, neither on the lot it reads nor on what it signs", async () => {
   await harness().gestures.confirmBranch("lot-1", DIGEST);
-  expect(requests.map((r) => r.path)).toEqual(["/roadmap/lot/execution/confirm-branch"]);
-  expect(requests[0]!.body).not.toHaveProperty("run_ref");
+  expect(requests.map((r) => r.path)).toEqual([STATE_ROUTE, CONFIRM_ROUTE]);
+  expect(requests[0]!.body).not.toHaveProperty("window_auth");
+  expect(requests[1]!.body).not.toHaveProperty("run_ref");
+});
+
+/** The lot reads these branches; every other route answers as usual. */
+const lotReading = (branches: unknown) => (path: string) => Response.json(path === STATE_ROUTE ? { ...STATE, branches } : ANSWERS[path]);
+
+const executions = (count: number): string[] => Array.from({ length: count }, (_, i) => `run-${i}`);
+
+test.each(["concurrent", "awaiting"])("a confirmation of a lot whose %s list was cut is refused and not sent", async (list) => {
+  respond = lotReading({ ...BRANCHES, [list]: executions(LOT_BRANCH_LIST_MAX + 1) });
+  const h = harness();
+  expect(await h.gestures.confirmBranch("lot-1", DIGEST)).toStrictEqual({ ok: false, code: "branches_truncated" });
+  expect(requests.map((r) => r.path)).toEqual([STATE_ROUTE]);
+  expect([h.traced.length, h.journalled]).toEqual([1, []]);
+});
+
+test.each<[string, Record<string, unknown>]>([
+  ["a third list longer than the bound", { abandoned: executions(LOT_BRANCH_LIST_MAX + 8) }],
+  ["a third list that is empty", { abandoned: [] }],
+  ["a total of its own", { concurrent_total: 40 }]
+])("a confirmation of a lot whose branches tell %s is refused and not sent", async (_name, extra) => {
+  respond = lotReading({ ...BRANCHES, ...extra });
+  const h = harness();
+  expect(await h.gestures.confirmBranch("lot-1", DIGEST)).toStrictEqual({ ok: false, code: "branches_unread" });
+  expect(requests.map((r) => r.path)).toEqual([STATE_ROUTE]);
+  expect([h.traced.length, h.journalled]).toEqual([1, []]);
+});
+
+test("a confirmation of a lot listing exactly the bound in both lists is sent", async () => {
+  respond = lotReading({ ...BRANCHES, concurrent: executions(LOT_BRANCH_LIST_MAX), awaiting: executions(LOT_BRANCH_LIST_MAX) });
+  expect(await harness().gestures.confirmBranch("lot-1", DIGEST)).toEqual({ ok: true, digest: DIGEST });
+  expect(requests.map((r) => r.path)).toEqual([STATE_ROUTE, CONFIRM_ROUTE]);
+});
+
+test.each<[string, unknown, string]>([
+  ["another digest than the one the renderer read", { ...BRANCHES, digest: "cd".repeat(32) }, "lot_execution_stale"],
+  ["no branches", undefined, "unsupported"],
+  ["an execution outside the id grammar", { ...BRANCHES, concurrent: ["run a"] }, "failed"]
+])("a confirmation of a lot that reads %s is not sent", async (_name, branches, code) => {
+  respond = lotReading(branches);
+  expect(await harness().gestures.confirmBranch("lot-1", DIGEST)).toStrictEqual({ ok: false, code } as never);
+  expect(requests.map((r) => r.path)).toEqual([STATE_ROUTE]);
 });
 
 test.each<[string, number, string]>([
   ["a digest that moved since it was read", 409, "lot_execution_stale"],
   ["a broker that is not the one the gesture was signed for", 409, "lot_broker_mismatch"]
 ])("a confirmation refused for %s answers its code", async (_name, status, code) => {
-  respond = () => Response.json({ error: DETAIL, code }, { status });
+  respond = (path) => (path === CONFIRM_ROUTE ? Response.json({ error: DETAIL, code }, { status }) : Response.json(ANSWERS[path]));
   expect(await harness().gestures.confirmBranch("lot-1", DIGEST)).toStrictEqual({ ok: false, code } as never);
+  expect(requests.map((r) => r.path)).toEqual([STATE_ROUTE, CONFIRM_ROUTE]);
 });
 
 test("a confirmation the broker answers with another digest is not taken as done", async () => {
-  respond = () => Response.json({ lot_id: "lot-1", digest: "cd".repeat(32) });
+  respond = (path) => Response.json(path === CONFIRM_ROUTE ? { lot_id: "lot-1", digest: "cd".repeat(32) } : ANSWERS[path]);
   expect(await harness().gestures.confirmBranch("lot-1", DIGEST)).toEqual({ ok: false, code: "failed" });
+  expect(requests.map((r) => r.path)).toEqual([STATE_ROUTE, CONFIRM_ROUTE]);
 });
 
 test.each<[string, Parameters<typeof harness>[0], string]>([
