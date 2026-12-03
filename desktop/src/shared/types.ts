@@ -1,6 +1,6 @@
 // Types shared across the main, preload and renderer processes.
 
-import type { LotConflictInput, LotEffectsReading } from './roadmap-lot-conflict'
+import type { LotAdoptRefusal, LotConflictInput, LotConflictSnapshot, LotEffectsReading } from './roadmap-lot-conflict'
 import type { WindowsPtyInfo } from './windows-pty'
 
 export type SessionStatus = 'starting' | 'running' | 'exited'
@@ -1147,6 +1147,78 @@ export type LotConflictDetailRead =
   /** The broker knows no such conflict. */
   | { kind: 'unknown' }
   | { kind: 'too_wide' }
+
+/** `new_lot` leaves a lot closed on the principal as it is and moves the branch's open work out of it. */
+export type LotResolutionChoice = { kind: 'keep' } | { kind: 'adopt'; branch: number } | { kind: 'new_lot'; branch: number }
+
+/** What the operator was shown of a conflict. */
+export interface LotResolutionSeen {
+  revision: number
+  facts_seq: number | null
+}
+
+/** Why a resolution could not be composed from a fresh reading. */
+export type LotResolutionComposeRefusal =
+  | { code: 'refused_by_choices'; reasons: LotAdoptRefusal[] }
+  | { code: 'read_moved' | 'nothing_closed' | 'too_large' }
+  | { code: 'principal_closed'; lot_ids: string[] }
+  | { code: 'card_elsewhere' | 'card_unknown'; card_ids: string[] }
+
+/** Why the broker blocks a resolution; `unrecognised` stands for every reason this Deck does not know. */
+export type LotResolutionBlockReason =
+  | 'identity'
+  | 'unknown_base'
+  | 'remote_absent'
+  | 'closed_vs_work'
+  | 'name'
+  | 'color'
+  | 'closure'
+  | 'membership'
+  | 'waves'
+  | 'purged'
+  | 'open_execution'
+  | 'open_send'
+  | 'locked'
+  | 'card_state'
+  | 'source'
+  | 'default_queue'
+  | 'fact_provenance'
+  | 'unrecognised'
+
+export type LotResolutionFailure =
+  | {
+      ok: false
+      /**
+       * `no_answer`: the broker may have the decision, which the same preview sends again unchanged.
+       * `preview_unknown`: the preview expired, was answered, or gave way to a newer one.
+       */
+      code:
+        | 'invalid_request'
+        | 'preview_unknown'
+        | 'detail_unavailable'
+        | 'detail_unknown'
+        | 'detail_too_wide'
+        | 'unsupported'
+        | 'no_answer'
+        | 'failed'
+    }
+  | { ok: false; code: 'composition'; refusal: LotResolutionComposeRefusal }
+  | { ok: false; code: RoadmapLotResolutionRefusalCode; reasons?: LotResolutionBlockReason[]; revision?: number; merged_into?: string }
+
+/** A resolution as it would be signed: what each lot it changes becomes, and the purged lots it brings back. */
+export type LotComposeResult =
+  | {
+      ok: true
+      /** Names what main composed and holds: signing it takes this alone. */
+      preview: string
+      resolution_id: string
+      seen: LotResolutionSeen
+      writes: { lot_id: string; before: LotConflictSnapshot | null; after: LotConflictSnapshot }[]
+      restored: { lot_id: string; members: string[] }[]
+    }
+  | LotResolutionFailure
+
+export type LotResolveResult = { ok: true; outcome: 'resolved' | 'pending'; replayed: boolean } | LotResolutionFailure
 
 /** The open lot conflicts of the Deck's project, as last read. */
 export interface RoadmapLotListState {
@@ -2859,6 +2931,10 @@ export interface DeckApi {
   resolveRoadmapConflict(id: string, choice: RoadmapSyncResolution): Promise<RoadmapItem>
   /** The detail of one lot conflict of the Deck's project, for reading. */
   roadmapLotConflict(conflictId: string): Promise<LotConflictDetailRead>
+  /** The operator's choice on a lot conflict as it would be signed; nothing is written. */
+  roadmapLotResolutionCompose(conflictId: string, choice: LotResolutionChoice): Promise<LotComposeResult>
+  /** Signs and sends the composition a preview names, nothing of it taken from the window. */
+  roadmapLotResolve(preview: string): Promise<LotResolveResult>
   /**
    * Fleet-wide stop broadcast (card aaf4537d lot 3): pause/soft/hard every
    * live tile at once. Companion-tier 3 (trust-changing, remote-blocked).

@@ -98,6 +98,8 @@ export const COMPANION_MANIFEST = {
   // roadmap:upsert's tier and, like it, stays reachable remotely.
   resolveRoadmapConflict: { kind: 'invoke', channel: 'roadmapSync:resolve' },
   roadmapLotConflict: { kind: 'invoke', channel: 'roadmapSync:lotConflict' },
+  roadmapLotResolutionCompose: { kind: 'invoke', channel: 'roadmapSync:composeLotResolution' },
+  roadmapLotResolve: { kind: 'invoke', channel: 'roadmapSync:resolveLotConflict' },
 
   // agent stop broadcast (aaf4537d lot 3): stopping every tile at once is
   // trust-changing (agents:stop), reading the current stop state is not.
@@ -572,6 +574,9 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   'roadmapLot:remove-send': 3,
   'roadmapLot:confirm-branch': 3,
   'roadmapLot:dispatch': 3,
+  // Composing and signing the resolution of a lot conflict stay with the operator at the machine.
+  'roadmapSync:composeLotResolution': 3,
+  'roadmapSync:resolveLotConflict': 3,
 
   'config:set': 3,
   'skills:set': 3,

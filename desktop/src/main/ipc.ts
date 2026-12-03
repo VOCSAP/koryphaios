@@ -80,6 +80,7 @@ import {
   withoutChangeOrigin
 } from './roadmap-service'
 import { registerLotConflictChannel } from './roadmap-lot-detail'
+import { createLotResolutionGestures, lotResolutionBroker, registerLotResolutionChannels } from './lot-resolution-gestures'
 import { validateReorderWaves } from './roadmap-reorder-validate'
 import { registerLotChannels, type LotGestures } from './lot-gestures'
 import { registerAssignChannel, type Assigner } from './dispatch'
@@ -145,7 +146,7 @@ import { templateInputsOrThrow } from '@shared/template-apply-outcome'
 import { workspaceRestoreOrThrow } from '@shared/workspace-restore-outcome'
 import { registerWorkspaceRestoreHandler } from './workspace-restore-effects'
 import { availableLocales, loadDict, resolveLocale } from './i18n'
-import { reportError } from './log'
+import { logWarn, reportError } from './log'
 import { prewarmAndDetectThalpos } from './thalpos-detect'
 import { registerSessionSkillsChannels } from './session-skills'
 import { registerSkillSequenceChannels } from './skill-sequence-ipc'
@@ -811,6 +812,18 @@ export function registerIpc({
     const { endpoint, key } = roadmapCtx()
     return fetchLotConflictDetail(endpoint, key, conflictId)
   })
+  registerLotResolutionChannels(
+    regHandle,
+    createLotResolutionGestures({
+      ...lotResolutionBroker,
+      open: () => {
+        const { endpoint, key } = roadmapCtx()
+        return { endpoint, projectKey: key }
+      },
+      trace: (message, error) => logWarn('roadmap', message, error),
+      reportFailure: () => reportError('roadmap', 'a lot conflict resolution failed, detail in the Deck log file')
+    })
+  )
   // Queue dispatch (PLAN C15): first queued item -> targeted announce to the
   // team-lead. The renderer greys the button when no lead is designated.
   regHandle('roadmap:dispatch', () => dispatchNext())

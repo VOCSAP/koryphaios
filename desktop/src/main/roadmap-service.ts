@@ -5,7 +5,7 @@
 // node tsconfig (no bun-types) cannot resolve, breaking npm run typecheck.
 
 import { execFileSync } from 'node:child_process'
-import { BrokerAnswerError, reportError } from './log'
+import { BrokerAnswerError, logWarn, reportError } from './log'
 import { normalizeRemoteUrl, projectKeyCaseRefusal, resolveProjectKey, validateProjectKey } from '../../../shared/project-key'
 import { INBOX_GATES } from '../../../shared/approval'
 import {
@@ -26,6 +26,7 @@ import type {
   RoadmapLotPendingResolution,
   RoadmapLotResolutionRefusalCode,
   RoadmapQueueBlockCode,
+  RoadmapSyncLotResolveRequest,
   RoadmapSyncStatus as CoreSyncStatus
 } from '../../../shared/types'
 import {
@@ -1764,12 +1765,20 @@ export async function fetchLotConflictDetail(
   try {
     answer = await roadmapPost<unknown>(endpoint, '/roadmap/sync/conflicts', asked, signal)
   } catch (e) {
-    if (!(e instanceof RoadmapRequestError)) throw e
-    if (e.status === 404) return { kind: 'unknown' }
-    if (e.status === 409 && recordOf(e.body)?.code === 'lot_conflict_too_wide') return { kind: 'too_wide' }
-    throw e
+    if (!(e instanceof RoadmapRequestError) && !(e instanceof SyntaxError)) throw e
+    const status = e instanceof RoadmapRequestError ? e.status : 200
+    if (status === 404) return { kind: 'unknown' }
+    if (status === 409 && recordOf((e as RoadmapRequestError).body)?.code === 'lot_conflict_too_wide') return { kind: 'too_wide' }
+    // The error quotes the broker, and what this throws reaches a paired phone.
+    logWarn('roadmap', `reading lot conflict ${conflictId} failed`, e)
+    throw new RoadmapRequestError(`reading lot conflict ${conflictId} failed (HTTP ${status})`, status, '/roadmap/sync/conflicts')
   }
   return readLotConflictDetailAnswer(answer, projectKey, conflictId)
+}
+
+/** One resolution of a lot conflict, signed anew at each send: a proof is good once. Answers the body as served. */
+export async function sendLotResolution(endpoint: BrokerEndpoint, decision: RoadmapSyncLotResolveRequest): Promise<unknown> {
+  return roadmapPost<unknown>(endpoint, '/roadmap/sync/resolve', await signedAsOperator({ ...decision }))
 }
 
 /**

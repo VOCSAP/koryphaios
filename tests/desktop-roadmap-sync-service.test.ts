@@ -19,7 +19,10 @@ import {
   LOT_CONFLICT_PAGES_MAX,
   LOT_STATUS_LIST_MAX,
 } from "../desktop/src/main/roadmap-service.ts";
-import { onDeckError } from "../desktop/src/main/log.ts";
+import { initDeckLog, onDeckError } from "../desktop/src/main/log.ts";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { reachedWithin } from "./_bounded-await.ts";
 import {
   ROADMAP_SYNC_RESOLUTIONS,
@@ -279,13 +282,15 @@ test("the lot conflict list follows the cursor to the complete page, a conflict 
   expect(asked).toEqual([0, 5].map((conflicts_since) => ({ project_key: LOT_PROJECT, lot_offline_protocol: 1, conflicts_since })));
 });
 
-async function lotDetailFrom(answer: { status: number; body: unknown }) {
+async function lotDetailFrom(answer: { status: number; body?: unknown; raw?: string }) {
   const asked: unknown[] = [];
   const stub = Bun.serve({
     port: 0,
     fetch: async (req) => {
       asked.push([new URL(req.url).pathname, await req.json()]);
-      return Response.json(answer.body, { status: answer.status });
+      return answer.raw === undefined
+        ? Response.json(answer.body, { status: answer.status })
+        : new Response(answer.raw, { status: answer.status, headers: { "content-type": "application/json" } });
     },
   });
   try {
@@ -314,6 +319,27 @@ test.each<[string, { status: number; body: unknown }]>([
   ["no detail", { status: 200, body: { items: [] } }],
 ])("a detail answered with %s throws", async (_name, answer) => {
   expect((await lotDetailFrom(answer)).outcome).toBeInstanceOf(Error);
+});
+
+test.each<[string, { status: number; body?: unknown; raw?: string }]>([
+  ["a server failure", { status: 500, body: { error: "SECRET-MARKER" } }],
+  ["a refusal", { status: 409, body: { error: "SECRET-MARKER", code: "SECRET-MARKER" } }],
+  ["a body that is no JSON", { status: 200, raw: "SECRET-MARKER" }],
+])("the error thrown for %s on a detail carries the status and no word of the broker", async (_name, answer) => {
+  const outcome = (await lotDetailFrom(answer)).outcome as Error;
+  expect(outcome.message).toBe(`reading lot conflict c-1 failed (HTTP ${answer.status})`);
+  expect(JSON.stringify({ ...outcome, message: outcome.message })).not.toContain("SECRET");
+});
+
+test("what a broker said of a refused detail is kept in main.log", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "lot-detail-log-"));
+  initDeckLog(dir);
+  try {
+    await lotDetailFrom({ status: 500, body: { error: "SECRET-MARKER" } });
+    expect(readFileSync(join(dir, "main.log"), "utf-8")).toContain("SECRET-MARKER");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test.each<[string, { status: number; body: unknown }]>([

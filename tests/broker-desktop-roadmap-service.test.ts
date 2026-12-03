@@ -82,6 +82,11 @@ import {
   RoadmapRequestError
 } from "../desktop/src/main/roadmap-service.ts";
 import { createLotGestures } from "../desktop/src/main/lot-gestures.ts";
+import {
+  createLotResolutionGestures,
+  lotResolutionBroker,
+  type LotResolutionGestureDeps
+} from "../desktop/src/main/lot-resolution-gestures.ts";
 import { idleSweepRequest, operatorStopRequest } from "../desktop/src/main/roadmap-release-request.ts";
 import {
   assignInProgress,
@@ -1564,13 +1569,14 @@ test("the Deck reads the lot conflicts and the offline lot status a flag-on prin
   }
 }, 30_000);
 
-test("the lot conflict detail a flagged principal serves, and the one its replica relays, pass the Deck reader", async () => {
+test("a flagged principal and its replica serve a lot conflict the Deck reads, and the decision it signs resolves it there or waits here", async () => {
   const bearer = "c3b-bearer";
   const flags = { CLAUDE_PEERS_BROKER_TOKEN: bearer, CLAUDE_PEERS_LOT_OFFLINE: "1" };
   const project = "github.com/vocsap/lot-conflict-detail";
   const lot = randomUUID();
   const created = "2026-11-01T10:00:00.000Z";
-  const principal = await startBroker({ ...flags, CLAUDE_PEERS_SERVE_REPLICAS: "1" });
+  const trusted = { trustedOperators: [deckOperator.publicKey] };
+  const principal = await startBroker({ ...flags, CLAUDE_PEERS_SERVE_REPLICAS: "1" }, trusted);
   let replica: TestBroker | undefined;
   let principalUp = true;
   try {
@@ -1613,6 +1619,60 @@ test("the lot conflict detail a flagged principal serves, and the one its replic
     expect(pushed.status).toBe(200);
 
     const upstream = { url: principal.url, token: bearer };
+    signAs(deckOperator);
+    const traced: unknown[] = [];
+    const gestures = (endpoint: typeof upstream, over: Partial<LotResolutionGestureDeps> = {}) =>
+      createLotResolutionGestures({
+        ...lotResolutionBroker,
+        open: () => ({ endpoint, projectKey: project }),
+        trace: (message, error) => traced.push([message, String(error)]),
+        reportFailure: () => {},
+        ...over
+      });
+    const finished = await upsertRoadmap(upstream, project, { title: "finished offline", kind: "chore" });
+    await archiveRoadmap(upstream, finished.id);
+    const moved = parseAutonomousDelta(
+      [{ lot_id: lot, base, execution_refs: [] }],
+      [],
+      [{ op: "move_members", ids: [finished.id], from: null, to: lot }]
+    );
+    if (!moved.ok) throw new Error(moved.error);
+    const seedConflict = (id: string, changes: object) =>
+      seedDb(
+        principal,
+        `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
+         VALUES (?, ?, 1, ?, '[]', ?, ?, '["name"]')`,
+        id,
+        project,
+        JSON.stringify([lot]),
+        JSON.stringify([{ lot_id: lot, base }]),
+        JSON.stringify([{ replica_id: "replica-0001", mutation_id: "mutation-0002", mutation: changes }])
+      );
+    seedConflict("conflict-adopt", JSON.parse(canonicalAutonomousDelta(project, moved.delta)) as object);
+    seedConflict("conflict-direct", mutation);
+
+    const adopted = await gestures(upstream).compose("conflict-adopt", { kind: "adopt", branch: 0 });
+    expect(adopted, JSON.stringify(traced)).toMatchObject({ ok: true, writes: [{ lot_id: lot, after: { members: [finished.id] } }] });
+
+    const answers: unknown[] = [];
+    const direct = gestures(upstream, {
+      send: async (endpoint, decision) => {
+        const answer = await lotResolutionBroker.send(endpoint, decision);
+        answers.push(answer);
+        if (answers.length === 1) throw new TypeError("the answer is lost");
+        return answer;
+      }
+    });
+    const kept = await direct.compose("conflict-direct", { kind: "keep" });
+    if (!kept.ok) throw new Error(JSON.stringify([kept, traced]));
+    const sign = () => direct.resolve(kept.preview);
+    expect(await sign(), JSON.stringify(traced)).toEqual({ ok: false, code: "no_answer" });
+    expect(await sign(), JSON.stringify(traced)).toEqual({ ok: true, outcome: "resolved", replayed: true });
+    expect(answers).toMatchObject([
+      { outcome: "resolved", replayed: false },
+      { outcome: "resolved", replayed: true }
+    ]);
+
     const here = await fetchLotConflictDetail(upstream, project, "conflict-detail");
     expect(here).toMatchObject({
       kind: "read",
@@ -1626,12 +1686,10 @@ test("the lot conflict detail a flagged principal serves, and the one its replic
     });
     expect(await fetchLotConflictDetail(upstream, project, "conflict-missing")).toEqual({ kind: "unknown" });
 
-    replica = await startBroker({
-      ...flags,
-      CLAUDE_PEERS_BROKER_URL: principal.url,
-      CLAUDE_PEERS_OFFLINE_REPLICA: "1",
-      CLAUDE_PEERS_SYNC_TICK_MS: "200"
-    });
+    replica = await startBroker(
+      { ...flags, CLAUDE_PEERS_BROKER_URL: principal.url, CLAUDE_PEERS_OFFLINE_REPLICA: "1", CLAUDE_PEERS_SYNC_TICK_MS: "200" },
+      trusted
+    );
     const local = { url: replica.url, token: bearer };
     const deadline = Date.now() + 15_000;
     let relayed = await fetchLotConflictDetail(local, project, "conflict-detail");
@@ -1642,6 +1700,12 @@ test("the lot conflict detail a flagged principal serves, and the one its replic
     if (relayed.kind !== "read" || here.kind !== "read") throw new Error(`relayed detail: ${relayed.kind}`);
     expect([relayed.input, relayed.effects]).toEqual([here.input, here.effects]);
     expect(relayed.broker_id).not.toBe(here.broker_id);
+
+    const there = gestures(local);
+    const proposal = await there.compose("conflict-detail", { kind: "keep" });
+    if (!proposal.ok) throw new Error(JSON.stringify([proposal, traced]));
+    const pending = await there.resolve(proposal.preview);
+    expect(pending, JSON.stringify(traced)).toEqual({ ok: true, outcome: "pending", replayed: false });
 
     await stopBroker(principal);
     principalUp = false;
