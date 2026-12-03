@@ -6,12 +6,6 @@
 // A replica serves rows it received from a machine this Deck has no
 // relationship with, so "the broker already sanitizes it" is not an argument
 // here -- these guards are the last line before the operator arbitrates.
-//
-// NOT covered here, deliberately: the main-process poll's own change signature
-// (`roadmapSyncSignature` in desktop/src/main/index.ts). index.ts imports
-// electron at module scope, so bun cannot load it, and every sibling poll's
-// signature (pollGraphDrafts, pollPendingApprovals) is inline and untested for
-// the same reason -- this file does not pretend to close that hole.
 
 import { test, expect } from "bun:test";
 import {
@@ -20,6 +14,8 @@ import {
   sanitizeSyncConflicts,
   sanitizeSyncStatus,
 } from "../desktop/src/main/roadmap-service.ts";
+import { onDeckError } from "../desktop/src/main/log.ts";
+import { reachedWithin } from "./_bounded-await.ts";
 import {
   ROADMAP_SYNC_RESOLUTIONS,
   ROADMAP_SYNC_TRANSITION_FIELDS,
@@ -108,6 +104,41 @@ test("a well-formed replica status survives field for field", () => {
     queue_replaced: 5,
     locks: { local: 1, global: 2, contested: 0, remote: 4 },
   });
+});
+
+test.each(["local", "upstream", "replica"])("the lot fact counts of a %s broker survive", (mode) => {
+  const status = sanitizeSyncStatus({ mode, lot_blocked_facts: 1, lot_unreadable_facts: 12 });
+  expect([status.lot_blocked_facts, status.lot_unreadable_facts]).toEqual([1, 12]);
+});
+
+test.each<[string, unknown]>([
+  ["zero", 0],
+  ["negative", -1],
+  ["fractional", 1.5],
+  ["textual", "3"],
+  ["not a number", Number.NaN],
+  ["past the safe integers", 2 ** 53],
+])("a lot fact count that is %s is dropped", (_name, count) => {
+  const status = sanitizeSyncStatus({ mode: "local", lot_blocked_facts: count, lot_unreadable_facts: count });
+  expect([status.lot_blocked_facts, status.lot_unreadable_facts]).toEqual([undefined, undefined]);
+});
+
+test("a status read given its own signal ends with it and journals nothing", async () => {
+  const stub = Bun.serve({ port: 0, fetch: () => new Promise<Response>(() => {}) });
+  const journal: string[] = [];
+  onDeckError((_scope, text) => journal.push(text));
+  try {
+    const endpoint = { url: `http://127.0.0.1:${stub.port}`, token: null };
+    const read = fetchRoadmapSyncStatus(endpoint, AbortSignal.timeout(20)).then(
+      () => "answered",
+      () => "rejected"
+    );
+    expect(await reachedWithin(read, "the status read ending with its signal", 2000)).toBe("rejected");
+    expect(journal).toEqual([]);
+  } finally {
+    onDeckError(() => {});
+    stub.stop(true);
+  }
 });
 
 test("offline_reason survives a genuine value and is dropped to null for a garbage one", () => {

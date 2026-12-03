@@ -145,14 +145,12 @@ import {
   appendRoadmapContext,
   computeDeckProjectKey,
   configureRoadmapSigner,
-  fetchRoadmapConflicts,
-  fetchRoadmapSyncStatus,
   invalidateRoadmapSigner,
   listRoadmap,
   fetchLotExecutionState,
-  RoadmapRequestError,
   upsertRoadmap
 } from './roadmap-service'
+import { createDeckRoadmapSyncPoll, DECK_POLL_CADENCE_MS } from './roadmap-sync-poll'
 import { createCheckpoint, purgeCheckpoints, restoreCommand } from './checkpoint-service'
 import {
   brokerAtomicPort,
@@ -186,9 +184,6 @@ import type {
   DirectiveDispatch,
   DispatchResult,
   RoadmapItem,
-  RoadmapSyncConflict,
-  RoadmapSyncEvent,
-  RoadmapSyncStatus,
   StopResult
 } from '@shared/types'
 import {
@@ -1716,7 +1711,7 @@ service.on('attention', ({ id, waiting }: { id: string; waiting: boolean }) => {
 // broker on the sentinel row and the Deck drains it here every 10 s
 // (best-effort: the broker may not even be running before the first session
 // spawns). Drained batches go to the renderer inbox + a system notification.
-const INBOX_POLL_MS = 10_000
+const INBOX_POLL_MS = DECK_POLL_CADENCE_MS
 let inboxTimer: NodeJS.Timeout | null = null
 const currentInboxSessionId = createInboxSessionTracker(() => activeScope.groupId)
 
@@ -1732,10 +1727,9 @@ const brokerHealth = new BrokerHealthTracker((status) => {
     brokerWasUp = status.up
     if (status.up) {
       logInfo('broker', 'broker reachable again')
-      // A broker that just came back may be a different one (reconfigured,
-      // restarted as a replica): re-probe the replication mode once instead of
-      // trusting what the previous process answered.
-      roadmapSyncProbeDue = true
+      // A broker that just came back may be a different one: one parked as
+      // legacy is asked again.
+      roadmapSyncPoll.reprobe()
     } else if (status.manualStop) {
       // A stop the operator chose is not a failure: the banner carries it.
       logInfo('broker', 'broker unreachable after a manual stop; not relaunched')
@@ -2021,111 +2015,9 @@ const pollGraphDrafts = async (): Promise<void> => {
   }
 }
 
-// ----- Roadmap replication poll (offline replica) -----
-// The Deck asks its OWN broker how replication is going and never addresses
-// the upstream: pushing, pulling and relaying locks are the local broker's
-// job. Outside replica mode the whole feature costs one probe at startup plus
-// one per broker recovery — a Deck on a plain local broker pays nothing per
-// tick, so this rides the existing timer without slowing it down.
-/**
- * The poll's own view of the broker, which is NOT only a protocol mode:
- * 'legacy' marks a broker whose /roadmap/sync/status route does not exist. It
- * never travels to the renderer -- what a legacy broker gets broadcast is the
- * inert `{ mode: 'local' }` status below.
- */
-type RoadmapSyncPollMode = RoadmapSyncStatus['mode'] | 'legacy'
-
-let roadmapSyncMode: RoadmapSyncPollMode | null = null
-let roadmapSyncProbeDue = true
-let lastRoadmapSyncSignature = ''
-let roadmapSyncErrorReported = false
-
-/**
- * Signature of what the renderer would actually render. Conflicts carry the
- * upstream `content_rev` and the local `updated_at`, not just the id set: an
- * edit landing on an ALREADY conflicted card changes every line of the
- * resolution dialog while leaving the ids identical.
- */
-function roadmapSyncSignature(status: RoadmapSyncStatus, conflicts: RoadmapSyncConflict[]): string {
-  const health = [
-    status.mode,
-    status.online,
-    status.since,
-    status.conflicts,
-    status.pending_push,
-    // Both refusal counters, because neither implies a new `last_error`: the
-    // upstream can refuse the same card twice, or refuse a lock while the
-    // latest message still names a content refusal, and the banner would then
-    // keep showing a count nobody updated.
-    status.refused,
-    status.refused_locks,
-    // The renderer toasts the DELTA of this counter, so a pass that only
-    // replaced queue positions must still be broadcast: without it the
-    // increment would be folded into whichever later change happened to move
-    // another field, and announced as if it had just occurred.
-    status.queue_replaced,
-    status.last_error
-  ].join('|')
-  const rows = conflicts
-    .map((c) => `${c.local.id}:${c.remote.content_rev}:${c.local.updated_at}`)
-    .join(',')
-  return `${health}#${rows}`
-}
-
-const pollRoadmapSync = async (): Promise<void> => {
-  // Mode resolved and not a replica: nothing to poll until the broker (and
-  // therefore possibly its configuration) comes back.
-  if (roadmapSyncMode !== null && roadmapSyncMode !== 'replica' && !roadmapSyncProbeDue) return
-  try {
-    const endpoint = resolveBrokerEndpoint()
-    const status = await fetchRoadmapSyncStatus(endpoint)
-    roadmapSyncMode = status.mode
-    roadmapSyncProbeDue = false
-    const conflicts =
-      status.mode === 'replica'
-        ? await fetchRoadmapConflicts(endpoint, computeDeckProjectKey(config.projectDir))
-        : []
-    const signature = roadmapSyncSignature(status, conflicts)
-    if (signature !== lastRoadmapSyncSignature) {
-      lastRoadmapSyncSignature = signature
-      broadcast('roadmap:sync', { status, conflicts } satisfies RoadmapSyncEvent)
-    }
-    roadmapSyncErrorReported = false
-  } catch (e) {
-    // A broker that does not serve the route is a VERSION gap, not an outage:
-    // it will answer 404 on every tick until the process ends, so the mode is
-    // parked on the terminal 'legacy' and the poll stops until the health
-    // tracker's next up-flip re-arms the probe. One inert broadcast leaves the
-    // renderer with no badge, no banner and no conflict list. A transport
-    // failure carries no status and falls through to the outage branch below.
-    if (e instanceof RoadmapRequestError && e.status === 404) {
-      if (roadmapSyncMode !== 'legacy') {
-        logInfo('roadmap', 'broker has no /roadmap/sync/status route; replication polling stopped')
-      }
-      roadmapSyncMode = 'legacy'
-      roadmapSyncProbeDue = false
-      roadmapSyncErrorReported = false
-      const inert: RoadmapSyncEvent = { status: { mode: 'local' }, conflicts: [] }
-      const signature = roadmapSyncSignature(inert.status, inert.conflicts)
-      if (signature !== lastRoadmapSyncSignature) {
-        lastRoadmapSyncSignature = signature
-        broadcast('roadmap:sync', inert)
-      }
-      return
-    }
-    // One trace per outage, never one per tick: the health tracker owns the
-    // broker-down banner, this only records that the replication state itself
-    // went unreadable. Re-armed by the next success.
-    if (!roadmapSyncErrorReported) {
-      roadmapSyncErrorReported = true
-      reportError('roadmap', 'replication status poll failed; sync state and conflicts are stale', e)
-    }
-    // Retry on the next tick only while the mode is still UNKNOWN. Once it is
-    // known, a broker recovery is what re-arms the probe — a broker with no
-    // /roadmap/sync/status route must not be asked every ten seconds forever.
-    roadmapSyncProbeDue = roadmapSyncMode === null
-  }
-}
+// ----- Roadmap sync poll -----
+const roadmapSyncPoll = createDeckRoadmapSyncPoll({ projectDir: () => config.projectDir, broadcast })
+const pollRoadmapSync = (): Promise<void> => roadmapSyncPoll.poll()
 
 // ----- Pending approvals poll (card 469f3176: the local Courrier) -----
 // Producer for 'approvals:pending' -- the questions ask_operator (or the
@@ -3876,7 +3768,7 @@ app.whenReady().then(async () => {
     // Card bf76d37f: same cadence, same best-effort contract as its four
     // siblings -- a tick that cannot reach the broker simply retries later.
     void pollDispatchRequests()
-    // Replication state: self-gated, a non-replica broker costs nothing here.
+    // Sync state of the broker; only a legacy one is skipped.
     void pollRoadmapSync()
   }, INBOX_POLL_MS)
   // A first read now, so a send settling before the first interval still advances the queue. Not

@@ -1,7 +1,7 @@
 // The banner strip renders one state, so its priority must preserve the operator's next action.
 
 import { expect, test } from "bun:test";
-import { bannerKind, replicaOfflineTextKey } from "../desktop/src/shared/status-banner.ts";
+import { bannerKind, lotFactsKey, lotFactsText, replicaOfflineTextKey } from "../desktop/src/shared/status-banner.ts";
 import type { RoadmapSyncStatus } from "../desktop/src/shared/types.ts";
 
 const LOCAL: RoadmapSyncStatus = { mode: "local" };
@@ -34,6 +34,32 @@ test("a replica whose upstream is online and clean raises no banner", () => {
   expect(
     bannerKind(input({ status: { mode: "replica", online: true, pending_push: 4 } }))
   ).toBeNull();
+});
+
+// ----- lot facts -----
+
+const STUCK_FACTS: RoadmapSyncStatus = { mode: "local", lot_blocked_facts: 2 };
+
+test.each<[string, Parameters<typeof input>[0], string]>([
+  ["conflicts", { conflicts: 1, status: STUCK_FACTS }, "conflicts"],
+  ["refused pushes", { status: { mode: "replica", online: true, refused: 1, lot_blocked_facts: 2 } }, "refused"],
+  ["degraded operator trust", { operatorTrust: "unreachable", status: STUCK_FACTS }, "lot-facts-stuck"],
+  ["an unreachable upstream", { status: { mode: "replica", online: false, lot_unreadable_facts: 1 } }, "lot-facts-stuck"],
+  ["a stopped broker", { brokerManualStop: true, status: STUCK_FACTS }, "broker-stopped"],
+  ["a dismissal, which uncovers the next state", { operatorTrust: "unreachable", status: STUCK_FACTS, lotFactsDismissed: true }, "operator-unreachable"],
+])("stuck lot facts against %s", (_name, over, kind) => {
+  expect(bannerKind(input(over)) as string | null).toBe(kind);
+});
+
+test("the lot fact state is keyed by both counts and told by the unreadable one first", () => {
+  expect([lotFactsKey(LOCAL), lotFactsText(LOCAL)]).toEqual([null, null]);
+  expect(lotFactsKey({ mode: "local", lot_blocked_facts: 0, lot_unreadable_facts: 0 })).toBeNull();
+  expect(lotFactsKey(STUCK_FACTS)).not.toBe(lotFactsKey({ mode: "local", lot_unreadable_facts: 2 }));
+  expect(lotFactsText(STUCK_FACTS)).toEqual({ key: "banner.lotFactsBlocked", count: 2 });
+  expect(lotFactsText({ mode: "local", lot_blocked_facts: 2, lot_unreadable_facts: 5 })).toEqual({
+    key: "banner.lotFactsUnreadable",
+    count: 5,
+  });
 });
 
 // ----- queue outbox -----

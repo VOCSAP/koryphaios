@@ -1350,6 +1350,9 @@ function queueOutbox(v: unknown): RoadmapSyncStatus['queue_outbox'] {
   }
 }
 
+/** The broker sends these counts only when above zero. */
+const factCount = (v: unknown): number | undefined => (isCount(v, 1) ? v : undefined)
+
 /**
  * Pick-list over the status payload. `mode` falls back to 'local', the inert
  * value: an unreadable status must never make the Deck believe it is a
@@ -1381,6 +1384,8 @@ export function sanitizeSyncStatus(raw: unknown, route = '/roadmap/sync/status')
     pending_push: counter(r.pending_push),
     refused: counter(r.refused),
     refused_locks: counter(r.refused_locks),
+    lot_blocked_facts: factCount(r.lot_blocked_facts),
+    lot_unreadable_facts: factCount(r.lot_unreadable_facts),
     queue_replaced: counter(r.queue_replaced),
     queue_outbox: queueOutbox(r.queue_outbox),
     locks: lockCounts(r.locks)
@@ -1471,19 +1476,23 @@ export function sanitizeSyncConflicts(raw: unknown, route = '/roadmap/sync/confl
 }
 
 /** Replication health of the broker this Deck talks to. */
-export async function fetchRoadmapSyncStatus(endpoint: BrokerEndpoint): Promise<RoadmapSyncStatus> {
-  const res = await roadmapPost<unknown>(endpoint, '/roadmap/sync/status', {})
+export async function fetchRoadmapSyncStatus(endpoint: BrokerEndpoint, signal?: AbortSignal): Promise<RoadmapSyncStatus> {
+  const res = await roadmapPost<unknown>(endpoint, '/roadmap/sync/status', {}, signal)
   return sanitizeSyncStatus(res)
 }
 
 /** Cards of ONE project awaiting the operator's arbitration. */
 export async function fetchRoadmapConflicts(
   endpoint: BrokerEndpoint,
-  projectKey: string
+  projectKey: string,
+  signal?: AbortSignal
 ): Promise<RoadmapSyncConflict[]> {
-  const res = await roadmapPost<{ items?: unknown }>(endpoint, '/roadmap/sync/conflicts', {
-    project_key: projectKey
-  })
+  const res = await roadmapPost<{ items?: unknown }>(
+    endpoint,
+    '/roadmap/sync/conflicts',
+    { project_key: projectKey },
+    signal
+  )
   return sanitizeSyncConflicts(res?.items)
 }
 

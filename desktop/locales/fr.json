@@ -102,6 +102,8 @@
   "banner.openRoadmap": "Ouvrir la roadmap",
   "banner.pushRefused": "{count} modification(s) refusée(s) par le broker distant",
   "banner.queueUndelivered": "Ordre de file non livré au broker distant : {count} réordonnancement(s) en attente",
+  "banner.lotFactsBlocked": "{count} fait(s) de lot bloqué(s) sur le broker, détail dans le log du broker",
+  "banner.lotFactsUnreadable": "Le partage des faits de lot s'arrête sur {count} fait(s) illisible(s), détail dans le log du broker",
   "toast.workspaceSaved": "Espace enregistré",
   "toast.nothingToSave": "Rien à enregistrer",
   "toast.nothingToRestore": "Cet espace de travail n'a aucune session à restaurer",

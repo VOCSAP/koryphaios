@@ -46,6 +46,7 @@ interface HealthDeps {
   reportError: (scope: string, message: string) => void;
   startLoopbackBroker: (reason: string) => Promise<void>;
   broadcast: (channel: string, payload: unknown) => void;
+  reprobeRoadmapSync: () => void;
 }
 
 function healthCallback(deps: HealthDeps): (status: unknown) => void {
@@ -57,7 +58,7 @@ function healthCallback(deps: HealthDeps): (status: unknown) => void {
   return new Function(
     "deps",
     `let brokerWasUp = true;
-     let roadmapSyncProbeDue = false;
+     const roadmapSyncPoll = { reprobe: deps.reprobeRoadmapSync };
      const brokerRespawn = { allow: () => true };
      const { logInfo, reportError, startLoopbackBroker, broadcast } = deps;
      ${js(`export const f = (status: any) => ${body}`).replace("export const f = ", "return ")}`
@@ -102,9 +103,18 @@ function healthHarness(): { cb: (status: unknown) => void; calls: string[] } {
     reportError: (_s, m) => calls.push(`error:${m}`),
     startLoopbackBroker: async (reason) => { calls.push(`start:${reason}`); },
     broadcast: (channel) => calls.push(`broadcast:${channel}`),
+    reprobeRoadmapSync: () => calls.push("reprobe:roadmap-sync"),
   });
   return { cb, calls };
 }
+
+test("a broker that comes back is asked for its sync state again, even one parked as legacy", () => {
+  const { cb, calls } = healthHarness();
+  cb({ up: false, since: 1, lastError: "ECONNREFUSED", manualStop: null });
+  expect(calls).not.toContain("reprobe:roadmap-sync");
+  cb({ up: true, since: 2, lastError: null, manualStop: null });
+  expect(calls.filter((c) => c === "reprobe:roadmap-sync")).toHaveLength(1);
+});
 
 test("an outage during a manual stop is neither reported as a failure nor relaunched", () => {
   const { cb, calls } = healthHarness();

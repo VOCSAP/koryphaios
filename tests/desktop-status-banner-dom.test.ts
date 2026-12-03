@@ -13,7 +13,9 @@ GlobalRegistrator.register();
 import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
 import type { Root } from "../desktop/tests-support/react-test-harness"; // type-only: erased, no runtime resolution
 import { mockStore, storeMockStubs } from "./_store-mock";
-import { bannerKind, replicaOfflineTextKey } from "../desktop/src/shared/status-banner.ts";
+import * as sharedStatusBanner from "../desktop/src/shared/status-banner.ts";
+import * as sharedUsage from "../desktop/src/shared/usage.ts";
+import * as sharedWorktreeCount from "../desktop/src/shared/worktree-count.ts";
 import type { HostRoadmapMcpStatus, OperatorTrustStatusEvent, RoadmapSyncStatus } from "../desktop/src/shared/types.ts";
 
 afterAll(async () => {
@@ -75,13 +77,14 @@ mockStore({
   roadmapConflictCount: (s: FakeDeckState): number => s.roadmapSync.conflicts.length,
 });
 
-// StatusBanner.tsx's only VALUE import through the `@shared/*` tsconfig-only
-// alias (not resolved by bun test from the repo root) is status-banner.
-// Re-exporting the REAL module, already imported above by a relative path, so
-// the mounted component runs the same decision code the pure tests exercise.
-mock.module("@shared/status-banner", () => ({ bannerKind, replicaOfflineTextKey }));
+// The `@shared/*` tsconfig-only alias is not resolved by bun test from the repo
+// root: the REAL modules, imported above by a relative path, stand in for it.
+mock.module("@shared/status-banner", () => sharedStatusBanner);
+mock.module("@shared/usage", () => sharedUsage);
+mock.module("@shared/worktree-count", () => sharedWorktreeCount);
 
 const { StatusBanner } = await import("../desktop/src/renderer/src/components/StatusBanner");
+const { NavRail } = await import("../desktop/src/renderer/src/components/NavRail");
 
 let container: HTMLDivElement;
 let root: Root;
@@ -464,4 +467,80 @@ test("mobile: the conflicts banner button only switches view, RoadmapList has no
   mountBanner();
   clickConflictsButton();
   expect(calls).toEqual(["setView:roadmap"]);
+});
+
+const FACT_SENTENCES = { "banner.lotFactsBlocked": "blocked {count}", "banner.lotFactsUnreadable": "unreadable {count}" };
+
+function reportFacts(counts: Pick<RoadmapSyncStatus, "lot_blocked_facts" | "lot_unreadable_facts">): void {
+  act(() => fakeUseDeck.setState({ roadmapSync: { status: { mode: "local", ...counts }, conflicts: [] } }));
+}
+
+const bannerLine = (): string | null => container.querySelector(".status-banner-text")?.textContent?.trim() ?? null;
+
+test.each<[string, Parameters<typeof reportFacts>[0], string]>([
+  ["blocked facts", { lot_blocked_facts: 3 }, "blocked 3"],
+  ["unreadable facts", { lot_unreadable_facts: 2 }, "unreadable 2"],
+  ["both, the unreadable winning", { lot_blocked_facts: 3, lot_unreadable_facts: 2 }, "unreadable 2"],
+])("the banner tells %s in one amber sentence with a single Dismiss", (_name, counts, sentence) => {
+  fakeUseDeck.setState({ dict: FACT_SENTENCES });
+  reportFacts(counts);
+  mountBanner();
+  expect(bannerLine()).toEndWith(sentence);
+  expect(container.querySelector(".status-banner-text")?.getAttribute("title")).toBe(sentence);
+  expect(container.querySelector(".status-banner")?.className).toContain("status-banner-warn");
+  expect([...container.querySelectorAll(".status-banner button")].map((b) => b.textContent)).toEqual(["banner.dismiss"]);
+});
+
+test("a dismissed lot fact banner stays hidden until a count moves, and shows a count that comes back", () => {
+  fakeUseDeck.setState({ dict: FACT_SENTENCES });
+  reportFacts({ lot_blocked_facts: 1 });
+  mountBanner();
+  act(() => bannerButton("banner.dismiss").click());
+  expect(bannerLine()).toBeNull();
+
+  reportFacts({ lot_blocked_facts: 1 });
+  expect(bannerLine()).toBeNull();
+
+  reportFacts({ lot_blocked_facts: 2 });
+  expect(bannerLine()).toEndWith("blocked 2");
+
+  reportFacts({ lot_blocked_facts: 1 });
+  expect(bannerLine()).toEndWith("blocked 1");
+
+  act(() => bannerButton("banner.dismiss").click());
+  reportFacts({ lot_blocked_facts: 1, lot_unreadable_facts: 1 });
+  expect(bannerLine()).toEndWith("unreadable 1");
+
+  act(() => bannerButton("banner.dismiss").click());
+  reportFacts({});
+  reportFacts({ lot_blocked_facts: 1, lot_unreadable_facts: 1 });
+  expect(bannerLine()).toEndWith("unreadable 1");
+});
+
+async function mountRail(): Promise<(string | null)[]> {
+  const holder = window as unknown as { api?: unknown };
+  const before = holder.api;
+  holder.api = { listWorktrees: async () => [], usageRead: async () => Promise.reject(new Error("no usage")) };
+  try {
+    await act(async () => {
+      root.render(React.createElement(NavRail));
+    });
+    return [...container.querySelectorAll(".nav-rail-offline-dot")].map((dot) => dot.getAttribute("title"));
+  } finally {
+    holder.api = before;
+  }
+}
+
+test("the rail keeps a dot while lot facts are stuck, and none once the counts are gone", async () => {
+  fakeUseDeck.setState({ dict: FACT_SENTENCES });
+  reportFacts({ lot_blocked_facts: 4 });
+  expect(await mountRail()).toEqual(["blocked 4"]);
+  reportFacts({});
+  expect(await mountRail()).toEqual([]);
+});
+
+test("an unreachable broker takes the rail dot over stuck lot facts", async () => {
+  fakeUseDeck.setState({ dict: { ...FACT_SENTENCES, "banner.brokerDown": "down" }, brokerStatus: { up: false, since: 0, lastError: null } });
+  reportFacts({ lot_blocked_facts: 4 });
+  expect(await mountRail()).toEqual(["down"]);
 });

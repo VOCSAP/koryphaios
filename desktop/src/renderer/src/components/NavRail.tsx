@@ -4,6 +4,7 @@ import { useT } from '../i18n'
 import { AmphoraGauge, GLYPHS, PithosGlyph } from './icons'
 import { sessionRemainingFraction, usageTone } from '@shared/usage'
 import { sumDirty } from '@shared/worktree-count'
+import { lotFactsText } from '@shared/status-banner'
 import type { DeckView } from '@shared/types'
 
 // Vertical navigation rail (VS Code activity-bar style), left of everything.
@@ -86,6 +87,9 @@ export function NavRail(): React.JSX.Element {
   // carries a red dot, so the outage stays visible even once the top banner
   // is dismissed (the dot clears on its own when the broker comes back).
   const brokerStatus = useDeck((s) => s.brokerStatus)
+  // Stuck lot facts leave the same dot; an outage takes it over.
+  const syncStatus = useDeck((s) => s.roadmapSync.status)
+  const lotFacts = lotFactsText(syncStatus)
 
   const remote = useDeck((s) => s.remote)
   const usageOpen = useDeck((s) => s.usageOpen)
@@ -213,14 +217,16 @@ export function NavRail(): React.JSX.Element {
         <span className="nav-rail-icon">
           {GLYPHS.inbox}
           {badge > 0 && <span className="nav-rail-badge">{badge}</span>}
-          {brokerStatus && !brokerStatus.up && (
+          {brokerStatus && !brokerStatus.up ? (
             <span
               className="nav-rail-offline-dot"
               title={t('banner.brokerDown', {
                 time: new Date(brokerStatus.since).toLocaleTimeString()
               })}
             />
-          )}
+          ) : lotFacts ? (
+            <span className="nav-rail-offline-dot" title={t(lotFacts.key, { count: lotFacts.count })} />
+          ) : null}
         </span>
         <span className="nav-rail-label">{t('nav.inbox')}</span>
       </button>

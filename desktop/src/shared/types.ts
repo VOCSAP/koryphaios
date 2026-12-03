@@ -1056,6 +1056,10 @@ export interface RoadmapSyncStatus {
    * two machines can both believe they hold.
    */
   refused_locks?: number
+  /** Lot facts this broker could not write or the upstream refused; absent while there is none. */
+  lot_blocked_facts?: number
+  /** Stored lot facts this broker cannot serve; absent while there is none. */
+  lot_unreadable_facts?: number
   /**
    * Local dispatch-queue positions overwritten by the upstream order since the
    * broker started (the queue rides with each push, but every pulled row other

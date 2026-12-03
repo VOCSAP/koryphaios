@@ -22,6 +22,7 @@ export type StatusBannerKind =
   | 'host-roadmap-wrong-scope'
   | 'conflicts'
   | 'refused'
+  | 'lot-facts-stuck'
   | 'replica-offline'
   | 'queue-undelivered'
 
@@ -41,22 +42,10 @@ export interface StatusBannerInput {
   status: RoadmapSyncStatus
   /** Host kory-roadmap probe verdict; null until it answers. Absent = no host banner. */
   hostRoadmapMcp?: HostRoadmapMcpStatus | null
+  /** The operator hid the lot fact banner at the counts now reported. */
+  lotFactsDismissed?: boolean
 }
 
-/**
- * The ladder, most blocking first:
- *
- * 1. the operator stopped the local broker on purpose;
- * 2. the local broker is unreachable;
- * 3. cards await arbitration;
- * 4. the upstream refused pushes (an undelivered queue shows in its place);
- * 5. operator trust is degraded, so privileged actions remain unavailable;
- * 6. the host Claude CLI lacks kory-roadmap in its user scope;
- * 7. the upstream is unreachable;
- * 8. the dispatch-queue order cannot be delivered to the upstream (below 7: an
- *    outage already says that nothing leaves, this one covers a link that is
- *    up, or not reported down, where the order silently stays local).
- */
 export function bannerKind(input: StatusBannerInput): StatusBannerKind | null {
   if (input.brokerManualStop) return 'broker-stopped'
   if (input.brokerUp === false) return input.brokerDismissed ? null : 'broker-down'
@@ -67,6 +56,7 @@ export function bannerKind(input: StatusBannerInput): StatusBannerKind | null {
   if (input.status.online === true && (input.status.refused ?? 0) > 0) {
     return queueUndelivered(input) ? 'queue-undelivered' : 'refused'
   }
+  if (lotFactsKey(input.status) !== null && !input.lotFactsDismissed) return 'lot-facts-stuck'
   if (input.operatorTrust === 'unconfigured') return 'operator-unconfigured'
   if (input.operatorTrust === 'not-trusted') return 'operator-not-trusted'
   if (input.operatorTrust === 'incompatible') return 'operator-incompatible'
@@ -77,6 +67,20 @@ export function bannerKind(input: StatusBannerInput): StatusBannerKind | null {
   if (input.hostRoadmapMcp === 'wrong-scope') return 'host-roadmap-wrong-scope'
   if (input.status.mode === 'replica' && input.status.online === false) return 'replica-offline'
   if (queueUndelivered(input)) return 'queue-undelivered'
+  return null
+}
+
+/** Both lot fact counts as one value, which a dismissal holds for; null while both are zero. */
+export function lotFactsKey(status: RoadmapSyncStatus): string | null {
+  const blocked = status.lot_blocked_facts ?? 0
+  const unreadable = status.lot_unreadable_facts ?? 0
+  return blocked > 0 || unreadable > 0 ? `${blocked}:${unreadable}` : null
+}
+
+/** The one sentence of the lot fact state: an unreadable fact stops the sharing, so it wins. */
+export function lotFactsText(status: RoadmapSyncStatus): { key: string; count: number } | null {
+  if ((status.lot_unreadable_facts ?? 0) > 0) return { key: 'banner.lotFactsUnreadable', count: status.lot_unreadable_facts! }
+  if ((status.lot_blocked_facts ?? 0) > 0) return { key: 'banner.lotFactsBlocked', count: status.lot_blocked_facts! }
   return null
 }
 

@@ -403,17 +403,19 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
   replicates a distant one, the Deck reads the replication state off its OWN
   broker and never addresses the upstream — pushing, pulling and relaying
   locks are the local broker's job, so a network cut is invisible to the
-  tiles. `/roadmap/sync/status` rides the existing `INBOX_POLL_MS` tick and
-  self-gates: outside replica mode it is one probe at startup plus one per
-  broker recovery, and only a broker that positively answers `replica` also
-  gets `/roadmap/sync/conflicts` polled for the current project. The
+  tiles. `/roadmap/sync/status` is read on every `INBOX_POLL_MS` tick in every
+  mode, and only a broker that positively answers `replica` also gets
+  `/roadmap/sync/conflicts` polled for the current project. Outside a replica a
+  failed read goes to the log file, not the journal. Blocked or unreadable lot
+  facts raise a dismissable amber banner, below conflicts and refused pushes,
+  and a dot on the inbox rail entry. The
   `roadmap:sync` broadcast fires on a signature change only (health fields +
   each conflict's upstream `content_rev`, so an edit landing on an already
   conflicted card is not mistaken for "nothing moved"). A broker with no
   `/roadmap/sync/status` route at all is a VERSION gap, not an outage: the
   404 parks the poll on a terminal internal `legacy` mode (never a protocol
   mode, never broadcast) and pushes one inert `{ mode: 'local' }` state, and
-  only a broker-health up-flip re-arms the probe. Renderer side: a
+  only a broker-health up-flip re-arms the probe (`roadmap-sync-poll.ts`). Renderer side: a
   numeric badge on the Roadmap rail entry (this project's conflicts, never
   the broker's cross-project counter); ONE status banner over four
   overlapping states, arbitrated by the pure `bannerKind`

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { bannerKind, replicaOfflineTextKey } from '@shared/status-banner'
+import { bannerKind, lotFactsKey, lotFactsText, replicaOfflineTextKey } from '@shared/status-banner'
 import { errorText, roadmapConflictCount, useDeck } from '../store'
 import { useT } from '../i18n'
 import { GLYPH_BADGES } from './icons'
@@ -59,6 +59,12 @@ export function StatusBanner(): React.JSX.Element | null {
   useEffect(() => {
     if (brokerUp) setBrokerStartError(null)
   }, [brokerUp])
+  const factsKey = lotFactsKey(sync)
+  const [hiddenFacts, setHiddenFacts] = useState<string | null>(null)
+  // Forgotten as soon as a count moves, so that a count coming back is shown again.
+  useEffect(() => {
+    setHiddenFacts((hidden) => (hidden === factsKey ? hidden : null))
+  }, [factsKey])
 
   const startBroker = async (): Promise<void> => {
     setBrokerStarting(true)
@@ -84,7 +90,8 @@ export function StatusBanner(): React.JSX.Element | null {
     operatorTrust: operatorTrust.state,
     conflicts,
     status: sync,
-    hostRoadmapMcp
+    hostRoadmapMcp,
+    lotFactsDismissed: factsKey !== null && hiddenFacts === factsKey
   })
 
   // The operator's own choice, so the amber of a state only they can move, not
@@ -200,6 +207,21 @@ export function StatusBanner(): React.JSX.Element | null {
             <span className="status-banner-detail"> — {sync.last_error}</span>
           ) : null}
         </span>
+      </div>
+    )
+  }
+
+  const factsText = kind === 'lot-facts-stuck' ? lotFactsText(sync) : null
+  if (factsText) {
+    const sentence = t(factsText.key, { count: factsText.count })
+    return (
+      <div className="status-banner status-banner-warn" role="status">
+        <span className="status-banner-text" title={sentence}>
+          {GLYPH_BADGES.warning} {sentence}
+        </span>
+        <button type="button" className="status-banner-action" onClick={() => setHiddenFacts(factsKey)}>
+          {t('banner.dismiss')}
+        </button>
       </div>
     )
   }
