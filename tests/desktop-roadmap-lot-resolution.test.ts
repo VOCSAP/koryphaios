@@ -10,6 +10,7 @@ import {
 import {
   lotConflictChoices,
   lotConflictModel,
+  releasedCards,
   type LotConflictBranch,
   type LotConflictBranchLot,
   type LotConflictCurrent,
@@ -285,11 +286,13 @@ describe("adopting a branch", () => {
     expect(accepted(request, compose(request, adopt)).writes.get(L)).toMatchObject({ closed_at: CLOSED, members: ["c"], waves: [] });
   });
 
-  test("a card the branch released from a lot goes to no lot", () => {
+  test("a card the branch released from a lot goes to no lot, and the screen reads it so", () => {
     const request = world({ current: [held(L, snapshot())], branch: [offline(snapshot({ members: ["a", "b"] }))] });
-    const done = accepted(request, compose(request, adopt));
+    const composition = compose(request, adopt);
+    const done = accepted(request, composition);
     expect(done.writes.get(L)!.members).toEqual(["a", "b"]);
     expect(done.resolution.ops).toContainEqual({ op: "move_members", ids: ["c"], from: L, to: null });
+    expect(composition.ok && releasedCards(composition.writes, composition.restored)).toEqual(["c"]);
   });
 
   test("a branch closing a lot with open work and waves keeps its finished cards and no wave", () => {

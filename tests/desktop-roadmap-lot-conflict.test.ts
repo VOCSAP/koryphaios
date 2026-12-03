@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import {
   lotConflictChoices,
   lotConflictModel,
+  lotSnapshotChange,
+  releasedCards,
   type LotConflictBranch,
   type LotConflictEffects,
   type LotConflictExecution,
@@ -198,8 +200,8 @@ describe("lot conflict choices", () => {
     expect(lotConflictChoices(modelOf({ branches: [mutation(), mutation()] }))).toEqual({
       keep_refused: null,
       adopt: [
-        { branch: 0, refused: [], color_kept: [], closure: [] },
-        { branch: 1, refused: [], color_kept: [], closure: [] }
+        { branch: 0, refused: [], color_kept: [], closure: [], stranded: [], transfers: [] },
+        { branch: 1, refused: [], color_kept: [], closure: [], stranded: [], transfers: [] }
       ]
     });
   });
@@ -240,15 +242,34 @@ describe("lot conflict choices", () => {
   });
 
   const closed = "2026-12-01T10:00:00.000Z";
+  const shut = snapshot({ color: null, closed_at: closed });
   test.each([
-    ["another colour on an open lot", current(), snapshot({ color: 5 }), [LOT], []],
-    ["a branch that closes an open lot", current(), snapshot({ color: null, closed_at: closed }), [], [LOT]],
-    ["a principal that closed the lot", current(snapshot({ color: null, closed_at: closed })), snapshot(), [], [LOT]],
-    ["a principal that purged the lot", current(null, { closed_at: closed }), snapshot(), [], [LOT]],
-    ["a lot closed on both sides", current(snapshot({ color: null, closed_at: closed })), snapshot({ color: 5, closed_at: closed }), [], []],
-    ["a lot the principal holds no row of", current(null), snapshot({ color: 5 }), [], []]
-  ])("%s is told without refusing the branch", (_name, held, proposed, color_kept, closure) => {
+    ["another colour on an open lot", current(), snapshot({ color: 5 }), [LOT], [], [], []],
+    ["a branch that closes an open lot", current(), shut, [], [LOT], [], []],
+    ["a principal that closed the lot", current(shut), snapshot(), [], [LOT], [LOT], [LOT]],
+    ["a principal that purged the lot", current(null, { closed_at: closed }), snapshot(), [], [LOT], [LOT], [LOT]],
+    ["a purged lot the branch closed too", current(null, { closed_at: closed }), shut, [], [], [], [LOT]],
+    ["a lot closed on both sides", current(shut), snapshot({ color: 5, closed_at: closed }), [], [], [], []],
+    ["a lot the principal holds no row of", current(null), snapshot({ color: 5 }), [], [], [], []]
+  ])("%s is told without refusing the branch", (_name, held, proposed, color_kept, closure, stranded, transfers) => {
     const [choice] = lotConflictChoices(modelOf({ current: [held], branches: [mutation(proposed)] })).adopt;
-    expect(choice).toEqual({ branch: 0, refused: [], color_kept, closure });
+    expect(choice).toEqual({ branch: 0, refused: [], color_kept, closure, stranded, transfers });
+  });
+});
+
+describe("what a composition changes", () => {
+  test("a card leaving a lot is released only when no lot written or restored takes it", () => {
+    const write = (before: LotConflictSnapshot | null, members: string[]) => ({ before, after: snapshot({ members }) });
+    const writes = [write(snapshot({ members: ["a", "b", "c", "d"] }), ["a"]), write(null, ["b"])];
+    expect(releasedCards(writes, [{ members: ["c"] }])).toEqual(["d"]);
+  });
+
+  test("the difference of a write is read from what the lot was, a lot made by it being new", () => {
+    expect(lotSnapshotChange(null, snapshot())).toBe("new");
+    expect(lotSnapshotChange(snapshot(), snapshot({ name: "Next", members: ["a", "c"] }))).toMatchObject({
+      name: { from: "Release", to: "Next" },
+      left: ["b"],
+      joined: []
+    });
   });
 });

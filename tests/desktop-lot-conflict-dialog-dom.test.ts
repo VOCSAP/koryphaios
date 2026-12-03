@@ -300,12 +300,15 @@ test("the late answer of an earlier read is dropped", async () => {
   expect(body()).toBe("roadmap.lotConflict.detail.too_wide");
 });
 
-test("one conflict being read offers Reread and Close and no other control", async () => {
+test("one conflict being read offers Reread, Close, its choices and Show the result, and no other control", async () => {
   await openDialog();
   const controls = [...container.querySelectorAll(".rm-lc-modal :is(button, input, select, textarea, a[href], [role='button'])")];
-  expect(controls.map((el) => el.getAttribute("aria-label") ?? el.textContent?.trim())).toEqual([
+  expect(controls.map((el) => el.getAttribute("aria-label") ?? el.getAttribute("value") ?? el.textContent?.trim())).toEqual([
     "roadmap.lotConflict.reread",
     "common.close",
+    "keep",
+    "adopt:0",
+    "roadmap.lotConflict.resolve.compose",
   ]);
 });
 

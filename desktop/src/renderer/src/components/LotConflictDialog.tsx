@@ -4,13 +4,11 @@ import {
   lotConflictChoices,
   lotConflictModel,
   type LotAdoptChoice,
-  type LotChange,
   type LotConflictBase,
   type LotConflictBranchView,
   type LotConflictExecution,
   type LotConflictInput,
   type LotConflictLot,
-  type LotConflictSnapshot,
   type LotEffectsReading,
   type LotEffectsView
 } from '../../../shared/roadmap-lot-conflict'
@@ -18,130 +16,13 @@ import { conflictBadge, knownLotConflicts, type KnownLotConflicts } from '../../
 // Every string of a conflict comes from another broker or an agent: what it hides is shown.
 import { revealFormatChars as reveal } from '../../../../../shared/text'
 import { useT, type TFn } from '../i18n'
+import { useLotDrafts } from '../lot-resolution-drafts'
 import { errorText, useDeck } from '../store'
 import { GLYPH_ACTIONS, GLYPH_BADGES } from './icons'
-
-type Cards = readonly RoadmapItem[]
+import { CardRef, Change, LotTitle, Row, Snapshot, Waves, Wire, type Cards } from './lot-conflict-parts'
+import { LotResolutionPanel, type LotDialogMoves } from './LotResolutionPanel'
 
 type Reading = { key: string } & ({ detail: LotConflictDetailRead } | { failure: string })
-
-function Wire({ value }: { value: string }): React.JSX.Element {
-  return <code className="rm-lc-wire">{reveal(value)}</code>
-}
-
-function Row({ label, children }: { label: string; children: React.ReactNode }): React.JSX.Element {
-  return (
-    <div className="rm-lc-row">
-      <span className="rm-lc-label">{label}</span>
-      <span>{children}</span>
-    </div>
-  )
-}
-
-function CardRef({ id, cards }: { id: string; cards: Cards }): React.JSX.Element {
-  const card = cards.find((one) => one.id === id)
-  if (!card) return <Wire value={id} />
-  return (
-    <span>
-      {reveal(card.title)} <Wire value={id.slice(0, 8)} />
-    </span>
-  )
-}
-
-function CardList({ t, ids, cards }: { t: TFn; ids: readonly string[]; cards: Cards }): React.JSX.Element {
-  if (ids.length === 0) return <span>{t('roadmap.lotConflict.none')}</span>
-  return (
-    <ul className="rm-lc-cards">
-      {ids.map((id) => (
-        <li key={id}>
-          <CardRef id={id} cards={cards} />
-        </li>
-      ))}
-    </ul>
-  )
-}
-
-function Waves({ t, waves, cards }: { t: TFn; waves: LotConflictSnapshot['waves']; cards: Cards }): React.JSX.Element {
-  if (waves.length === 0) return <span>{t('roadmap.lotConflict.none')}</span>
-  return (
-    <ol className="rm-lc-waves">
-      {waves.map((wave, index) => (
-        <li key={index}>
-          <CardList t={t} ids={wave} cards={cards} />
-        </li>
-      ))}
-    </ol>
-  )
-}
-
-function Closure({ t, at }: { t: TFn; at: string | null }): React.JSX.Element {
-  return at === null ? <span>{t('roadmap.lotConflict.openLot')}</span> : <Wire value={at} />
-}
-
-function Snapshot({ t, snapshot, cards }: { t: TFn; snapshot: LotConflictSnapshot; cards: Cards }): React.JSX.Element {
-  return (
-    <div className="rm-lc-snapshot">
-      <Row label={t('roadmap.lotConflict.field.name')}>{reveal(snapshot.name)}</Row>
-      <Row label={t('roadmap.lotConflict.field.color')}>{snapshot.color ?? t('roadmap.lotConflict.none')}</Row>
-      <Row label={t('roadmap.lotConflict.field.closure')}>
-        <Closure t={t} at={snapshot.closed_at} />
-      </Row>
-      <Row label={t('roadmap.lotConflict.field.members')}>
-        <CardList t={t} ids={snapshot.members} cards={cards} />
-      </Row>
-      <Row label={t('roadmap.lotConflict.field.waves')}>
-        <Waves t={t} waves={snapshot.waves} cards={cards} />
-      </Row>
-    </div>
-  )
-}
-
-function Change({ t, change, cards }: { t: TFn; change: LotChange; cards: Cards }): React.JSX.Element {
-  if (change === 'unknown') return <p className="rm-lc-warn">{t('roadmap.lotConflict.change.unknown')}</p>
-  if (change === 'new') return <p>{t('roadmap.lotConflict.change.new')}</p>
-  const { name, color, closed_at, joined, left, waves_changed } = change
-  if (!name && !color && !closed_at && joined.length === 0 && left.length === 0 && !waves_changed) {
-    return <p>{t('roadmap.lotConflict.change.none')}</p>
-  }
-  return (
-    <div className="rm-lc-change">
-      {name && (
-        <Row label={t('roadmap.lotConflict.field.name')}>
-          {reveal(name.from)} → {reveal(name.to)}
-        </Row>
-      )}
-      {color && (
-        <Row label={t('roadmap.lotConflict.field.color')}>
-          {color.from ?? t('roadmap.lotConflict.none')} → {color.to ?? t('roadmap.lotConflict.none')}
-        </Row>
-      )}
-      {closed_at && (
-        <Row label={t('roadmap.lotConflict.field.closure')}>
-          <Closure t={t} at={closed_at.from} /> → <Closure t={t} at={closed_at.to} />
-        </Row>
-      )}
-      {joined.length > 0 && (
-        <Row label={t('roadmap.lotConflict.change.joined')}>
-          <CardList t={t} ids={joined} cards={cards} />
-        </Row>
-      )}
-      {left.length > 0 && (
-        <Row label={t('roadmap.lotConflict.change.left')}>
-          <CardList t={t} ids={left} cards={cards} />
-        </Row>
-      )}
-      {waves_changed && <p>{t('roadmap.lotConflict.change.waves')}</p>}
-    </div>
-  )
-}
-
-function LotTitle({ t, name, lotId }: { t: TFn; name: string | null; lotId: string }): React.JSX.Element {
-  return (
-    <h4>
-      {name === null ? t('roadmap.lotConflict.unnamed') : reveal(name)} <Wire value={lotId.slice(0, 8)} />
-    </h4>
-  )
-}
 
 function Lot({ t, lot, cards }: { t: TFn; lot: LotConflictLot; cards: Cards }): React.JSX.Element {
   return (
@@ -339,15 +220,18 @@ function Conflict({
   t,
   input,
   effects,
-  cards
+  cards,
+  moves
 }: {
   t: TFn
   input: LotConflictInput
   effects: LotEffectsReading
   cards: Cards
+  moves: LotDialogMoves
 }): React.JSX.Element {
   const model = lotConflictModel(input, effects)
-  const { adopt } = lotConflictChoices(model)
+  const choices = lotConflictChoices(model)
+  const { adopt } = choices
   return (
     <>
       <Row label={t('roadmap.lotConflict.conflictId')}>
@@ -384,12 +268,25 @@ function Conflict({
         <Branch key={index} t={t} branch={branch} choice={adopt[index]!} lots={model.lots} cards={cards} />
       ))}
       <Effects t={t} view={model.effects} lots={model.lots} cards={cards} />
+      <LotResolutionPanel model={model} choices={choices} cards={cards} moves={moves} />
     </>
   )
 }
 
-function Detail({ t, detail, cards }: { t: TFn; detail: LotConflictDetailRead; cards: Cards }): React.JSX.Element {
-  if (detail.kind === 'read') return <Conflict t={t} input={detail.input} effects={detail.effects} cards={cards} />
+function Detail({
+  t,
+  detail,
+  cards,
+  moves
+}: {
+  t: TFn
+  detail: LotConflictDetailRead
+  cards: Cards
+  moves: LotDialogMoves
+}): React.JSX.Element {
+  if (detail.kind === 'read') {
+    return <Conflict t={t} input={detail.input} effects={detail.effects} cards={cards} moves={moves} />
+  }
   return <p className="rm-lc-state">{t(`roadmap.lotConflict.detail.${detail.kind}`)}</p>
 }
 
@@ -446,13 +343,26 @@ function LotConflictDialog({
   }, [onClose])
 
   const current = reading?.key === key ? reading : null
+  const moves: LotDialogMoves = {
+    reread: () => setNonce((n) => n + 1),
+    select: setChosen,
+    listed: known.entries.map((entry) => entry.conflict_id)
+  }
 
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
       <div className="modal rm-lc-modal" onMouseDown={(e) => e.stopPropagation()}>
         <header className="modal-head">
           <h2>{t('roadmap.lotConflict.title')}</h2>
-          <button type="button" className="btn btn-sm" disabled={selected === null} onClick={() => setNonce((n) => n + 1)}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={selected === null}
+            onClick={() => {
+              if (selected !== null) useLotDrafts.getState().startOver(selected)
+              moves.reread()
+            }}
+          >
             {GLYPH_ACTIONS.refresh} {t('roadmap.lotConflict.reread')}
           </button>
           <button type="button" className="icon-btn" title={t('common.close')} aria-label={t('common.close')} onClick={onClose}>
@@ -483,7 +393,7 @@ function LotConflictDialog({
               {t('roadmap.lotConflict.readFailed')} <span>{reveal(current.failure)}</span>
             </p>
           )}
-          {current && 'detail' in current && <Detail t={t} detail={current.detail} cards={cards} />}
+          {current && 'detail' in current && <Detail t={t} detail={current.detail} cards={cards} moves={moves} />}
         </div>
       </div>
     </div>

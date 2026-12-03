@@ -173,6 +173,22 @@ function lotChange(base: LotConflictBase | null, side: LotConflictSnapshot | nul
   }
 }
 
+export const lotSnapshotChange = (before: LotConflictSnapshot | null, after: LotConflictSnapshot): LotChange =>
+  before === null ? 'new' : lotChange({ kind: 'known', upstream_rev: 0, snapshot: before }, after)
+
+export const lotClosedOnPrincipal = (lot: Pick<LotConflictCurrent, 'snapshot' | 'purged'>): boolean =>
+  lot.purged !== null || (lot.snapshot?.closed_at ?? null) !== null
+
+/** Cards a composition takes out of a lot and puts in no other. */
+export function releasedCards(
+  writes: readonly { before: LotConflictSnapshot | null; after: LotConflictSnapshot }[],
+  restored: readonly { members: readonly string[] }[]
+): string[] {
+  const held = new Set([...writes.flatMap((write) => write.after.members), ...restored.flatMap((lot) => lot.members)])
+  const left = writes.flatMap((write) => write.before?.members ?? []).filter((id) => !held.has(id))
+  return [...new Set(left)].sort()
+}
+
 function effectsView(reading: LotEffectsReading): LotEffectsView {
   if (reading.kind !== 'read') return { kind: reading.kind }
   const { facts_seq, unreadable, executions_total, executions } = reading.effects
@@ -248,6 +264,10 @@ export interface LotAdoptChoice {
   color_kept: string[]
   /** Lots closed on one side only, between the principal and this branch. */
   closure: string[]
+  /** Lots the principal closed and this branch leaves open: adopting is refused for them. */
+  stranded: string[]
+  /** Lots a new lot answers: the stranded ones, and the purged ones the branch wrote. */
+  transfers: string[]
 }
 
 export interface LotConflictChoices {
@@ -273,16 +293,21 @@ export function lotConflictChoices(model: LotConflictModel): LotConflictChoices 
     if (branch.kind === 'mutation' && branch.proposal !== 'replayed') refused.push('branch_not_replayable')
     const color_kept: string[] = []
     const closure: string[] = []
+    const stranded: string[] = []
+    const transfers: string[] = []
     for (const { lot_id, proposed } of branch.kind === 'mutation' ? branch.lots : []) {
       if (proposed === null) continue
       const held = principals.get(lot_id)
       const principal = held?.principal ?? null
-      const heldClosed = (held?.purged ?? principal?.closed_at ?? null) !== null
+      const purged = held?.purged ?? null
+      const heldClosed = lotClosedOnPrincipal({ snapshot: principal, purged })
       const proposedClosed = proposed.closed_at !== null
       if (heldClosed !== proposedClosed) closure.push(lot_id)
       else if (!heldClosed && principal && principal.color !== proposed.color) color_kept.push(lot_id)
+      if (heldClosed && !proposedClosed) stranded.push(lot_id)
+      if (purged !== null || (heldClosed && !proposedClosed)) transfers.push(lot_id)
     }
-    return { branch: index, refused, color_kept, closure }
+    return { branch: index, refused, color_kept, closure, stranded, transfers }
   })
   return { keep_refused: open ? null : 'conflict_not_open', adopt }
 }

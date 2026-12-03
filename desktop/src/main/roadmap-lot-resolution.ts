@@ -11,13 +11,13 @@ import {
 } from '../../../shared/roadmap-lot-sync'
 import { lotQueueDeltaLots, parseLotQueueOps, type LotQueueDeltaOp } from '../../../shared/roadmap-queue-delta'
 import type { RoadmapSyncLotResolveRequest } from '../../../shared/types'
-import type {
-  LotAdoptRefusal,
-  LotConflictBranch,
-  LotConflictChoices,
-  LotConflictCurrent,
-  LotConflictInput,
-  LotConflictModel
+import {
+  lotClosedOnPrincipal,
+  type LotAdoptRefusal,
+  type LotConflictBranch,
+  type LotConflictChoices,
+  type LotConflictInput,
+  type LotConflictModel
 } from '../shared/roadmap-lot-conflict'
 
 /** `new_lot` leaves a lot closed on the principal as it is and moves the branch's open work out of it. */
@@ -82,8 +82,6 @@ function derivedLotId(parts: readonly (string | number)[]): string {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20, 32)].join('-')
 }
 
-const closedOnPrincipal = (lot: LotConflictCurrent): boolean => lot.purged !== null || (lot.snapshot?.closed_at ?? null) !== null
-
 function signed(
   { input, broker_id }: LotResolutionRequest,
   meta: ReturnType<typeof lotGestureDelta>['meta'],
@@ -133,13 +131,9 @@ export function composeLotResolution(request: LotResolutionRequest): LotResoluti
   const branch = input.branches[choice.branch] as MutationBranch
   const standing = new Map(input.current.map((lot) => [lot.lot_id, lot]))
   const touched = branch.lots.map((lot) => ({ ...lot, proposed: lot.proposed!, now: standing.get(lot.lot_id)! }))
-  const closed = touched.filter((lot) => closedOnPrincipal(lot.now))
-  // A lot both sides closed asks for nothing; a purged one may still be brought back.
-  const stranded = closed.filter((lot) => lot.proposed.closed_at === null)
-  const transfers = closed.filter((lot) => lot.now.purged !== null || lot.proposed.closed_at === null)
-  if (choice.kind === 'adopt' && stranded.length > 0) {
-    return refuse({ code: 'principal_closed', lot_ids: stranded.map((lot) => lot.lot_id) })
-  }
+  const offer = choices.adopt[choice.branch]!
+  if (choice.kind === 'adopt' && offer.stranded.length > 0) return refuse({ code: 'principal_closed', lot_ids: offer.stranded })
+  const transfers = choice.kind === 'new_lot' ? touched.filter((lot) => offer.transfers.includes(lot.lot_id)) : []
   if (choice.kind === 'new_lot' && transfers.length === 0) return refuse({ code: 'nothing_closed' })
 
   const unknown = new Set<string>()
@@ -162,7 +156,7 @@ export function composeLotResolution(request: LotResolutionRequest): LotResoluti
 
   const targets = new Map<string, Target>()
   for (const { lot_id, base, proposed, now } of touched) {
-    if (closedOnPrincipal(now)) continue
+    if (lotClosedOnPrincipal(now)) continue
     const held = now.snapshot
     if (held === null) {
       targets.set(lot_id, { after: { ...proposed, waves: waved(proposed.waves) }, takes: true })
@@ -188,7 +182,7 @@ export function composeLotResolution(request: LotResolutionRequest): LotResoluti
   }
 
   const restored: { lot_id: string; members: string[] }[] = []
-  for (const { lot_id, base, proposed, now } of choice.kind === 'new_lot' ? transfers : []) {
+  for (const { lot_id, base, proposed, now } of transfers) {
     const common = input.bases.find((entry) => entry.lot_id === lot_id)?.base
     if (now.purged !== null && common?.kind === 'known') {
       restored.push({ lot_id, members: proposed.members.filter((id) => known(id)?.terminal === true && holder(id) === null) })
@@ -222,7 +216,7 @@ export function composeLotResolution(request: LotResolutionRequest): LotResoluti
   }
   const lots: LotGestureLot[] = []
   for (const now of input.current) {
-    if (closedOnPrincipal(now)) continue
+    if (lotClosedOnPrincipal(now)) continue
     const after = targets.get(now.lot_id)?.after ?? now.snapshot
     if (after) lots.push({ lot_id: now.lot_id, before: now.snapshot, after: without(now.lot_id, after) })
   }
@@ -236,7 +230,7 @@ export function composeLotResolution(request: LotResolutionRequest): LotResoluti
     for (const id of after.members) {
       if (before?.members.includes(id)) continue
       const source = holders.get(id)
-      if (source && !closedOnPrincipal(source)) continue
+      if (source && !lotClosedOnPrincipal(source)) continue
       const from = holder(id)
       if (source || (from !== null && isNamedRoadmapLot(from))) elsewhere.add(id)
       else if (from !== null) outside.set(id, { from, to: lot_id })
