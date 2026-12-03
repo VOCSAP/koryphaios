@@ -81,10 +81,10 @@ const offline = (over: Partial<RoadmapLotOfflineView> = {}): RoadmapLotOfflineVi
   ...over
 });
 const COUNTS = { open_shape: 1, open_fact: 0, refused: 0 };
-const listed = (revision: number, complete = true, conflict_id = "c-1"): LotConflictList => ({
+const listed = (revision: number, complete = true, conflict_id = "c-1", card_ids = ["card-a"]): LotConflictList => ({
   supported: true,
   conflicts: [
-    { conflict_id, project_key: "own", revision, lot_ids: ["lot-a", "lot-b"], card_ids: ["card-a"], reasons: [], state: "open", merged_into: null, resolution_id: null }
+    { conflict_id, project_key: "own", revision, lot_ids: ["lot-a", "lot-b"], card_ids, reasons: [], state: "open", merged_into: null, resolution_id: null }
   ],
   complete
 });
@@ -173,6 +173,13 @@ test("a failed lot read keeps the status coming, with the last list of that proj
   await h.ticks(1);
   expect(h.events.at(-1)!.lot_list).toEqual({ conflicts: [], complete: false, stale: true });
   expect([h.lotFailures, h.cardFailures]).toEqual([[DOWN], []]);
+});
+
+test("a conflict of a lot without a card is broadcast like any other", async () => {
+  const h = harness({ mode: "local", lot_conflicts: COUNTS });
+  h.world.lots = async () => listed(1, true, "c-empty", []);
+  await h.ticks(1);
+  expect(h.events[0]!.lot_list).toEqual({ conflicts: [{ conflict_id: "c-empty", revision: 1 }], complete: true });
 });
 
 test("a broker that announces lot conflicts and serves no list is never read as having none", async () => {

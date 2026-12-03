@@ -282,6 +282,12 @@ test("the lot conflict list follows the cursor to the complete page, a conflict 
   expect(asked).toEqual([0, 5].map((conflicts_since) => ({ project_key: LOT_PROJECT, lot_offline_protocol: 1, conflicts_since })));
 });
 
+test("a conflict of a lot without a card is listed like any other", async () => {
+  const served = [summary("c-empty", { card_ids: [] }), summary("c-1")];
+  const { outcome } = await lotConflictsFrom(() => listPage(served, true));
+  expect(outcome).toEqual({ supported: true, conflicts: served, complete: true });
+});
+
 async function lotDetailFrom(answer: { status: number; body?: unknown; raw?: string }) {
   const asked: unknown[] = [];
   const stub = Bun.serve({
