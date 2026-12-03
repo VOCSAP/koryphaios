@@ -3980,7 +3980,19 @@ svg.glyph {
 .rm-lc-actions {
   display: flex;
   justify-content: flex-end;
+  gap: 8px;
   margin: 8px 0;
+}
+
+.rm-lc-proposal {
+  margin: 8px 0;
+  padding: 0 10px 8px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+}
+
+.rm-lc-proposal p {
+  overflow-wrap: anywhere;
 }
 
 .rm-lc-preview {
@@ -9447,8 +9459,14 @@ body:has(.rm-modal) .rm-conflict-modal {
   font-weight: 600;
 }
 
+.mrm > .rm-lc-open {
+  align-self: flex-start;
+  margin: 8px 8px 0;
+}
+
 /* Full-screen views on mobile: strip desktop chrome that assumes width. */
 .is-mobile .roadmap-modal,
+.is-mobile .rm-lc-modal,
 .is-mobile .diff-modal {
   width: 100vw;
   height: calc(100vh - var(--banner-h));

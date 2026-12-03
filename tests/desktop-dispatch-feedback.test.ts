@@ -406,6 +406,32 @@ describe("RoadmapView", () => {
 });
 
 describe("RoadmapList", () => {
+  test("the mobile list opens the lot conflicts it knows, naming their cards", async () => {
+    const lot = "10717171-aaaa-bbbb-cccc-dddddddddddd";
+    const snapshot = { name: "Release", color: 2, closed_at: null, created_by: "deck", created_at: "", members: [FREE.id], waves: [], execution_refs: [] };
+    Object.assign((window as unknown as { api: object }).api, {
+      onRoadmapLotProposals: () => () => undefined,
+      roadmapLotProposals: () => Promise.resolve([]),
+      roadmapLotConflict: (id: string) =>
+        Promise.resolve({
+          kind: "read",
+          broker_id: "principal",
+          effects: { kind: "unsupported" },
+          input: {
+            conflict_id: id, project_key: "p", revision: 1, lot_ids: [lot], card_ids: [FREE.id], reasons: ["name"],
+            state: "open", merged_into: null, resolution_id: null, bases: [], branches: [], unreadable: 0,
+            current: [{ lot_id: lot, upstream_rev: 1, queue_rev: 1, snapshot, purged: null }], default_queue_rev: 1,
+          },
+        }),
+    });
+    const lot_list = { conflicts: [{ conflict_id: "lot-conflict-1", revision: 1 }], complete: true };
+    fakeUseDeck.setState({ roadmapSync: { status: { mode: "local" }, conflicts: [], lot_list } as FakeState["roadmapSync"] });
+    cards = [{ ...FREE, title: "Named on the board" }];
+    await mount(RoadmapList);
+    await click(container.querySelector<HTMLElement>(".mrm > .rm-lc-open")!);
+    expect(container.querySelector(".rm-lc-modal")?.textContent).toContain("Named on the board");
+  });
+
   test("a stop refused because the card is gone names that reason", async () => {
     stopResult = { stopped: false, via: "none", reason: "not-found" };
     await mount(RoadmapList);

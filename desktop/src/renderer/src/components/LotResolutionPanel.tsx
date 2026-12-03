@@ -22,6 +22,7 @@ import {
 } from '../lot-resolution-drafts'
 import { errorText, useDeck } from '../store'
 import { CardList, Change, LotTitle, Row, Snapshot, Waves, Wire, type Cards } from './lot-conflict-parts'
+import { ProposeToDeck, ReceivedProposal, useLotProposals, type ShownProposal } from './lot-proposals'
 
 export interface LotDialogMoves {
   reread: () => void
@@ -40,11 +41,17 @@ interface Option {
   closure: string[]
 }
 
+const LABELS = {
+  keep: 'roadmap.lotConflict.resolve.keep',
+  adopt: 'roadmap.lotConflict.resolve.adopt',
+  new_lot: 'roadmap.lotConflict.resolve.newLot'
+} satisfies Record<LotDraftChoice['kind'], string>
+
 function options(model: LotConflictModel, choices: LotConflictChoices): Option[] {
   const none = { stranded: [], color_kept: [], closure: [] }
   const keep: Option = {
     value: 'keep',
-    label: 'roadmap.lotConflict.resolve.keep',
+    label: LABELS.keep,
     choice: { kind: 'keep' },
     branch: null,
     refused: choices.keep_refused ? [choices.keep_refused] : [],
@@ -56,7 +63,7 @@ function options(model: LotConflictModel, choices: LotConflictChoices): Option[]
       const key = lotBranchKey(model.branches[branch]!)
       const adopt: Option = {
         value: `adopt:${branch}`,
-        label: 'roadmap.lotConflict.resolve.adopt',
+        label: LABELS.adopt,
         choice: { kind: 'adopt', branch: key },
         branch,
         refused,
@@ -68,7 +75,7 @@ function options(model: LotConflictModel, choices: LotConflictChoices): Option[]
       const moved: Option = {
         ...adopt,
         value: `new_lot:${branch}`,
-        label: 'roadmap.lotConflict.resolve.newLot',
+        label: LABELS.new_lot,
         choice: { kind: 'new_lot', branch: key },
         stranded: []
       }
@@ -98,6 +105,27 @@ function LotNames({ ids, model }: { ids: readonly string[]; model: LotConflictMo
   )
 }
 
+function OptionName({ t, option, model }: { t: TFn; option: Option; model: LotConflictModel }): React.JSX.Element {
+  const branch = option.branch === null ? null : model.branches[option.branch]!
+  return (
+    <>
+      {t(option.label)}
+      {branch?.kind === 'mutation' && (
+        <>
+          {' '}
+          <Wire value={branch.replica_id} /> <Wire value={branch.mutation_id} />
+        </>
+      )}
+      {branch?.kind === 'fact' && (
+        <>
+          {' '}
+          <Wire value={branch.fingerprint} />
+        </>
+      )}
+    </>
+  )
+}
+
 function Choice({
   t,
   option,
@@ -113,7 +141,6 @@ function Choice({
   locked: boolean
   onPick: () => void
 }): React.JSX.Element {
-  const branch = option.branch === null ? null : model.branches[option.branch]!
   return (
     <li className="rm-lc-choice">
       <label>
@@ -126,19 +153,7 @@ function Choice({
           onChange={onPick}
         />
         <span>
-          {t(option.label)}
-          {branch?.kind === 'mutation' && (
-            <>
-              {' '}
-              <Wire value={branch.replica_id} /> <Wire value={branch.mutation_id} />
-            </>
-          )}
-          {branch?.kind === 'fact' && (
-            <>
-              {' '}
-              <Wire value={branch.fingerprint} />
-            </>
-          )}
+          <OptionName t={t} option={option} model={model} />
         </span>
       </label>
       {option.refused.length > 0 && (
@@ -330,6 +345,8 @@ export function LotResolutionPanel({
 }): React.JSX.Element {
   const t = useT()
   const status = useDeck((s) => s.roadmapSync.status)
+  const remote = useDeck((s) => s.remote)
+  const proposal = useLotProposals().find((one) => one.conflict_id === model.conflict_id)
   const draft: LotDraft = useLotDrafts((s) => s.drafts[model.conflict_id]) ?? EMPTY_LOT_DRAFT
   const { choose, observe, compose, sign } = useLotDrafts.getState()
   const seen = lotSeen(model)
@@ -344,11 +361,21 @@ export function LotResolutionPanel({
   const shown = composed && (unanswered || sameLotSeen(composed.seen, seen)) ? composed : null
   const then = (said: Promise<'reread' | 'done'>): void => void said.then((next) => next === 'reread' && moves.reread())
   const locked = busy !== null || unanswered
+  const resolutions = held(status, model.conflict_id)
+  const proposed = proposal && all.find((option) => sameChoice(proposal.choice, option.choice))
+  const received: ShownProposal | null = proposal
+    ? {
+        proposal,
+        name: proposed ? <OptionName t={t} option={proposed} model={model} /> : t(LABELS[proposal.choice.kind]),
+        moved: !sameLotSeen(proposal.seen, seen)
+      }
+    : null
+  const unsettled = model.state === 'open' && !resolutions.some((one) => one.state === 'pending')
 
   return (
     <section className="rm-lc-resolve">
       <h3>{t('roadmap.lotConflict.resolve.title')}</h3>
-      {held(status, model.conflict_id).map((one) =>
+      {resolutions.map((one) =>
         one.state === 'pending' ? (
           <p key={one.resolution_id} className="rm-lc-state">
             {t('roadmap.lotConflict.resolve.pending')} {t('roadmap.lotConflict.resolve.notWithdrawable')}
@@ -358,6 +385,16 @@ export function LotResolutionPanel({
             {t('roadmap.lotConflict.resolve.shareRefused')} {one.code !== null && t(`roadmap.lotConflict.failure.${one.code}`)}
           </p>
         )
+      )}
+      {!remote && received && (
+        <ReceivedProposal
+          key={received.proposal.id}
+          t={t}
+          shown={received}
+          offered={proposed !== undefined && takeable(proposed)}
+          idle={!locked && !sameChoice(draft.choice, received.proposal.choice)}
+          onTake={() => choose(model.conflict_id, received.proposal.choice)}
+        />
       )}
       <ul className="rm-lc-choices">
         {all.map((option) => (
@@ -372,39 +409,52 @@ export function LotResolutionPanel({
           />
         ))}
       </ul>
-      <div className="rm-lc-actions">
-        <button
-          type="button"
-          className="btn"
-          disabled={locked || !picked || !takeable(picked)}
-          onClick={() => then(compose(model))}
-        >
-          {t(busy === 'composing' ? 'roadmap.lotConflict.resolve.composing' : 'roadmap.lotConflict.resolve.compose')}
-        </button>
-      </div>
-      {shown && (
+      {remote ? (
+        <ProposeToDeck
+          key={model.conflict_id}
+          t={t}
+          conflictId={model.conflict_id}
+          pick={picked && takeable(picked) ? picked.choice : null}
+          seen={seen}
+          awaiting={unsettled ? received : null}
+        />
+      ) : (
         <>
-          <Composition t={t} composed={shown} cards={cards} />
           <div className="rm-lc-actions">
             <button
               type="button"
-              className={unanswered ? 'btn' : 'primary'}
-              disabled={busy !== null}
-              onClick={() => then(sign(model.conflict_id))}
+              className="btn"
+              disabled={locked || !picked || !takeable(picked)}
+              onClick={() => then(compose(model))}
             >
-              {t(
-                busy === 'signing'
-                  ? 'roadmap.lotConflict.resolve.signing'
-                  : unanswered
-                    ? 'roadmap.lotConflict.resolve.resend'
-                    : 'roadmap.lotConflict.resolve.sign'
-              )}
+              {t(busy === 'composing' ? 'roadmap.lotConflict.resolve.composing' : 'roadmap.lotConflict.resolve.compose')}
             </button>
           </div>
+          {shown && (
+            <>
+              <Composition t={t} composed={shown} cards={cards} />
+              <div className="rm-lc-actions">
+                <button
+                  type="button"
+                  className={unanswered ? 'btn' : 'primary'}
+                  disabled={busy !== null}
+                  onClick={() => then(sign(model.conflict_id))}
+                >
+                  {t(
+                    busy === 'signing'
+                      ? 'roadmap.lotConflict.resolve.signing'
+                      : unanswered
+                        ? 'roadmap.lotConflict.resolve.resend'
+                        : 'roadmap.lotConflict.resolve.sign'
+                  )}
+                </button>
+              </div>
+            </>
+          )}
+          {result && <Outcome t={t} result={result} unanswered={unanswered} model={model} cards={cards} moves={moves} />}
+          {unanswered && <p className="rm-lc-warn">{t('roadmap.lotConflict.resolve.unanswered')}</p>}
         </>
       )}
-      {result && <Outcome t={t} result={result} unanswered={unanswered} model={model} cards={cards} moves={moves} />}
-      {unanswered && <p className="rm-lc-warn">{t('roadmap.lotConflict.resolve.unanswered')}</p>}
     </section>
   )
 }

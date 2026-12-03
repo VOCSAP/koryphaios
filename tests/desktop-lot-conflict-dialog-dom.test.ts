@@ -171,6 +171,8 @@ beforeEach(() => {
       calls.push(id);
       return answer(id);
     },
+    onRoadmapLotProposals: () => () => undefined,
+    roadmapLotProposals: async () => [],
     reportError: (scope: string, message: string) => reported.push([scope, message]),
   };
   container = document.createElement("div");

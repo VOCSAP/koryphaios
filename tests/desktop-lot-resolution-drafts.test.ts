@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { createLotProposals } from "../desktop/src/main/lot-resolution-proposals.ts";
 import { createLotDrafts, lotBranchKey, type LotDraftChoice } from "../desktop/src/renderer/src/lot-resolution-drafts.ts";
-import { lotConflictModel, type LotConflictModel } from "../desktop/src/shared/roadmap-lot-conflict.ts";
+import { lotConflictModel, type LotConflictBranchView, type LotConflictModel } from "../desktop/src/shared/roadmap-lot-conflict.ts";
 import type { LotComposeResult, LotResolutionChoice, LotResolveResult } from "../desktop/src/shared/types.ts";
 
 const ID = "conflict-0001";
@@ -260,4 +261,21 @@ describe("signing a draft", () => {
     expect(w.reports).toEqual(["a lot resolution could not be signed"]);
     expect([w.draft()!.unanswered, w.draft()!.composed?.preview, w.draft()!.busy]).toEqual([true, "preview-1", null]);
   });
+});
+
+test("every identity the drafts give a branch passes the deposit grammar of main", () => {
+  const conflict = "00000000-0000-4000-8000-000000000001";
+  const proposals = createLotProposals({
+    project: () => "p",
+    lastSync: () => ({
+      projectKey: "p",
+      event: { status: { mode: "local" }, conflicts: [], lot_list: { conflicts: [{ conflict_id: conflict, revision: 1 }], complete: true } },
+    }),
+    announce: () => undefined,
+  });
+  const fact: LotConflictBranchView = { kind: "fact", fingerprint: "ab".repeat(32), origin_broker_id: null };
+  const results = [...model().branches, fact].map((branch) =>
+    proposals.propose(conflict, { kind: "adopt", branch: lotBranchKey(branch) }, { revision: 1, facts_seq: null }),
+  );
+  expect(results.map((result) => result.ok)).toEqual([true, true, true]);
 });

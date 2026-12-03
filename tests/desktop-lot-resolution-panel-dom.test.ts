@@ -15,6 +15,8 @@ import type { LotConflictBranch, LotConflictInput, LotConflictSnapshot } from ".
 import type {
   LotComposeResult,
   LotConflictDetailRead,
+  LotProposal,
+  LotProposalResult,
   LotResolveResult,
   RoadmapItem,
   RoadmapSyncEvent,
@@ -44,7 +46,11 @@ function sync(ids: string[], resolutions: { conflict_id: string; state: "pending
   } as unknown as RoadmapSyncEvent;
 }
 
-const fakeUseDeck = create<{ dict: Record<string, string>; roadmapSync: RoadmapSyncEvent }>(() => ({ dict: {}, roadmapSync: sync([]) }));
+const fakeUseDeck = create<{ dict: Record<string, string>; remote: boolean; roadmapSync: RoadmapSyncEvent }>(() => ({
+  dict: {},
+  remote: false,
+  roadmapSync: sync([]),
+}));
 
 mockStore({
   useDeck: fakeUseDeck,
@@ -130,6 +136,13 @@ let signs: string[] = [];
 let shape: Shape = {};
 let composed: () => Promise<LotComposeResult>;
 let signed: () => Promise<LotResolveResult>;
+const listeners = new Set<(list: LotProposal[]) => void>();
+let listing: () => Promise<LotProposal[]>;
+let deposits: unknown[][] = [];
+let deposited: () => Promise<LotProposalResult>;
+let dismissals: string[] = [];
+let dismissed: () => Promise<boolean>;
+let reports: unknown[][] = [];
 let container: HTMLDivElement;
 let root: Root;
 
@@ -140,8 +153,15 @@ beforeEach(() => {
   shape = {};
   composed = async () => composition();
   signed = async () => ({ ok: true, outcome: "resolved", replayed: false });
+  listeners.clear();
+  listing = async () => [];
+  deposits = [];
+  deposited = async () => ({ ok: true, proposal: "proposal-1" });
+  dismissals = [];
+  dismissed = async () => true;
+  reports = [];
   useLotDrafts.setState({ drafts: {} });
-  fakeUseDeck.setState({ dict: {}, roadmapSync: sync([A]) });
+  fakeUseDeck.setState({ dict: {}, remote: false, roadmapSync: sync([A]) });
   (window as unknown as { api: unknown }).api = {
     roadmapLotConflict: async (id: string) => {
       reads.push(id);
@@ -155,7 +175,20 @@ beforeEach(() => {
       signs.push(preview);
       return signed();
     },
-    reportError: () => undefined,
+    onRoadmapLotProposals: (cb: (list: LotProposal[]) => void) => {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+    roadmapLotProposals: () => listing(),
+    roadmapLotPropose: (...args: unknown[]) => {
+      deposits.push(args);
+      return deposited();
+    },
+    roadmapLotProposalDismiss: (id: string) => {
+      dismissals.push(id);
+      return dismissed();
+    },
+    reportError: (...args: unknown[]) => reports.push(args),
   };
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -456,7 +489,179 @@ const FAMILIES: Record<string, string[]> = {
     "lot_conflict_too_wide",
   ],
   reason: ["fact_provenance", "unrecognised"],
+  "deposit.refused": ["invalid_request", "conflict_unknown"],
 };
+
+const BRANCH = JSON.stringify(["replica-0001", "mutation-0001"]);
+const PROPOSE = "roadmap.lotConflict.deposit.propose";
+const TAKE_UP = "roadmap.lotConflict.deposit.takeUp";
+const DISMISS = "roadmap.lotConflict.deposit.dismiss";
+const proposal = (over: Partial<LotProposal> = {}): LotProposal => ({
+  id: "proposal-1",
+  conflict_id: A,
+  choice: { kind: "adopt", branch: BRANCH },
+  seen: { revision: 1, facts_seq: 12 },
+  ...over,
+});
+const card = (): string | null => container.querySelector(".rm-lc-proposal")?.textContent ?? null;
+const push = (list: LotProposal[]): Promise<void> => act(async () => listeners.forEach((cb) => cb(list)));
+
+test("a paired client proposes the picked choice with the reading shown, and composes or signs nothing", async () => {
+  fakeUseDeck.setState({ remote: true });
+  await open();
+  expect([button(COMPOSE), button(SIGN), button(PROPOSE)!.disabled]).toEqual([undefined, undefined, true]);
+  await click(radio("adopt:0"));
+  await click(button(PROPOSE));
+  expect(deposits).toEqual([[A, { kind: "adopt", branch: BRANCH }, { revision: 1, facts_seq: 12 }]]);
+  expect(card()).toBeNull();
+  await push([proposal()]);
+  expect(card()).toContain("roadmap.lotConflict.deposit.awaiting");
+  expect(card()).toContain("roadmap.lotConflict.resolve.adopt replica-0001 mutation-0001");
+  expect([button(TAKE_UP), button(DISMISS), composes, signs, reports]).toEqual([undefined, undefined, [], [], []]);
+});
+
+test("a paired client cannot propose a choice the reading has come to refuse", async () => {
+  fakeUseDeck.setState({ remote: true });
+  await open();
+  await click(radio("adopt:0"));
+  shape = { proposal: "invalid" };
+  await click(button("roadmap.lotConflict.reread"));
+  expect(button(PROPOSE)!.disabled).toBe(true);
+});
+
+test.each<[string, () => Promise<LotProposalResult>, string, string]>([
+  [
+    "refused",
+    async () => ({ ok: false, code: "conflict_unknown" }),
+    "roadmap.lotConflict.deposit.refused.conflict_unknown",
+    "a lot resolution proposal was refused",
+  ],
+  [
+    "failed",
+    async () => {
+      throw new Error(`host${HIDDEN}words`);
+    },
+    "roadmap.lotConflict.deposit.failed host<U+202E>words",
+    "a lot resolution could not be proposed",
+  ],
+])("a %s deposit is said on screen and reported without its words", async (_name, answer, said, reported) => {
+  fakeUseDeck.setState({ remote: true });
+  deposited = answer;
+  await open();
+  await click(radio("keep"));
+  await click(button(PROPOSE));
+  expect(panel()).toContain(said);
+  expect(reports).toEqual([["roadmap", reported]]);
+  expect(button(PROPOSE)!.disabled).toBe(false);
+});
+
+test.each<[string, Shape, RoadmapSyncEvent]>([
+  ["the conflict is no longer open", { state: "resolved" }, sync([A])],
+  ["a resolution of it is pending", {}, sync([A], [{ conflict_id: A, state: "pending", code: null }])],
+])("a paired client shows nothing awaiting once %s", async (_name, read, status) => {
+  fakeUseDeck.setState({ remote: true, roadmapSync: status });
+  shape = read;
+  listing = async () => [proposal()];
+  await open();
+  expect(card()).toBeNull();
+});
+
+test("a proposal received fills no draft until the operator takes it up", async () => {
+  listing = async () => [proposal()];
+  await open();
+  expect(card()).toContain("roadmap.lotConflict.deposit.received");
+  expect(card()).toContain("roadmap.lotConflict.resolve.adopt replica-0001 mutation-0001");
+  expect(card()).not.toContain("roadmap.lotConflict.deposit.moved");
+  expect([radio("adopt:0")!.checked, useLotDrafts.getState().drafts[A]]).toEqual([false, undefined]);
+  await click(button(TAKE_UP));
+  expect([radio("adopt:0")!.checked, button(TAKE_UP)!.disabled, button(COMPOSE)!.disabled]).toEqual([true, true, false]);
+  expect([composes, signs, dismissals, deposits]).toEqual([[], [], [], []]);
+});
+
+test("the proposal of another conflict is not shown", async () => {
+  listing = async () => [proposal({ conflict_id: B })];
+  await open();
+  expect(card()).toBeNull();
+});
+
+test.each<[string, LotProposal["seen"]]>([
+  ["revision", { revision: 2, facts_seq: 12 }],
+  ["fact cursor", { revision: 1, facts_seq: 11 }],
+])("a proposal made on another %s says so and can still be taken up", async (_name, seen) => {
+  listing = async () => [proposal({ seen })];
+  await open();
+  expect(card()).toContain("roadmap.lotConflict.deposit.moved");
+  expect(button(TAKE_UP)!.disabled).toBe(false);
+});
+
+test.each<[string, Shape, LotProposal["choice"]]>([
+  ["names a branch gone from the reading", {}, { kind: "adopt", branch: JSON.stringify(["replica-0002", "mutation-0001"]) }],
+  ["asks what the reading refuses", { proposal: "invalid" }, { kind: "adopt", branch: BRANCH }],
+  ["asks a new lot the reading does not offer", {}, { kind: "new_lot", branch: BRANCH }],
+])("a proposal that %s cannot be taken up", async (_name, read, choice) => {
+  shape = read;
+  listing = async () => [proposal({ choice })];
+  await open();
+  expect(card()).toContain("roadmap.lotConflict.deposit.unavailable");
+  expect(card()).toContain(`roadmap.lotConflict.resolve.${choice.kind === "adopt" ? "adopt" : "newLot"}`);
+  expect(button(TAKE_UP)!.disabled).toBe(true);
+});
+
+test.each<[string, () => Promise<LotResolveResult>]>([
+  ["is out", () => new Promise(() => {})],
+  ["has no answer", async () => ({ ok: false, code: "no_answer" })],
+])("nothing is taken up while a send %s", async (_name, answer) => {
+  signed = answer;
+  await open();
+  await compose();
+  await click(button(SIGN));
+  await push([proposal()]);
+  expect(button(TAKE_UP)!.disabled).toBe(true);
+});
+
+test("dismissing names the proposal shown, and a failure is said and reported without its words", async () => {
+  listing = async () => [proposal({ id: "proposal-7" })];
+  dismissed = async () => {
+    throw new Error("host words");
+  };
+  await open();
+  await click(button(DISMISS));
+  expect(dismissals).toEqual(["proposal-7"]);
+  expect(card()).toContain("roadmap.lotConflict.deposit.dismissFailed host words");
+  expect(reports).toEqual([["roadmap", "a lot proposal could not be dismissed"]]);
+});
+
+test("a push stands over the first read answering after it, and closing the dialog stops the listening", async () => {
+  let answer!: (list: LotProposal[]) => void;
+  listing = () => new Promise((resolve) => (answer = resolve));
+  await open();
+  await push([proposal()]);
+  await act(async () => answer([]));
+  expect(card()).toContain("roadmap.lotConflict.deposit.received");
+  await click(container.querySelector('button[aria-label="common.close"]'));
+  expect(listeners.size).toBe(0);
+});
+
+test.each<[string, () => Promise<void>]>([
+  ["a push", () => push([proposal()])],
+  ["the dialog closing", () => click(container.querySelector('button[aria-label="common.close"]'))],
+])("a first read failing after %s changes nothing and is not reported", async (_name, first) => {
+  let fail!: (error: Error) => void;
+  listing = () => new Promise((_resolve, reject) => (fail = reject));
+  await open();
+  await first();
+  const shown = card();
+  await act(async () => fail(new Error("host words")));
+  expect([card(), reports]).toEqual([shown, []]);
+});
+
+test("a first read of the proposals that fails is reported", async () => {
+  listing = async () => {
+    throw new Error("host words");
+  };
+  await open();
+  expect(reports).toEqual([["roadmap", "the lot proposals could not be read"]]);
+});
 
 test("every answer of a composition or a send is worded", () => {
   const worded = new Set(Object.keys(english));

@@ -11,6 +11,7 @@ import { KIND_ICONS, RoadmapItemModal } from './RoadmapItemModal'
 import { DEFAULT_HOLD_GESTURE, HoldGesture } from '@shared/hold-gesture'
 import { buildAppendToQueue, isRoadmapLocked } from '@shared/workflow'
 import { namedLotOf } from '../lot-lane'
+import { LotConflictEntry } from './LotConflictDialog'
 
 // One column at a time, full-width cards, moves through an action sheet, plus a
 // floating basket: long-press seizes a card into a thumbnail tray docked above
@@ -337,6 +338,7 @@ export function RoadmapList(): React.JSX.Element {
           {GLYPH_BADGES.archive}
         </button>
       </div>
+      <LotConflictEntry items={items} />
       {error && <div className="mrm-error">{error}</div>}
       <div className="mrm-list">
         {inTab.length === 0 && <div className="mrm-empty">{t('mobile.roadmapEmpty')}</div>}
