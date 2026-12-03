@@ -6,6 +6,7 @@ import {
   createDeckRoadmapSyncPoll,
   createRoadmapSyncPoll,
   DECK_POLL_CADENCE_MS,
+  registerRoadmapSyncChannel,
   ROADMAP_SYNC_POLL_BOUND_MS
 } from "../desktop/src/main/roadmap-sync-poll.ts";
 import { reachedWithin } from "./_bounded-await.ts";
@@ -88,6 +89,41 @@ const listed = (revision: number, complete = true, conflict_id = "c-1"): LotConf
   complete
 });
 const card = (id: string): RoadmapSyncConflict => ({ local: { id, updated_at: "t" }, remote: { content_rev: 1 } }) as unknown as RoadmapSyncConflict;
+
+test("the last poll that answered is read back, one that broadcast nothing included", async () => {
+  const h = harness({ mode: "local", lot_conflicts: COUNTS });
+  expect(h.poll.current()).toBeNull();
+  await h.ticks(1);
+  expect(h.poll.current()).toEqual({ projectKey: "own", event: h.events[0]! });
+  h.world.project = "other";
+  await h.ticks(1);
+  expect(h.events).toHaveLength(1);
+  expect(h.poll.current()?.projectKey).toBe("other");
+});
+
+test.each<[string, Answer]>([
+  ["a broker silent on lots", { mode: "local" }],
+  ["a broker without the sync route", NO_ROUTE]
+])("%s is read back under no project, and a later failed poll changes nothing", async (_name, first) => {
+  const h = harness(first);
+  await h.ticks(1);
+  const told = h.poll.current();
+  expect(told).toEqual({ projectKey: null, event: h.events[0]! });
+  h.answers(DOWN);
+  h.poll.reprobe();
+  await h.ticks(1);
+  expect(h.poll.current()).toEqual(told);
+});
+
+test("the current state channel serves the broadcast payload, null before a poll answered", async () => {
+  const h = harness({ mode: "local", lot_conflicts: COUNTS });
+  const channels = new Map<string, (event: unknown) => unknown>();
+  registerRoadmapSyncChannel((channel, fn) => channels.set(channel, fn), h.poll.current);
+  const read = (): unknown => channels.get("roadmapSync:current")!({});
+  expect(read()).toBeNull();
+  await h.ticks(1);
+  expect(read()).toBe(h.events[0]!);
+});
 
 test.each<[string, RoadmapSyncStatus, number]>([
   ["a local broker announcing nothing", { mode: "local" }, 0],

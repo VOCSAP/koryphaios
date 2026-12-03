@@ -100,6 +100,10 @@ export const COMPANION_MANIFEST = {
   roadmapLotConflict: { kind: 'invoke', channel: 'roadmapSync:lotConflict' },
   roadmapLotResolutionCompose: { kind: 'invoke', channel: 'roadmapSync:composeLotResolution' },
   roadmapLotResolve: { kind: 'invoke', channel: 'roadmapSync:resolveLotConflict' },
+  roadmapSyncCurrent: { kind: 'invoke', channel: 'roadmapSync:current' },
+  roadmapLotPropose: { kind: 'invoke', channel: 'roadmapSync:proposeLotResolution' },
+  roadmapLotProposals: { kind: 'invoke', channel: 'roadmapSync:lotProposals' },
+  roadmapLotProposalDismiss: { kind: 'invoke', channel: 'roadmapSync:dismissLotProposal' },
 
   // agent stop broadcast (aaf4537d lot 3): stopping every tile at once is
   // trust-changing (agents:stop), reading the current stop state is not.
@@ -252,6 +256,7 @@ export const COMPANION_MANIFEST = {
   onPendingApprovals: { kind: 'event', channel: 'approvals:pending' },
   onGraphDrafts: { kind: 'event', channel: 'graphDrafts:update' },
   onRoadmapSync: { kind: 'event', channel: 'roadmap:sync' },
+  onRoadmapLotProposals: { kind: 'event', channel: 'roadmapSync:lotProposalsChanged' },
   onPeersConfig: { kind: 'event', channel: 'peersConfig:summary' },
   onInboxOpen: { kind: 'event', channel: 'inbox:open' },
   onFocusSession: { kind: 'event', channel: 'session:focus' },
@@ -414,6 +419,9 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   'roadmapLot:list': 0,
   'roadmapLot:state': 0,
   'roadmapSync:lotConflict': 0,
+  // The payload 'roadmap:sync' already pushes to a paired client.
+  'roadmapSync:current': 0,
+  'roadmapSync:lotProposals': 0,
   // Reading whether any tile is currently paused is a read, same tier as
   // sessions:list -- a Stream Deck key needs this to render its own state.
   'agents:stop-state': 0,
@@ -493,6 +501,8 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   'roadmap:wand': 1,
   // Mirrors roadmap:upsert: it rewrites one card's content, nothing more.
   'roadmapSync:resolve': 1,
+  // A proposal is held in memory and signs nothing: what a paired client may add to a lot conflict.
+  'roadmapSync:proposeLotResolution': 1,
   'roadmap:stop': 1,
   'graph:create': 1,
   'graph:delete': 1,
@@ -577,6 +587,7 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   // Composing and signing the resolution of a lot conflict stay with the operator at the machine.
   'roadmapSync:composeLotResolution': 3,
   'roadmapSync:resolveLotConflict': 3,
+  'roadmapSync:dismissLotProposal': 3,
 
   'config:set': 3,
   'skills:set': 3,

@@ -31,6 +31,9 @@ mock.module("@shared/workspace-restore-outcome", () => sharedWorkspaceRestore);
 const listeners = new Map<string, () => void>();
 let restoreOutcome: unknown = undefined;
 const DEEP_LINKED = { id: "apr-deep", status: "pending" };
+const syncState = (mode: "local" | "replica") => ({ status: { mode }, conflicts: [] });
+let syncCurrent: Promise<unknown> = Promise.resolve(syncState("replica"));
+let syncAtInit: unknown = null;
 // The store state at the moment init() first set the inbox seed.
 let atSeed: { open: boolean; pendingIds: string[] } | null = null;
 
@@ -51,6 +54,7 @@ const api = new Proxy(
       }
       if (name === "restoreWorkspace") return () => Promise.resolve(restoreOutcome);
       if (name === "approvalPendingList") return () => Promise.resolve([DEEP_LINKED]);
+      if (name === "roadmapSyncCurrent") return () => syncCurrent;
       if (name === "getConfig") return () => Promise.resolve({});
       if (name === "getI18n") return () => Promise.resolve({ dict: {}, available: [] });
       return () => Promise.resolve(undefined);
@@ -77,6 +81,7 @@ beforeAll(async () => {
   });
   await useDeck.getState().init();
   await new Promise((r) => setTimeout(r, 0));
+  syncAtInit = useDeck.getState().roadmapSync;
   stop();
 });
 
@@ -84,6 +89,24 @@ beforeAll(async () => {
 test("a page opened on #a= reads the pending list at init, then opens the Courrier on that request", () => {
   expect(atSeed, "init() never seeded the deep-linked request").not.toBeNull();
   expect(atSeed).toEqual({ open: true, pendingIds: ["apr-deep"] });
+});
+
+// Mutants: init() never reads the current state; a read applied over a push that arrived first; a null read applied.
+test("init reads the replication state a push missed, and keeps a push that arrived before the read", async () => {
+  expect(syncAtInit).toEqual(syncState("replica"));
+
+  let answer!: (state: unknown) => void;
+  syncCurrent = new Promise((resolve) => (answer = resolve));
+  await useDeck.getState().init();
+  (listeners.get("onRoadmapSync") as unknown as (state: unknown) => void)(syncState("local"));
+  answer(syncState("replica"));
+  await new Promise((r) => setTimeout(r, 0));
+  expect(useDeck.getState().roadmapSync).toEqual(syncState("local"));
+
+  syncCurrent = Promise.resolve(null);
+  await useDeck.getState().init();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(useDeck.getState().roadmapSync).toEqual(syncState("local"));
 });
 
 // Mutant: inboxAwaitsAction counting every pending approval again.

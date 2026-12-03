@@ -81,6 +81,8 @@ import {
 } from './roadmap-service'
 import { registerLotConflictChannel } from './roadmap-lot-detail'
 import { createLotResolutionGestures, lotResolutionBroker, registerLotResolutionChannels } from './lot-resolution-gestures'
+import { createLotProposals, registerLotProposalChannels } from './lot-resolution-proposals'
+import { registerRoadmapSyncChannel, type RoadmapSyncPoll } from './roadmap-sync-poll'
 import { validateReorderWaves } from './roadmap-reorder-validate'
 import { registerLotChannels, type LotGestures } from './lot-gestures'
 import { registerAssignChannel, type Assigner } from './dispatch'
@@ -199,6 +201,7 @@ interface IpcDeps {
   /** Dispatch the first queued roadmap item to the team-lead (PLAN C15). */
   dispatchNext: () => Promise<DispatchResult>
   lotGestures: LotGestures
+  roadmapSyncCurrent: RoadmapSyncPoll['current']
   /** Operator stop on an in_progress item (PLAN K3): notify + unlock. */
   stopRoadmapItem: (id: string) => Promise<StopResult>
   /** Direct assignment to one live peer via targeted announce (PLAN K6). */
@@ -307,6 +310,7 @@ export function registerIpc({
   journal,
   dispatchNext,
   lotGestures,
+  roadmapSyncCurrent,
   stopRoadmapItem,
   assignRoadmapItem,
   checkpoint,
@@ -822,6 +826,15 @@ export function registerIpc({
       },
       trace: (message, error) => logWarn('roadmap', message, error),
       reportFailure: () => reportError('roadmap', 'a lot conflict resolution failed, detail in the Deck log file')
+    })
+  )
+  registerRoadmapSyncChannel(regHandle, roadmapSyncCurrent)
+  registerLotProposalChannels(
+    regHandle,
+    createLotProposals({
+      project: () => computeDeckProjectKey(getConfig().projectDir),
+      lastSync: roadmapSyncCurrent,
+      announce: (proposals) => broadcast('roadmapSync:lotProposalsChanged', proposals)
     })
   )
   // Queue dispatch (PLAN C15): first queued item -> targeted announce to the

@@ -1157,6 +1157,20 @@ export interface LotResolutionSeen {
   facts_seq: number | null
 }
 
+/** `branch` names a branch by its identity: its index moves as the conflict does. */
+export type LotProposalChoice = { kind: 'keep' } | { kind: 'adopt' | 'new_lot'; branch: string }
+
+/** A resolution a window or a paired client proposes; the Deck operator takes it up or dismisses it. */
+export interface LotProposal {
+  id: string
+  conflict_id: string
+  choice: LotProposalChoice
+  /** What the proposer was shown of the conflict. */
+  seen: LotResolutionSeen
+}
+
+export type LotProposalResult = { ok: true; proposal: string } | { ok: false; code: 'invalid_request' | 'conflict_unknown' }
+
 /** Why a resolution could not be composed from a fresh reading. */
 export type LotResolutionComposeRefusal =
   | { code: 'refused_by_choices'; reasons: LotAdoptRefusal[] }
@@ -2935,6 +2949,14 @@ export interface DeckApi {
   roadmapLotResolutionCompose(conflictId: string, choice: LotResolutionChoice): Promise<LotComposeResult>
   /** Signs and sends the composition a preview names, nothing of it taken from the window. */
   roadmapLotResolve(preview: string): Promise<LotResolveResult>
+  /** The replication state of the last poll that answered, null before one. */
+  roadmapSyncCurrent(): Promise<RoadmapSyncEvent | null>
+  /** Deposits a proposed resolution of a lot conflict the Deck knows; nothing is composed or signed. */
+  roadmapLotPropose(conflictId: string, choice: LotProposalChoice, seen: LotResolutionSeen): Promise<LotProposalResult>
+  /** The proposals held for the Deck's project, the one deposited longest ago first. */
+  roadmapLotProposals(): Promise<LotProposal[]>
+  /** Deck only; false when no proposal bears this id any more. */
+  roadmapLotProposalDismiss(id: string): Promise<boolean>
   /**
    * Fleet-wide stop broadcast (card aaf4537d lot 3): pause/soft/hard every
    * live tile at once. Companion-tier 3 (trust-changing, remote-blocked).
@@ -3399,6 +3421,8 @@ export interface DeckApi {
    * as onGraphDrafts: an empty conflicts array is a valid full state.
    */
   onRoadmapSync(cb: (event: RoadmapSyncEvent) => void): () => void
+  /** The proposals of the Deck's project, whole, after each deposit or dismissal. */
+  onRoadmapLotProposals(cb: (proposals: LotProposal[]) => void): () => void
   /** Core-config summary, re-broadcast after the replica opt-in is written. */
   onPeersConfig(cb: (summary: PeersConfigSummary) => void): () => void
   /** Open the inbox panel; with a target, open that pending question's modal too. */

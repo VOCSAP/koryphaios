@@ -3606,6 +3606,7 @@ app.whenReady().then(async () => {
     sessionStateDir: sessionDir,
     journal,
     dispatchNext: () => dispatcher.dispatch(true),
+    roadmapSyncCurrent: () => roadmapSyncPoll.current(),
     lotGestures: createLotGestures({
       open: () => ({
         endpoint: resolveBrokerEndpoint(),

@@ -149,6 +149,21 @@ test('a paired phone reads a lot conflict and neither composes nor signs its res
   expect(REMOTE_BLOCKED_CHANNELS.has('roadmapSync:lotConflict')).toBe(false)
 })
 
+test('a paired phone reads the replication state and the proposals, deposits one and dismisses none', () => {
+  const proposals = [
+    COMPANION_MANIFEST.roadmapSyncCurrent,
+    COMPANION_MANIFEST.roadmapLotProposals,
+    COMPANION_MANIFEST.roadmapLotPropose,
+    COMPANION_MANIFEST.roadmapLotProposalDismiss
+  ]
+  expect(proposals.map((s) => [s.channel, CHANNEL_TIERS[s.channel], REMOTE_BLOCKED_CHANNELS.has(s.channel)])).toEqual([
+    ['roadmapSync:current', 0, false],
+    ['roadmapSync:lotProposals', 0, false],
+    ['roadmapSync:proposeLotResolution', 1, false],
+    ['roadmapSync:dismissLotProposal', 3, true]
+  ])
+})
+
 test('the Deck window sound-ready signal is a manifest send channel a paired phone cannot use', () => {
   expect(COMPANION_MANIFEST.notificationSoundReady).toEqual({ kind: 'send', channel: 'notify:sound-ready' })
   expect(REMOTE_BLOCKED_CHANNELS.has('notify:sound-ready'), 'a phone must not flush a sound toward a Deck window that has not subscribed').toBe(true)

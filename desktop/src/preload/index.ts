@@ -208,6 +208,10 @@ const api: DeckApi = {
   roadmapLotConflict: (conflictId: string) => ipcRenderer.invoke('roadmapSync:lotConflict', conflictId),
   roadmapLotResolutionCompose: (conflictId, choice) => ipcRenderer.invoke('roadmapSync:composeLotResolution', conflictId, choice),
   roadmapLotResolve: (preview) => ipcRenderer.invoke('roadmapSync:resolveLotConflict', preview),
+  roadmapSyncCurrent: () => ipcRenderer.invoke('roadmapSync:current'),
+  roadmapLotPropose: (conflictId, choice, seen) => ipcRenderer.invoke('roadmapSync:proposeLotResolution', conflictId, choice, seen),
+  roadmapLotProposals: () => ipcRenderer.invoke('roadmapSync:lotProposals'),
+  roadmapLotProposalDismiss: (id) => ipcRenderer.invoke('roadmapSync:dismissLotProposal', id),
   agentsStop: (mode: StopMode, peerIds?: string[]) => ipcRenderer.invoke('agents:stop', { mode, peerIds }),
   agentsStopState: () => ipcRenderer.invoke('agents:stop-state'),
   removeWorktree: (path: string) => ipcRenderer.invoke('worktree:remove', path),
@@ -322,6 +326,7 @@ const api: DeckApi = {
   onPendingApprovals: (cb) => subscribe('approvals:pending', cb),
   onGraphDrafts: (cb) => subscribe('graphDrafts:update', cb),
   onRoadmapSync: (cb: (event: RoadmapSyncEvent) => void) => subscribe('roadmap:sync', cb),
+  onRoadmapLotProposals: (cb) => subscribe('roadmapSync:lotProposalsChanged', cb),
   onPeersConfig: (cb: (summary: PeersConfigSummary) => void) => subscribe('peersConfig:summary', cb),
   onInboxOpen: (cb: (target?: InboxOpenTarget) => void) =>
     subscribe<InboxOpenTarget | undefined>('inbox:open', (target) => cb(target)),

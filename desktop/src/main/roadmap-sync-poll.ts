@@ -97,10 +97,26 @@ function ownLotStatus(status: RoadmapSyncStatus, project: () => string): Roadmap
   }
 }
 
+export interface RoadmapSyncCurrent {
+  /** The project read; null when the broker announced nothing about lots. */
+  projectKey: string | null
+  event: RoadmapSyncEvent
+}
+
 export interface RoadmapSyncPoll {
   poll: () => Promise<void>
   /** Asks a broker parked as legacy once more: the one that came back may be another. */
   reprobe: () => void
+  /** What the last poll that answered told, broadcast or not; null before one. */
+  current: () => RoadmapSyncCurrent | null
+}
+
+/** The state is broadcast on a change alone: a window or a client opened since reads it here. */
+export function registerRoadmapSyncChannel(
+  regHandle: (channel: string, fn: (event: unknown, ...args: unknown[]) => unknown) => void,
+  current: RoadmapSyncPoll['current']
+): void {
+  regHandle('roadmapSync:current', () => current()?.event ?? null)
 }
 
 /**
@@ -142,6 +158,7 @@ export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPol
   let mode: RoadmapSyncPollMode | null = null
   let probeDue = true
   let lastSignature = ''
+  let last: RoadmapSyncCurrent | null = null
   let errorReported = false
   let inFlight = false
   const readCards = isolatedRead<RoadmapSyncConflict[]>(deps.reportCardsFailure)
@@ -164,7 +181,8 @@ export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPol
     return stale ? { ...known, stale } : known
   }
 
-  const emit = (event: RoadmapSyncEvent): void => {
+  const emit = (event: RoadmapSyncEvent, projectKey: string | null): void => {
+    last = { projectKey, event }
     const signature = roadmapSyncSignature(event)
     if (signature === lastSignature) return
     lastSignature = signature
@@ -190,12 +208,15 @@ export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPol
         status.mode === 'replica' ? cardConflicts(read, signal) : null,
         announced ? lotConflicts(read, signal) : null
       ])
-      emit({
-        status: ownLotStatus(status, read.project),
-        conflicts: cards?.value ?? [],
-        ...(cards?.stale ? { conflicts_stale: true as const } : {}),
-        ...(lot_list ? { lot_list } : {})
-      })
+      emit(
+        {
+          status: ownLotStatus(status, read.project),
+          conflicts: cards?.value ?? [],
+          ...(cards?.stale ? { conflicts_stale: true as const } : {}),
+          ...(lot_list ? { lot_list } : {})
+        },
+        announced ? read.project() : null
+      )
     } catch (e) {
       // A broker that does not serve the route is a VERSION gap, not an outage:
       // the mode is parked on the terminal 'legacy' and the poll stops until a
@@ -209,7 +230,7 @@ export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPol
         mode = 'legacy'
         probeDue = false
         errorReported = false
-        emit({ status: { mode: 'local' }, conflicts: [] })
+        emit({ status: { mode: 'local' }, conflicts: [] }, null)
         return
       }
       // One trace per outage, never one per tick: the health tracker owns the
@@ -231,7 +252,8 @@ export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPol
     poll,
     reprobe: () => {
       probeDue = true
-    }
+    },
+    current: () => last
   }
 }
 

@@ -863,7 +863,7 @@ export const useDeck = create<DeckState>((set, get) => ({
     window.api.onGraphDrafts((drafts) => set({ graphDrafts: drafts }))
     // Replication state: pushed only when it actually changed (main-side
     // signature compare), so this replaces the whole state each time.
-    window.api.onRoadmapSync((roadmapSync) => {
+    const applyRoadmapSync = (roadmapSync: RoadmapSyncEvent): void => {
       set({ roadmapSync })
       // A local reorder is pushed and normally survives; this fires on the
       // residual race where an upstream reorder lands after this replica's
@@ -886,7 +886,19 @@ export const useDeck = create<DeckState>((set, get) => ({
       ) {
         queueReplacedPending = 0
       }
+    }
+    let roadmapSyncPushed = false
+    window.api.onRoadmapSync((roadmapSync) => {
+      roadmapSyncPushed = true
+      applyRoadmapSync(roadmapSync)
     })
+    // A window or a client opened mid-run missed the pushes; one arriving first is newer than this read.
+    void window.api
+      .roadmapSyncCurrent()
+      .then((current) => {
+        if (current && !roadmapSyncPushed) applyRoadmapSync(current)
+      })
+      .catch((e) => window.api.reportError('store', `roadmap sync state: ${errorText(e)}`))
     // Core-config summary, re-broadcast by main after a successful write so
     // every open surface shows the file rather than its own optimistic guess.
     window.api.onPeersConfig((peersConfig) => set({ peersConfig }))
