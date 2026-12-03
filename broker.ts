@@ -16808,10 +16808,28 @@ function noteLotFactsStuck(lotId: string, why: string, error?: unknown): void {
 
 const listed = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 
+/** The lots whose facts a blocked row keeps here, said once each while it lasts. */
+const heldBackLots = new Set<string>();
+
+function lotsWithBlockedRows(): ReadonlySet<string> {
+  const rows = db
+    .query(
+      `SELECT DISTINCT s.project_key, s.lot_id FROM roadmap_lot_pending_facts p
+         JOIN roadmap_lot_dispatched s
+           ON s.operator_id = p.operator_id AND s.operation_id = p.operation_id AND s.card_id = p.card_id
+        WHERE p.blocked_code IS NOT NULL`
+    )
+    .all() as { project_key: string; lot_id: string }[];
+  const lots = new Set(rows.map((row) => lotRefKey(row.project_key, row.lot_id)));
+  for (const key of heldBackLots) if (!lots.has(key)) heldBackLots.delete(key);
+  return lots;
+}
+
 /**
  * Sends the facts written here, oldest first, to the bound upstream. The sent cursor passes a batch only on a
  * receipt of the bound broker that places each of its facts: accepted, replayed, or held there with another
- * content, which the upstream settles as a conflict. A fact refused for good holds the cursor in front of it.
+ * content, which the upstream settles as a conflict. A fact refused for good holds the cursor in front of it, and
+ * so does the first fact of a lot with a blocked row: sent past it, the upstream would not know one is missing.
  */
 async function syncLotFactPass(): Promise<void> {
   if (!LOT_OFFLINE_REPLICA || lotPlacesWithheld()) return;
@@ -16824,9 +16842,20 @@ async function syncLotFactPass(): Promise<void> {
     .all(since, LOT_FACT_BATCH_MAX) as LotFactRow[];
   const held = new Set(waiting.map((row) => row.fact_id));
   for (const id of refusedLotFacts.keys()) if (!held.has(id)) refusedLotFacts.delete(id);
+  const gapped = lotsWithBlockedRows();
   const batch: { seq: number; fact: LotFact }[] = [];
   let bytes = 0;
   for (const row of waiting) {
+    const lot = lotRefKey(row.project_key, row.lot_id);
+    if (gapped.has(lot)) {
+      if (!heldBackLots.has(lot)) {
+        heldBackLots.add(lot);
+        log.warn(`roadmap sync: a fact of lot ${row.lot_id} cannot be written, its facts and those behind them stay here`, {
+          project_key: row.project_key,
+        });
+      }
+      break;
+    }
     const fact = refusedLotFacts.has(row.fact_id) ? null : storedLotFact(row);
     if (fact === null) break;
     const size = Buffer.byteLength(JSON.stringify(fact), "utf8");

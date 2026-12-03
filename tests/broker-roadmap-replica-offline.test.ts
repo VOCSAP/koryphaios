@@ -5778,6 +5778,112 @@ test.each(["lot_fact_invalid", "lot_fact_origin"])(
   SLOW
 );
 
+/** Refuses every claim fact of the lot on the replica, so that its waiting claim stays blocked. */
+function refuseClaims(lot: string): void {
+  sql(
+    replica,
+    `CREATE TRIGGER "refuse ${lot}" BEFORE INSERT ON roadmap_lot_facts WHEN NEW.lot_id = '${lot}' AND NEW.kind = 'claim'
+       BEGIN SELECT RAISE(ABORT, 'claim refused by the test'); END`
+  );
+}
+
+/** The send of the lot claimed then settled, each waiting to become a fact. */
+function claimAndSettle(lot: string): void {
+  sql(replica, "UPDATE roadmap_lot_dispatched SET claimed_at = NULL, settled_at = NULL WHERE lot_id = ?", lot);
+  sql(replica, "UPDATE roadmap_lot_dispatched SET claimed_at = ? WHERE lot_id = ?", CLOSED_AT, lot);
+  sql(replica, "UPDATE roadmap_lot_dispatched SET settled_at = ?, settled_as = 'removed' WHERE lot_id = ?", CLOSED_AT, lot);
+}
+
+const factKinds = (broker: TestBroker, lot: string): string[] =>
+  rows<{ kind: string }>(broker, "SELECT kind FROM roadmap_lot_facts WHERE lot_id = ? ORDER BY seq", lot).map((row) => row.kind);
+
+function forgetRefusedLot({ lot, ref }: { lot: string; ref: string }): void {
+  sql(replica, `DROP TRIGGER IF EXISTS "refuse ${lot}"`);
+  sql(replica, "DELETE FROM roadmap_lot_pending_facts WHERE operation_id = ?", lot);
+  forgetWaitingSend(lot, ref);
+  sql(upstream, "DELETE FROM roadmap_lot_facts WHERE lot_id = ?", lot);
+}
+
+test(
+  "a lot with a fact that cannot be written keeps its facts and those behind them here until it is written",
+  async () => {
+    holdFacts();
+    const before = await ownFact();
+    const held = waitingSend();
+    const own = [before];
+    const traces = () => replicaLog().split("\n").filter((line) => line.includes(held.lot)).length;
+    try {
+      refuseClaims(held.lot);
+      claimAndSettle(held.lot);
+      await until("the settlement is written past the refused claim", () => factKinds(replica, held.lot).length === 1);
+      const after = await ownFact();
+      own.push(after);
+
+      factsAnswer = null;
+      await until("the fact written before leaves", () => upstreamHolds(before.fact) && sentSeq() >= before.seq);
+      await replicaPasses(3);
+      expect(
+        [factKinds(upstream, held.lot), upstreamHolds(after.fact), sentSeq() < after.seq],
+        "nothing of the held lot leaves, nor what is behind it"
+      ).toEqual([[], false, true]);
+      expect((await syncStatus()).lot_blocked_facts).toBe(1);
+      expect(traces(), "the refused row and the hold, once each").toBe(2);
+
+      // What the next broker to open the database does for a blocked row.
+      sql(replica, `DROP TRIGGER "refuse ${held.lot}"`);
+      sql(replica, "UPDATE roadmap_lot_pending_facts SET blocked_code = NULL WHERE operation_id = ?", held.lot);
+      await until("the claim is written and all leaves", () => upstreamHolds(after.fact) && sentSeq() >= after.seq);
+      expect(factKinds(upstream, held.lot)).toEqual(["settle", "claim"]);
+      expect((await syncStatus()).lot_blocked_facts).toBeUndefined();
+
+      refuseClaims(held.lot);
+      claimAndSettle(held.lot);
+      await until("the second settlement is written", () => factKinds(replica, held.lot).length === 3);
+      await replicaPasses(3);
+      expect([factKinds(upstream, held.lot).length, traces()], "a lot held again is said again").toEqual([2, 4]);
+    } finally {
+      factsAnswer = null;
+      forgetRefusedLot(held);
+      for (const fact of own) forgetOwnFact(fact);
+    }
+  },
+  SLOW
+);
+
+test(
+  "the facts written before the first one of a held lot leave in its batch, the cursor stopping right before it",
+  async () => {
+    holdFacts();
+    const one = await ownFact();
+    const two = await ownFact();
+    const held = waitingSend();
+    const own = [one, two];
+    try {
+      refuseClaims(held.lot);
+      claimAndSettle(held.lot);
+      await until("the settlement is written past the refused claim", () => factKinds(replica, held.lot).length === 1);
+      const behind = await ownFact();
+      own.push(behind);
+
+      factsAnswer = null;
+      await until("the facts before leave", () => upstreamHolds(two.fact) && sentSeq() >= two.seq);
+      await replicaPasses(3);
+
+      expect([upstreamHolds(one.fact), sentSeq(), factKinds(upstream, held.lot), upstreamHolds(behind.fact)]).toEqual([
+        true,
+        two.seq,
+        [],
+        false,
+      ]);
+    } finally {
+      factsAnswer = null;
+      forgetRefusedLot(held);
+      for (const fact of own) forgetOwnFact(fact);
+    }
+  },
+  SLOW
+);
+
 test(
   "no fact is sent while the lots here are held from another broker, and each goes once it is the bound one again",
   async () => {
