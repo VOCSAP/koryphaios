@@ -1,0 +1,288 @@
+// Inputs are already validated and mutation branches already replayed.
+
+export interface LotConflictSnapshot {
+  name: string
+  color: number | null
+  closed_at: string | null
+  created_by: string
+  created_at: string
+  members: readonly string[]
+  waves: readonly (readonly string[])[]
+  execution_refs: readonly string[]
+}
+
+export type LotConflictBase = { kind: 'new' } | { kind: 'known'; upstream_rev: number; snapshot: LotConflictSnapshot }
+
+export interface LotConflictCurrent {
+  lot_id: string
+  upstream_rev: number
+  queue_rev: number
+  /** Null for a lot the principal holds no row of. */
+  snapshot: LotConflictSnapshot | null
+  purged: { closed_at: string } | null
+}
+
+export interface LotConflictBranchLot {
+  lot_id: string
+  /** The base this branch wrote over, which need not be the base of the conflict. */
+  base: LotConflictBase | null
+  /** What the branch makes of that base; null when it was not replayed. */
+  proposed: LotConflictSnapshot | null
+}
+
+export type LotConflictBranch =
+  | {
+      kind: 'mutation'
+      replica_id: string
+      mutation_id: string
+      proposal: 'replayed' | 'unknown_base' | 'invalid'
+      lots: LotConflictBranchLot[]
+    }
+  /** One of the diverging copies of a fact; `origin_broker_id` is null for a copy the broker could not serve. */
+  | { kind: 'fact'; fingerprint: string; origin_broker_id: string | null }
+
+export interface LotConflictInput {
+  conflict_id: string
+  project_key: string
+  revision: number
+  lot_ids: string[]
+  card_ids: string[]
+  reasons: string[]
+  state: 'open' | 'merged' | 'resolved'
+  merged_into: string | null
+  resolution_id: string | null
+  bases: { lot_id: string; base: LotConflictBase | null }[]
+  branches: LotConflictBranch[]
+  /** Stored bases and branches left out because their grammar refuses them. */
+  unreadable: number
+  /** One entry for each lot of the conflict. */
+  current: LotConflictCurrent[]
+  default_queue_rev: number
+}
+
+export interface LotConflictSend {
+  card_id: string
+  operation_id: string
+  claimed: boolean
+  settled: boolean
+}
+
+export type LotConflictExecutionState = 'running' | 'interrupted' | 'closed'
+export type LotConflictInterruption = 'run-ended' | 'controller-gone' | 'controller-silent'
+export type LotConflictFactKind = 'start' | 'send' | 'settle' | 'claim' | 'interrupt' | 'close'
+
+export interface LotConflictExecution {
+  lot_id: string
+  execution_ref: string
+  origin_broker_id: string
+  relayed_by: string | null
+  /** The controlling peer; null for an execution of another broker, which its origin alone names. */
+  controller: string | null
+  state: LotConflictExecutionState
+  interrupt_reason: LotConflictInterruption | null
+  sends_total: number
+  sends: LotConflictSend[]
+  /** `received_at` is null for a fact stored without a reception instant. */
+  last_fact: { kind: LotConflictFactKind; seq: number; received_at: string | null }
+}
+
+export interface LotConflictEffects {
+  facts_seq: number
+  unreadable: number
+  executions_total: number
+  executions: LotConflictExecution[]
+}
+
+export type LotEffectsReading =
+  /** The broker that served the detail tells no effects. */
+  | { kind: 'unsupported' }
+  | { kind: 'unreadable' }
+  | { kind: 'read'; effects: LotConflictEffects }
+
+export interface LotDifference {
+  name: { from: string; to: string } | null
+  color: { from: number | null; to: number | null } | null
+  closed_at: { from: string | null; to: string | null } | null
+  joined: string[]
+  left: string[]
+  waves_changed: boolean
+}
+
+/** 'unknown' is a side that cannot be compared, never an absence of difference. */
+export type LotChange = LotDifference | 'new' | 'unknown'
+
+export interface LotConflictLot {
+  lot_id: string
+  short_id: string
+  name: string | null
+  base: LotConflictBase | null
+  principal: LotConflictSnapshot | null
+  upstream_rev: number
+  purged: { closed_at: string } | null
+  since_base: LotChange
+}
+
+export type LotConflictBranchView =
+  | (Omit<Extract<LotConflictBranch, { kind: 'mutation' }>, 'lots'> & { lots: (LotConflictBranchLot & { change: LotChange })[] })
+  | Extract<LotConflictBranch, { kind: 'fact' }>
+
+export type LotEffectsView =
+  | { kind: 'unsupported' }
+  | { kind: 'unreadable' }
+  | {
+      kind: 'read'
+      facts_seq: number
+      unreadable: number
+      executions_total: number
+      /** The broker cut a list: what is shown is not all there is. */
+      truncated: boolean
+      lots: { lot_id: string; executions: LotConflictExecution[] }[]
+    }
+
+export interface LotConflictModel {
+  conflict_id: string
+  revision: number
+  state: LotConflictInput['state']
+  reasons: string[]
+  /** Two copies of one fact: such a conflict is settled without any change. */
+  fact: boolean
+  unreadable: number
+  lots: LotConflictLot[]
+  branches: LotConflictBranchView[]
+  effects: LotEffectsView
+}
+
+const planText = (waves: LotConflictSnapshot['waves']): string =>
+  JSON.stringify(waves.filter((wave) => wave.length > 0).map((wave) => [...new Set(wave)].sort()))
+
+const changed = <T>(from: T, to: T): { from: T; to: T } | null => (from === to ? null : { from, to })
+
+const without = (ids: readonly string[], held: readonly string[]): string[] => ids.filter((id) => !held.includes(id)).sort()
+
+function lotChange(base: LotConflictBase | null, side: LotConflictSnapshot | null): LotChange {
+  if (base === null || side === null) return 'unknown'
+  if (base.kind === 'new') return 'new'
+  const was = base.snapshot
+  return {
+    name: changed(was.name, side.name),
+    color: changed(was.color, side.color),
+    closed_at: changed(was.closed_at, side.closed_at),
+    joined: without(side.members, was.members),
+    left: without(was.members, side.members),
+    waves_changed: planText(was.waves) !== planText(side.waves)
+  }
+}
+
+function effectsView(reading: LotEffectsReading): LotEffectsView {
+  if (reading.kind !== 'read') return { kind: reading.kind }
+  const { facts_seq, unreadable, executions_total, executions } = reading.effects
+  const byLot = new Map<string, LotConflictExecution[]>()
+  for (const execution of executions) {
+    const own = byLot.get(execution.lot_id)
+    if (own) own.push(execution)
+    else byLot.set(execution.lot_id, [execution])
+  }
+  return {
+    kind: 'read',
+    facts_seq,
+    unreadable,
+    executions_total,
+    truncated: executions.length < executions_total || executions.some((one) => one.sends.length < one.sends_total),
+    lots: [...byLot].map(([lot_id, own]) => ({ lot_id, executions: own }))
+  }
+}
+
+export function lotConflictModel(input: LotConflictInput, reading: LotEffectsReading): LotConflictModel {
+  const branches = input.branches.map((branch): LotConflictBranchView =>
+    branch.kind === 'fact'
+      ? branch
+      : { ...branch, lots: branch.lots.map((lot) => ({ ...lot, change: lotChange(lot.base, lot.proposed) })) }
+  )
+  const proposedName = (lot_id: string): string | undefined =>
+    input.branches
+      .flatMap((branch) => (branch.kind === 'mutation' ? branch.lots : []))
+      .find((lot) => lot.lot_id === lot_id && lot.proposed !== null)?.proposed?.name
+  const lots = input.current.map((now): LotConflictLot => {
+    const base = input.bases.find((entry) => entry.lot_id === now.lot_id)?.base ?? null
+    const baseName = base?.kind === 'known' ? base.snapshot.name : undefined
+    return {
+      lot_id: now.lot_id,
+      short_id: now.lot_id.slice(0, 8),
+      name: now.snapshot?.name ?? baseName ?? proposedName(now.lot_id) ?? null,
+      base,
+      principal: now.snapshot,
+      upstream_rev: now.upstream_rev,
+      purged: now.purged,
+      since_base: lotChange(base, now.snapshot)
+    }
+  })
+  return {
+    conflict_id: input.conflict_id,
+    revision: input.revision,
+    state: input.state,
+    reasons: input.reasons,
+    fact: input.conflict_id.startsWith('fact:'),
+    unreadable: input.unreadable,
+    lots,
+    branches,
+    effects: effectsView(reading)
+  }
+}
+
+export type LotAdoptRefusal =
+  | 'conflict_not_open'
+  | 'fact_conflict'
+  | 'effects_unsupported'
+  | 'effects_unreadable'
+  | 'effects_truncated'
+  | 'effects_unreadable_entries'
+  | 'unreadable_entries'
+  | 'branch_not_replayable'
+
+export interface LotAdoptChoice {
+  /** Index in the model's branches. */
+  branch: number
+  /** Empty when the branch may be adopted. */
+  refused: LotAdoptRefusal[]
+  /** Lots whose colour in this branch is not carried over: the principal's stays. */
+  color_kept: string[]
+  /** Lots closed on one side only, between the principal and this branch. */
+  closure: string[]
+}
+
+export interface LotConflictChoices {
+  /** Keeping the principal's plan takes nothing from the branches: only a settled conflict refuses it. */
+  keep_refused: 'conflict_not_open' | null
+  adopt: LotAdoptChoice[]
+}
+
+export function lotConflictChoices(model: LotConflictModel): LotConflictChoices {
+  const open = model.state === 'open'
+  const shared: LotAdoptRefusal[] = []
+  if (!open) shared.push('conflict_not_open')
+  if (model.fact) shared.push('fact_conflict')
+  if (model.effects.kind === 'unsupported') shared.push('effects_unsupported')
+  if (model.effects.kind === 'unreadable') shared.push('effects_unreadable')
+  if (model.effects.kind === 'read' && model.effects.truncated) shared.push('effects_truncated')
+  if (model.effects.kind === 'read' && model.effects.unreadable > 0) shared.push('effects_unreadable_entries')
+  if (model.unreadable > 0) shared.push('unreadable_entries')
+
+  const principals = new Map(model.lots.map((lot) => [lot.lot_id, lot]))
+  const adopt = model.branches.map((branch, index): LotAdoptChoice => {
+    const refused = [...shared]
+    if (branch.kind === 'mutation' && branch.proposal !== 'replayed') refused.push('branch_not_replayable')
+    const color_kept: string[] = []
+    const closure: string[] = []
+    for (const { lot_id, proposed } of branch.kind === 'mutation' ? branch.lots : []) {
+      if (proposed === null) continue
+      const held = principals.get(lot_id)
+      const principal = held?.principal ?? null
+      const heldClosed = (held?.purged ?? principal?.closed_at ?? null) !== null
+      const proposedClosed = proposed.closed_at !== null
+      if (heldClosed !== proposedClosed) closure.push(lot_id)
+      else if (!heldClosed && principal && principal.color !== proposed.color) color_kept.push(lot_id)
+    }
+    return { branch: index, refused, color_kept, closure }
+  })
+  return { keep_refused: open ? null : 'conflict_not_open', adopt }
+}
