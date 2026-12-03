@@ -1060,6 +1060,10 @@ export interface RoadmapSyncStatus {
   lot_blocked_facts?: number
   /** Stored lot facts this broker cannot serve; absent while there is none. */
   lot_unreadable_facts?: number
+  /** Upstream receiving offline lots only, every project. 'unreadable' is served and not understood, never "none". */
+  lot_conflicts?: { open_shape: number; open_fact: number; refused: number } | 'unreadable'
+  /** Replica with offline lots only; 'unreadable' as above. */
+  lot_offline?: RoadmapLotOfflineView | 'unreadable'
   /**
    * Local dispatch-queue positions overwritten by the upstream order since the
    * broker started (the queue rides with each push, but every pulled row other
@@ -1076,6 +1080,52 @@ export interface RoadmapSyncStatus {
    */
   queue_outbox?: { pending: number; refused: RoadmapQueueOutboxRefusal[]; last_failure: string | null }
   locks?: { local: number; global: number; contested: number; remote: number }
+}
+
+/** Mirror of core RoadmapQueueBlockCode. */
+export type RoadmapQueueBlockCode =
+  | 'lot_delta_invalid'
+  | 'lot_delta_too_large'
+  | 'lot_directive'
+  | 'lot_unknown_card'
+  | 'lot_conflict_too_wide'
+  | 'mutation_reused'
+  | 'receipt_unreadable'
+  | 'replay_failed'
+
+/** Mirror of core RoadmapLotResolutionRefusalCode. */
+export type RoadmapLotResolutionRefusalCode =
+  | 'lot_offline_unsupported'
+  | 'lot_resolution_unproven'
+  | 'lot_resolution_misbound'
+  | 'lot_resolution_too_large'
+  | 'lot_resolution_misrouted'
+  | 'lot_resolution_invalid'
+  | 'lot_resolution_reused'
+  | 'lot_resolution_pending'
+  | 'lot_resolution_stale'
+  | 'lot_resolution_blocked'
+  | 'lot_directive'
+  | 'lot_conflict_unknown'
+  | 'lot_conflict_merged'
+  | 'lot_conflict_stale'
+  | 'lot_conflict_too_wide'
+
+/** Mirror of core RoadmapLotOfflineStatus, each list cut beside the length the broker told. */
+export interface RoadmapLotOfflineView {
+  sharing: 'supported' | 'unsupported'
+  blocked: { project_key: string; mutation_id: string; lot_ids: string[]; code: RoadmapQueueBlockCode }[]
+  blocked_total: number
+  conflicts: { project_key: string; lot_id: string; conflict_id: string }[]
+  conflicts_total: number
+  resolutions: {
+    project_key: string
+    conflict_id: string
+    resolution_id: string
+    state: 'pending' | 'refused'
+    code: RoadmapLotResolutionRefusalCode | null
+  }[]
+  resolutions_total: number
 }
 
 /** One card the operator must arbitrate: the two sides plus their common base. */

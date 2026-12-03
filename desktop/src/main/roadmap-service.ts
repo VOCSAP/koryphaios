@@ -6,14 +6,25 @@
 
 import { execFileSync } from 'node:child_process'
 import { BrokerAnswerError, reportError } from './log'
-import { normalizeRemoteUrl, resolveProjectKey } from '../../../shared/project-key'
+import { normalizeRemoteUrl, projectKeyCaseRefusal, resolveProjectKey, validateProjectKey } from '../../../shared/project-key'
 import { INBOX_GATES } from '../../../shared/approval'
+import {
+  LOT_CONFLICT_LOTS_MAX,
+  pickLotConflictSummary,
+  QUEUE_MUTATION_ID_REGEX
+} from '../../../shared/roadmap-lot-sync'
 import { fetchAtomicDispatchCapability, type BrokerEndpoint, type WindowSigner } from './broker-client'
 import type {
   AtomicDispatchDelivery,
   AtomicDispatchIntent,
   AtomicDispatchOutcome,
-  AtomicDispatchRefusal
+  AtomicDispatchRefusal,
+  RoadmapLotConflictSummary,
+  RoadmapLotOfflineStatus,
+  RoadmapLotPendingResolution,
+  RoadmapLotResolutionRefusalCode,
+  RoadmapQueueBlockCode,
+  RoadmapSyncStatus as CoreSyncStatus
 } from '../../../shared/types'
 import {
   ROADMAP_ID_REGEX,
@@ -39,6 +50,7 @@ import type {
   RoadmapLockScope,
   RoadmapLotBranches,
   RoadmapLotDoneElsewhere,
+  RoadmapLotOfflineView,
   RoadmapLotState,
   RoadmapQueueOutboxRefusal,
   RoadmapQuery,
@@ -1382,6 +1394,129 @@ function queueOutbox(v: unknown): RoadmapSyncStatus['queue_outbox'] {
 /** The broker sends these counts only when above zero. */
 const factCount = (v: unknown): number | undefined => (isCount(v, 1) ? v : undefined)
 
+type CoreLotConflictCounts = NonNullable<CoreSyncStatus['lot_conflicts']>
+
+/** Entries kept of each list of a replica's lot status, which reaches the window and the companions whole. */
+export const LOT_STATUS_LIST_MAX = 256
+
+const BLOCK_CODES = {
+  lot_delta_invalid: true,
+  lot_delta_too_large: true,
+  lot_directive: true,
+  lot_unknown_card: true,
+  lot_conflict_too_wide: true,
+  mutation_reused: true,
+  receipt_unreadable: true,
+  replay_failed: true
+} satisfies Record<RoadmapQueueBlockCode, true>
+
+const RESOLUTION_REFUSALS = {
+  lot_offline_unsupported: true,
+  lot_resolution_unproven: true,
+  lot_resolution_misbound: true,
+  lot_resolution_too_large: true,
+  lot_resolution_misrouted: true,
+  lot_resolution_invalid: true,
+  lot_resolution_reused: true,
+  lot_resolution_pending: true,
+  lot_resolution_stale: true,
+  lot_resolution_blocked: true,
+  lot_directive: true,
+  lot_conflict_unknown: true,
+  lot_conflict_merged: true,
+  lot_conflict_stale: true,
+  lot_conflict_too_wide: true
+} satisfies Record<RoadmapLotResolutionRefusalCode, true>
+
+const isListed = <T extends string>(codes: Record<T, true>, v: unknown): v is T => typeof v === 'string' && Object.hasOwn(codes, v)
+const isId = (v: unknown): v is string => typeof v === 'string' && ROADMAP_ID_REGEX.test(v)
+/** A conflict two copies of one fact opened is named `fact:` and the fact id. */
+const isConflictId = (v: unknown): v is string => typeof v === 'string' && isId(v.replace(/^fact:/, ''))
+const isMutationId = (v: unknown): v is string => typeof v === 'string' && QUEUE_MUTATION_ID_REGEX.test(v)
+const isProjectKey = (v: unknown): v is string => typeof v === 'string' && validateProjectKey(v).ok && !projectKeyCaseRefusal(v)
+
+// The web project cannot compile the core types, so the Deck mirrors them: these fail once a field differs.
+type SameShape<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false
+type Proven<T extends true> = T
+export type LotStatusMirrorsCore = [
+  Proven<SameShape<Omit<RoadmapLotOfflineView, 'blocked_total' | 'conflicts_total' | 'resolutions_total'>, RoadmapLotOfflineStatus>>,
+  Proven<SameShape<Exclude<RoadmapSyncStatus['lot_conflicts'], 'unreadable' | undefined>, CoreLotConflictCounts>>
+]
+
+function blockedMutation(b: Record<string, unknown>): RoadmapLotOfflineStatus['blocked'][number] | null {
+  const lots = b.lot_ids
+  if (
+    !isProjectKey(b.project_key) ||
+    !isMutationId(b.mutation_id) ||
+    !Array.isArray(lots) ||
+    lots.length > LOT_CONFLICT_LOTS_MAX ||
+    !lots.every(isId) ||
+    !isListed(BLOCK_CODES, b.code)
+  ) {
+    return null
+  }
+  return { project_key: b.project_key, mutation_id: b.mutation_id, lot_ids: lots, code: b.code }
+}
+
+const heldLot = (c: Record<string, unknown>): RoadmapLotOfflineStatus['conflicts'][number] | null =>
+  isProjectKey(c.project_key) && isId(c.lot_id) && isConflictId(c.conflict_id)
+    ? { project_key: c.project_key, lot_id: c.lot_id, conflict_id: c.conflict_id }
+    : null
+
+function pendingResolution(r: Record<string, unknown>): RoadmapLotPendingResolution | null {
+  const { state, code } = r
+  if (!isProjectKey(r.project_key) || !isConflictId(r.conflict_id) || !isMutationId(r.resolution_id)) return null
+  const named = { project_key: r.project_key, conflict_id: r.conflict_id, resolution_id: r.resolution_id }
+  if (state === 'pending' && code === null) return { ...named, state, code }
+  return state === 'refused' && isListed(RESOLUTION_REFUSALS, code) ? { ...named, state, code } : null
+}
+
+function lotOfflineView(o: Record<string, unknown>): RoadmapLotOfflineView | null {
+  const { sharing } = o
+  const blocked = wholeList(o.blocked, blockedMutation)
+  const conflicts = wholeList(o.conflicts, heldLot)
+  const resolutions = wholeList(o.resolutions, pendingResolution)
+  if ((sharing !== 'supported' && sharing !== 'unsupported') || !blocked || !conflicts || !resolutions) return null
+  const told: RoadmapLotOfflineStatus = { sharing, blocked, conflicts, resolutions }
+  return {
+    ...told,
+    blocked: told.blocked.slice(0, LOT_STATUS_LIST_MAX),
+    blocked_total: told.blocked.length,
+    conflicts: told.conflicts.slice(0, LOT_STATUS_LIST_MAX),
+    conflicts_total: told.conflicts.length,
+    resolutions: told.resolutions.slice(0, LOT_STATUS_LIST_MAX),
+    resolutions_total: told.resolutions.length
+  }
+}
+
+function lotConflictCounts(o: Record<string, unknown>): CoreLotConflictCounts | null {
+  const { open_shape, open_fact, refused } = o
+  return isCount(open_shape, 0) && isCount(open_fact, 0) && isCount(refused, 0) ? { open_shape, open_fact, refused } : null
+}
+
+// Told once per field until it reads again: the status is polled for as long as the Deck runs.
+const unreadableLotStatus = new Set<string>()
+
+/** Absent stays absent, and a value that is served but not understood says so. */
+function lotStatusField<T>(
+  field: 'lot_conflicts' | 'lot_offline',
+  raw: unknown,
+  read: (o: Record<string, unknown>) => T | null,
+  route: string
+): T | 'unreadable' | undefined {
+  const served = recordOf(raw)
+  const value = served ? read(served) : null
+  if (raw === undefined || value !== null) {
+    unreadableLotStatus.delete(field)
+    return value ?? undefined
+  }
+  if (!unreadableLotStatus.has(field)) {
+    unreadableLotStatus.add(field)
+    reportError('roadmap', 'the lot status of the broker is unreadable', new Error(`${route}: ${field}`))
+  }
+  return 'unreadable'
+}
+
 /**
  * Pick-list over the status payload. `mode` falls back to 'local', the inert
  * value: an unreadable status must never make the Deck believe it is a
@@ -1415,6 +1550,8 @@ export function sanitizeSyncStatus(raw: unknown, route = '/roadmap/sync/status')
     refused_locks: counter(r.refused_locks),
     lot_blocked_facts: factCount(r.lot_blocked_facts),
     lot_unreadable_facts: factCount(r.lot_unreadable_facts),
+    lot_conflicts: lotStatusField('lot_conflicts', r.lot_conflicts, lotConflictCounts, route),
+    lot_offline: lotStatusField('lot_offline', r.lot_offline, lotOfflineView, route),
     queue_replaced: counter(r.queue_replaced),
     queue_outbox: queueOutbox(r.queue_outbox),
     locks: lockCounts(r.locks)
@@ -1523,6 +1660,65 @@ export async function fetchRoadmapConflicts(
     signal
   )
   return sanitizeSyncConflicts(res?.items)
+}
+
+/** The conflicts a broker lets stand open in one project: 64 about the shape of lots, 256 about facts. */
+export const LOT_CONFLICT_LIST_MAX = 320
+/** A broker's page is cut on its bytes and holds one summary at least; this many carry the list at five a page. */
+export const LOT_CONFLICT_PAGES_MAX = 64
+
+export type LotConflictList =
+  | { supported: false }
+  /** `complete` is false when a bound stopped the reading. */
+  | { supported: true; conflicts: RoadmapLotConflictSummary[]; complete: boolean }
+
+/**
+ * The open lot conflicts of one project, in summary. Unsupported means the broker serves no such list;
+ * anything served and not understood throws, so that no failure reads as an empty list.
+ */
+export async function fetchLotConflicts(
+  endpoint: BrokerEndpoint,
+  projectKey: string,
+  signal?: AbortSignal
+): Promise<LotConflictList> {
+  const path = '/roadmap/sync/conflicts'
+  const unreadable = (why: string, cause?: unknown): Error =>
+    new Error(`${path}: the lot conflict list is not readable (${why})`, { cause })
+  const found = new Map<string, RoadmapLotConflictSummary>()
+  const read = (complete: boolean): LotConflictList => ({ supported: true, conflicts: [...found.values()], complete })
+  let since = 0
+  for (let page = 0; page < LOT_CONFLICT_PAGES_MAX; page++) {
+    const asked = { project_key: projectKey, lot_offline_protocol: 1, conflicts_since: since }
+    let answer: Record<string, unknown> | null
+    try {
+      answer = recordOf(await roadmapPost<unknown>(endpoint, path, asked, signal))
+    } catch (e) {
+      if (page === 0 && e instanceof RoadmapRequestError && e.status === 404) return { supported: false }
+      throw e
+    }
+    // A broker without offline lots answers its card conflicts alone.
+    if (page === 0 && answer && Array.isArray(answer.items) && answer.lot_conflicts === undefined) return { supported: false }
+    if (!answer || !Array.isArray(answer.lot_conflicts) || typeof answer.complete !== 'boolean') throw unreadable('its shape')
+    for (const raw of answer.lot_conflicts) {
+      let summary: RoadmapLotConflictSummary
+      try {
+        summary = pickLotConflictSummary(raw)
+      } catch (e) {
+        if (!(e instanceof TypeError)) throw e
+        throw unreadable('a summary', e)
+      }
+      if (summary.project_key !== projectKey || summary.state !== 'open') throw unreadable('a summary not asked for')
+      const known = found.get(summary.conflict_id)
+      // A conflict that moved during the reading comes again, at a later revision only.
+      if (known && summary.revision <= known.revision) throw unreadable('a conflict told again without moving')
+      if (!known && found.size === LOT_CONFLICT_LIST_MAX) return read(false)
+      found.set(summary.conflict_id, summary)
+    }
+    if (answer.complete) return read(true)
+    if (!isCount(answer.conflicts_next, since + 1)) throw unreadable('a cursor that does not move')
+    since = answer.conflicts_next
+  }
+  return read(false)
 }
 
 /**

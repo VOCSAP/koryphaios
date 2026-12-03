@@ -67,6 +67,8 @@ import {
   resumeLotExecution,
   setRoadmapRequestTimeout,
   fetchLotExecutionState,
+  fetchLotConflicts,
+  fetchRoadmapSyncStatus,
   LOT_BRANCH_LIST_MAX,
   LOT_DONE_ELSEWHERE_MAX,
   invalidateRoadmapSigner,
@@ -1455,6 +1457,92 @@ test("the same lot id unreadable in two projects is traced for each, and a clean
     expect(await read("lot-shared", "bad", "project-two")).toBe(3);
   });
 });
+
+function seedDb(target: TestBroker, sql: string, ...params: (string | number | null)[]): void {
+  const db = openBrokerDb(target.dbPath);
+  try {
+    db.run(sql, params);
+  } finally {
+    db.close();
+  }
+}
+
+test("the Deck reads the lot conflicts and the offline lot status a flag-on principal and replica serve", async () => {
+  const bearer = "c1-bearer";
+  const flags = { CLAUDE_PEERS_BROKER_TOKEN: bearer, CLAUDE_PEERS_LOT_OFFLINE: "1" };
+  const project = "github.com/vocsap/lot-conflicts";
+  const principal = await startBroker({ ...flags, CLAUDE_PEERS_SERVE_REPLICAS: "1" });
+  let replica: TestBroker | undefined;
+  try {
+    replica = await startBroker({
+      ...flags,
+      CLAUDE_PEERS_BROKER_URL: "http://127.0.0.1:9",
+      CLAUDE_PEERS_OFFLINE_REPLICA: "1",
+      CLAUDE_PEERS_SYNC_TICK_MS: "60000"
+    });
+    const ids = Array.from({ length: 70 }, (_, i) => `conflict-${String(i).padStart(2, "0")}`);
+    for (const id of ids) {
+      seedDb(
+        principal,
+        `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
+         VALUES (?, ?, 1, '["lot-a"]', '["card-a"]', '[]', '[]', '["waves"]')`,
+        id,
+        project
+      );
+    }
+    for (const [id, state] of [["pulled-open", "open"], ["pulled-settled", "resolved"]] as const) {
+      seedDb(
+        replica,
+        `INSERT INTO roadmap_lot_upstream_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, reasons, state)
+         VALUES (?, ?, 3, '["lot-a"]', '[]', '["name"]', ?)`,
+        id,
+        project,
+        state
+      );
+    }
+    seedDb(replica, "INSERT INTO roadmap_lot_sync_state (project_key, lot_id, conflict_id) VALUES (?, 'lot-a', 'pulled-open')", project);
+    seedDb(
+      replica,
+      "INSERT INTO roadmap_queue_outbox (project_key, mutation_id, ops, version, lots, blocked) VALUES (?, 'mutation-held', '[]', 3, '[\"lot-a\"]', 'replay_failed')",
+      project
+    );
+    seedDb(
+      replica,
+      `INSERT INTO roadmap_lot_pending_resolutions (project_key, conflict_id, resolution_id, digest, decision, refused)
+       VALUES (?, 'pulled-open', 'resolution-1', 'd', '{}', 'lot_resolution_stale')`,
+      project
+    );
+
+    const upstream = { url: principal.url, token: bearer };
+    expect((await fetchRoadmapSyncStatus(upstream)).lot_conflicts).toEqual({ open_shape: 70, open_fact: 0, refused: 0 });
+    const listed = await fetchLotConflicts(upstream, project);
+    expect(listed).toMatchObject({ supported: true, complete: true });
+    expect((listed as { conflicts: { conflict_id: string }[] }).conflicts.map((c) => c.conflict_id)).toEqual(ids);
+
+    const local = { url: replica.url, token: bearer };
+    expect((await fetchRoadmapSyncStatus(local)).lot_offline).toEqual({
+      sharing: "unsupported",
+      blocked: [{ project_key: project, mutation_id: "mutation-held", lot_ids: ["lot-a"], code: "replay_failed" }],
+      blocked_total: 1,
+      conflicts: [{ project_key: project, lot_id: "lot-a", conflict_id: "pulled-open" }],
+      conflicts_total: 1,
+      resolutions: [
+        { project_key: project, conflict_id: "pulled-open", resolution_id: "resolution-1", state: "refused", code: "lot_resolution_stale" }
+      ],
+      resolutions_total: 1
+    });
+    const pulled = await fetchLotConflicts(local, project);
+    expect(pulled).toMatchObject({ supported: true, complete: true, conflicts: [{ conflict_id: "pulled-open", revision: 3 }] });
+
+    const plain = { url: broker.url, token: null };
+    const status = await fetchRoadmapSyncStatus(plain);
+    expect([status.lot_conflicts, status.lot_offline]).toEqual([undefined, undefined]);
+    await expect(fetchLotConflicts(plain, project)).rejects.toBeInstanceOf(RoadmapRequestError);
+  } finally {
+    if (replica) await stopBroker(replica);
+    await stopBroker(principal);
+  }
+}, 30_000);
 
 test.each<[string, unknown]>([
   ["a null object", null],

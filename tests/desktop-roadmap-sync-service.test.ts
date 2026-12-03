@@ -13,6 +13,10 @@ import {
   RoadmapRequestError,
   sanitizeSyncConflicts,
   sanitizeSyncStatus,
+  fetchLotConflicts,
+  LOT_CONFLICT_LIST_MAX,
+  LOT_CONFLICT_PAGES_MAX,
+  LOT_STATUS_LIST_MAX,
 } from "../desktop/src/main/roadmap-service.ts";
 import { onDeckError } from "../desktop/src/main/log.ts";
 import { reachedWithin } from "./_bounded-await.ts";
@@ -121,6 +125,214 @@ test.each<[string, unknown]>([
 ])("a lot fact count that is %s is dropped", (_name, count) => {
   const status = sanitizeSyncStatus({ mode: "local", lot_blocked_facts: count, lot_unreadable_facts: count });
   expect([status.lot_blocked_facts, status.lot_unreadable_facts]).toEqual([undefined, undefined]);
+});
+
+const LOT_PROJECT = "github.com/vocsap/x";
+const LOT_COUNTS = { open_shape: 2, open_fact: 0, refused: 1 };
+const BLOCKED = { project_key: LOT_PROJECT, mutation_id: "mutation-1", lot_ids: ["default", "lot-a"], code: "replay_failed" };
+const HELD = { project_key: LOT_PROJECT, lot_id: "lot-a", conflict_id: "fact:fact-1" };
+const WAITING = { project_key: LOT_PROJECT, conflict_id: "conflict-1", resolution_id: "resolution-1", state: "pending", code: null };
+const TURNED_DOWN = { ...WAITING, resolution_id: "resolution-2", state: "refused", code: "lot_resolution_stale" };
+const LOT_OFFLINE = { sharing: "supported", blocked: [BLOCKED], conflicts: [HELD], resolutions: [WAITING, TURNED_DOWN] };
+
+test("the lot conflict counts and the offline lot status of a broker survive, each list beside its total", () => {
+  const status = sanitizeSyncStatus({
+    mode: "replica",
+    lot_conflicts: { ...LOT_COUNTS, extra: 1 },
+    lot_offline: { ...LOT_OFFLINE, blocked: [{ ...BLOCKED, extra: 1 }] },
+  });
+  expect(status.lot_conflicts).toEqual(LOT_COUNTS);
+  expect(status.lot_offline).toStrictEqual({ ...LOT_OFFLINE, blocked_total: 1, conflicts_total: 1, resolutions_total: 2 } as never);
+});
+
+test("a broker that serves no lot conflict field gets none", () => {
+  const status = sanitizeSyncStatus({ mode: "replica" });
+  expect([status.lot_conflicts, status.lot_offline]).toEqual([undefined, undefined]);
+});
+
+const OFFLINE_LISTS = {
+  blocked: (i: number) => ({ ...BLOCKED, mutation_id: `mutation-${i}` }),
+  conflicts: (i: number) => ({ ...HELD, lot_id: `lot-${i}` }),
+  resolutions: (i: number) => ({ ...WAITING, conflict_id: `conflict-${i}`, resolution_id: `resolution-${i}` }),
+};
+
+test.each(
+  (["blocked", "conflicts", "resolutions"] as const).flatMap((list) =>
+    [LOT_STATUS_LIST_MAX, LOT_STATUS_LIST_MAX + 1].map((count) => [list, count] as const),
+  ),
+)("the offline %s list holding %i entries is cut at the bound beside its total", (list, count) => {
+  const entries = Array.from({ length: count }, (_, i) => OFFLINE_LISTS[list](i));
+  const view = sanitizeSyncStatus({ mode: "replica", lot_offline: { ...LOT_OFFLINE, [list]: entries } }).lot_offline;
+  expect(view).toMatchObject({ [list]: entries.slice(0, LOT_STATUS_LIST_MAX), [`${list}_total`]: count });
+});
+
+const heldWith = (over: Record<string, unknown>) => ({ ...LOT_OFFLINE, conflicts: [HELD, { ...HELD, ...over }] });
+const blockedWith = (over: Record<string, unknown>) => ({ ...LOT_OFFLINE, blocked: [{ ...BLOCKED, ...over }] });
+const resolutionWith = (over: Record<string, unknown>) => ({ ...LOT_OFFLINE, resolutions: [{ ...TURNED_DOWN, ...over }] });
+
+test.each<[string, unknown]>([
+  ["null", null],
+  ["a list", []],
+  ["an unknown sharing", { ...LOT_OFFLINE, sharing: "maybe" }],
+  ["blocked entries that are no list", { ...LOT_OFFLINE, blocked: {} }],
+  ["an unknown block code", blockedWith({ code: "lot_conflict_full" })],
+  ["a block code naming a prototype member", blockedWith({ code: "toString" })],
+  ["a short mutation id", blockedWith({ mutation_id: "m1" })],
+  ["lot ids that are a text", blockedWith({ lot_ids: "lot-a" })],
+  ["a blocked lot id outside the grammar", blockedWith({ lot_ids: ["lot a"] })],
+  ["more blocked lots than a mutation lists", blockedWith({ lot_ids: Array.from({ length: 1001 }, (_, i) => `l${i}`) })],
+  ["a project key in capitals", heldWith({ project_key: "github.com/VOCSAP/x" })],
+  ["a held lot id of 65 characters", heldWith({ lot_id: "l".repeat(65) })],
+  ["a conflict id that is a prefix alone", heldWith({ conflict_id: "fact:" })],
+  ["a pending resolution holding a code", resolutionWith({ state: "pending" })],
+  ["a refused resolution with no code", resolutionWith({ code: null })],
+  ["an unknown refusal code", resolutionWith({ code: "nope" })],
+  ["an unknown resolution state", resolutionWith({ state: "done" })],
+  ["a short resolution id", resolutionWith({ resolution_id: "r" })],
+  ["a bad entry past the bound", { ...LOT_OFFLINE, conflicts: [...Array.from({ length: LOT_STATUS_LIST_MAX + 1 }, () => HELD), {}] }],
+])("an offline lot status holding %s is said unreadable, and the rest of the status stands", (_name, lot_offline) => {
+  const status = sanitizeSyncStatus({ mode: "replica", pending_push: 4, lot_offline });
+  expect([status.lot_offline, status.pending_push, status.mode]).toEqual(["unreadable", 4, "replica"]);
+});
+
+test.each<[string, unknown]>([
+  ["null", null],
+  ["a number", 3],
+  ["a negative count", { ...LOT_COUNTS, open_shape: -1 }],
+  ["a fractional count", { ...LOT_COUNTS, open_fact: 1.5 }],
+  ["a textual count", { ...LOT_COUNTS, refused: "1" }],
+  ["a missing count", { open_shape: 1, open_fact: 1 }],
+])("lot conflict counts that are %s are said unreadable, never absent", (_name, lot_conflicts) => {
+  expect(sanitizeSyncStatus({ mode: "local", lot_conflicts }).lot_conflicts).toBe("unreadable");
+});
+
+test("an unreadable lot status field is traced once until it reads again, each field on its own", () => {
+  const traces: string[] = [];
+  const read = (fields: Record<string, unknown>): number => {
+    sanitizeSyncStatus({ mode: "replica", ...fields });
+    return traces.length;
+  };
+  read({});
+  onDeckError((scope, text) => {
+    if (scope === "roadmap") traces.push(text);
+  });
+  try {
+    expect(read({ lot_offline: 1 })).toBe(1);
+    expect(read({ lot_offline: 1 })).toBe(1);
+    expect(read({ lot_offline: 1, lot_conflicts: 1 })).toBe(2);
+    expect(read({ lot_offline: LOT_OFFLINE, lot_conflicts: 1 })).toBe(2);
+    expect(read({ lot_offline: 1, lot_conflicts: 1 })).toBe(3);
+    expect(read({})).toBe(3);
+    expect(read({ lot_conflicts: 1 })).toBe(4);
+    expect(traces[0]).toContain("/roadmap/sync/status: lot_offline");
+  } finally {
+    onDeckError(() => {});
+  }
+});
+
+const summary = (conflict_id: string, over: Record<string, unknown> = {}) => ({
+  conflict_id,
+  project_key: LOT_PROJECT,
+  revision: 1,
+  lot_ids: ["lot-a"],
+  card_ids: ["card-a"],
+  reasons: ["waves"],
+  state: "open",
+  merged_into: null,
+  resolution_id: null,
+  ...over,
+});
+
+const listPage = (lot_conflicts: unknown, complete: unknown, conflicts_next?: unknown) => ({
+  status: 200,
+  body: { items: [], lot_conflicts, complete, conflicts_next } as unknown,
+});
+
+async function lotConflictsFrom(answers: (nth: number, since: number) => { status: number; body: unknown }) {
+  const asked: Record<string, unknown>[] = [];
+  const stub = Bun.serve({
+    port: 0,
+    fetch: async (req) => {
+      const body = (await req.json()) as Record<string, unknown>;
+      asked.push(body);
+      const answer = answers(asked.length, body.conflicts_since as number);
+      return Response.json(answer.body, { status: answer.status });
+    },
+  });
+  try {
+    const outcome = await reachedWithin(
+      fetchLotConflicts({ url: `http://127.0.0.1:${stub.port}`, token: null }, LOT_PROJECT).catch((e: unknown) => e),
+      "the lot conflict list",
+    );
+    return { outcome, asked };
+  } finally {
+    stub.stop(true);
+  }
+}
+
+test("the lot conflict list follows the cursor to the complete page, a conflict told again replacing itself", async () => {
+  const { outcome, asked } = await lotConflictsFrom((nth) =>
+    nth === 1 ? listPage([summary("c-1"), summary("c-2")], false, 5) : listPage([summary("c-1", { revision: 2, extra: 1 })], true),
+  );
+  expect(outcome).toEqual({ supported: true, conflicts: [summary("c-1", { revision: 2 }), summary("c-2")], complete: true });
+  expect(asked).toEqual([0, 5].map((conflicts_since) => ({ project_key: LOT_PROJECT, lot_offline_protocol: 1, conflicts_since })));
+});
+
+test.each<[string, { status: number; body: unknown }]>([
+  ["no such route", { status: 404, body: { error: "unknown route" } }],
+  ["card conflicts alone", { status: 200, body: { items: [] } }],
+])("a broker answering %s is said not to support lot conflicts", async (_name, answer) => {
+  expect((await lotConflictsFrom(() => answer)).outcome).toEqual({ supported: false });
+});
+
+test.each<[string, { status: number; body: unknown }]>([
+  ["a server failure", { status: 500, body: { error: "boom" } }],
+  ["a refusal", { status: 409, body: { error: "exists on a replica broker only" } }],
+  ["null", { status: 200, body: null }],
+  ["an object with neither list", { status: 200, body: {} }],
+  ["conflicts that are no list", listPage({}, true)],
+  ["no completeness", listPage([], undefined)],
+  ["a textual completeness", listPage([], "true")],
+  ["a conflict id outside the grammar", listPage([summary("c 1")], true)],
+  ["a card id outside the grammar", listPage([summary("c-1", { card_ids: ["<img>"] })], true)],
+  ["a conflict of another project", listPage([summary("c-1", { project_key: "github.com/vocsap/y" })], true)],
+  ["a settled conflict", listPage([summary("c-1", { state: "resolved", resolution_id: "resolution-1" })], true)],
+  ["an incomplete page with a still cursor", listPage([summary("c-1")], false, 0)],
+  ["an incomplete page with no cursor", listPage([summary("c-1")], false)],
+])("a lot conflict list answered with %s fails, and is never an empty list", async (_name, answer) => {
+  expect((await lotConflictsFrom(() => answer)).outcome).toBeInstanceOf(Error);
+});
+
+test.each<[string, { status: number; body: unknown }]>([
+  ["loses the list", { status: 200, body: { items: [] } }],
+  ["loses the route", { status: 404, body: { error: "unknown route" } }],
+])("a reading whose second page %s fails as a whole", async (_name, second) => {
+  const { outcome } = await lotConflictsFrom((nth) => (nth === 1 ? listPage([summary("c-1")], false, 1) : second));
+  expect(outcome).toBeInstanceOf(Error);
+});
+
+test.each([
+  ["the same revision", 2],
+  ["an older revision", 1],
+])("a conflict told again on a later page with %s makes the list unreadable", async (_name, revision) => {
+  const { outcome } = await lotConflictsFrom((nth) =>
+    nth === 1 ? listPage([summary("c-1", { revision: 2 })], false, 1) : listPage([summary("c-1", { revision })], true),
+  );
+  expect(outcome).toBeInstanceOf(Error);
+});
+
+test.each([LOT_CONFLICT_LIST_MAX, LOT_CONFLICT_LIST_MAX + 1])("a list of %i conflicts is held to the entry bound and says whether it is whole", async (count) => {
+  const all = Array.from({ length: count }, (_, i) => summary(`c-${i}`));
+  const { outcome } = await lotConflictsFrom(() => listPage(all, true));
+  expect(outcome).toMatchObject({ complete: count <= LOT_CONFLICT_LIST_MAX });
+  expect((outcome as { conflicts: unknown[] }).conflicts).toHaveLength(LOT_CONFLICT_LIST_MAX);
+});
+
+test("a list that never completes stops at the page bound and says it is not whole", async () => {
+  // Bounded on the stub side too, so that a client without its bound fails here instead of looping.
+  const { outcome, asked } = await lotConflictsFrom((nth, since) => listPage([], nth > LOT_CONFLICT_PAGES_MAX + 3, since + 1));
+  expect(asked).toHaveLength(LOT_CONFLICT_PAGES_MAX);
+  expect(outcome).toEqual({ supported: true, conflicts: [], complete: false });
 });
 
 test("a status read given its own signal ends with it and journals nothing", async () => {
