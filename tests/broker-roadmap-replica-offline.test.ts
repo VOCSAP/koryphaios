@@ -62,6 +62,8 @@ let rewrite: ((answer: Answer) => void) | null = null;
 let queueDeltas = 0;
 /** Cards whose content push the proxy refuses, so that they stay pending. */
 const refusedPushes = new Set<string>();
+/** Handles the content pushes of the flagged replica in place of the plain forward. */
+let contentPush: ((request: Answer, forward: (sent: Answer) => Promise<Response>) => Promise<Response>) | null = null;
 /** Run before the proxy forwards a pull of the flagged replica, while the upstream has yet to answer it. */
 let beforePull: (() => void | Promise<void>) | null = null;
 /** Answers the queue mutations of the flagged replica in place of the upstream. */
@@ -235,6 +237,16 @@ beforeAll(async () => {
       if (url.pathname === "/roadmap/sync/push" &&[...refusedPushes].some((id) => body?.includes(id))) {
         return Response.json({ error: "refused for a test" }, { status: 400 });
       }
+      if (url.pathname === "/roadmap/sync/push" && contentPush && body?.includes(replicaId)) {
+        const pushed = JSON.parse(body) as Answer;
+        const forward = (sent: Answer) =>
+          fetch(`${upstream.url}${url.pathname}`, {
+            method: req.method,
+            headers: { "content-type": "application/json", authorization: req.headers.get("authorization") ?? "" },
+            body: JSON.stringify(sent),
+          });
+        if (pushed.item) return contentPush(pushed, forward);
+      }
       if (url.pathname === "/roadmap/sync/pull" && body?.includes(replicaId)) await beforePull?.();
       if (url.pathname === "/roadmap/sync/conflicts" && conflictAnswer) return conflictAnswer(JSON.parse(body!) as Answer);
       if (url.pathname === "/roadmap/sync/resolve-relayed") {
@@ -302,6 +314,7 @@ afterEach(() => {
   plainAnswer = null;
   factsAnswer = null;
   cutOff = false;
+  contentPush = null;
   refusedPushes.clear();
 });
 
@@ -2901,6 +2914,217 @@ test(
         sql(replica, "UPDATE roadmap_items SET sync_state = 'clean', sync_remote = NULL WHERE id = ?", id);
       }
       sql(plain, "UPDATE roadmap_items SET sync_remote = NULL WHERE id = ?", unflagged.cards[0]!);
+    }
+  },
+  SLOW
+);
+
+const closureOn = (id: string) =>
+  rows<{ sync_state: string; sync_dirty: number; sync_remote: string | null; sync_base_rev: number }>(
+    replica,
+    "SELECT sync_state, sync_dirty, sync_remote, sync_base_rev FROM roadmap_items WHERE id = ?",
+    id
+  )[0]!;
+
+/** Closes each card on both brokers while the replica is cut off, so that neither side hears the other first. */
+const closeOnBothSides = (...cards: string[]) =>
+  whileCutOff(async () => {
+    for (const id of cards) {
+      sql(replica, "UPDATE roadmap_items SET status = 'done' WHERE id = ?", id);
+      await call("/roadmap/upsert", { project_key: PK, id, status: "done", by: "offline-seeder" });
+    }
+  });
+
+const closuresJudgedHere = (...cards: string[]) =>
+  until("the replica judges every closure", () =>
+    cards.every((id) => closureOn(id).sync_state === "conflict" || closureOn(id).sync_dirty === 0)
+  );
+
+test(
+  "a card of a lot running here, closed here as the principal closed it, is adopted from its refused push",
+  async () => {
+    forgetGestures();
+    const world = await sendWorld(replica, "closed on both while running");
+    const [card] = world.cards as [string];
+    expect((await sendCards(replica, world, [card], null)).body.delivery).toBe("sent");
+    sendLots();
+    await until("the principal takes the entry of the send", () => journal().length === 0 && proposalOf(world.lot) === null);
+
+    await closeOnBothSides(card);
+    await closuresJudgedHere(card);
+
+    const [{ content_rev }] = rows<{ content_rev: number }>(upstream, "SELECT content_rev FROM roadmap_items WHERE id = ?", card) as [
+      { content_rev: number },
+    ];
+    expect(closureOn(card)).toEqual({ sync_state: "clean", sync_dirty: 0, sync_remote: null, sync_base_rev: content_rev });
+    expect(rows(replica, "SELECT 1 FROM roadmap_card_lot_bases WHERE card_id = ?", card), "no frozen lot base stays").toEqual([]);
+    expect((await closeOnReplica(world.lot, [])).error).toBeUndefined();
+  },
+  SLOW
+);
+
+test(
+  "closures on both sides stay conflicts while the rows come from another broker than the bound one, pulled or pushed",
+  async () => {
+    forgetGestures();
+    const [plainCard] = (await pulledCards("closed twice under another broker")) as [string];
+    const world = await sendWorld(replica, "running under another broker");
+    const [running] = world.cards as [string];
+    expect((await sendCards(replica, world, [running], null)).body.delivery).toBe("sent");
+    sendLots();
+    await until("the principal takes the entry of the send", () => journal().length === 0 && proposalOf(world.lot) === null);
+
+    try {
+      rewrite = (answer) => {
+        answer.broker_id = OTHER_BROKER;
+      };
+      await furtherPulls(1);
+      await closeOnBothSides(plainCard, running);
+      await closuresJudgedHere(plainCard, running);
+
+      expect(closureOn(plainCard).sync_state, "pulled from a broker that places nothing").toBe("conflict");
+      expect(closureOn(running).sync_state, "refused to a push while the rows here may be another broker's").toBe("conflict");
+    } finally {
+      rewrite = null;
+      await furtherPulls(2);
+      for (const id of [plainCard, running]) {
+        sql(replica, "UPDATE roadmap_items SET sync_state = 'clean', sync_remote = NULL, sync_dirty = 0 WHERE id = ?", id);
+      }
+      expect((await closeOnReplica(world.lot, [])).error).toBeUndefined();
+    }
+  },
+  SLOW
+);
+
+const closureStamp = (broker: TestBroker, id: string) =>
+  rows<{ deleted_at: string | null }>(broker, "SELECT deleted_at FROM roadmap_items WHERE id = ?", id)[0]!.deleted_at;
+
+/**
+ * Runs `judge` on a card archived on the principal then here while no pull carries it, so that the refusal of
+ * its push alone judges.
+ */
+async function archivedOnBothUnpulled(title: string, judge: (card: string) => Promise<void>, tamper?: (card: string) => void) {
+  const [card] = (await pulledCards(title)) as [string];
+  try {
+    rewrite = (answer) => {
+      answer.items = answer.items.filter((item: Answer) => item.id !== card);
+    };
+    await furtherPulls(1);
+    expect((await call("/roadmap/archive", { id: card, by: "offline-seeder" })).error).toBeUndefined();
+    sql(upstream, "UPDATE roadmap_items SET deleted_at = '2001-01-01 00:00:00' WHERE id = ?", card);
+    tamper?.(card);
+    sql(replica, "UPDATE roadmap_items SET status = 'archived', deleted_at = datetime('now') WHERE id = ?", card);
+    await judge(card);
+  } finally {
+    contentPush = null;
+    rewrite = null;
+    sql(replica, "UPDATE roadmap_items SET sync_state = 'clean', sync_remote = NULL, sync_dirty = 0 WHERE id = ?", card);
+    sql(
+      upstream,
+      `UPDATE roadmap_items SET locked = 0, locked_by = NULL, locked_group = NULL, locked_at = NULL,
+         lock_parked_at = NULL, lock_parked_by = NULL WHERE id = ?`,
+      card
+    );
+  }
+}
+
+/** Passes the principal's answer to each content push of `card` through `change` before the replica reads it. */
+function onPushAnswer(card: string, change: (answer: Answer) => void): void {
+  contentPush = async (request, forward) => {
+    const res = await forward(request);
+    if (request.item.id !== card) return res;
+    const answer = (await res.json()) as Answer;
+    change(answer);
+    return Response.json(answer, { status: res.status });
+  };
+}
+
+test(
+  "a refused push of a closure the bound principal holds is adopted with its deletion stamp",
+  () =>
+    archivedOnBothUnpulled("pushed closure: archived on both", async (card) => {
+      await closuresJudgedHere(card);
+      expect([closureOn(card).sync_state, closureStamp(replica, card)]).toEqual(["clean", "2001-01-01 00:00:00"]);
+    }),
+  SLOW
+);
+
+const UNTRUSTED_REFUSALS: [string, (answer: Answer) => void][] = [
+  ["from another broker", (answer) => void (answer.broker_id = OTHER_BROKER)],
+  ["naming no broker", (answer) => void delete answer.broker_id],
+  ["stating no reason", (answer) => void delete answer.reason],
+  ["carrying another card", (answer) => void (answer.item.id = randomUUID())],
+  ["carrying a card of another project", (answer) => void (answer.item.project_key = "github.com/vocsap/somewhere-else")],
+  ["carrying a deletion stamp that is no date", (answer) => void (answer.item.deleted_at = 5)],
+];
+
+test.each(UNTRUSTED_REFUSALS)(
+  "a refused push answered %s is not taken for a closure, the contents being equal",
+  (name, change) =>
+    archivedOnBothUnpulled(
+      `pushed closure: ${name}`,
+      async (card) => {
+        await closuresJudgedHere(card);
+        expect(closureOn(card).sync_state).toBe("conflict");
+      },
+      (card) => onPushAnswer(card, change)
+    ),
+  SLOW
+);
+
+test(
+  "a refused push of a closure is not adopted over a card edited in flight, nor over one locked on the principal",
+  async () => {
+    await archivedOnBothUnpulled(
+      "pushed closure: edited in flight",
+      async (card) => {
+        await closuresJudgedHere(card);
+        expect(closureOn(card).sync_state, "the edit made in flight is not lost").toBe("conflict");
+      },
+      (card) =>
+        onPushAnswer(card, () => sql(replica, "UPDATE roadmap_items SET description = 'edited in flight' WHERE id = ?", card))
+    );
+    await archivedOnBothUnpulled(
+      "pushed closure: locked on the principal",
+      async (card) => {
+        await closuresJudgedHere(card);
+        expect(closureOn(card).sync_state, "a lock refusal is never taken for a closure").toBe("conflict");
+      },
+      (card) =>
+        sql(
+          upstream,
+          `UPDATE roadmap_items SET locked = 1, locked_by = 'upstream-worker', locked_group = 'upstream-group',
+             locked_at = datetime('now'), lock_parked_at = datetime('now'), lock_parked_by = 'upstream-worker' WHERE id = ?`,
+          card
+        )
+    );
+  },
+  SLOW
+);
+
+test(
+  "a content push meant for another broker is refused by the principal and leaves the card pending over its base",
+  async () => {
+    const refusals: Answer[] = [];
+    const [card] = (await pulledCards("pushed to a principal it does not mean")) as [string];
+    const base = closureOn(card).sync_base_rev;
+    try {
+      contentPush = async (request, forward) => {
+        if (request.item.id !== card) return forward(request);
+        const res = await forward({ ...request, expected_broker_id: OTHER_BROKER });
+        refusals.push((await res.clone().json()) as Answer);
+        return res;
+      };
+      sql(replica, "UPDATE roadmap_items SET status = 'done' WHERE id = ?", card);
+      await until("the replica pushes the card", () => refusals.length > 0);
+      await furtherPulls(2);
+
+      expect(refusals[0]).toMatchObject({ code: "lot_broker_mismatch", broker_id: upstreamBrokerId });
+      expect(closureOn(card)).toEqual({ sync_state: "clean", sync_dirty: 1, sync_remote: null, sync_base_rev: base });
+      expect(rows(upstream, "SELECT status FROM roadmap_items WHERE id = ?", card)).not.toEqual([{ status: "done" }]);
+    } finally {
+      contentPush = null;
+      sql(replica, "UPDATE roadmap_items SET sync_dirty = 0 WHERE id = ?", card);
     }
   },
   SLOW

@@ -6535,3 +6535,122 @@ test("a replica purges no closed lot, however old", async () => {
     sqlOn(replica, "DELETE FROM roadmap_lots WHERE id = 'lot-long-closed'");
   }
 });
+
+// --- A card closed on both sides ---
+
+function closureRow(broker: TestBroker, id: string) {
+  const db = openBrokerDb(broker.dbPath, { readonly: true });
+  try {
+    return db
+      .query("SELECT status, sync_state, sync_dirty, sync_remote, sync_base_rev, content_rev, deleted_at FROM roadmap_items WHERE id = ?")
+      .get(id) as {
+      status: string;
+      sync_state: string;
+      sync_dirty: number;
+      sync_remote: string | null;
+      sync_base_rev: number | null;
+      content_rev: number;
+      deleted_at: string | null;
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/** Waits for the replica to have judged each closure: taken with nothing left to push, or parked. */
+const closuresJudged = (...cards: RoadmapItem[]) =>
+  pollUntil("the replica judges every closure", 20_000, async () => {
+    const rowsHere = cards.map((card) => closureRow(replica, card.id));
+    return { done: rowsHere.every((row) => row.sync_state === "conflict" || row.sync_dirty === 0), value: rowsHere };
+  });
+
+async function archiveOn(broker: TestBroker, id: string, by: string): Promise<void> {
+  expect((await post(`${broker.url}/roadmap/archive`, { id, by })).status).toBe(200);
+}
+
+async function takeUpstream(cards: RoadmapItem[]): Promise<void> {
+  const parked = await conflictIds();
+  for (const card of cards.filter((c) => parked.includes(c.id))) {
+    expect((await post(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id: card.id, choice: "remote" }))).status).toBe(200);
+  }
+}
+
+test("a card closed here as the upstream closed it is taken by the pull with no conflict, whatever the two deletion stamps", async () => {
+  const born = (title: string) => createOn(upstream, { by: "agent-upstream", title });
+  const same = await born("closed twice: same");
+  const stamped = await born("closed twice: archived");
+  const described = await born("closed twice: described apart");
+  const otherwise = await born("closed twice: done here, archived there");
+  const open = await born("closed twice: not closed at all");
+  const cards = [same, stamped, described, otherwise, open];
+  for (const card of cards) await waitForItem("the card reaches the replica", replica, card.id, (i) => i.title === card.title);
+  sqlOn(replica, "INSERT INTO roadmap_card_lot_bases (card_id, project_key, lot_id, base) VALUES (?, ?, 'lot-closed-twice', NULL)", same.id, PK);
+
+  await goOffline();
+  // The push is held back: what the replica makes of these rows is the pull's alone.
+  pushSuppressed = true;
+  try {
+    for (const card of [same, described, otherwise]) await createOn(replica, { id: card.id, by: "agent-local", status: "done" });
+    for (const card of [same, described]) await createOn(upstream, { id: card.id, by: "agent-upstream", status: "done" });
+    await createOn(upstream, { id: described.id, by: "agent-upstream", description: "only there" });
+    await archiveOn(replica, stamped.id, "agent-local");
+    await archiveOn(upstream, stamped.id, "agent-upstream");
+    sqlOn(upstream, "UPDATE roadmap_items SET deleted_at = '2001-01-01 00:00:00' WHERE id = ?", stamped.id);
+    await archiveOn(upstream, otherwise.id, "agent-upstream");
+    await createOn(replica, { id: open.id, by: "agent-local", description: "the same words" });
+    await createOn(upstream, { id: open.id, by: "agent-upstream", description: "the same words" });
+
+    upstreamBlocked = false;
+    await closuresJudged(...cards);
+
+    const taken = (card: RoadmapItem) => {
+      const row = closureRow(replica, card.id);
+      return [row.status, row.sync_state, row.sync_dirty, row.sync_remote, row.sync_base_rev];
+    };
+    expect(taken(same)).toEqual(["done", "clean", 0, null, closureRow(upstream, same.id).content_rev]);
+    expect(taken(stamped)).toEqual(["archived", "clean", 0, null, closureRow(upstream, stamped.id).content_rev]);
+    expect(closureRow(replica, stamped.id).deleted_at, "the upstream stamp is taken").toBe("2001-01-01 00:00:00");
+    expect(
+      [described, otherwise, open].map((card) => closureRow(replica, card.id).sync_state),
+      "described apart, closed two ways, or not closed"
+    ).toEqual(["conflict", "conflict", "conflict"]);
+    const db = openBrokerDb(replica.dbPath, { readonly: true });
+    try {
+      expect(db.query("SELECT 1 FROM roadmap_card_lot_bases WHERE card_id = ?").all(same.id), "no frozen lot base stays").toEqual([]);
+    } finally {
+      db.close();
+    }
+
+    await createOn(upstream, { id: described.id, by: "agent-upstream", description: "" });
+    await pollUntil("the parked card hears the upstream again", 20_000, async () => {
+      const stored = closureRow(replica, described.id).sync_remote;
+      return { done: (JSON.parse(stored ?? "{}") as { description?: string }).description === "", value: stored };
+    });
+    expect(closureRow(replica, described.id).sync_state, "a conflict already parked is left to the operator").toBe("conflict");
+  } finally {
+    upstreamBlocked = false;
+    pushSuppressed = false;
+    await goOnline();
+    await takeUpstream(cards);
+  }
+}, 90_000);
+
+test("a replica bound to no broker never takes a refused push for a closure, the contents being equal", async () => {
+  const card = await createOn(upstream, { by: "agent-upstream", title: "pushed closure: no bound broker" });
+  await waitForItem("the card reaches the replica", replica, card.id, (i) => i.title === card.title);
+  await waitPasses(2);
+
+  // The pull brings nothing: the replica learns of the upstream from the refusal of its push alone.
+  pullDropRows = true;
+  try {
+    await createOn(upstream, { id: card.id, by: "agent-upstream", status: "done" });
+    await createOn(replica, { id: card.id, by: "agent-local", status: "done" });
+    await closuresJudged(card);
+
+    expect(closureRow(replica, card.id).sync_state, "nothing says which broker answered").toBe("conflict");
+  } finally {
+    pullDropRows = false;
+    await waitPasses(2);
+    await takeUpstream([card]);
+  }
+}, 90_000);

@@ -67,6 +67,17 @@ export function contentEquals(a: RoadmapSyncContent, b: RoadmapSyncContent): boo
 }
 
 /**
+ * Both sides closed the card the same way, which leaves nothing to arbitrate. Each broker stamps a deletion
+ * with its own clock, so `deleted_at` is compared on being set.
+ */
+export function isConvergedClosure(local: RoadmapSyncContent, remote: RoadmapSyncContent): boolean {
+  if (local.status !== "done" && local.status !== "archived") return false;
+  return ROADMAP_SYNC_CONTENT_FIELDS.every((field) =>
+    field === "deleted_at" ? (local.deleted_at === null) === (remote.deleted_at === null) : fieldEquals(field, local, remote)
+  );
+}
+
+/**
  * The one divergence a replica resolves without asking: the upstream content
  * differs from the merge base by nothing but `status` going from 'in_progress'
  * back to 'planned' -- what the stale-lock sweep does to a card whose owner

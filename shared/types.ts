@@ -900,7 +900,7 @@ export interface RoadmapSyncLotBase {
   base: LotBase | null;
 }
 
-export interface RoadmapSyncPushRequest {
+export interface RoadmapSyncPushRequest extends RoadmapSyncTarget {
   replica_id: string;
   item: RoadmapSyncPushItem;
   /** Upstream `content_rev` the replica's copy derives from; null for a card the upstream has never seen. */
@@ -934,6 +934,8 @@ export interface RoadmapSyncPushConflict {
   /** 'coordination': a change of work on a card of a named lot names a lot structure other than the upstream's, or none. */
   reason: "content" | "locked_upstream" | "missing" | "coordination";
   item: RoadmapSyncRow | null;
+  /** This broker, answered to a request that named the broker it meant. */
+  broker_id?: string;
 }
 
 /**

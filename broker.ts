@@ -271,6 +271,7 @@ import {
 } from "./shared/roadmap-content-date.ts";
 import {
   contentEquals,
+  isConvergedClosure,
   isSweepOnlyStatusChange,
   mergeReopen,
   parseSyncContent,
@@ -11819,7 +11820,7 @@ function handleRoadmapSyncFacts(
 type SyncPushResult =
   | { ok: true; response: RoadmapSyncPushResponse }
   | { ok: false; conflict: RoadmapSyncPushConflict }
-  | { error: string; status: number; code?: "lot_directive" };
+  | { error: string; status: number; code?: "lot_directive" | "lot_broker_mismatch" };
 
 /**
  * Validates the pushed card the way /roadmap/upsert validates a body: the
@@ -12247,6 +12248,8 @@ function handleRoadmapSyncPush(body: RoadmapSyncPushRequest): SyncPushResult {
   if (notAnUpstream) return notAnUpstream;
   const unauthenticated = requireBrokerToken("/roadmap/sync/push");
   if (unauthenticated) return unauthenticated;
+  const misdirected = refuseOtherBroker("/roadmap/sync/push", body.expected_broker_id);
+  if (misdirected) return misdirected;
   const replicaId = syncReplicaId(body.replica_id);
   if (typeof replicaId !== "string") return replicaId;
   let expected: number | null = null;
@@ -14244,6 +14247,10 @@ function parseSyncRemote(id: string, raw: string | null): RoadmapSyncRow | null 
     log.error(`roadmap sync: card ${id} has a stored upstream row missing content fields`);
     return null;
   }
+  if (content.deleted_at !== null && typeof content.deleted_at !== "string") {
+    log.error(`roadmap sync: card ${id} has a stored upstream row with a deleted_at that is no date`);
+    return null;
+  }
   return {
     id: record.id,
     project_key: storedText(record.project_key),
@@ -14768,9 +14775,12 @@ function applyPulledRow(remote: RoadmapSyncRow, takesPlaces: boolean): boolean {
   const remoteRank = upstreamRank(remote);
   const queueReplaced = local.queue !== null && local.queue !== remoteRank;
   const syncBaseContent = local.sync_base === null ? null : parseSyncContent(local.sync_base);
-  const dirty =
+  const changedHere =
     local.sync_dirty === 1 &&
     (syncBaseContent === null || !contentEquals(pickSyncContent(rowToRoadmapItem(local)), syncBaseContent));
+  // A card closed here as the bound upstream closed it takes the row as an unchanged one would.
+  const converged = takesPlaces && changedHere && isConvergedClosure(pickSyncContent(rowToRoadmapItem(local)), content);
+  const dirty = changedHere && !converged;
   const echoedQueue = pushedQueueEcho.get(remote.id);
   pushedQueueEcho.delete(remote.id);
   const queuePending =
@@ -14852,6 +14862,7 @@ function applyPulledRow(remote: RoadmapSyncRow, takesPlaces: boolean): boolean {
          sync_state = 'clean', sync_remote = NULL WHERE id = ?`,
       [remote.content_rev, contentJson, queuePending ? 1 : 0, remote.id]
     );
+    if (converged) db.run("DELETE FROM roadmap_card_lot_bases WHERE card_id = ?", [remote.id]);
   } else if (local.sync_base_rev !== null && local.sync_base_rev === remote.content_rev) {
     // Dirty here, untouched there: the local edit stands and will be pushed.
   } else if (
@@ -17349,10 +17360,14 @@ async function syncPushPass(): Promise<void> {
       ...content,
     };
     const lotBase = frozenCardLotBase(row.id);
-    const res = await upstreamPost<RoadmapSyncPushResponse | RoadmapSyncPushConflict>(
-      "/roadmap/sync/push",
-      { replica_id: REPLICA_ID, item, expected_content_rev: row.sync_base_rev, ...(lotBase ? { lot_base: lotBase } : {}) }
-    );
+    const request: RoadmapSyncPushRequest = {
+      replica_id: REPLICA_ID,
+      ...expectedUpstream(),
+      item,
+      expected_content_rev: row.sync_base_rev,
+      ...(lotBase ? { lot_base: lotBase } : {}),
+    };
+    const res = await upstreamPost<RoadmapSyncPushResponse | RoadmapSyncPushConflict>("/roadmap/sync/push", request);
     if (res.status === 200) {
       clearRefusedPush(row.id);
       // A terminal card has its rank cleared upstream, covered by a mutation or
@@ -17377,12 +17392,15 @@ async function syncPushPass(): Promise<void> {
       });
       continue;
     }
-    if (res.status === 409) {
+    // Another broker refusing a request not meant for it says nothing about the card: no divergence.
+    if (res.status === 409 && (Object(res.body) as { code?: unknown }).code !== "lot_broker_mismatch") {
       clearRefusedPush(row.id);
       const conflict = res.body as RoadmapSyncPushConflict;
       // An upstream that does not send a reason says nothing beyond the 409;
       // 'content' is the safest reading of it, since it never widens the
       // auto-resolution.
+      // Only a content refusal the upstream states can be a closure it holds: an unnamed one may be a lock's.
+      if (conflict?.reason === "content" && conflict.item && adoptConvergedPush(row, request, conflict)) continue;
       recordPushDivergence(row, conflict?.item ?? null, conflict?.reason ?? "content");
       continue;
     }
@@ -17476,6 +17494,40 @@ function settleCardLotBases(projectKey: string, cardId: string, sent: RoadmapSyn
     "DELETE FROM roadmap_card_lot_bases WHERE card_id = ? AND EXISTS (SELECT 1 FROM roadmap_items WHERE id = ? AND sync_dirty = 0)",
     [cardId, cardId]
   );
+}
+
+/**
+ * Adopts the upstream row of a refused push when it closed the card as it is closed here, and says whether it
+ * did. Only the bound broker can say it holds a closure, so a replica bound to none adopts nothing. The card is
+ * read again: the one pushed is older than the answer.
+ */
+function adoptConvergedPush(pushed: RoadmapRow, request: RoadmapSyncPushRequest, conflict: RoadmapSyncPushConflict): boolean {
+  if (request.expected_broker_id === undefined || !answersFor(request, conflict)) return false;
+  // Until a whole reading of the bound upstream, the rows here may be another broker's.
+  if (syncMetaGet("lot_foreign_rows") === "1") return false;
+  const id = pushed.id;
+  const current = getRoadmapRow(id);
+  const remote = parseSyncRemote(id, JSON.stringify(conflict.item));
+  if (!current || !remote || remote.id !== id || remote.project_key !== pushed.project_key) return false;
+  const here = pickSyncContent(rowToRoadmapItem(current));
+  const there = pickSyncContent(remote);
+  if (!isConvergedClosure(here, there)) return false;
+  const writeRefusal = withApplying((): string | null => {
+    // The deletion stamps may differ: the upstream one is taken, so that both sides then compare equal.
+    if (!contentEquals(here, there)) {
+      const refused = writeSyncContent(id, there, remote.content_updated_at, localAuthor(remote.updated_by), remote.updated_at);
+      if (refused) return refused;
+    }
+    clearSyncConflict(id, remote, false);
+    db.run("DELETE FROM roadmap_card_lot_bases WHERE card_id = ?", [id]);
+    return null;
+  });
+  if (writeRefusal) {
+    log.warn(`roadmap sync: the closure of card ${id} the upstream holds cannot be taken, ${writeRefusal}`);
+    return false;
+  }
+  log.info(`roadmap sync: card ${id} is closed upstream as it is here, nothing to arbitrate`);
+  return true;
 }
 
 /**
@@ -22520,12 +22572,12 @@ const server = Bun.serve<WsData>({
           }
           const result = handleRoadmapSyncPush(body as RoadmapSyncPushRequest);
           if ("error" in result) {
-            return Response.json({ error: result.error, code: result.code }, { status: result.status });
+            return namedAnswer(body, { error: result.error, code: result.code }, result.status);
           }
           // A refused push is not a request error: the body carries the
           // upstream row the replica needs to arbitrate against.
-          if (!result.ok) return Response.json(result.conflict, { status: 409 });
-          return Response.json(result.response);
+          if (!result.ok) return namedAnswer(body, result.conflict, 409);
+          return namedAnswer(body, result.response);
         }
         case "/roadmap/sync/resolve-relayed": {
           const settled = handleRoadmapSyncLotRelay(Object(body) as RoadmapSyncLotRelayRequest);

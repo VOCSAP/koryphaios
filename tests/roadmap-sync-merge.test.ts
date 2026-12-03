@@ -5,6 +5,7 @@
 import { test, expect } from "bun:test";
 import {
   contentEquals,
+  isConvergedClosure,
   isSweepOnlyStatusChange,
   mergeReopen,
   parseSyncContent,
@@ -49,6 +50,42 @@ test("contentEquals compares list fields element-wise, not by reference", () => 
   expect(contentEquals(content({ tags: ["a", "b"] }), content({ tags: ["a", "b"] }))).toBe(true);
   expect(contentEquals(content({ tags: ["a", "b"] }), content({ tags: ["b", "a"] }))).toBe(false);
   expect(contentEquals(content(), content({ inactive: true }))).toBe(false);
+});
+
+test("a closure converges on the same closed status, each side's deletion stamp compared on being set", () => {
+  const archived = (deleted_at: string | null) => content({ status: "archived", deleted_at });
+
+  expect(isConvergedClosure(content({ status: "done" }), content({ status: "done" }))).toBe(true);
+  expect(isConvergedClosure(archived("2026-01-01 10:00:00"), archived("2026-01-01 10:00:02"))).toBe(true);
+  expect(isConvergedClosure(archived("2026-01-01 10:00:00"), archived(null)), "one side not deleted").toBe(false);
+  expect(isConvergedClosure(content({ status: "done" }), archived(null)), "closed two ways").toBe(false);
+  for (const status of ["idea", "planned", "in_progress"] as const) {
+    expect(isConvergedClosure(content({ status }), content({ status })), `${status} closes nothing`).toBe(false);
+  }
+});
+
+test("a closure differing by any content field converges on nothing", () => {
+  const done = content({ status: "done" });
+  const other = content({
+    kind: "bug",
+    title: "other",
+    description: "other",
+    rationale: "other",
+    context: "other",
+    priority: "must",
+    value: "high",
+    effort: "high",
+    status: "archived",
+    triage: "needs-info",
+    tags: ["b"],
+    depends_on: ["c"],
+    deleted_at: "2026-01-01 10:00:00",
+    directive: "clear",
+    target_peer_ids: ["peer"],
+    inactive: true,
+  });
+
+  expect(ROADMAP_SYNC_CONTENT_FIELDS.filter((field) => isConvergedClosure(done, { ...done, [field]: other[field] }))).toEqual([]);
 });
 
 test("merge_reopen: a field only the local side changed keeps the local value", () => {
