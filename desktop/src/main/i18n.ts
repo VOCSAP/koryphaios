@@ -1245,6 +1245,7 @@ export const EN_DEFAULTS: Record<string, string> = {
   'roadmap.lot.doneElsewhere.doneHint': 'Done upstream, still open here: the lot still treats it as open.',
   'roadmap.lot.doneElsewhere.archived': 'Archived elsewhere',
   'roadmap.lot.doneElsewhere.archivedHint': 'Archived upstream, still open here: the lot still treats it as open.',
+  'roadmap.lot.doneElsewhere.offLane': 'Finished elsewhere, neither queued nor sent ({count})',
   'roadmap.lot.branches.awaiting': 'Waiting on facts ({count})',
   'roadmap.lot.branches.awaitingHint': 'These executions rest on facts this broker does not hold: nothing can be confirmed, and no send of the lot goes.',
   'roadmap.lot.branches.unconfirmed': 'Run elsewhere, unconfirmed ({count})',

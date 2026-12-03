@@ -4,7 +4,7 @@
 // persisted, so the lane can never drift from the shared roadmap. No
 // electron/node imports: the renderer draws with it and bun tests it.
 
-import type { RoadmapItem, RoadmapLotQueuedCard } from './types'
+import type { RoadmapItem, RoadmapLotDoneElsewhere, RoadmapLotOpenSend, RoadmapLotQueuedCard } from './types'
 
 export const WF_NODE_W = 200
 export const WF_NODE_H = 84
@@ -143,6 +143,15 @@ export function laneItems(items: RoadmapItem[], lotId: string = WF_DEFAULT_LOT_I
     return la !== lb ? (la < lb ? -1 : 1) : compareById(a, b)
   })
   return [...heads, ...queuedItems(members)]
+}
+
+export function doneElsewhereOffLane(
+  done: readonly RoadmapLotDoneElsewhere[],
+  lane: readonly RoadmapItem[],
+  sends: readonly RoadmapLotOpenSend[]
+): RoadmapLotDoneElsewhere[] {
+  const mentioned = new Set([...lane.map((i) => i.id), ...sends.map((s) => s.card_id)])
+  return done.filter((c) => !mentioned.has(c.card_id))
 }
 
 export interface LanePos {

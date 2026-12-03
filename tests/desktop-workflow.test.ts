@@ -9,6 +9,7 @@ import {
   compareById,
   dependsRelated,
   dependsWouldCycle,
+  doneElsewhereOffLane,
   enqueueClosure,
   initialLaneHeight,
   insertAt,
@@ -122,6 +123,13 @@ test('laneItems: two locked heads with the same locked_at are broken by id', () 
     item('headA', { status: 'in_progress', locked: true, locked_by: 'p', locked_at: '2026-01-01' })
   ]
   expect(laneItems(items).map((i) => i.id)).toEqual(['headA', 'headZ'])
+})
+
+test('doneElsewhereOffLane: keeps the cards that have neither a lane node nor an open send', () => {
+  const lane = laneItems([item('queued', { queue: 1 }), item('head', { status: 'in_progress', locked: true })])
+  const send = { card_id: 'sent', epoch: 1, mode: 'wave', target_peer_id: 'p', sent_at: '2026-01-01', claimed_at: null, own: true } as const
+  const done = ['queued', 'neither', 'head', 'sent', 'unheld'].map((card_id) => ({ card_id, status: 'done' as const }))
+  expect(doneElsewhereOffLane(done, lane, [send]).map((c) => c.card_id)).toEqual(['neither', 'unheld'])
 })
 
 test('layoutLane: a dependency-free queue renders as a flat left-to-right chain', () => {

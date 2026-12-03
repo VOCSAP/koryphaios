@@ -1027,6 +1027,7 @@
   "roadmap.lot.doneElsewhere.doneHint": "Terminée en amont, encore ouverte ici : le lot la traite toujours comme ouverte.",
   "roadmap.lot.doneElsewhere.archived": "Archivée ailleurs",
   "roadmap.lot.doneElsewhere.archivedHint": "Archivée en amont, encore ouverte ici : le lot la traite toujours comme ouverte.",
+  "roadmap.lot.doneElsewhere.offLane": "Terminées ailleurs, ni en file ni envoyées ({count})",
   "roadmap.lot.branches.awaiting": "En attente de faits ({count})",
   "roadmap.lot.branches.awaitingHint": "Ces exécutions reposent sur des faits que ce broker ne détient pas : rien ne peut être confirmé et aucun envoi du lot ne part.",
   "roadmap.lot.branches.unconfirmed": "Ailleurs, non confirmées ({count})",

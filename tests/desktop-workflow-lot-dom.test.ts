@@ -396,13 +396,43 @@ test("the line of a send whose card is done elsewhere says which way, and keeps 
   expect(fake.calls.filter((c) => c[0] === "roadmapLotRemoveSend")).toEqual([["roadmapLotRemoveSend", "L1", 5, "x"]]);
 });
 
-test("a card neither queued nor sent is badged once its lot is shown", async () => {
+const offLaneLines = (): [string | null | undefined, string | undefined][] =>
+  [...container.querySelectorAll(".h-band .wf-elsewhere-list .wf-send")].map((line) => [
+    line.querySelector(".wf-send-title")!.textContent,
+    line.querySelector(".wf-elsewhere")?.textContent?.trim(),
+  ]);
+
+test("a card finished upstream that is neither queued nor sent is listed in the shown lot's band, with nothing to do", async () => {
   fake.state = { ...fake.state, done_elsewhere: [{ card_id: "y", status: "archived" }] };
+  fakeUseDeck.setState({ dict: { "roadmap.lot.doneElsewhere.offLane": "off lane {count}" } });
   await mount();
-  const badge = (): string => container.querySelector(".h-node-y")!.textContent ?? "";
-  expect(badge()).toBe("");
+  expect(offLaneLines()).toEqual([]);
   await selectLot("L1 name");
-  expect(badge()).toContain("roadmap.lot.doneElsewhere.archived");
+  expect(offLaneLines()).toEqual([["y title", "roadmap.lot.doneElsewhere.archived"]]);
+  expect(container.querySelector(".h-band .wf-sends-head")!.textContent).toBe("off lane 1");
+  expect(container.querySelectorAll(".h-band button")).toHaveLength(0);
+  expect(fake.calls.filter((c) => c[0] !== "roadmapLotState")).toEqual([]);
+});
+
+test("a card finished upstream that the lane draws or an open send names is not listed a second time", async () => {
+  const items = [
+    card("x", { lot_id: "L1" }),
+    card("y", { lot_id: "L1" }),
+    card("held", { lot_id: "L1", status: "in_progress", locked: true }),
+    card("sent", { lot_id: "L1" }),
+    card("stale", { lot_id: "L1", queue: 4 }),
+  ];
+  fake.state = {
+    ...fake.state,
+    execution: EXECUTION_HERE,
+    queue: [{ card_id: "x", queue: 1, content_rev: 1, dispatch_state_tag: "t" }],
+    open_sends: [sendTo("sent", true)],
+    done_elsewhere: ["x", "y", "held", "sent", "stale"].map((card_id) => ({ card_id, status: "done" as const })),
+  };
+  await mount(items);
+  await selectLot("L1 name");
+  expect(offLaneLines().map((line) => line[0])).toEqual(["y title", "stale title"]);
+  expect(container.querySelectorAll(".h-band .wf-elsewhere")).toHaveLength(3);
 });
 
 test("a card finished upstream shows at the next board refresh, though no card changed here", async () => {

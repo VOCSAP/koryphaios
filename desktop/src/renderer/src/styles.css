@@ -6644,6 +6644,12 @@ body:has(.rm-modal) .rm-conflict-modal {
   list-style: none;
 }
 
+/* A whole lot can be finished upstream: the list scrolls so the lane keeps its height. */
+.wf-elsewhere-list {
+  max-height: 96px;
+  overflow-y: auto;
+}
+
 .wf-send {
   display: flex;
   align-items: center;

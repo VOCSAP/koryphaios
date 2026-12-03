@@ -12,6 +12,8 @@ import type {
 } from '@shared/types'
 import {
   buildAppendToQueue,
+  doneElsewhereOffLane,
+  laneItems,
   lotQueueSource,
   WF_DEFAULT_LOT_ID,
   type QueueSource
@@ -554,7 +556,7 @@ export function useLotLane({
   }
 
   const sends = named ? (state?.open_sends ?? []) : []
-  const band =
+  const sendBand =
     sends.length > 0 ? (
       <div className="wf-sends">
         <span className="wf-sends-head">
@@ -586,6 +588,30 @@ export function useLotLane({
           ))}
         </ul>
       </div>
+    ) : null
+
+  const offLane = doneElsewhereOffLane(state?.done_elsewhere ?? [], laneItems(source.all, lotId), sends)
+  const offLaneBand =
+    offLane.length > 0 ? (
+      <div className="wf-sends">
+        <span className="wf-sends-head">{t('roadmap.lot.doneElsewhere.offLane', { count: offLane.length })}</span>
+        <ul className="wf-sends-list wf-elsewhere-list">
+          {offLane.map((c) => (
+            <li key={c.card_id} className="wf-send">
+              <span className="wf-send-title">{titleOf(c.card_id)}</span>
+              {elsewhereBadge(c.card_id)}
+            </li>
+          ))}
+        </ul>
+      </div>
+    ) : null
+
+  const band =
+    sendBand || offLaneBand ? (
+      <>
+        {sendBand}
+        {offLaneBand}
+      </>
     ) : null
 
   const moveItems = (item: RoadmapItem): ContextMenuEntry[] => {
