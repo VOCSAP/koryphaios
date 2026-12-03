@@ -68,6 +68,7 @@ import {
   setRoadmapRequestTimeout,
   fetchLotExecutionState,
   LOT_BRANCH_LIST_MAX,
+  LOT_DONE_ELSEWHERE_MAX,
   invalidateRoadmapSigner,
   resetRoadmapSigner,
   listRoadmap,
@@ -1366,6 +1367,93 @@ test("fetchLotExecutionState keeps an execution reference as long as the id gram
 test("fetchLotExecutionState keeps no branches a broker did not tell", async () => {
   const { answer } = await readRegisterFrom(REGISTER_ANSWER);
   expect(answer).not.toHaveProperty("branches");
+});
+
+const doneCards = (count: number) => Array.from({ length: count }, (_, i) => ({ card_id: `card-${i}`, status: "done" }));
+const GOOD_DONE = { card_id: "card-a", status: "done" };
+
+test("fetchLotExecutionState keeps the cards a replica says are done or archived elsewhere", async () => {
+  const told = [{ ...GOOD_DONE, title: "dropped" }, { card_id: "r".repeat(64), status: "archived" }];
+  const { answer } = await readRegisterFrom({ ...REGISTER_ANSWER, done_elsewhere: told });
+  expect(answer as unknown).toEqual({ ...REGISTER_ANSWER, done_elsewhere: [GOOD_DONE, told[1]] });
+});
+
+test("fetchLotExecutionState keeps no list of cards done elsewhere a broker did not tell", async () => {
+  const { answer } = await readRegisterFrom(REGISTER_ANSWER);
+  expect(answer).not.toHaveProperty("done_elsewhere");
+});
+
+test.each([LOT_DONE_ELSEWHERE_MAX, LOT_DONE_ELSEWHERE_MAX + 1])("fetchLotExecutionState keeps at most the bound of %i cards done elsewhere", async (count) => {
+  const told = doneCards(count);
+  const { answer } = await readRegisterFrom({ ...REGISTER_ANSWER, done_elsewhere: told });
+  expect((answer as { done_elsewhere: unknown }).done_elsewhere).toEqual(told.slice(0, LOT_DONE_ELSEWHERE_MAX));
+});
+
+test.each<[string, unknown]>([
+  ["a null", null],
+  ["an object", { 0: GOOD_DONE }],
+  ["a text", "card-a"],
+  ["an entry that is no object", [GOOD_DONE, null]],
+  ["a card id outside the grammar", [GOOD_DONE, { card_id: "card b", status: "done" }]],
+  ["a card id of 65 characters", [GOOD_DONE, { card_id: "r".repeat(65), status: "done" }]],
+  ["a numeric card id", [GOOD_DONE, { card_id: 7, status: "done" }]],
+  ["a card still open upstream", [GOOD_DONE, { card_id: "card-b", status: "in_progress" }]],
+  ["an entry with no status", [GOOD_DONE, { card_id: "card-b" }]],
+  ["a bad entry past the bound", [...doneCards(LOT_DONE_ELSEWHERE_MAX + 1), { card_id: "x y", status: "done" }]]
+])("fetchLotExecutionState drops a done-elsewhere list made of %s and still reads the lot", async (_name, done_elsewhere) => {
+  const { answer } = await readRegisterFrom({ ...REGISTER_ANSWER, done_elsewhere });
+  expect(answer as unknown).toEqual(REGISTER_ANSWER);
+  expect(answer).not.toHaveProperty("done_elsewhere");
+});
+
+async function withDoneElsewhereReads(
+  run: (read: (lot: string, list: unknown, project?: string) => Promise<number>, traces: string[]) => Promise<void>
+): Promise<void> {
+  const told = new Map<string, unknown>();
+  const stub = Bun.serve({
+    port: 0,
+    fetch: async (req) => {
+      const { lot_id } = (await req.json()) as { lot_id: string };
+      return Response.json({ ...REGISTER_ANSWER, lot_id, done_elsewhere: told.get(lot_id) });
+    }
+  });
+  const traces = listenToRoadmapTraces();
+  try {
+    await run(async (lot, list, project = "p") => {
+      told.set(lot, list);
+      await fetchLotExecutionState({ url: `http://127.0.0.1:${stub.port}`, token: null }, project, lot);
+      return traces.length;
+    }, traces);
+  } finally {
+    onDeckError(() => {});
+    stub.stop(true);
+  }
+}
+
+test("an unreadable list of cards done elsewhere is traced once per lot, and again after that lot read cleanly", async () => {
+  await withDoneElsewhereReads(async (read, traces) => {
+    expect(await read("lot-told-a", "bad")).toBe(1);
+    expect(traces[0]).toContain("lot lot-told-a");
+    expect(await read("lot-told-b", [GOOD_DONE])).toBe(1);
+    expect(await read("lot-told-a", "bad")).toBe(1);
+    expect(await read("lot-told-b", "bad")).toBe(2);
+    expect(await read("lot-told-a", [GOOD_DONE])).toBe(2);
+    expect(await read("lot-told-a", "bad")).toBe(3);
+    expect(await read("lot-told-a", undefined)).toBe(3);
+    expect(await read("lot-told-a", "bad")).toBe(4);
+    expect(await read("lot-told-a", [])).toBe(4);
+    expect(await read("lot-told-a", "bad")).toBe(5);
+  });
+});
+
+test("the same lot id unreadable in two projects is traced for each, and a clean read of one re-arms that one alone", async () => {
+  await withDoneElsewhereReads(async (read) => {
+    expect(await read("lot-shared", "bad", "project-one")).toBe(1);
+    expect(await read("lot-shared", "bad", "project-two")).toBe(2);
+    expect(await read("lot-shared", [], "project-two")).toBe(2);
+    expect(await read("lot-shared", "bad", "project-one")).toBe(2);
+    expect(await read("lot-shared", "bad", "project-two")).toBe(3);
+  });
 });
 
 test.each<[string, unknown]>([

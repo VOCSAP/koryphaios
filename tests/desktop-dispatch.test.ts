@@ -3579,6 +3579,7 @@ function lotWorld(readTimeoutMs?: number) {
     cards: [NAMED_FIRST, NAMED_SECOND, OLD_SEND] as RoadmapItem[],
     capable: true,
     branches: undefined as RoadmapLotExecutionStateResponse["branches"],
+    doneElsewhere: undefined as RoadmapLotExecutionStateResponse["done_elsewhere"],
     failure: null as Error | null,
     gate: null as Promise<void> | null,
     onRead: () => {}
@@ -3590,7 +3591,8 @@ function lotWorld(readTimeoutMs?: number) {
           execution: broker.execution,
           open_sends: [...broker.open],
           queue: [...broker.queue],
-          ...(broker.branches ? { branches: broker.branches } : {})
+          ...(broker.branches ? { branches: broker.branches } : {}),
+          ...(broker.doneElsewhere ? { done_elsewhere: broker.doneElsewhere } : {})
         })
       : lotState({ lot_id: lotId, queue: [] });
   const list = async () => broker.cards.map((c) => ({ ...c }));
@@ -3695,6 +3697,24 @@ test("a lot started by hand advances one wave at a time, waiting on a send nobod
   w.settle(FIRST_ID);
   await w.watcher.tick();
   expect(w.log.sent).toEqual([FIRST_ID, SECOND_ID]);
+  await w.watcher.tick();
+  expect(w.log.sent).toEqual([FIRST_ID, SECOND_ID]);
+});
+
+test.each<[string, "done" | "archived", 0 | 1]>([
+  ["its card done", "done", 0],
+  ["its card archived", "archived", 0],
+  ["another card done", "done", 1]
+])("a send still holds the lot until it is settled here when the upstream holds %s", async (_name, status, listed) => {
+  const w = lotWorld();
+  await w.dispatcher.dispatch(true, LOT);
+  await w.watcher.tick();
+  w.broker.doneElsewhere = [{ card_id: [FIRST_ID, SECOND_ID][listed]!, status }];
+  await w.watcher.tick();
+  await w.watcher.tick();
+  expect(w.log.sent).toEqual([FIRST_ID]);
+  expect(w.broker.open.map((s) => s.card_id)).toEqual([FIRST_ID]);
+  w.settle(FIRST_ID);
   await w.watcher.tick();
   expect(w.log.sent).toEqual([FIRST_ID, SECOND_ID]);
 });

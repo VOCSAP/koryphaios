@@ -1535,6 +1535,13 @@ export interface RoadmapLotState {
   queue_rev?: number
   /** Absent from a broker without offline lots. */
   branches?: RoadmapLotBranches
+  /** Cards still open here that the upstream of a replica holds closed. */
+  done_elsewhere?: RoadmapLotDoneElsewhere[]
+}
+
+export interface RoadmapLotDoneElsewhere {
+  card_id: string
+  status: 'done' | 'archived'
 }
 
 /** The executions of a lot this broker cannot order; `digest` is what a confirmation signs. */

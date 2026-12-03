@@ -139,7 +139,7 @@ function installApi(): void {
         ? new Promise(() => {})
         : Promise.resolve({
             ok: true,
-            state: { lot_id: lotId, closed_epoch: 0, execution: null, open_sends: [], queue: lotFake.queue, queue_rev: 4 }
+            state: { lot_id: lotId, closed_epoch: 0, execution: null, open_sends: [], queue: lotFake.queue, queue_rev: 4, done_elsewhere: lotFake.doneElsewhere }
           }),
     roadmapLotOrder: (lotId: string, waves: string[][], rev: number) => {
       lotOrders.push({ lotId, waves, rev });
@@ -154,6 +154,7 @@ let lotFake: {
   writable: boolean;
   queue: { card_id: string; queue: number; content_rev: number; dispatch_state_tag: string }[];
   statePending?: boolean;
+  doneElsewhere?: { card_id: string; status: "done" | "archived" }[];
 };
 let lotOrders: Array<{ lotId: string; waves: string[][]; rev: number }>;
 
@@ -784,6 +785,24 @@ test("neither the inline nor the fullscreen lane of a named lot offers a creatio
   const full = document.querySelector(".wf-modal")!;
   expect(full).not.toBeNull();
   expect(await rightClickCanvas(full)).toEqual([]);
+});
+
+test("the inline and the fullscreen lane of a named lot badge a queued card done elsewhere", async () => {
+  lotFake = {
+    lots: [LOT_L1],
+    writable: true,
+    queue: [{ card_id: "x", queue: 1, content_rev: 1, dispatch_state_tag: TAG }],
+    doneElsewhere: [{ card_id: "x", status: "done" }]
+  };
+  cards = [card("x", { lot_id: "L1" })];
+  await mountRoadmap();
+  await selectLot("Lot one");
+  const nodeBadge = (scope: string): string => document.querySelector(`${scope} .wf-node .wf-elsewhere`)?.textContent ?? "";
+  expect(nodeBadge(".wf-lane")).toContain("roadmap.lot.doneElsewhere.done");
+  await act(async () => {
+    container.querySelector<HTMLElement>('.wf-head .icon-btn[title="roadmap.wf.fullscreen"]')!.click();
+  });
+  expect(nodeBadge(".wf-modal")).toContain("roadmap.lot.doneElsewhere.done");
 });
 
 // Mutation: dropping `lot.readOnlyFor(item)` from Remove leaves it live on a read-only replica.

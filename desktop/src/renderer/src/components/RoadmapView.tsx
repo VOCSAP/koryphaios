@@ -1022,6 +1022,7 @@ export function RoadmapView(): React.JSX.Element {
               headStart={lot.headStart}
               headActions={lot.headActions}
               band={lot.band}
+              elsewhereBadge={lot.elsewhereBadge}
               canOrder={lot.canOrder}
               canDispatch={lot.canDispatch}
               emptyText={lot.emptyText}
@@ -1051,6 +1052,7 @@ export function RoadmapView(): React.JSX.Element {
               headStart={lot.headStart}
               headActions={lot.headActions}
               band={lot.band}
+              elsewhereBadge={lot.elsewhereBadge}
               canOrder={lot.canOrder}
               canDispatch={lot.canDispatch}
               emptyText={lot.emptyText}

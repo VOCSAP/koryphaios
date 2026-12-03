@@ -6599,6 +6599,14 @@ body:has(.rm-modal) .rm-conflict-modal {
   color: var(--locked);
 }
 
+.wf-elsewhere {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
 /* Open sends: same band register as .wf-manual-hint (4% ceiling, 52px clear
    of the help-fab), one line per send with its own Remove. */
 .wf-sends {
@@ -6961,6 +6969,20 @@ body:has(.rm-modal) .rm-conflict-modal {
   align-items: center;
   gap: 5px;
   overflow: hidden;
+}
+
+/* Beside the upstream mention a long lock owner would wrap inside its pill and
+   leave the card: it takes the next row, cut with an ellipsis. */
+.wf-node-badges:has(> .wf-elsewhere) {
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+
+.wf-node-badges > .wf-elsewhere ~ .rm-badge-locked {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .wf-badge-warn {

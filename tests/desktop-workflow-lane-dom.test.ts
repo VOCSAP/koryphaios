@@ -102,6 +102,7 @@ async function mountLane(
     canCreate?: boolean;
     canDispatch?: boolean;
     hasLead?: boolean;
+    elsewhereBadge?: (cardId: string) => ReturnType<typeof React.createElement> | null;
   } = {},
 ): Promise<void> {
   const noop = (): void => {};
@@ -154,6 +155,20 @@ function nodeOf(id: string): HTMLElement {
   );
   return title!.closest<HTMLElement>(".wf-node")!;
 }
+
+test("a card's badge row opens with what the view says of that card, locked or not", async () => {
+  await mountLane(
+    [card("free", { queue: 1 }), card("held", { queue: 2, locked: true, locked_by: "a-long-peer-id" }), card("quiet", { queue: 3 })],
+    { elsewhereBadge: (id) => (id === "quiet" ? null : React.createElement("em", { className: "probe" }, id)) },
+  );
+  const first = (id: string): string[] => {
+    const el = nodeOf(id).querySelector(".wf-node-badges")!.firstElementChild!;
+    return [el.className, el.textContent ?? ""];
+  };
+  expect(first("free")).toEqual(["probe", "free"]);
+  expect(first("held")).toEqual(["probe", "held"]);
+  expect(first("quiet")[0]).toContain("rm-badge-queue");
+});
 
 function worldZoom(): number {
   const transform = container.querySelector<HTMLElement>(".wf-world")!.style.transform;

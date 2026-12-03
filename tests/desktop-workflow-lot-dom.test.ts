@@ -40,6 +40,7 @@ const fakeUseDeck = create<FakeDeckState>((set) => ({
 mockStore({ useDeck: fakeUseDeck, ...storeMockStubs });
 
 const { useLotLane } = await import("../desktop/src/renderer/src/components/WorkflowLot");
+const { GLYPH_BADGES } = await import("../desktop/src/renderer/src/components/icons");
 
 function card(id: string, over: Partial<RoadmapItem> = {}): RoadmapItem {
   return {
@@ -159,6 +160,13 @@ function Harness({ items }: { items: RoadmapItem[] }): React.JSX.Element {
     React.createElement("div", { className: "h-start" }, lane.headStart),
     React.createElement("div", { className: "h-actions" }, lane.headActions),
     React.createElement("div", { className: "h-band" }, lane.band),
+    React.createElement("div", { className: "h-node-y" }, lane.elsewhereBadge("y")),
+    React.createElement(
+      "div",
+      { className: "h-glyphs" },
+      React.createElement("span", null, GLYPH_BADGES.checkboxOn),
+      React.createElement("span", null, GLYPH_BADGES.archive),
+    ),
     lane.overlays,
   );
 }
@@ -337,6 +345,64 @@ test("an open send lists its card with a Remove that sets aside exactly that sen
   expect(band.querySelector(".wf-send-title")?.textContent).toBe("x title");
   await click(buttonWith("roadmap.lot.removeSend", band));
   expect(fake.calls.filter((c) => c[0] === "roadmapLotRemoveSend")).toEqual([["roadmapLotRemoveSend", "L1", 5, "x"]]);
+});
+
+const sendTo = (card_id: string, own: boolean) => ({
+  card_id,
+  epoch: 5,
+  mode: "wave" as const,
+  target_peer_id: "peer-7",
+  sent_at: "2026-11-29T10:05:00Z",
+  claimed_at: null,
+  own,
+});
+
+test("the line of a send whose card is done elsewhere says which way, and keeps the Remove it had", async () => {
+  fake.state = {
+    ...fake.state,
+    execution: EXECUTION_HERE,
+    open_sends: [sendTo("x", true), sendTo("y", false), sendTo("a", true)],
+    done_elsewhere: [
+      { card_id: "x", status: "done" },
+      { card_id: "y", status: "archived" },
+    ],
+  };
+  await mount();
+  await selectLot("L1 name");
+  const lines = [...container.querySelectorAll(".h-band .wf-send")];
+  const said = lines.map((line) => {
+    const chip = line.querySelector(".wf-elsewhere");
+    return [chip?.textContent?.trim(), chip?.getAttribute("title"), chip?.classList.contains("rm-badge-status-done")];
+  });
+  expect(said).toEqual([
+    ["roadmap.lot.doneElsewhere.done", "roadmap.lot.doneElsewhere.doneHint", true],
+    ["roadmap.lot.doneElsewhere.archived", "roadmap.lot.doneElsewhere.archivedHint", false],
+    [undefined, undefined, undefined],
+  ]);
+  const registry = [...container.querySelectorAll(".h-glyphs > span")].map((s) => s.innerHTML);
+  expect(lines.slice(0, 2).map((line) => line.querySelector(".wf-elsewhere svg")!.outerHTML)).toEqual(registry);
+  expect(lines.map((line) => buttonWith("roadmap.lot.removeSend", line)!.disabled)).toEqual([false, true, false]);
+  expect(fake.calls.filter((c) => c[0] !== "roadmapLotState")).toEqual([]);
+  await click(buttonWith("roadmap.lot.removeSend", lines[0]!));
+  expect(fake.calls.filter((c) => c[0] === "roadmapLotRemoveSend")).toEqual([["roadmapLotRemoveSend", "L1", 5, "x"]]);
+});
+
+test("a card neither queued nor sent is badged once its lot is shown", async () => {
+  fake.state = { ...fake.state, done_elsewhere: [{ card_id: "y", status: "archived" }] };
+  await mount();
+  const badge = (): string => container.querySelector(".h-node-y")!.textContent ?? "";
+  expect(badge()).toBe("");
+  await selectLot("L1 name");
+  expect(badge()).toContain("roadmap.lot.doneElsewhere.archived");
+});
+
+test("a card finished upstream shows at the next board refresh, though no card changed here", async () => {
+  await mount();
+  await selectLot("L1 name");
+  expect(container.querySelector(".h-node-y .wf-elsewhere")).toBeNull();
+  fake.state = { ...fake.state, done_elsewhere: [{ card_id: "y", status: "done" }] };
+  await mount([...ITEMS]);
+  expect(container.querySelector(".h-node-y .wf-elsewhere")).not.toBeNull();
 });
 
 test("the picker lists open lots only, a closed lot never", async () => {

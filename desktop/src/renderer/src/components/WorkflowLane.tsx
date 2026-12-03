@@ -86,6 +86,8 @@ interface WorkflowLaneProps {
   headActions?: React.ReactNode
   /** A row under the head, outside the canvas so a collapsed lane keeps it. */
   band?: React.ReactNode
+  /** Rendered first in a card's badge row: the row's style only cuts a lock owner that follows it. */
+  elsewhereBadge?: (cardId: string) => React.ReactNode
   /** False when this lane's queue may not be reordered from here (replica, another operator). */
   canOrder?: boolean
   /** ANDed with the lead and non-empty-queue conditions of the send button. */
@@ -114,6 +116,7 @@ export function WorkflowLane({
   headStart,
   headActions,
   band,
+  elsewhereBadge,
   canOrder = true,
   canDispatch = true,
   emptyText,
@@ -821,6 +824,7 @@ export function WorkflowLane({
                     <span className="wf-node-title">{item.title}</span>
                   </div>
                   <div className="wf-node-badges">
+                    {elsewhereBadge?.(item.id)}
                     {directive ? (
                       <>
                         <span className="rm-badge rm-badge-directive">

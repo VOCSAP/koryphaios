@@ -5,6 +5,7 @@ import type {
   LotGestureResult,
   RoadmapItem,
   RoadmapLot,
+  RoadmapLotDoneElsewhere,
   RoadmapLotOpenSend,
   RoadmapLotState
 } from '@shared/types'
@@ -91,6 +92,24 @@ const EXEC_CHIP: Record<Exclude<LotExec, 'none'>, { label: string; hint: string 
   interrupted: { label: 'roadmap.lot.state.interrupted', hint: 'roadmap.lot.state.interruptedHint' }
 }
 
+const ELSEWHERE_CHIP: Record<
+  RoadmapLotDoneElsewhere['status'],
+  { className: string; glyph: React.JSX.Element; label: string; hint: string }
+> = {
+  done: {
+    className: 'rm-badge wf-elsewhere rm-badge-status-done',
+    glyph: GLYPH_BADGES.checkboxOn,
+    label: 'roadmap.lot.doneElsewhere.done',
+    hint: 'roadmap.lot.doneElsewhere.doneHint'
+  },
+  archived: {
+    className: 'rm-badge wf-elsewhere',
+    glyph: GLYPH_BADGES.archive,
+    label: 'roadmap.lot.doneElsewhere.archived',
+    hint: 'roadmap.lot.doneElsewhere.archivedHint'
+  }
+}
+
 type NameDialog = { mode: 'create' | 'rename'; name: string }
 
 export interface LotLane {
@@ -108,6 +127,8 @@ export interface LotLane {
   headStart: React.ReactNode
   headActions: React.ReactNode
   band: React.ReactNode
+  /** Says a card of the shown lot is closed on the replica's upstream; null otherwise. */
+  elsewhereBadge: (cardId: string) => React.ReactNode
   /** Mounted once by the view, outside the lane, so the fullscreen toggle keeps them. */
   overlays: React.ReactNode
   reorder: (ids: string[], waves: string[][]) => Promise<void>
@@ -484,6 +505,17 @@ export function useLotLane({
     </>
   ) : null
 
+  const elsewhereBadge = (cardId: string): React.ReactNode => {
+    const status = state?.done_elsewhere?.find((c) => c.card_id === cardId)?.status
+    if (!status) return null
+    const chip = ELSEWHERE_CHIP[status]
+    return (
+      <span className={chip.className} title={t(chip.hint)}>
+        {chip.glyph} {t(chip.label)}
+      </span>
+    )
+  }
+
   const sends = named ? (state?.open_sends ?? []) : []
   const band =
     sends.length > 0 ? (
@@ -496,6 +528,7 @@ export function useLotLane({
           {sends.map((s: RoadmapLotOpenSend) => (
             <li key={`${s.card_id}-${s.epoch}`} className="wf-send">
               <span className="wf-send-title">{titleOf(s.card_id)}</span>
+              {elsewhereBadge(s.card_id)}
               <span className="wf-send-meta">
                 {s.target_peer_id} · {new Date(s.sent_at).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })}
               </span>
@@ -644,6 +677,7 @@ export function useLotLane({
     headStart,
     headActions,
     band,
+    elsewhereBadge,
     overlays,
     reorder,
     dispatch,

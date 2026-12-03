@@ -38,6 +38,7 @@ import type {
   RoadmapListResponse,
   RoadmapLockScope,
   RoadmapLotBranches,
+  RoadmapLotDoneElsewhere,
   RoadmapLotState,
   RoadmapQueueOutboxRefusal,
   RoadmapQuery,
@@ -819,6 +820,32 @@ function lotBranches(raw: unknown): RoadmapLotBranches | null {
   }
 }
 
+export const LOT_DONE_ELSEWHERE_MAX = 500
+
+// Told once per lot until it reads again: the state is read on every board refresh.
+const unreadableDoneElsewhere = new Set<string>()
+
+const lotCardDoneElsewhere = (c: Record<string, unknown>): RoadmapLotDoneElsewhere | null =>
+  typeof c.card_id === 'string' && ROADMAP_ID_REGEX.test(c.card_id) && (c.status === 'done' || c.status === 'archived')
+    ? { card_id: c.card_id, status: c.status }
+    : null
+
+/** Only shown to the operator, so an unusable entry drops this list and leaves the state readable. */
+function lotDoneElsewhere(raw: unknown, projectKey: string, lotId: string): RoadmapLotDoneElsewhere[] | undefined {
+  const cards = raw === undefined ? undefined : wholeList(raw, lotCardDoneElsewhere)
+  // A lot id is unique within its project only.
+  const lot = JSON.stringify([projectKey, lotId])
+  if (cards !== null) {
+    unreadableDoneElsewhere.delete(lot)
+    return cards?.slice(0, LOT_DONE_ELSEWHERE_MAX)
+  }
+  if (!unreadableDoneElsewhere.has(lot)) {
+    unreadableDoneElsewhere.add(lot)
+    reportError('roadmap', 'the list of cards done elsewhere of a lot is unreadable and ignored', new Error(`lot ${lotId}`))
+  }
+  return undefined
+}
+
 function lotQueuedCard(q: Record<string, unknown>): RoadmapLotQueuedCard | null {
   if (
     !isText(q.card_id) ||
@@ -878,6 +905,7 @@ export async function fetchLotExecutionState(
   ) {
     throw new Error(`${path}: the answer for lot "${lotId}" is not readable`)
   }
+  const doneElsewhere = lotDoneElsewhere(res.done_elsewhere, projectKey, lotId)
   return {
     lot_id: lotId,
     closed_epoch: res.closed_epoch,
@@ -885,7 +913,8 @@ export async function fetchLotExecutionState(
     open_sends: openSends,
     queue,
     ...(queueRev === undefined ? {} : { queue_rev: queueRev }),
-    ...(branches === undefined ? {} : { branches })
+    ...(branches === undefined ? {} : { branches }),
+    ...(doneElsewhere === undefined ? {} : { done_elsewhere: doneElsewhere })
   }
 }
 
