@@ -3,8 +3,15 @@
 
 import { resolveBrokerEndpoint } from './broker-client'
 import { logInfo, logWarn, reportError } from './log'
-import { computeDeckProjectKey, fetchRoadmapConflicts, fetchRoadmapSyncStatus, RoadmapRequestError } from './roadmap-service'
-import type { RoadmapSyncConflict, RoadmapSyncEvent, RoadmapSyncStatus } from '../shared/types'
+import {
+  computeDeckProjectKey,
+  fetchLotConflicts,
+  fetchRoadmapConflicts,
+  fetchRoadmapSyncStatus,
+  RoadmapRequestError,
+  type LotConflictList
+} from './roadmap-service'
+import type { RoadmapLotListState, RoadmapSyncConflict, RoadmapSyncEvent, RoadmapSyncStatus } from '../shared/types'
 
 /**
  * The poll's own view of the broker, which is NOT only a protocol mode:
@@ -26,9 +33,13 @@ export const ROADMAP_SYNC_POLL_BOUND_MS = DECK_POLL_CADENCE_MS - 1_000
 
 /** What one poll reads, over an endpoint resolved once. */
 export interface RoadmapSyncRead {
+  /** Key of the open project, which the conflict reads and the lot status are scoped to. */
+  project: () => string
   status: (signal: AbortSignal) => Promise<RoadmapSyncStatus>
-  /** Card conflicts of the open project. */
-  conflicts: (signal: AbortSignal) => Promise<RoadmapSyncConflict[]>
+  /** Card conflicts of a project. */
+  conflicts: (project: string, signal: AbortSignal) => Promise<RoadmapSyncConflict[]>
+  /** Open lot conflicts of a project, in summary. */
+  lotConflicts: (project: string, signal: AbortSignal) => Promise<LotConflictList>
 }
 
 export interface RoadmapSyncPollDeps {
@@ -37,8 +48,53 @@ export interface RoadmapSyncPollDeps {
   logInfo: (message: string) => void
   /** A failed read, for the log file alone. */
   traceFailure: (error: unknown) => void
-  /** A failed read, for the log file and the journal. */
+  /** A failed status read, for the log file and the journal. */
   reportFailure: (error: unknown) => void
+  /** The same for the card conflicts of a replica, then for the lot conflicts. */
+  reportCardsFailure: (error: unknown) => void
+  reportLotFailure: (error: unknown) => void
+}
+
+/**
+ * One read of a poll that may fail alone: it then answers what it last read of the same project, and says so.
+ * One report per outage, re-armed by the next success.
+ */
+function isolatedRead<T>(report: (error: unknown) => void) {
+  let last: { project: string; value: T } | null = null
+  let failing = false
+  return async (project: string, read: () => Promise<T>): Promise<{ value: T | null; stale: boolean }> => {
+    try {
+      const value = await read()
+      last = { project, value }
+      failing = false
+      return { value, stale: false }
+    } catch (error) {
+      if (!failing) {
+        failing = true
+        report(error)
+      }
+      return { value: last?.project === project ? last.value : null, stale: true }
+    }
+  }
+}
+
+/** The replica's lot status covers every project: only the open one's entries leave this process. */
+function ownLotStatus(status: RoadmapSyncStatus, project: () => string): RoadmapSyncStatus {
+  const offline = status.lot_offline
+  if (typeof offline !== 'object') return status
+  const key = project()
+  const own = <T extends { project_key: string }>(list: T[], total: number): [T[], number] => {
+    const kept = list.filter((entry) => entry.project_key === key)
+    // Entries past the cut may be this project's, so they stay in the total.
+    return [kept, kept.length + total - list.length]
+  }
+  const [blocked, blocked_total] = own(offline.blocked, offline.blocked_total)
+  const [conflicts, conflicts_total] = own(offline.conflicts, offline.conflicts_total)
+  const [resolutions, resolutions_total] = own(offline.resolutions, offline.resolutions_total)
+  return {
+    ...status,
+    lot_offline: { sharing: offline.sharing, blocked, blocked_total, conflicts, conflicts_total, resolutions, resolutions_total }
+  }
 }
 
 export interface RoadmapSyncPoll {
@@ -53,7 +109,7 @@ export interface RoadmapSyncPoll {
  * edit landing on an ALREADY conflicted card changes every line of the
  * resolution dialog while leaving the ids identical.
  */
-function roadmapSyncSignature(status: RoadmapSyncStatus, conflicts: RoadmapSyncConflict[]): string {
+function roadmapSyncSignature({ status, conflicts, conflicts_stale, lot_list }: RoadmapSyncEvent): string {
   const health = [
     status.mode,
     status.online,
@@ -78,7 +134,8 @@ function roadmapSyncSignature(status: RoadmapSyncStatus, conflicts: RoadmapSyncC
   const rows = conflicts
     .map((c) => `${c.local.id}:${c.remote.content_rev}:${c.local.updated_at}`)
     .join(',')
-  return `${health}#${rows}`
+  const lots = JSON.stringify([status.lot_conflicts, status.lot_offline, conflicts_stale, lot_list])
+  return `${health}#${rows}#${lots}`
 }
 
 export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPoll {
@@ -87,6 +144,32 @@ export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPol
   let lastSignature = ''
   let errorReported = false
   let inFlight = false
+  const readCards = isolatedRead<RoadmapSyncConflict[]>(deps.reportCardsFailure)
+  const readLots = isolatedRead<RoadmapLotListState>(deps.reportLotFailure)
+
+  const cardConflicts = async (read: RoadmapSyncRead, signal: AbortSignal) => {
+    const project = read.project()
+    return readCards(project, () => read.conflicts(project, signal))
+  }
+
+  const lotConflicts = async (read: RoadmapSyncRead, signal: AbortSignal): Promise<RoadmapLotListState> => {
+    const project = read.project()
+    const { value, stale } = await readLots(project, async () => {
+      const list = await read.lotConflicts(project, signal)
+      if (!list.supported) throw new Error('the broker announces lot conflicts and serves no list of them')
+      const conflicts = list.conflicts.map(({ conflict_id, revision }) => ({ conflict_id, revision }))
+      return { conflicts, complete: list.complete }
+    })
+    const known = value ?? { conflicts: [], complete: false }
+    return stale ? { ...known, stale } : known
+  }
+
+  const emit = (event: RoadmapSyncEvent): void => {
+    const signature = roadmapSyncSignature(event)
+    if (signature === lastSignature) return
+    lastSignature = signature
+    deps.broadcast('roadmap:sync', event)
+  }
 
   const poll = async (): Promise<void> => {
     // Two reads at once would share the state above, and the older answer could land last.
@@ -100,13 +183,19 @@ export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPol
       const status = await read.status(signal)
       mode = status.mode
       probeDue = false
-      const conflicts = status.mode === 'replica' ? await read.conflicts(signal) : []
-      const signature = roadmapSyncSignature(status, conflicts)
-      if (signature !== lastSignature) {
-        lastSignature = signature
-        deps.broadcast('roadmap:sync', { status, conflicts })
-      }
       errorReported = false
+      const announced = status.lot_conflicts !== undefined || status.lot_offline !== undefined
+      // Side by side, so that a read that fails or hangs keeps nothing from the other.
+      const [cards, lot_list] = await Promise.all([
+        status.mode === 'replica' ? cardConflicts(read, signal) : null,
+        announced ? lotConflicts(read, signal) : null
+      ])
+      emit({
+        status: ownLotStatus(status, read.project),
+        conflicts: cards?.value ?? [],
+        ...(cards?.stale ? { conflicts_stale: true as const } : {}),
+        ...(lot_list ? { lot_list } : {})
+      })
     } catch (e) {
       // A broker that does not serve the route is a VERSION gap, not an outage:
       // the mode is parked on the terminal 'legacy' and the poll stops until a
@@ -120,12 +209,7 @@ export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPol
         mode = 'legacy'
         probeDue = false
         errorReported = false
-        const inert: RoadmapSyncEvent = { status: { mode: 'local' }, conflicts: [] }
-        const signature = roadmapSyncSignature(inert.status, inert.conflicts)
-        if (signature !== lastSignature) {
-          lastSignature = signature
-          deps.broadcast('roadmap:sync', inert)
-        }
+        emit({ status: { mode: 'local' }, conflicts: [] })
         return
       }
       // One trace per outage, never one per tick: the health tracker owns the
@@ -164,14 +248,19 @@ export function createDeckRoadmapSyncPoll(host: DeckRoadmapSyncHost): RoadmapSyn
   return createRoadmapSyncPoll({
     open: () => {
       const endpoint = resolveBrokerEndpoint()
+      let key: string | null = null
       return {
+        project: () => (key ??= computeDeckProjectKey(host.projectDir())),
         status: (signal) => fetchRoadmapSyncStatus(endpoint, signal),
-        conflicts: (signal) => fetchRoadmapConflicts(endpoint, computeDeckProjectKey(host.projectDir()), signal)
+        conflicts: (project, signal) => fetchRoadmapConflicts(endpoint, project, signal),
+        lotConflicts: (project, signal) => fetchLotConflicts(endpoint, project, signal)
       }
     },
     broadcast: host.broadcast,
     logInfo: (message) => logInfo('roadmap', message),
     traceFailure: (error) => logWarn('roadmap', 'replication status poll failed; sync state and conflicts are stale', error),
-    reportFailure: (error) => reportError('roadmap', 'replication status poll failed; sync state and conflicts are stale', error)
+    reportFailure: (error) => reportError('roadmap', 'replication status poll failed; sync state and conflicts are stale', error),
+    reportCardsFailure: (error) => reportError('roadmap', 'card conflict read failed; the card conflicts shown are stale', error),
+    reportLotFailure: (error) => reportError('roadmap', 'lot conflict read failed; the lot conflicts shown are stale', error)
   })
 }

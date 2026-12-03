@@ -7,7 +7,13 @@
 // No React, no electron, no @shared alias: importable by a relative path from
 // bun test.
 
-import type { HostRoadmapMcpStatus, OperatorTrustState, RoadmapSyncOfflineReason, RoadmapSyncStatus } from './types'
+import type {
+  HostRoadmapMcpStatus,
+  OperatorTrustState,
+  RoadmapSyncEvent,
+  RoadmapSyncOfflineReason,
+  RoadmapSyncStatus
+} from './types'
 
 export type StatusBannerKind =
   | 'broker-stopped'
@@ -21,6 +27,7 @@ export type StatusBannerKind =
   | 'host-roadmap-missing'
   | 'host-roadmap-wrong-scope'
   | 'conflicts'
+  | 'conflicts-partial'
   | 'refused'
   | 'lot-facts-stuck'
   | 'replica-offline'
@@ -39,6 +46,8 @@ export interface StatusBannerInput {
    * never `status.conflicts`, which the broker computes across every project.
    */
   conflicts: number
+  /** What `conflictReading` tells of this project. */
+  reading?: ConflictReading
   status: RoadmapSyncStatus
   /** Host kory-roadmap probe verdict; null until it answers. Absent = no host banner. */
   hostRoadmapMcp?: HostRoadmapMcpStatus | null
@@ -49,7 +58,7 @@ export interface StatusBannerInput {
 export function bannerKind(input: StatusBannerInput): StatusBannerKind | null {
   if (input.brokerManualStop) return 'broker-stopped'
   if (input.brokerUp === false) return input.brokerDismissed ? null : 'broker-down'
-  if (input.conflicts > 0) return 'conflicts'
+  if (input.conflicts + (input.reading?.lots ?? 0) > 0) return 'conflicts'
   // `online === true` and not merely "not false": an undefined online is a
   // broker that never reported one, and a refusal counter without a link state
   // must not be read as a healthy link.
@@ -65,9 +74,38 @@ export function bannerKind(input: StatusBannerInput): StatusBannerKind | null {
   if (input.operatorTrust === 'unreachable') return 'operator-unreachable'
   if (input.hostRoadmapMcp === 'missing') return 'host-roadmap-missing'
   if (input.hostRoadmapMcp === 'wrong-scope') return 'host-roadmap-wrong-scope'
+  // Missing conflicts ask nothing of the operator, so every state that does goes first.
+  if (input.reading?.partial) return queueUndelivered(input) ? 'queue-undelivered' : 'conflicts-partial'
   if (input.status.mode === 'replica' && input.status.online === false) return 'replica-offline'
   if (queueUndelivered(input)) return 'queue-undelivered'
   return null
+}
+
+export interface ConflictReading {
+  /** Lot conflicts of the project known here, each once however many lots it ties. */
+  lots: number
+  /** A conflict may be missing from the counts: a read failed, a value was unreadable or a bound cut a list. */
+  partial: boolean
+}
+
+export function conflictReading({ status, conflicts_stale, lot_list }: RoadmapSyncEvent): ConflictReading {
+  const offline = typeof status.lot_offline === 'object' ? status.lot_offline : null
+  const known = new Set([...(lot_list?.conflicts ?? []), ...(offline?.conflicts ?? [])].map((c) => c.conflict_id))
+  const unread =
+    conflicts_stale === true ||
+    lot_list?.stale === true ||
+    status.lot_offline === 'unreadable' ||
+    status.lot_conflicts === 'unreadable'
+  const cut = lot_list?.complete === false || (offline !== null && offline.conflicts_total > offline.conflicts.length)
+  return { lots: known.size, partial: unread || cut }
+}
+
+/** The rail badge of the Roadmap view: "+" when conflicts may be missing, "!" when none is known then. */
+export function conflictBadge(cards: number, { lots, partial }: ConflictReading): string | null {
+  const total = cards + lots
+  if (total === 0) return partial ? '!' : null
+  if (total > 99) return '99+'
+  return partial ? `${total}+` : `${total}`
 }
 
 /** Both lot fact counts as one value, which a dismissal holds for; null while both are zero. */

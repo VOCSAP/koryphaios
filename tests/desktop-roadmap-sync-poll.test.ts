@@ -9,39 +9,55 @@ import {
   ROADMAP_SYNC_POLL_BOUND_MS
 } from "../desktop/src/main/roadmap-sync-poll.ts";
 import { reachedWithin } from "./_bounded-await.ts";
-import { computeDeckProjectKey, RoadmapRequestError, setRoadmapRequestTimeout } from "../desktop/src/main/roadmap-service.ts";
+import { computeDeckProjectKey, RoadmapRequestError, setRoadmapRequestTimeout, type LotConflictList } from "../desktop/src/main/roadmap-service.ts";
 import { initDeckLog, onDeckError } from "../desktop/src/main/log.ts";
-import type { RoadmapSyncConflict, RoadmapSyncEvent, RoadmapSyncStatus } from "../desktop/src/shared/types.ts";
+import type { RoadmapLotOfflineView, RoadmapSyncConflict, RoadmapSyncEvent, RoadmapSyncStatus } from "../desktop/src/shared/types.ts";
 
 const NO_ROUTE = new RoadmapRequestError("not found", 404, "/roadmap/sync/status");
 const DOWN = new Error("connection refused");
 
 type Answer = RoadmapSyncStatus | Error | Promise<RoadmapSyncStatus>;
 
+const NO_LOTS: LotConflictList = { supported: true, conflicts: [], complete: true };
+
 function harness(first: Answer) {
-  const seen = { reads: 0, conflictReads: 0, signals: [] as AbortSignal[] };
+  const seen = { reads: 0, conflictReads: 0, lotReads: 0, signals: [] as AbortSignal[] };
   const events: RoadmapSyncEvent[] = [];
   const info: string[] = [];
   const warned: unknown[] = [];
   const reported: unknown[] = [];
+  const cardFailures: unknown[] = [];
+  const lotFailures: unknown[] = [];
   let answer = first;
+  const world = {
+    project: "own",
+    cards: async (): Promise<RoadmapSyncConflict[]> => [],
+    lots: async (): Promise<LotConflictList> => NO_LOTS
+  };
   const poll = createRoadmapSyncPoll({
     open: () => ({
+      project: () => world.project,
       status: async (signal) => {
         seen.reads++;
         seen.signals.push(signal);
         if (answer instanceof Error) throw answer;
         return answer;
       },
-      conflicts: async (): Promise<RoadmapSyncConflict[]> => {
+      conflicts: async () => {
         seen.conflictReads++;
-        return [];
+        return world.cards();
+      },
+      lotConflicts: async () => {
+        seen.lotReads++;
+        return world.lots();
       }
     }),
     broadcast: (_channel, event) => events.push(event),
     logInfo: (message) => info.push(message),
     traceFailure: (error) => warned.push(error),
-    reportFailure: (error) => reported.push(error)
+    reportFailure: (error) => reported.push(error),
+    reportCardsFailure: (error) => cardFailures.push(error),
+    reportLotFailure: (error) => lotFailures.push(error)
   });
   const answers = (next: Answer): void => {
     answer = next;
@@ -49,8 +65,157 @@ function harness(first: Answer) {
   const ticks = async (count: number): Promise<void> => {
     for (let i = 0; i < count; i++) await poll.poll();
   };
-  return { poll, answers, ticks, seen, events, info, warned, reported };
+  return { poll, answers, ticks, seen, events, info, warned, reported, cardFailures, lotFailures, world };
 }
+
+const OWN_HELD = { project_key: "own", lot_id: "lot-a", conflict_id: "c-1" };
+const offline = (over: Partial<RoadmapLotOfflineView> = {}): RoadmapLotOfflineView => ({
+  sharing: "supported",
+  blocked: [],
+  blocked_total: 0,
+  conflicts: [OWN_HELD],
+  conflicts_total: 1,
+  resolutions: [{ project_key: "own", conflict_id: "c-1", resolution_id: "resolution-1", state: "pending", code: null }],
+  resolutions_total: 1,
+  ...over
+});
+const COUNTS = { open_shape: 1, open_fact: 0, refused: 0 };
+const listed = (revision: number, complete = true, conflict_id = "c-1"): LotConflictList => ({
+  supported: true,
+  conflicts: [
+    { conflict_id, project_key: "own", revision, lot_ids: ["lot-a", "lot-b"], card_ids: ["card-a"], reasons: [], state: "open", merged_into: null, resolution_id: null }
+  ],
+  complete
+});
+const card = (id: string): RoadmapSyncConflict => ({ local: { id, updated_at: "t" }, remote: { content_rev: 1 } }) as unknown as RoadmapSyncConflict;
+
+test.each<[string, RoadmapSyncStatus, number]>([
+  ["a local broker announcing nothing", { mode: "local" }, 0],
+  ["a replica announcing nothing", { mode: "replica" }, 0],
+  ["a local broker counting lot conflicts", { mode: "local", lot_conflicts: COUNTS }, 2],
+  ["a broker told to defer upstream counting lot conflicts", { mode: "upstream", lot_conflicts: COUNTS }, 2],
+  ["a replica with offline lots", { mode: "replica", lot_offline: offline() }, 2],
+  ["a broker whose lot counts are unreadable", { mode: "local", lot_conflicts: "unreadable" }, 2]
+])("the lot list of %s is read only as its status announces it", async (_name, status, asked) => {
+  const h = harness(status);
+  await h.ticks(2);
+  expect(h.seen.lotReads).toBe(asked);
+  expect(h.events[0]!.lot_list !== undefined).toBe(asked > 0);
+});
+
+test("a failed card read keeps the status coming, with the last cards of the project said stale, reported once", async () => {
+  const h = harness({ mode: "replica" });
+  h.world.cards = async () => [card("a")];
+  await h.ticks(1);
+  h.world.cards = async () => {
+    throw DOWN;
+  };
+  h.answers({ mode: "replica", pending_push: 2 });
+  await h.ticks(3);
+  expect(h.events.at(-1)).toEqual({ status: { mode: "replica", pending_push: 2 }, conflicts: [card("a")], conflicts_stale: true });
+  expect([h.events.length, h.cardFailures, h.reported, h.warned]).toEqual([2, [DOWN], [], []]);
+  h.world.cards = async () => [card("a")];
+  await h.ticks(1);
+  expect(h.events.at(-1)).not.toHaveProperty("conflicts_stale");
+  h.world.cards = async () => {
+    throw DOWN;
+  };
+  await h.ticks(1);
+  expect(h.cardFailures).toHaveLength(2);
+});
+
+test("a failed lot read keeps the status coming, with the last list of that project alone", async () => {
+  const h = harness({ mode: "local", lot_conflicts: COUNTS });
+  h.world.lots = async () => listed(1);
+  await h.ticks(1);
+  h.world.lots = async () => {
+    throw DOWN;
+  };
+  await h.ticks(2);
+  expect(h.events.at(-1)!.lot_list).toEqual({ conflicts: [{ conflict_id: "c-1", revision: 1 }], complete: true, stale: true });
+  h.world.project = "another";
+  await h.ticks(1);
+  expect(h.events.at(-1)!.lot_list).toEqual({ conflicts: [], complete: false, stale: true });
+  expect([h.lotFailures, h.cardFailures]).toEqual([[DOWN], []]);
+});
+
+test("a broker that announces lot conflicts and serves no list is never read as having none", async () => {
+  const h = harness({ mode: "local", lot_conflicts: COUNTS });
+  h.world.lots = async () => ({ supported: false });
+  await h.ticks(1);
+  expect(h.events[0]!.lot_list).toEqual({ conflicts: [], complete: false, stale: true });
+  expect(h.lotFailures).toHaveLength(1);
+});
+
+test("the lot read starts while the card read is still waiting", async () => {
+  const h = harness({ mode: "replica", lot_offline: offline() });
+  let release!: (cards: RoadmapSyncConflict[]) => void;
+  h.world.cards = () => new Promise((resolve) => (release = resolve));
+  const polled = h.poll.poll();
+  await reachedWithin(
+    (async () => {
+      while (h.seen.lotReads === 0) await Bun.sleep(1);
+    })(),
+    "the lot read starting beside the card read",
+    1000
+  );
+  release([]);
+  await polled;
+  expect(h.events).toHaveLength(1);
+});
+
+const MOVES: [string, (h: ReturnType<typeof harness>) => void][] = [
+  ["a lot counter", (h) => h.answers({ mode: "local", lot_conflicts: { ...COUNTS, refused: 1 } })],
+  ["a conflict revision", (h) => (h.world.lots = async () => listed(2))],
+  ["one conflict taking the place of another at the same revision", (h) => (h.world.lots = async () => listed(1, true, "c-2"))],
+  ["the list being cut", (h) => (h.world.lots = async () => listed(1, false))],
+  [
+    "a resolution",
+    (h) =>
+      h.answers({
+        mode: "local",
+        lot_conflicts: COUNTS,
+        lot_offline: offline({ resolutions: [{ project_key: "own", conflict_id: "c-1", resolution_id: "resolution-1", state: "refused", code: "lot_resolution_stale" }] })
+      })
+  ],
+  ["the lot status turning unreadable", (h) => h.answers({ mode: "local", lot_conflicts: COUNTS, lot_offline: "unreadable" })]
+];
+
+test.each(MOVES)("a move of %s alone is broadcast once", async (_name, move) => {
+  const h = harness({ mode: "local", lot_conflicts: COUNTS, lot_offline: offline() });
+  h.world.lots = async () => listed(1);
+  await h.ticks(2);
+  move(h);
+  await h.ticks(2);
+  expect(h.events).toHaveLength(2);
+});
+
+test("the lot status leaves with the open project's entries alone, a cut list keeping a total above its length", async () => {
+  const theirs = { project_key: "theirs", lot_id: "lot-z", conflict_id: "c-9" };
+  const h = harness({
+    mode: "replica",
+    lot_offline: offline({
+      blocked: [{ project_key: "theirs", mutation_id: "mutation-1", lot_ids: ["lot-z"], code: "replay_failed" }],
+      blocked_total: 1,
+      conflicts: [theirs, OWN_HELD],
+      conflicts_total: 300
+    })
+  });
+  await h.ticks(1);
+  const sent = h.events[0]!.status.lot_offline as RoadmapLotOfflineView;
+  expect([sent.blocked, sent.blocked_total, sent.conflicts, sent.conflicts_total]).toEqual([[], 0, [OWN_HELD], 299]);
+  expect([sent.resolutions.length, sent.resolutions_total]).toEqual([1, 1]);
+  expect(JSON.stringify(h.events[0])).not.toContain("theirs");
+});
+
+test("a resolution of another project leaves neither its entry nor its place in the total", async () => {
+  const [own] = offline().resolutions;
+  const theirs = { ...own!, project_key: "theirs", conflict_id: "c-9", resolution_id: "resolution-9" };
+  const h = harness({ mode: "replica", lot_offline: offline({ resolutions: [theirs, own!], resolutions_total: 2 }) });
+  await h.ticks(1);
+  const sent = h.events[0]!.status.lot_offline as RoadmapLotOfflineView;
+  expect([sent.resolutions, sent.resolutions_total]).toEqual([[own!], 1]);
+});
 
 test.each(["local", "upstream", "replica"] as const)("the status of a %s broker is read on every tick", async (mode) => {
   const h = harness({ mode });
@@ -160,7 +325,9 @@ test("a broker that cannot even be opened leaves the next poll free to read", as
     broadcast: () => {},
     logInfo: () => {},
     traceFailure: () => {},
-    reportFailure: (error) => reported.push(error)
+    reportFailure: (error) => reported.push(error),
+    reportCardsFailure: () => {},
+    reportLotFailure: () => {}
   });
   await poll.poll();
   await poll.poll();
@@ -236,6 +403,19 @@ describe("the poll as the Deck builds it", () => {
     expect([h.sent.length, h.journal]).toEqual([1, []]);
   });
 
+  test("asks an announced lot list for the open project, and journals its failure as its own", async () => {
+    status = () => Response.json({ mode: "local", lot_conflicts: { open_shape: 1, open_fact: 0, refused: 0 } });
+    const h = deck();
+    conflicts = () => Response.json({ items: [], lot_conflicts: [], complete: true });
+    await h.poll.poll();
+    expect(asked).toEqual([computeDeckProjectKey(dir)]);
+    expect(h.sent).toMatchObject([["roadmap:sync", { lot_list: { conflicts: [], complete: true } }]]);
+    conflicts = () => Response.json({ error: "boom" }, { status: 500 });
+    await h.poll.poll();
+    expect(h.journal).toEqual([expect.stringContaining("lot conflict read failed")]);
+    expect(h.sent).toHaveLength(2);
+  });
+
   test("asks a replica's conflicts for the project the host names at each read", async () => {
     status = () => Response.json({ mode: "replica" });
     const projects = [mkdtempSync(join(dir, "alpha-")), mkdtempSync(join(dir, "beta-"))];
@@ -249,11 +429,14 @@ describe("the poll as the Deck builds it", () => {
     expect(asked).toEqual(keys);
   });
 
-  test("gives a silent conflicts route up at the poll's one bound, under the tick, and traces it once", async () => {
+  test.each<[string, RoadmapSyncStatus]>([
+    ["card conflicts route of a replica", { mode: "replica" }],
+    ["lot list route of a local broker", { mode: "local", lot_conflicts: { open_shape: 1, open_fact: 0, refused: 0 } }]
+  ])("gives a silent %s up at the poll's one bound, under the tick, and traces it once", async (_name, told) => {
     let reads = 0;
     status = () => {
       reads++;
-      return Response.json({ mode: "replica" });
+      return Response.json(told);
     };
     const h = deck();
     const bounds: number[] = [];

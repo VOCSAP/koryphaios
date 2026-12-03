@@ -404,14 +404,21 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
   broker and never addresses the upstream — pushing, pulling and relaying
   locks are the local broker's job, so a network cut is invisible to the
   tiles. `/roadmap/sync/status` is read on every `INBOX_POLL_MS` tick in every
-  mode, and only a broker that positively answers `replica` also gets
-  `/roadmap/sync/conflicts` polled for the current project. Outside a replica a
-  failed read goes to the log file, not the journal. Blocked or unreadable lot
-  facts raise a dismissable amber banner, below conflicts and refused pushes,
-  and a dot on the inbox rail entry. The
+  mode; only a broker that positively answers `replica` also gets its card
+  conflicts read for the current project, and any broker whose status carries
+  `lot_conflicts` or `lot_offline` gets its lot conflict list read too. A
+  conflict read that fails keeps nothing from the status: the last read of the
+  project is broadcast as stale. The replica's lot status is cut to the current
+  project before it leaves the main process. Outside a replica a failed status
+  read goes to the log file, not the journal. Blocked or unreadable lot facts
+  raise a dismissable amber banner, below conflicts and refused pushes, and a
+  dot on the inbox rail entry. The
   `roadmap:sync` broadcast fires on a signature change only (health fields +
   each conflict's upstream `content_rev`, so an edit landing on an already
-  conflicted card is not mistaken for "nothing moved"). A broker with no
+  conflicted card is not mistaken for "nothing moved", + the lot status and
+  each lot conflict's revision). Lot conflicts count beside card conflicts on
+  the badge and the banner, one per conflict; a read that may miss some marks
+  the count, and with none known raises an error banner. A broker with no
   `/roadmap/sync/status` route at all is a VERSION gap, not an outage: the
   404 parks the poll on a terminal internal `legacy` mode (never a protocol
   mode, never broadcast) and pushes one inert `{ mode: 'local' }` state, and

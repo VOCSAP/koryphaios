@@ -4,12 +4,9 @@ import { useT } from '../i18n'
 import { AmphoraGauge, GLYPHS, PithosGlyph } from './icons'
 import { sessionRemainingFraction, usageTone } from '@shared/usage'
 import { sumDirty } from '@shared/worktree-count'
-import { lotFactsText } from '@shared/status-banner'
+import { conflictBadge, conflictReading, lotFactsText } from '@shared/status-banner'
 import type { DeckView } from '@shared/types'
 
-// Vertical navigation rail (VS Code activity-bar style), left of everything.
-// Home = the supervisor session (C5), Agents = the session tiles, Roadmap = C3.
-// Icons are the Greek glyph set (icons.tsx / DESIGN.md "Iconography").
 const VIEWS: { id: DeckView; key: string }[] = [
   { id: 'home', key: 'nav.home' },
   { id: 'roadmap', key: 'nav.roadmap' },
@@ -23,7 +20,6 @@ const VIEWS: { id: DeckView; key: string }[] = [
   { id: 'journal', key: 'nav.journal' }
 ]
 
-/** Poll cadence of the ± badge (uncommitted-file count, PLAN GX9). */
 const GIT_BADGE_POLL_MS = 30_000
 
 /**
@@ -73,15 +69,20 @@ export function NavRail(): React.JSX.Element {
   }, [])
   const inboxOpen = useDeck((s) => s.inboxOpen)
   const openInbox = useDeck((s) => s.openInbox)
-  // Badge and glow come from the STORE's single producers, shared with
-  // MobileNav: re-summing the terms here is what let the blocking-question
-  // count reach one bar and not the other (card 8fdac3dd review).
   const badge = useDeck(inboxBadgeCount)
   const awaitsAction = useDeck(inboxAwaitsAction)
 
   // Offline replica: cards of this project the operator must arbitrate. Same
   // counter badge as the Courrier's, on the view that actually shows them.
   const conflicts = useDeck(roadmapConflictCount)
+  const roadmapSync = useDeck((s) => s.roadmapSync)
+  const reading = conflictReading(roadmapSync)
+  const roadmapBadge = conflictBadge(conflicts, reading)
+  const roadmapTold = [
+    conflicts > 0 && t('roadmap.sync.railBadge', { count: conflicts }),
+    reading.lots > 0 && t('roadmap.sync.railLotBadge', { count: reading.lots }),
+    reading.partial && t('roadmap.sync.railPartial')
+  ].filter(Boolean)
 
   // Residual offline indicator: while the broker is down the inbox entry
   // carries a red dot, so the outage stays visible even once the top banner
@@ -156,8 +157,8 @@ export function NavRail(): React.JSX.Element {
           title={
             v.id === 'sandbox' && sandboxNeedsAuth
               ? `${t(v.key)} · ${t('sandbox.railNeedsAuth')}`
-              : v.id === 'roadmap' && conflicts > 0
-                ? `${t(v.key)} · ${t('roadmap.sync.railBadge', { count: conflicts })}`
+              : v.id === 'roadmap'
+                ? [t(v.key), ...roadmapTold].join(' · ')
                 : t(v.key)
           }
           onClick={() => setView(v.id)}
@@ -169,9 +170,7 @@ export function NavRail(): React.JSX.Element {
             {v.id === 'git' && gitDirty > 0 && (
               <span className="nav-rail-badge">{gitDirty > 99 ? '99+' : gitDirty}</span>
             )}
-            {v.id === 'roadmap' && conflicts > 0 && (
-              <span className="nav-rail-badge">{conflicts > 99 ? '99+' : conflicts}</span>
-            )}
+            {v.id === 'roadmap' && roadmapBadge && <span className="nav-rail-badge">{roadmapBadge}</span>}
             {v.id === 'browser' && recording && (
               <span className="nav-rail-rec-dot" title={t('browser.recordStop')} />
             )}

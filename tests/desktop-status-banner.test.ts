@@ -1,8 +1,8 @@
 // The banner strip renders one state, so its priority must preserve the operator's next action.
 
 import { expect, test } from "bun:test";
-import { bannerKind, lotFactsKey, lotFactsText, replicaOfflineTextKey } from "../desktop/src/shared/status-banner.ts";
-import type { RoadmapSyncStatus } from "../desktop/src/shared/types.ts";
+import { bannerKind, conflictBadge, conflictReading, lotFactsKey, lotFactsText, replicaOfflineTextKey } from "../desktop/src/shared/status-banner.ts";
+import type { RoadmapLotOfflineView, RoadmapSyncEvent, RoadmapSyncStatus } from "../desktop/src/shared/types.ts";
 
 const LOCAL: RoadmapSyncStatus = { mode: "local" };
 
@@ -60,6 +60,70 @@ test("the lot fact state is keyed by both counts and told by the unreadable one 
     key: "banner.lotFactsUnreadable",
     count: 5,
   });
+});
+
+const OFFLINE: RoadmapLotOfflineView = {
+  sharing: "supported",
+  blocked: [],
+  blocked_total: 0,
+  conflicts: [
+    { project_key: "own", lot_id: "lot-a", conflict_id: "c-1" },
+    { project_key: "own", lot_id: "lot-b", conflict_id: "c-1" },
+  ],
+  conflicts_total: 2,
+  resolutions: [],
+  resolutions_total: 0,
+};
+const event = (over: Partial<RoadmapSyncEvent> = {}): RoadmapSyncEvent => ({ status: LOCAL, conflicts: [], ...over });
+const TOLD_ONCE = { conflicts: [{ conflict_id: "c-1", revision: 1 }], complete: true };
+
+test("a lot conflict tying two lots counts once, whether the lot status, the list or both tell it", () => {
+  const status: RoadmapSyncStatus = { mode: "replica", lot_offline: OFFLINE };
+  expect(conflictReading(event({ status }))).toEqual({ lots: 1, partial: false });
+  expect(conflictReading(event({ status, lot_list: TOLD_ONCE }))).toEqual({ lots: 1, partial: false });
+  const both = { conflicts: [...TOLD_ONCE.conflicts, { conflict_id: "fact:f-1", revision: 4 }], complete: true };
+  expect(conflictReading(event({ status, lot_list: both }))).toEqual({ lots: 2, partial: false });
+});
+
+test.each<[string, Partial<RoadmapSyncEvent>]>([
+  ["a stale card read", { conflicts_stale: true }],
+  ["a stale lot list", { lot_list: { ...TOLD_ONCE, stale: true } }],
+  ["a lot list a bound cut", { lot_list: { conflicts: [], complete: false } }],
+  ["an unreadable offline lot status", { status: { mode: "replica", lot_offline: "unreadable" }, lot_list: TOLD_ONCE }],
+  ["unreadable lot counts", { status: { mode: "local", lot_conflicts: "unreadable" }, lot_list: TOLD_ONCE }],
+  ["a cut list of held lots showing none of the project", { status: { mode: "replica", lot_offline: { ...OFFLINE, conflicts: [], conflicts_total: 3 } }, lot_list: { conflicts: [], complete: true } }],
+])("%s says conflicts may be missing", (_name, over) => {
+  expect(conflictReading(event(over)).partial).toBe(true);
+});
+
+test.each<[number, number, boolean, string | null]>([
+  [0, 0, false, null],
+  [0, 0, true, "!"],
+  [1, 2, false, "3"],
+  [1, 0, true, "1+"],
+  [0, 4, true, "4+"],
+  [99, 0, false, "99"],
+  [60, 40, true, "99+"],
+])("the rail badge of %i card and %i lot conflicts, some missing %s, reads %p", (cards, lots, partial, badge) => {
+  expect(conflictBadge(cards, { lots, partial })).toBe(badge);
+});
+
+const MISSING = { lots: 0, partial: true };
+
+test.each<[string, Parameters<typeof input>[0], string]>([
+  ["lot conflicts alone", { reading: { lots: 1, partial: false } }, "conflicts"],
+  ["lot conflicts beside a read that may miss some", { reading: { lots: 1, partial: true } }, "conflicts"],
+  ["nothing known and conflicts that may be missing", { reading: MISSING }, "conflicts-partial"],
+  ["a refused push over missing conflicts", { reading: MISSING, status: { mode: "replica", online: true, refused: 1 } }, "refused"],
+  ["an undelivered queue over missing conflicts", { reading: MISSING, status: { mode: "replica", online: true, queue_outbox: { pending: 2, refused: [], last_failure: "HTTP 503" } } }, "queue-undelivered"],
+  ["an undelivered queue over missing conflicts while the upstream is away", { reading: MISSING, status: { mode: "replica", online: false, queue_outbox: { pending: 2, refused: [], last_failure: "HTTP 503" } } }, "queue-undelivered"],
+  ["stuck lot facts over missing conflicts", { reading: MISSING, status: { mode: "local", lot_blocked_facts: 1 } }, "lot-facts-stuck"],
+  ["an untrusted operator over missing conflicts", { reading: MISSING, operatorTrust: "not-trusted" }, "operator-not-trusted"],
+  ["a missing host roadmap over missing conflicts", { reading: MISSING, hostRoadmapMcp: "missing" }, "host-roadmap-missing"],
+  ["missing conflicts over an upstream merely away", { reading: MISSING, status: { mode: "replica", online: false } }, "conflicts-partial"],
+  ["a stopped broker over missing conflicts", { reading: MISSING, brokerManualStop: true }, "broker-stopped"],
+])("the banner of %s", (_name, over, kind) => {
+  expect(bannerKind(input(over)) as string | null).toBe(kind);
 });
 
 // ----- queue outbox -----

@@ -1139,10 +1139,23 @@ export interface RoadmapSyncConflict {
 /** Operator arbitration of one conflict (mirror of core RoadmapSyncResolution). */
 export type RoadmapSyncResolution = 'remote' | 'local' | 'merge_reopen'
 
+/** The open lot conflicts of the Deck's project, as last read. */
+export interface RoadmapLotListState {
+  conflicts: { conflict_id: string; revision: number }[]
+  /** False when a bound cut the reading, or when nothing was ever read. */
+  complete: boolean
+  /** The last read failed: `conflicts` is what an earlier one told. */
+  stale?: true
+}
+
 /** Payload of the 'roadmap:sync' broadcast: replication health + this project's conflicts. */
 export interface RoadmapSyncEvent {
   status: RoadmapSyncStatus
   conflicts: RoadmapSyncConflict[]
+  /** The last read of the card conflicts failed: `conflicts` is what an earlier one told. */
+  conflicts_stale?: true
+  /** Present while the broker announces lot conflicts or offline lots. */
+  lot_list?: RoadmapLotListState
 }
 
 /**

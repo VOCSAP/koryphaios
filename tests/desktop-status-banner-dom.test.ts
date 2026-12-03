@@ -1,11 +1,3 @@
-// Card 7974fb83, reviewer-flagged residual: replicaOfflineTextKey (pure,
-// unit-tested in desktop-status-banner.test.ts) has exactly one consumer,
-// StatusBanner.tsx, and nothing guarded that the component actually CALLS it
-// instead of a hardcoded generic key -- which is precisely the bug this card
-// fixes, one layer up. Mounts the REAL component with a mocked store, the
-// same two-layer pattern as desktop-broker-panel.test.ts: the pure function
-// proves the mapping, this file proves the wiring.
-
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 
 GlobalRegistrator.register();
@@ -85,6 +77,7 @@ mock.module("@shared/worktree-count", () => sharedWorktreeCount);
 
 const { StatusBanner } = await import("../desktop/src/renderer/src/components/StatusBanner");
 const { NavRail } = await import("../desktop/src/renderer/src/components/NavRail");
+const { MobileNav } = await import("../desktop/src/renderer/src/components/MobileNav");
 
 let container: HTMLDivElement;
 let root: Root;
@@ -467,6 +460,77 @@ test("mobile: the conflicts banner button only switches view, RoadmapList has no
   mountBanner();
   clickConflictsButton();
   expect(calls).toEqual(["setView:roadmap"]);
+});
+
+const CONFLICT_SENTENCES = {
+  "banner.roadmapConflicts": "cards {count}",
+  "banner.lotConflicts": "lots {count}",
+  "banner.cardAndLotConflicts": "cards {cards} lots {lots}",
+  "banner.conflictsPartial": "some may be missing",
+  "roadmap.sync.railBadge": "rail cards {count}",
+  "roadmap.sync.railLotBadge": "rail lots {count}",
+  "roadmap.sync.railPartial": "rail missing",
+};
+const LOT_LIST = { conflicts: [{ conflict_id: "c-1", revision: 1 }], complete: true };
+
+function reportConflicts(cards: number, over: Record<string, unknown> = {}): string[] {
+  const calls: string[] = [];
+  fakeUseDeck.setState({
+    dict: CONFLICT_SENTENCES,
+    roadmapSync: { status: { mode: "replica", online: true }, conflicts: Array.from({ length: cards }, () => ({})), ...over },
+    setView: (v) => calls.push(`setView:${v}`),
+    openRoadmapConflictsFilter: () => calls.push("openRoadmapConflictsFilter"),
+  });
+  return calls;
+}
+
+test.each<[string, number, Record<string, unknown>, string, string]>([
+  ["lot conflicts alone", 0, { lot_list: LOT_LIST }, "lots 1", "setView:roadmap"],
+  ["cards and lot conflicts", 2, { lot_list: LOT_LIST }, "cards 2 lots 1", "openRoadmapConflictsFilter"],
+  ["cards while the lot list is stale", 2, { lot_list: { conflicts: [], complete: false, stale: true } }, "cards 2+", "openRoadmapConflictsFilter"],
+])("the amber banner tells %s, and its button never narrows the board to nothing", (_name, cards, over, sentence, action) => {
+  const calls = reportConflicts(cards, over);
+  mountBanner();
+  expect(container.querySelector(".status-banner-text")?.textContent?.trim()).toEndWith(sentence);
+  expect(container.querySelector(".status-banner")?.className).toContain("status-banner-warn");
+  clickConflictsText();
+  expect(calls).toEqual([action]);
+});
+
+function clickConflictsText(): void {
+  act(() => container.querySelector<HTMLButtonElement>(".status-banner button")!.click());
+}
+
+test("conflicts that may be missing with none known raise an error banner, never silence", () => {
+  reportConflicts(0, { lot_list: { conflicts: [], complete: false, stale: true } });
+  mountBanner();
+  expect(container.querySelector(".status-banner-text")?.textContent?.trim()).toEndWith("some may be missing");
+  expect(container.querySelector(".status-banner")?.getAttribute("role")).toBe("alert");
+});
+
+const COUNTED: [string, number, Record<string, unknown>, string | undefined, string][] = [
+  ["card and lot conflicts", 2, { lot_list: LOT_LIST }, "3", "nav.roadmap · rail cards 2 · rail lots 1"],
+  ["card and lot conflicts, some missing", 2, { lot_list: { ...LOT_LIST, complete: false } }, "3+", "nav.roadmap · rail cards 2 · rail lots 1 · rail missing"],
+  ["an unread list with nothing known", 0, { conflicts_stale: true }, "!", "nav.roadmap · rail missing"],
+  ["no conflict at all", 0, { lot_list: { conflicts: [], complete: true } }, undefined, "nav.roadmap"],
+];
+
+const roadmapEntry = (selector: string): HTMLButtonElement =>
+  [...container.querySelectorAll<HTMLButtonElement>(selector)].find((b) => (b.textContent ?? "").includes("nav.roadmap"))!;
+
+test.each(COUNTED)("the rail Roadmap entry counts %s", async (_name, cards, over, badge, title) => {
+  reportConflicts(cards, over);
+  await mountRail();
+  expect(roadmapEntry(".nav-rail-item").querySelector(".nav-rail-badge")?.textContent).toBe(badge);
+  expect(roadmapEntry(".nav-rail-item").getAttribute("title")).toBe(title);
+});
+
+test.each(COUNTED)("the mobile Roadmap tab counts %s as the rail does", async (_name, cards, over, badge) => {
+  reportConflicts(cards, over);
+  await act(async () => {
+    root.render(React.createElement(MobileNav));
+  });
+  expect(roadmapEntry(".mnav-btn").querySelector(".mnav-badge")?.textContent).toBe(badge);
 });
 
 const FACT_SENTENCES = { "banner.lotFactsBlocked": "blocked {count}", "banner.lotFactsUnreadable": "unreadable {count}" };

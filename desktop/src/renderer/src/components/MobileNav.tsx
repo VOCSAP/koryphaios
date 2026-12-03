@@ -4,13 +4,8 @@ import { useT } from '../i18n'
 import { MobileSheet } from './MobileSheet'
 import { GLYPHS, GLYPH_BADGES } from './icons'
 import { MOBILE_MORE, MOBILE_TABS, MOBILE_VIEWS } from '../mobile-views'
+import { conflictBadge, conflictReading } from '@shared/status-banner'
 import type { DeckView } from '@shared/types'
-
-// Bottom tab bar (PLAN MB3 — EXPLORATION §4 "Navigation générale"): 5 slots,
-// Inbox promoted to a first-class tab (it IS the mobile notification center),
-// the long tail (Journal, Worktrees, Settings) behind the ⋯ sheet. Which
-// DeckView goes where is the single exhaustive registry in mobile-views.ts —
-// Browser (webview) and Graph (canvas) are declared desktop-only there.
 
 export function MobileNav(): React.JSX.Element {
   const t = useT()
@@ -25,14 +20,10 @@ export function MobileNav(): React.JSX.Element {
     openInbox(false)
     setView(v)
   }
-  // Same single producer as NavRail: this bar summed its own terms and so
-  // missed the blocking-question count when NavRail gained it (card 8fdac3dd
-  // review). A blocking question is the one family where an agent is stopped
-  // waiting, so a mobile zero here was a confident lie.
   const badge = useDeck(inboxBadgeCount)
-  // Same single producer as the rail: a conflict count that reached one bar
-  // and not the other is exactly the divergence card 8fdac3dd fixed above.
   const conflicts = useDeck(roadmapConflictCount)
+  const roadmapSync = useDeck((s) => s.roadmapSync)
+  const roadmapBadge = conflictBadge(conflicts, conflictReading(roadmapSync))
 
   return (
     <>
@@ -45,9 +36,7 @@ export function MobileNav(): React.JSX.Element {
           >
             <span className="mnav-icon">
               {GLYPHS[id]}
-              {id === 'roadmap' && conflicts > 0 && (
-                <span className="mnav-badge">{conflicts > 99 ? '99+' : conflicts}</span>
-              )}
+              {id === 'roadmap' && roadmapBadge && <span className="mnav-badge">{roadmapBadge}</span>}
             </span>
             <span className="mnav-label">{t(MOBILE_VIEWS[id].labelKey)}</span>
           </button>

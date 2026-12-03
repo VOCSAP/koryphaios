@@ -1,34 +1,11 @@
 import { useEffect, useState } from 'react'
-import { bannerKind, lotFactsKey, lotFactsText, replicaOfflineTextKey } from '@shared/status-banner'
+import { bannerKind, conflictReading, lotFactsKey, lotFactsText, replicaOfflineTextKey } from '@shared/status-banner'
 import { errorText, roadmapConflictCount, useDeck } from '../store'
 import { useT } from '../i18n'
 import { GLYPH_BADGES } from './icons'
 import { OPERATOR_TRUST_TEXT } from './OperatorTrustDialog'
 
-/**
- * Persistent full-width banner at the top of the window (PLAN O5): shown while
- * a broker state degrades what the operator can do. Disappears on its own when
- * the state clears. Deliberately a banner and not a toast: an outage is a
- * STATE, not an event.
- *
- * Four states, ONE bar: the banner is a fixed overlay, so two of them would
- * stack over the window. Which one wins is `bannerKind` in `@shared`, pure and
- * unit-tested, because the states genuinely overlap — an upstream that comes
- * back replaces the offline banner with the conflicts it just produced, in the
- * same tick.
- *
- * - the local broker is unreachable — red, blocking: announces, the operator
- *   inbox and graph drafts are all degraded;
- * - cards await arbitration — warning tone and the only banner carrying an
- *   ACTION, since the operator can only clear it from the Roadmap view;
- * - the upstream refused changes — warning tone: the link is up, so this is
- *   not an outage, but the changes are not leaving either;
- * - the upstream is unreachable — neutral info tone, not an error: every local
- *   agent keeps working, the roadmap keeps being written, and the pending
- *   changes leave as soon as the link returns. Only the sharing with the other
- *   machines is paused, so painting this red would claim a breakage that is
- *   not one.
- */
+/** A banner and not a toast: what it tells is a state, which clears on its own, not an event. */
 export function StatusBanner(): React.JSX.Element | null {
   const t = useT()
   const status = useDeck((s) => s.brokerStatus)
@@ -40,6 +17,7 @@ export function StatusBanner(): React.JSX.Element | null {
   // counting the broker's cross-project total would send the operator to a
   // board showing none.
   const conflicts = useDeck(roadmapConflictCount)
+  const reading = conflictReading(useDeck((s) => s.roadmapSync))
   const setView = useDeck((s) => s.setView)
   // The mobile roadmap (RoadmapList) has no filter row to show the narrowing
   // on, so there the button only switches view.
@@ -89,6 +67,7 @@ export function StatusBanner(): React.JSX.Element | null {
     brokerDismissed: status !== null && dismissed === status.since,
     operatorTrust: operatorTrust.state,
     conflicts,
+    reading,
     status: sync,
     hostRoadmapMcp,
     lotFactsDismissed: factsKey !== null && hiddenFacts === factsKey
@@ -181,17 +160,37 @@ export function StatusBanner(): React.JSX.Element | null {
   // this the reconnection reads as "everything is fine again" while the board
   // silently fills with cards nobody arbitrated.
   if (kind === 'conflicts') {
+    const told = (count: number): number | string => (reading.partial ? `${count}+` : count)
+    const sentence =
+      reading.lots === 0
+        ? t('banner.roadmapConflicts', { count: told(conflicts) })
+        : conflicts === 0
+          ? t('banner.lotConflicts', { count: told(reading.lots) })
+          : t('banner.cardAndLotConflicts', { cards: told(conflicts), lots: told(reading.lots) })
     return (
       <div className="status-banner status-banner-warn" role="status">
-        <span className="status-banner-text">
-          {GLYPH_BADGES.scales} {t('banner.roadmapConflicts', { count: conflicts })}
+        <span className="status-banner-text" title={sentence}>
+          {GLYPH_BADGES.scales} {sentence}
         </span>
         <button
           className="status-banner-action"
-          onClick={() => (mobile ? setView('roadmap') : openConflicts())}
+          // The board filter narrows to conflicted cards: with lot conflicts alone it would show nothing.
+          onClick={() => (mobile || conflicts === 0 ? setView('roadmap') : openConflicts())}
         >
           {t('banner.openRoadmap')}
         </button>
+      </div>
+    )
+  }
+
+  // No Retry: the poll reads again on its own, and the count is unknown until it succeeds.
+  if (kind === 'conflicts-partial') {
+    const sentence = t('banner.conflictsPartial')
+    return (
+      <div className="status-banner status-banner-error" role="alert">
+        <span className="status-banner-text" title={sentence}>
+          {GLYPH_BADGES.warning} {sentence}
+        </span>
       </div>
     )
   }
