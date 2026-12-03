@@ -402,6 +402,74 @@ describe("a lot closed on the principal", () => {
   });
 });
 
+/** The composer reads the card rows of this broker, the judge those of the principal. */
+describe("cards this broker still places in a lot of the conflict", () => {
+  const work = snapshot({ name: "Offline name", color: 4, members: ["a", "b", "c"], waves: [["b"], ["a"]] });
+  const newLot: LotResolutionChoice = { kind: "new_lot", branch: 0 };
+  const here = (principal: LotResolutionRequest, places: Record<string, string> = {}) =>
+    new Map([...principal.cards].map(([id, card]) => [id, { ...card, lot_id: places[id] ?? L }]));
+  const closedSince = (cards: World["cards"] = {}) => world({ current: [held(L, shut())], branch: [offline(work)], cards });
+  const members = (writes: Map<string, { members: string[] }>) => [...writes.values()].map((lot) => lot.members);
+
+  test("the work a close on the principal released moves to a new lot", () => {
+    const principal = closedSince();
+    const done = accepted(principal, compose(principal, newLot, { cards: here(principal) }));
+    expect(members(done.writes)).toEqual([["a", "b", "c"]]);
+  });
+
+  test("a purged lot takes back its finished card and the open ones move", () => {
+    const principal = world({ current: [held(L, null, CLOSED)], branch: [offline(work)], cards: { c: { terminal: true } } });
+    const done = accepted(principal, compose(principal, newLot, { cards: here(principal) }));
+    expect([done.restored, members(done.writes)]).toEqual([[{ lot_id: L, members: ["c"] }], [["a", "b"]]]);
+  });
+
+  test("a finished card the principal holds in another lot of the conflict is not put back in the purged one", () => {
+    const principal = world({
+      current: [held(L, null, CLOSED), held(M, snapshot({ members: ["c"], waves: [] }))],
+      branch: [offline(work)],
+      cards: { c: { terminal: true } }
+    });
+    const done = accepted(principal, compose(principal, newLot, { cards: here(principal) }));
+    expect([done.restored, members(done.writes)]).toEqual([[{ lot_id: L, members: [] }], [["a", "b"]]]);
+  });
+
+  test("a card the principal took out of an open lot comes back when the branch is adopted", () => {
+    const principal = world({
+      current: [held(L, snapshot({ members: ["a", "b"], waves: [["a"], ["b"]] }))],
+      branch: [offline(snapshot({ waves: [["b"], ["a"], ["c"]] }))]
+    });
+    const done = accepted(principal, compose(principal, { kind: "adopt", branch: 0 }, { cards: here(principal) }));
+    expect(done.resolution.ops).toContainEqual({ op: "move_members", ids: ["c"], from: null, to: L });
+    expect(done.writes.get(L)!.members).toEqual(["a", "b", "c"]);
+  });
+
+  test.each([
+    ["queued in the default queue", "default", "default_queue, source"],
+    ["moved to a lot outside the conflict", OUTSIDE, "source"]
+  ])("a released card the principal has since %s is not seen by this broker and refused by the judge", (_what, lot_id, reasons) => {
+    const principal = closedSince({ c: { lot_id } });
+    const composition = compose(principal, newLot, { cards: here(principal) });
+    expect(composition.ok).toBe(true);
+    expect(() => accepted(principal, composition)).toThrow(`blocked: the current state refuses the resolution: ${reasons}`);
+  });
+
+  test("a card this broker places in a lot outside the conflict is not taken", () => {
+    const principal = closedSince();
+    expect(refusal(compose(principal, newLot, { cards: here(principal, { c: OUTSIDE }) }))).toEqual({
+      code: "card_elsewhere",
+      card_ids: ["c"]
+    });
+  });
+
+  test("a lot made offline is created with the cards this broker already places in it", () => {
+    const made = snapshot({ name: "Offline lot", color: 6, members: ["x"], waves: [["x"]] });
+    const principal = world({ current: [held(L, null)], branch: [{ lot_id: L, base: { kind: "new" }, proposed: made }] });
+    principal.input.current[0]!.upstream_rev = 0;
+    const done = accepted(principal, compose(principal, { kind: "adopt", branch: 0 }, { cards: here(principal) }));
+    expect(done.writes.get(L)).toEqual(plan(made));
+  });
+});
+
 describe("wire bounds", () => {
   test("more lots changed than a resolution takes is refused", () => {
     const lots = Array.from({ length: 501 }, (_, i) => `lot-${i}`);

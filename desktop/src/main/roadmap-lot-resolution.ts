@@ -152,7 +152,9 @@ export function composeLotResolution(request: LotResolutionRequest): LotResoluti
       )
       .filter((wave) => wave.length > 0)
   const holders = new Map(input.current.flatMap((lot) => (lot.snapshot?.members ?? []).map((id) => [id, lot] as const)))
-  const holder = (id: string): string | null => holders.get(id)?.lot_id ?? known(id)?.lot_id ?? null
+  // A replica keeps its own places for a lot a conflict holds, so for the lots of this one the principal's snapshots alone say who is in.
+  const beyondConflict = (lot: string | null): string | null => (lot !== null && standing.has(lot) ? null : lot)
+  const holder = (id: string): string | null => holders.get(id)?.lot_id ?? beyondConflict(known(id)?.lot_id ?? null)
 
   const targets = new Map<string, Target>()
   for (const { lot_id, base, proposed, now } of touched) {
