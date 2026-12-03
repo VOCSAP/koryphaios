@@ -205,6 +205,12 @@ export interface RoadmapLotBranches {
   suspended: boolean;
 }
 
+/** A card of a lot still open here that the upstream of this replica holds closed. */
+export interface RoadmapLotDoneElsewhere {
+  card_id: string;
+  status: "done" | "archived";
+}
+
 export interface RoadmapLotExecutionStateResponse {
   lot_id: string;
   /** What a start signs: the lot's last closed epoch, 0 when none. */
@@ -216,6 +222,8 @@ export interface RoadmapLotExecutionStateResponse {
   queue_rev?: number;
   /** Absent from a broker without offline lots. */
   branches?: RoadmapLotBranches;
+  /** Absent when there is none, and from any broker but a replica with offline lots. */
+  done_elsewhere?: RoadmapLotDoneElsewhere[];
 }
 
 /**

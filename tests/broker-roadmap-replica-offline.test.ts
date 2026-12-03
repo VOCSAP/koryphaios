@@ -2755,6 +2755,157 @@ test(
   SLOW
 );
 
+const executionState = (at: TestBroker, lot: string): Promise<Answer> =>
+  post(at, "/roadmap/lot/execution/state", deckAuthored({ project_key: PK, lot_id: lot }));
+
+const closedElsewhere = (...cards: [id: string, status: string][]) =>
+  cards.map(([card_id, status]) => ({ card_id, status })).sort((a, b) => a.card_id.localeCompare(b.card_id));
+
+test(
+  "the execution state names the cards of a running lot that the bound upstream holds closed, until a pull applies them here",
+  async () => {
+    forgetGestures();
+    const world = await sendWorld(replica, "closed upstream", "archived upstream", "edited only", "closed on both sides");
+    const [sent, archived, edited, both] = world.cards as [string, string, string, string];
+    expect((await sendCards(replica, world, [sent], null)).body.delivery).toBe("sent");
+    sendLots();
+    await until("the principal takes the entry of the send", () => journal().length === 0 && proposalOf(world.lot) === null);
+    const named = async () => (await executionState(replica, world.lot)).done_elsewhere;
+    const upstreamSets = async (id: string, change: Answer) => {
+      await call("/roadmap/upsert", { project_key: PK, id, ...change, by: "offline-seeder" });
+      await pulledPastNow();
+      await replicaPasses(1);
+    };
+    expect(Object.keys(await executionState(replica, world.lot))).not.toContain("done_elsewhere");
+
+    const mergeState = () =>
+      rows<{ id: string; sync_base_rev: number; sync_base: string; sync_dirty: number }>(
+        replica,
+        "SELECT id, sync_base_rev, sync_base, sync_dirty FROM roadmap_items WHERE id IN (?, ?, ?) ORDER BY id",
+        sent,
+        archived,
+        edited
+      );
+
+    try {
+      // Edited here and refused at the push, a card stays dirty while the pull holds its row.
+      refusedPushes.add(edited);
+      sql(replica, "UPDATE roadmap_items SET title = 'edited here' WHERE id = ?", edited);
+      await replicaPasses(1);
+      const untouched = mergeState();
+      expect(untouched.find((card) => card.id === edited)?.sync_dirty, "edited here, still dirty after a pass").toBe(1);
+
+      rewrite = (answer) => {
+        answer.broker_id = OTHER_BROKER;
+      };
+      await furtherPulls(1);
+      await upstreamSets(sent, { status: "done" });
+      expect(await named(), "a row of another broker is not kept").toBeUndefined();
+      rewrite = null;
+      await until("the row of the bound upstream is kept", () =>
+        rows<{ sync_remote: string | null }>(replica, "SELECT sync_remote FROM roadmap_items WHERE id = ?", sent)[0]!.sync_remote !== null
+      );
+      expect(await named()).toEqual(closedElsewhere([sent, "done"]));
+
+      await upstreamSets(archived, { status: "archived" });
+      await upstreamSets(edited, { description: "edited upstream" });
+      await upstreamSets(both, { status: "done" });
+      expect(await named()).toEqual(closedElsewhere([sent, "done"], [archived, "archived"], [both, "done"]));
+      expect(mergeState(), "a held row is stored apart: merge base and dirty mark stay").toEqual(untouched);
+      expect(
+        rows(replica, "SELECT status, sync_state FROM roadmap_items WHERE id IN (?, ?)", sent, archived),
+        "the card here is neither closed nor parked as a conflict"
+      ).toEqual([
+        { status: "planned", sync_state: "clean" },
+        { status: "planned", sync_state: "clean" },
+      ]);
+
+      await upstreamSets(sent, { status: "planned" });
+      expect(await named(), "reopened upstream").toEqual(closedElsewhere([archived, "archived"], [both, "done"]));
+      await upstreamSets(sent, { status: "done" });
+      const waited = closedElsewhere([sent, "done"]);
+
+      // Cut off, a card closed here stays clean: no push is refused into a conflict.
+      await whileCutOff(async () => {
+        sql(replica, "UPDATE roadmap_items SET status = 'done' WHERE id = ?", both);
+        sql(replica, "UPDATE roadmap_items SET status = 'archived' WHERE id = ?", archived);
+        expect(await named(), "closed here too").toEqual(waited);
+        expect((await closeOnReplica(world.lot, [sent])).error).toBeUndefined();
+        expect(await named(), "closed while cut off: nothing applied the rows yet").toEqual(waited);
+      });
+      await until("the pull after the close applies the row", () => cardOn(replica, sent)?.status === "done");
+      expect(await named(), "nothing is left to name").toBeUndefined();
+    } finally {
+      rewrite = null;
+      for (const id of [both, archived, edited]) {
+        sql(replica, "UPDATE roadmap_items SET sync_state = 'clean', sync_remote = NULL, sync_dirty = 0 WHERE id = ?", id);
+      }
+      refusedPushes.delete(edited);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a stored upstream row names a card only past the merge base, in the project and lot asked about, on a flagged replica, and an unreadable one is traced once",
+  async () => {
+    forgetGestures();
+    const titles = ["parked past the base", "parked at the base", "parked unreadable", "parked in conflict", "parked below the base"];
+    const world = await sendWorld(replica, ...titles);
+    const other = await sendWorld(replica, "parked in another lot", "parked in another project");
+    const unflagged = await sendWorld(plain, "parked with the flag off");
+    const [past, atBase, unreadable, inConflict, belowBase] = world.cards as [string, string, string, string, string];
+    const [otherLot, otherProject] = other.cards as [string, string];
+    await replicaPasses(2);
+    const moveTo = (projectKey: string, lot: string) =>
+      sql(replica, "UPDATE roadmap_items SET project_key = ?, lot_id = ? WHERE id = ?", projectKey, lot, otherProject);
+    const park = (at: TestBroker, id: string, revisionsPast: number) =>
+      sql(
+        at,
+        `UPDATE roadmap_items SET sync_remote = json_set(sync_base, '$.id', id, '$.status', 'done',
+           '$.content_rev', sync_base_rev + ?) WHERE id = ?`,
+        revisionsPast,
+        id
+      );
+    try {
+      park(replica, past, 1);
+      sql(replica, "UPDATE roadmap_items SET sync_remote = json_set(sync_remote, '$.id', 'another-card') WHERE id = ?", past);
+      park(replica, belowBase, -1);
+      park(replica, atBase, 0);
+      park(replica, otherLot, 1);
+      park(replica, otherProject, 1);
+      moveTo("github.com/vocsap/replica-offline-other", world.lot);
+      park(plain, unflagged.cards[0]!, 1);
+      sql(replica, "UPDATE roadmap_items SET sync_remote = '{}' WHERE id = ?", unreadable);
+      park(replica, inConflict, 1);
+      sql(replica, "UPDATE roadmap_items SET sync_state = 'conflict' WHERE id = ?", inConflict);
+
+      expect(
+        ((await executionState(replica, world.lot)).done_elsewhere as Answer[]).map((card) => card.card_id),
+        "a card in conflict is left to the conflicts"
+      ).not.toContain(inConflict);
+      const counted = closedElsewhere([past, "done"], [belowBase, "done"]);
+      expect(
+        (await executionState(replica, world.lot)).done_elsewhere,
+        "a revision on either side of the base counts, under the id of the card here"
+      ).toEqual(counted);
+      expect((await executionState(replica, world.lot)).done_elsewhere).toEqual(counted);
+      expect(Object.keys(await executionState(plain, unflagged.lot))).not.toContain("done_elsewhere");
+      expect(
+        replicaLog().split("\n").filter((line) => line.includes(unreadable) && line.includes("stored upstream row")).length,
+        "two reads, one trace"
+      ).toBe(1);
+    } finally {
+      moveTo(PK, other.lot);
+      for (const id of [past, atBase, unreadable, inConflict, belowBase, otherLot, otherProject]) {
+        sql(replica, "UPDATE roadmap_items SET sync_state = 'clean', sync_remote = NULL WHERE id = ?", id);
+      }
+      sql(plain, "UPDATE roadmap_items SET sync_remote = NULL WHERE id = ?", unflagged.cards[0]!);
+    }
+  },
+  SLOW
+);
+
 test(
   "a lock taken on the principal does not stop a signed start on the flagged replica, which relays no release of it",
   async () => {
@@ -3778,7 +3929,10 @@ test(
 
     await finish(done);
     await until("the closure reaches the principal", () => closedUpstream(done));
-    expect(rows(replica, "SELECT 1 FROM roadmap_card_lot_bases WHERE card_id = ?", done)).toEqual([]);
+    await until(
+      "the clean card keeps no frozen lot base",
+      () => rows(replica, "SELECT 1 FROM roadmap_card_lot_bases WHERE card_id = ?", done).length === 0
+    );
   },
   SLOW
 );

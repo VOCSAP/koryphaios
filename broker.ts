@@ -232,6 +232,7 @@ import {
   type RoadmapLotCloseResponse,
   type RoadmapLotConfirmBranchRequest,
   type RoadmapLotConfirmBranchResponse,
+  type RoadmapLotDoneElsewhere,
   type RoadmapLotExecutionStateRequest,
   type RoadmapLotExecutionStateResponse,
   type RoadmapLotRemoveSendRequest,
@@ -9477,6 +9478,29 @@ function handleRoadmapLotOrder(body: RoadmapLotOrderRequest): RoadmapLotOrderRes
 const isExpectedEpoch = (value: unknown, min: number): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= min;
 
+/**
+ * The cards of a lot still open here that the upstream row held back shows closed. A card in conflict is left
+ * to the conflicts: its stored row may come from another broker. A row at the revision of the merge base says
+ * nothing the card here has not already taken or reopened.
+ */
+function cardsDoneElsewhere(projectKey: string, lotId: string): RoadmapLotDoneElsewhere[] {
+  if (!LOT_OFFLINE_REPLICA) return [];
+  const rows = db
+    .query(
+      `SELECT id, sync_base_rev, sync_remote FROM roadmap_items
+        WHERE project_key = ? AND lot_id = ? AND status NOT IN ('done', 'archived') AND sync_state = 'clean'
+          AND sync_remote IS NOT NULL
+        ORDER BY id`
+    )
+    .all(projectKey, lotId) as Pick<RoadmapRow, "id" | "sync_base_rev" | "sync_remote">[];
+  return rows.flatMap((row): RoadmapLotDoneElsewhere[] => {
+    const remote = readStoredRemote(row.id, row.sync_remote);
+    if (!remote || remote.content_rev === row.sync_base_rev) return [];
+    const { status } = remote;
+    return status === "done" || status === "archived" ? [{ card_id: row.id, status }] : [];
+  });
+}
+
 function handleRoadmapLotExecutionState(
   body: RoadmapLotExecutionStateRequest
 ): RoadmapLotExecutionStateResponse | LotRouteRefusal {
@@ -9504,6 +9528,7 @@ function handleRoadmapLotExecutionState(
       )
       .all(projectKey, lotId) as RoadmapRow[];
     const branches = isNamedRoadmapLot(lotId) ? lotBranchState(projectKey, lotId) : null;
+    const doneElsewhere = cardsDoneElsewhere(projectKey, lotId);
     return {
       lot_id: lotId,
       closed_epoch: lastClosedEpoch(projectKey, lotId),
@@ -9538,6 +9563,7 @@ function handleRoadmapLotExecutionState(
       })),
       queue_rev: lotQueueRev(projectKey, lotId),
       ...(branches ? { branches } : {}),
+      ...(doneElsewhere.length > 0 ? { done_elsewhere: doneElsewhere } : {}),
     };
   });
   return read();
@@ -14786,6 +14812,11 @@ function applyPulledRow(remote: RoadmapSyncRow, takesPlaces: boolean): boolean {
     if (isTerminalStatus(content.status)) unnameTerminalCard(local.project_key, remote.id);
   } else if (runningHere) {
     // A done applied here would settle the execution's send by trigger; the pull that follows the close applies it.
+    // Until then the row held back is kept apart, for what it says of the card upstream.
+    if (takesPlaces) {
+      const unchanged = syncBaseContent !== null && contentEquals(content, syncBaseContent);
+      db.run("UPDATE roadmap_items SET sync_remote = ? WHERE id = ?", [unchanged ? null : JSON.stringify(remote), remote.id]);
+    }
   } else if (
     // A lock replicated without a hitch leaves this row CLEAN, so without
     // this branch the sweep protection below is unreachable for it: the
@@ -15512,6 +15543,15 @@ function applyPulledPage(
 /** Stored upstream rows (by card id and content) whose refusal was already logged. */
 const unreadableSyncRemotes = new Set<string>();
 
+/** `parseSyncRemote` for a reader that runs again and again: an unreadable stored row is traced once. */
+function readStoredRemote(id: string, raw: string | null): RoadmapSyncRow | null {
+  const seenKey = `${id}\u0000${raw}`;
+  if (unreadableSyncRemotes.has(seenKey)) return null;
+  const remote = parseSyncRemote(id, raw);
+  if (!remote) unreadableSyncRemotes.add(seenKey);
+  return remote;
+}
+
 /**
  * Re-reads every parked conflict against its STORED upstream row, which the
  * pull keeps current: an upstream card that stops moving is never pulled
@@ -15532,14 +15572,8 @@ function resolveStaleConflicts(): void {
     // One failing card must not abort the pass before its push, where it would
     // read as an unreachable upstream.
     try {
-      // parseSyncRemote logs its refusal: once per stored row, not every pass.
-      const seenKey = `${row.id}\u0000${row.sync_remote}`;
-      if (unreadableSyncRemotes.has(seenKey)) continue;
-      const remote = parseSyncRemote(row.id, row.sync_remote);
-      if (!remote) {
-        unreadableSyncRemotes.add(seenKey);
-        continue;
-      }
+      const remote = readStoredRemote(row.id, row.sync_remote);
+      if (!remote) continue;
       if (row.sync_base_rev !== remote.content_rev) continue;
       // A third party's lock upstream would refuse the push again and bring the
       // conflict straight back; this replica's own relayed claim would not. The
