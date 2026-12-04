@@ -848,6 +848,13 @@ export interface RoadmapLotConflictDetail extends RoadmapLotConflictSummary {
   /** Absent beside `effects_omitted`, and from an answer relayed for a broker that does not serve it. */
   effects?: RoadmapLotConflictEffects;
   effects_omitted?: RoadmapLotEffectsOmission;
+  /**
+   * Served by a replica alone and numbered by its store: what the facts it wrote, not yet acknowledged as shared,
+   * tell. Read after the upstream's answer, both best effort: a fact may for a time be in neither, or in both.
+   */
+  own_effects?: RoadmapLotConflictEffects;
+  /** In place of `own_effects`, past the bounds of `effects`. */
+  own_effects_omitted?: RoadmapLotEffectsOmission;
   bases: { lot_id: string; base: LotBase | null }[];
   branches: (RoadmapLotMutationBranch | RoadmapLotFactBranch)[];
   /** How many stored bases and branches are left out because their grammar refuses them. */

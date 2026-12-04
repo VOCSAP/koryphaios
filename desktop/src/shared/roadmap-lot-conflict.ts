@@ -112,6 +112,12 @@ export type LotEffectsReading =
   | { kind: 'omitted' }
   | { kind: 'read'; effects: LotConflictEffects }
 
+/**
+ * What the facts a replica wrote and its principal has not confirmed tell, served in the shape of effects. Only what
+ * waits is known from them: a false flag or 'running' says nothing, that fact may be at the principal already.
+ */
+export type LotOwnEffectsReading = Exclude<LotEffectsReading, { kind: 'unsupported' }>
+
 export interface LotDifference {
   name: { from: string; to: string } | null
   color: { from: number | null; to: number | null } | null
@@ -203,7 +209,7 @@ export function releasedCards(
   return [...new Set(left)].sort()
 }
 
-function effectsView(reading: LotEffectsReading): LotEffectsView {
+export function effectsView(reading: LotEffectsReading): LotEffectsView {
   if (reading.kind !== 'read') return { kind: reading.kind }
   const { facts_seq, unreadable, executions_total, executions } = reading.effects
   const byLot = new Map<string, LotConflictExecution[]>()

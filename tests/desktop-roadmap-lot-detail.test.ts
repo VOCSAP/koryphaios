@@ -227,6 +227,47 @@ describe("a lot conflict detail", () => {
     expect(traces[0]).toContain(CONFLICT);
   });
 
+  const OWN = { facts_seq: 99, unreadable: 1, executions_total: 1, executions: [execution(L, "own-execution")] };
+  const relayed = (over: Record<string, unknown>) => answer({ lot_conflicts_source: "upstream" }, detail(over));
+
+  test("what a replica holds unconfirmed is read beside the effects, which stay the principal's", () => {
+    const result = read(relayed({ own_effects: OWN }));
+    expect(result.own).toStrictEqual({ kind: "read", effects: OWN } as never);
+    expect(result.effects).toStrictEqual({ kind: "read", effects: EFFECTS } as never);
+  });
+
+  test("a replica that tells nothing of its own leaves no trace of it", () => {
+    expect(read(relayed({}))).not.toHaveProperty("own");
+  });
+
+  test.each(["facts_over_limit", "facts_over_bytes"])("unconfirmed facts omitted as %s are read as omitted", (own_effects_omitted) => {
+    const [result, traces] = traced(() => read(relayed({ own_effects_omitted })));
+    expect([result.own, result.effects.kind, traces]).toEqual([{ kind: "omitted" }, "read", []]);
+  });
+
+  test.each([
+    ["refused by their reader", { own_effects: { ...OWN, facts_seq: -1 } }],
+    ["holding a key of the wire", { own_effects: { ...OWN, "marker-from-the-wire": 1 } }],
+    ["served as nothing", { own_effects: null }],
+    ["both served and omitted", { own_effects: OWN, own_effects_omitted: "facts_over_limit" }],
+    ["naming a lot outside the conflict", { own_effects: { ...OWN, executions: [execution(OTHER, "own-execution")] } }]
+  ])("unconfirmed facts %s are unreadable alone, traced without a word of the broker", (_what, over) => {
+    const [result, traces] = traced(() => read(relayed(over)));
+    expect([result.own, result.effects.kind]).toEqual([{ kind: "unreadable" }, "read"]);
+    expect(traces).toHaveLength(1);
+    expect(traces[0]).toContain(CONFLICT);
+    expect(traces[0]).not.toContain("marker-from-the-wire");
+  });
+
+  test.each([{ own_effects: OWN }, { own_effects_omitted: "facts_over_limit" }])(
+    "a broker answering as principal tells nothing written here",
+    (over) => {
+      const [result, traces] = traced(() => read(answer({}, detail(over))));
+      expect(result).not.toHaveProperty("own");
+      expect(traces).toEqual([]);
+    }
+  );
+
   test("the journal of unreadable effects quotes nothing the broker sent", () => {
     const [result, traces] = traced(() => read(answer({}, detail({ effects: { ...EFFECTS, "marker-from-the-wire": 1 } }))));
     expect([result.effects, traces.length]).toEqual([{ kind: "unreadable" }, 1]);

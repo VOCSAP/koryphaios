@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   LOT_DELTA_EXECUTIONS_MAX,
+  LOT_EFFECT_FACTS_MAX,
   LOT_FACT_PAGE,
   LOT_READING_ITEMS_MAX,
   LOT_STATE_PAGE,
@@ -5401,6 +5402,7 @@ async function conflicted(): Promise<{ lot: string; card: string; conflict: stri
   return { lot, card, conflict };
 }
 
+const NOTHING_OWN = { facts_seq: 0, unreadable: 0, executions_total: 0, executions: [] };
 const conflictsHere = (extra: Answer = {}, broker: TestBroker = replica): Promise<Answer> =>
   post(broker, "/roadmap/sync/conflicts", { project_key: PK, lot_offline_protocol: 1, ...extra });
 const principalDetail = async (conflict: string): Promise<Answer> =>
@@ -5481,7 +5483,7 @@ test(
     );
     expect((listed.lot_conflicts as Answer[]).filter((one) => one.state !== "open")).toEqual([]);
     expect([detail.lot_conflicts_source, detail.broker_id, detail.items]).toEqual(["upstream", here, []]);
-    expect(detail.lot_conflicts).toEqual([await principalDetail(conflict)]);
+    expect(detail.lot_conflicts).toEqual([{ ...(await principalDetail(conflict)), own_effects: NOTHING_OWN }]);
     expect((detail.lot_conflicts as Answer[])[0]!.current[0].upstream_rev).toBe(upstreamRev(lot));
     expect(rows(replica, "SELECT COUNT(*) AS n FROM roadmap_sync_conflicts")).toEqual([{ n: 0 }]);
   },
@@ -5613,7 +5615,7 @@ test(
       const [detail] = (await conflictsHere({ conflict_id: conflict })).lot_conflicts as Answer[];
 
       expect([detail!.unreadable, detail!.branches.length]).toEqual([0, 2]);
-      expect(detail).toEqual(await principalDetail(conflict));
+      expect(detail).toEqual({ ...(await principalDetail(conflict)), own_effects: NOTHING_OWN });
 
       const genuine = await call("/roadmap/sync/conflicts", { project_key: PK, lot_offline_protocol: 1, conflict_id: conflict });
       const [read] = genuine.lot_conflicts as Answer[];
@@ -5707,6 +5709,209 @@ test(
     await furtherPulls(2);
     expect((await conflictsHere({ conflict_id: conflict })).lot_conflicts_source).toBe("pulled");
     rewrite = null;
+  },
+  SLOW
+);
+
+/** An execution of this replica in a given lot and one send of it, written in SQL. */
+function sendIn(lot: string): string {
+  const ref = randomUUID();
+  sql(
+    replica,
+    `INSERT INTO roadmap_lot_executions
+       (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id, started_at, execution_ref)
+     VALUES (?, ?, 1, 'closed', 'operator', 'group', 'run', 'controller', 'peer', '2026-01-01T00:00:00.000Z', ?)`,
+    PK,
+    lot,
+    ref
+  );
+  sql(
+    replica,
+    `INSERT INTO roadmap_lot_dispatched
+       (project_key, lot_id, epoch, card_id, operator_id, operation_id, mode, target_peer_id, sent_at)
+     VALUES (?, ?, 1, 'card', 'operator', ?, 'wave', 'peer', '2026-01-01T00:00:00.000Z')`,
+    PK,
+    lot,
+    lot
+  );
+  return ref;
+}
+
+const detailHere = async (conflict: string): Promise<Answer> =>
+  ((await conflictsHere({ conflict_id: conflict })).lot_conflicts as Answer[])[0]!;
+const ownKeys = (detail: Answer): string[] => Object.keys(detail).filter((key) => key.startsWith("own_"));
+const seededAs = (set: string, facts: string[], ...values: string[]) =>
+  facts.forEach((fact) => sql(replica, `UPDATE roadmap_lot_facts SET ${set} WHERE fact_id = ?`, ...values, fact));
+
+test(
+  "a replica adds to a conflict detail what its facts the upstream does not hold tell of its lots, and nothing else",
+  async () => {
+    const { lot, conflict } = await conflicted();
+    holdFacts();
+    const ref = sendIn(lot);
+    try {
+      refuseClaims(lot);
+      claimAndSettle(lot);
+      await until("the settlement is written past the refused claim", () => factKinds(replica, lot).length === 1);
+      const [shared, pulled, twin] = seedOwnFacts(3, "send", 0, lot) as [string, string, string];
+      seededAs("shared = 1", [shared]);
+      seededAs("written_here = 0", [pulled]);
+      seededAs("project_key = ?", [twin], "github.com/vocsap/replica-offline-twin");
+      seedOwnFacts(1, "send", 0);
+      const [settle] = rows<{ seq: number; received_at: string | null }>(
+        replica,
+        "SELECT seq, received_at FROM roadmap_lot_facts WHERE execution_ref = ?",
+        ref
+      );
+      const genuine = await call("/roadmap/sync/conflicts", { project_key: PK, lot_offline_protocol: 1, conflict_id: conflict });
+      const [read] = genuine.lot_conflicts as Answer[];
+
+      const served = await detailHere(conflict);
+
+      expect(ownKeys(read!), "a principal tells none").toEqual([]);
+      expect(served.own_effects).toEqual({
+        facts_seq: settle!.seq,
+        unreadable: 1,
+        executions_total: 1,
+        executions: [
+          {
+            lot_id: lot,
+            execution_ref: ref,
+            origin_broker_id: meta(replica, "broker_id"),
+            relayed_by: null,
+            controller: "peer",
+            state: "running",
+            interrupt_reason: null,
+            sends_total: 1,
+            sends: [{ card_id: "card", operation_id: lot, claimed: false, settled: true }],
+            last_fact: { kind: "settle", seq: settle!.seq, received_at: settle!.received_at },
+          },
+        ],
+      });
+
+      const claimed = { own_effects: NOTHING_OWN, own_effects_omitted: "facts_over_limit" };
+      conflictAnswer = () => Response.json({ ...genuine, lot_conflicts: [{ ...read, ...claimed }] });
+      const told = await detailHere(conflict);
+      expect([ownKeys(told), told.own_effects]).toEqual([["own_effects"], served.own_effects]);
+
+      conflictAnswer = later;
+      expect(ownKeys(await detailHere(conflict)), "a pulled summary tells none").toEqual([]);
+    } finally {
+      conflictAnswer = null;
+      forgetSeededFacts();
+      forgetRefusedLot({ lot, ref });
+      factsAnswer = null;
+    }
+  },
+  SLOW
+);
+
+/** `count` own unshared sends of a lot, each of its own execution, in one statement. */
+const seedSends = (lot: string, count: number): void =>
+  sql(
+    replica,
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+     INSERT INTO roadmap_lot_facts
+       (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload, written_here)
+     SELECT 'bound-' || ?2 || i, 'seeded', ?3, ?4, ?5, 'bound-' || ?2 || i, 'send', '[]',
+            '{"operator_id":"operator","operation_id":"op","card_id":"card"}', 1 FROM n`,
+    count,
+    randomUUID().slice(0, 8),
+    meta(replica, "broker_id")!,
+    PK,
+    lot
+  );
+
+/** One execution of a lot written in SQL with one send of its own, shared or not. */
+function ranOnce(lot: string, epoch: number, shared: 0 | 1): void {
+  const ref = `bound-run-${randomUUID()}`;
+  sql(
+    replica,
+    `INSERT INTO roadmap_lot_executions
+       (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id, started_at, execution_ref)
+     VALUES (?, ?, ?, 'closed', 'operator', 'group', 'run', 'controller', 'peer', '2026-01-01T00:00:00.000Z', ?)`,
+    PK,
+    lot,
+    epoch,
+    ref
+  );
+  sql(
+    replica,
+    `INSERT INTO roadmap_lot_facts
+       (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload, written_here, shared)
+     VALUES (?, 'seeded', ?, ?, ?, ?, 'send', '[]', '{"operator_id":"operator","operation_id":"op","card_id":"card"}', 1, ?)`,
+    ref,
+    meta(replica, "broker_id")!,
+    PK,
+    lot,
+    ref,
+    shared
+  );
+}
+
+test(
+  "a replica reads the controllers of the executions its unshared facts tell, and none of the rest of their history",
+  async () => {
+    const { lot, conflict } = await conflicted();
+    holdFacts();
+    const read = async () => {
+      writeFileSync(rowLog, "");
+      const detail = await detailHere(conflict);
+      const controllers = readFileSync(rowLog, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { sql: string; rows: number })
+        .filter((one) => one.sql.includes("controller_peer_id"))
+        .map((one) => one.rows);
+      return [controllers, (detail.own_effects.executions as Answer[]).map((execution) => execution.controller)];
+    };
+    try {
+      for (const epoch of [1, 2, 3, 4, 5]) ranOnce(lot, epoch, 1);
+
+      expect(await read(), "a history wholly shared").toEqual([[], []]);
+
+      ranOnce(lot, 6, 0);
+
+      expect(await read()).toEqual([[1], ["peer"]]);
+    } finally {
+      forgetSeededFacts();
+      sql(replica, "DELETE FROM roadmap_lot_executions WHERE lot_id = ?", lot);
+      factsAnswer = null;
+    }
+  },
+  SLOW
+);
+
+test(
+  "past the bounds of effects a replica omits what its unshared facts tell, pulled and shared ones counting toward neither",
+  async () => {
+    const { lot, conflict } = await conflicted();
+    holdFacts();
+    const told = async () => {
+      const detail = await detailHere(conflict);
+      return [detail.own_effects_omitted ?? null, detail.own_effects?.executions_total ?? null];
+    };
+    const settled = (set: string) =>
+      sql(replica, `UPDATE roadmap_lot_facts SET ${set} WHERE lot_id = ? AND execution_ref LIKE 'bound-%'`, lot);
+    try {
+      seedSends(lot, LOT_EFFECT_FACTS_MAX + 1);
+      settled("written_here = 0");
+      expect(await told(), "pulled facts").toEqual([null, 0]);
+      settled("written_here = 1, shared = 1");
+      expect(await told(), "shared facts").toEqual([null, 0]);
+
+      seedSends(lot, LOT_EFFECT_FACTS_MAX);
+      expect(await told()).toEqual([null, LOT_EFFECT_FACTS_MAX]);
+      seedSends(lot, 1);
+      expect(await told()).toEqual(["facts_over_limit", null]);
+
+      forgetSeededFacts();
+      seedOwnFacts(5, "settle", 2 * 1024 * 1024, lot);
+      expect(await told()).toEqual(["facts_over_bytes", null]);
+    } finally {
+      forgetSeededFacts();
+      factsAnswer = null;
+    }
   },
   SLOW
 );

@@ -440,6 +440,95 @@ test.each(EFFECT_STATES)("effects %s are told as themselves, whose they are bein
   expect(said).toEqual(told.map((sentence) => sentence.split(" ")[0]!));
 });
 
+const holding = (own: LotEffectsReading): void => {
+  answer = async (id) => ({ ...read(id), own }) as LotConflictDetailRead;
+};
+
+function keysSaid(section: string, keys: string[]): string[] {
+  const sentences = [...container.querySelectorAll(`${section} p, ${section} span`)].map((el) => el.textContent ?? "");
+  return keys.filter((key) => sentences.some((one) => one === key || one.startsWith(`${key} `)));
+}
+
+test("without facts of its own the dialog shows no waiting section and keeps what it says of the principal's list", async () => {
+  await openDialog();
+  expect(container.querySelector(".rm-lc-own") === null).toBe(true);
+  expect(
+    keysSaid(".rm-lc-effects", ["roadmap.lotConflict.effects.principalOnly", "roadmap.lotConflict.effects.principalOnlyWithOwn"]),
+  ).toEqual(["roadmap.lotConflict.effects.principalOnly"]);
+});
+
+test("with facts of its own the principal's list says they are told below", async () => {
+  holding(effects([]));
+  await openDialog();
+  expect(
+    keysSaid(".rm-lc-effects", ["roadmap.lotConflict.effects.principalOnly", "roadmap.lotConflict.effects.principalOnlyWithOwn"]),
+  ).toEqual(["roadmap.lotConflict.effects.principalOnlyWithOwn"]);
+});
+
+test("a waiting execution tells no state, no denial and no number of the replica, and shows what a string hides", async () => {
+  const hidden = "\u202e";
+  holding(
+    effects([
+      execution({
+        controller: `peer${hidden}id`,
+        sends: [{ card_id: KNOWN_CARD, operation_id: "operation-own", claimed: false, settled: false }],
+        last_fact: { kind: "send", seq: 4242, received_at: null },
+      }),
+    ]),
+  );
+  await openDialog();
+  const shown = text(".rm-lc-own");
+  expect(shown).toContain("roadmap.lotConflict.own.note");
+  expect(shown).toContain("peer<U+202E>id");
+  expect(shown).toContain("operation-own");
+  expect(shown).not.toContain("roadmap.lotConflict.effects.sendsCut");
+  expect(shown).toContain("roadmap.lotConflict.own.lastFactroadmap.lotConflict.effects.fact.send roadmap.lotConflict.effects.noDate");
+  for (const never of ["effects.stateLabel", "effects.state.", "claimed", "effects.settled", "unsettled", "4242", hidden]) {
+    expect(shown).not.toContain(never);
+  }
+});
+
+const WAITING = ["closeWaiting", "interruptWaiting", "claimWaiting", "settleWaiting", "sendWaiting"].map(
+  (name) => `roadmap.lotConflict.own.${name}`,
+);
+const sent = (claimed: boolean, settled: boolean): Partial<LotConflictExecution> => ({
+  sends: [{ card_id: KNOWN_CARD, operation_id: "operation-own", claimed, settled }],
+});
+
+test.each<[string, Partial<LotConflictExecution>, string[]]>([
+  ["a closure", { state: "closed", sends: [], sends_total: 0 }, ["closeWaiting"]],
+  ["an interruption", { state: "interrupted", interrupt_reason: "controller-gone", sends: [], sends_total: 0 }, ["interruptWaiting"]],
+  ["a claim", sent(true, false), ["claimWaiting"]],
+  ["a settlement", sent(false, true), ["settleWaiting"]],
+  ["a claim and a settlement", sent(true, true), ["claimWaiting", "settleWaiting"]],
+  ["a send", sent(false, false), ["sendWaiting"]],
+  ["a start alone", { sends: [], sends_total: 0 }, []],
+])("an execution with %s waiting says that and nothing else waits", async (_what, patch, waiting) => {
+  holding(effects([execution(patch)]));
+  await openDialog();
+  const shown = text(".rm-lc-own");
+  expect(keysSaid(".rm-lc-own", WAITING)).toEqual(waiting.map((name) => `roadmap.lotConflict.own.${name}`));
+  expect(shown.includes("roadmap.lotConflict.effects.interrupt.controller-gone")).toBe(waiting.includes("interruptWaiting"));
+});
+
+const OWN_SENTENCES = ["omitted", "unreadable", "none", "unreadableEntries"].map((name) => `roadmap.lotConflict.own.${name}`);
+
+test.each<[string, LotEffectsReading, string[], string]>([
+  ["omitted", { kind: "omitted" }, ["roadmap.lotConflict.own.omitted"], ""],
+  ["unreadable", { kind: "unreadable" }, ["roadmap.lotConflict.own.unreadable"], ""],
+  ["empty", effects([]), ["roadmap.lotConflict.own.none"], ""],
+  ["holding entries not listed", effects([], { unreadable: 2 }), ["roadmap.lotConflict.own.unreadableEntries"], "unreadableEntries 2"],
+  ["cut", effects([execution()], { executions_total: 3 }), [], "roadmap.lotConflict.effects.truncated 1/3"],
+  ["cut in its sends", effects([execution({ sends_total: 4 })]), [], "roadmap.lotConflict.effects.sendsCut 1/4"],
+])("facts of its own %s are told as themselves and refuse no branch", async (_what, own, told, counted) => {
+  holding(own);
+  await openDialog();
+  const shown = text(".rm-lc-own");
+  expect(keysSaid(".rm-lc-own", OWN_SENTENCES)).toEqual(told);
+  expect(shown).toContain(counted);
+  expect(container.querySelector(".rm-lc-refused") === null).toBe(true);
+});
+
 test("a send tells its claim and settlement, and an observation without an instant says so", async () => {
   answer = async (id) =>
     read(

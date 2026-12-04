@@ -5,7 +5,7 @@ import {
   type LotResolutionGestures
 } from "../desktop/src/main/lot-resolution-gestures.ts";
 import { RoadmapRequestError } from "../desktop/src/main/roadmap-service.ts";
-import type { LotConflictInput, LotConflictSnapshot } from "../desktop/src/shared/roadmap-lot-conflict.ts";
+import type { LotConflictEffects, LotConflictInput, LotConflictSnapshot, LotOwnEffectsReading } from "../desktop/src/shared/roadmap-lot-conflict.ts";
 import type { LotComposeResult, LotConflictDetailRead, LotResolveResult, RoadmapItem } from "../desktop/src/shared/types.ts";
 import type { RoadmapSyncLotResolveRequest } from "../shared/types.ts";
 
@@ -221,6 +221,30 @@ describe("composing and signing", () => {
     await signed(gestures, KEEP);
 
     expect([boards, sent.length]).toEqual([[], 1]);
+  });
+
+  const own = (over: Partial<LotConflictEffects> = {}): LotOwnEffectsReading => ({
+    kind: "read",
+    effects: { facts_seq: 99, unreadable: 0, executions_total: 0, executions: [], ...over }
+  });
+
+  test.each<[string, LotOwnEffectsReading]>([
+    ["numbered apart", own()],
+    ["cut", own({ executions_total: 3 })],
+    ["holding unlisted entries", own({ unreadable: 2 })],
+    ["unreadable", { kind: "unreadable" }],
+    ["omitted", { kind: "omitted" }]
+  ])("what a replica holds unconfirmed, %s, changes nothing of what is composed, seen and signed", async (_what, held) => {
+    const { gestures, world, script, sent } = harness();
+    const bare = await shown(gestures, ADOPT);
+    script.detail = (conflict) => ({ ...(detailOf(world, conflict) as Extract<LotConflictDetailRead, { kind: "read" }>), own: held });
+
+    expect(await gestures.resolve(bare.preview)).toMatchObject({ ok: true, outcome: "resolved" });
+    const beside = await shown(gestures, ADOPT);
+
+    expect(beside.seen).toEqual({ revision: 2, facts_seq: 12 });
+    expect({ ...beside, preview: bare.preview }).toEqual(bare);
+    expect(sent).toHaveLength(1);
   });
 
   test("a card finished, archived or inactive on the board ranks in no wave", async () => {

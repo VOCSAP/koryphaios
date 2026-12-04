@@ -21,7 +21,8 @@ import type {
   LotConflictEffects,
   LotConflictInput,
   LotConflictSnapshot,
-  LotEffectsReading
+  LotEffectsReading,
+  LotOwnEffectsReading
 } from '../shared/roadmap-lot-conflict'
 import type { LotConflictDetailRead } from '../shared/types'
 
@@ -140,9 +141,13 @@ function detailInput(raw: unknown): LotConflictInput {
 }
 
 /** The effects alone may be unreadable: keeping the principal takes nothing from them. */
-function effectsReading(detail: Record<string, unknown>, lotIds: readonly string[], conflictId: string): LotEffectsReading {
+function effectsReading(
+  part: { effects?: unknown; effects_omitted?: unknown },
+  lotIds: readonly string[],
+  unreadable: (cause: TypeError) => void
+): LotEffectsReading {
   try {
-    const { effects, effects_omitted } = readLotEffectsPart(detail)
+    const { effects, effects_omitted } = readLotEffectsPart(part)
     if (effects_omitted !== undefined) return { kind: 'omitted' }
     if (effects === undefined) return { kind: 'unsupported' }
     if (effects.executions.some((execution) => !lotIds.includes(execution.lot_id))) {
@@ -151,9 +156,16 @@ function effectsReading(detail: Record<string, unknown>, lotIds: readonly string
     return { kind: 'read', effects }
   } catch (error) {
     if (!(error instanceof TypeError)) throw error
-    reportError('roadmap', 'the effects of a lot conflict are unreadable', new Error(`conflict ${conflictId}`, { cause: error }))
+    unreadable(error)
     return { kind: 'unreadable' }
   }
+}
+
+function ownPart(detail: Record<string, unknown>, lotIds: readonly string[], conflictId: string): { own?: LotOwnEffectsReading } {
+  const own = effectsReading({ effects: detail.own_effects, effects_omitted: detail.own_effects_omitted }, lotIds, (cause) =>
+    reportError('roadmap', 'the unconfirmed facts of a lot conflict are unreadable', new Error(`conflict ${conflictId}`, { cause }))
+  )
+  return own.kind === 'unsupported' ? {} : { own }
 }
 
 export type LotConflictDetailAnswer = Extract<LotConflictDetailRead, { kind: 'read' | 'unavailable' }>
@@ -171,10 +183,15 @@ export function readLotConflictDetailAnswer(raw: unknown, projectKey: string, co
     if (input.project_key !== projectKey || input.conflict_id !== conflictId) {
       throw new TypeError('the answer describes another conflict')
     }
+    const held = record(served[0], 'the detail')
     return {
       kind: 'read',
       input,
-      effects: effectsReading(record(served[0], 'the detail'), input.lot_ids, conflictId),
+      effects: effectsReading(held, input.lot_ids, (cause) =>
+        reportError('roadmap', 'the effects of a lot conflict are unreadable', new Error(`conflict ${conflictId}`, { cause }))
+      ),
+      // A replica alone tells its own facts: served by the principal itself, they would be shown as written here.
+      ...(source === 'upstream' ? ownPart(held, input.lot_ids, conflictId) : {}),
       broker_id: matching(answer.broker_id, BROKER_ID_REGEX, 'broker_id')
     }
   } catch (error) {

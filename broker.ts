@@ -86,7 +86,7 @@ import {
   type PendingLotSettlement,
   type UpstreamLotSnapshot,
 } from "./shared/roadmap-lot-sync.ts";
-import { weighHeldLotFacts } from "./shared/roadmap-lot-fact-weight.ts";
+import { lotFactRows, weighHeldLotFacts } from "./shared/roadmap-lot-fact-weight.ts";
 import {
   MAX_OPEN_DELEGATED_TASKS,
   isDelegationTaskAction,
@@ -11462,26 +11462,29 @@ function projectFactBranch(raw: unknown): RoadmapLotFactBranch {
 }
 
 /**
- * What the facts held of these lots tell of their executions, or the bound their stored rows pass, judged
- * before any of them is read. The waiting rows are drained before a request is read.
+ * What the facts held of these lots, or the unshared ones alone, tell of their executions, or the bound their
+ * stored rows pass, judged before any of them is read. The waiting rows are drained before a request is read.
  */
 function lotConflictEffects(
   projectKey: string,
-  lotIds: readonly string[]
+  lotIds: readonly string[],
+  unshared = false
 ): Pick<RoadmapLotConflictDetail, "effects" | "effects_omitted"> {
-  const held = weighHeldLotFacts(db, projectKey, lotIds);
+  const held = weighHeldLotFacts(db, projectKey, lotIds, unshared);
   if (held.facts > LOT_EFFECT_FACTS_MAX) return { effects_omitted: "facts_over_limit" };
   if (held.bytes > LOT_EFFECT_FACT_BYTES_MAX) return { effects_omitted: "facts_over_bytes" };
   const asked = JSON.stringify(lotIds);
   const rows = db
-    .query(`SELECT * FROM roadmap_lot_facts WHERE project_key = ?1 AND lot_id ${AMONG_LOTS} ORDER BY seq`)
+    .query(`SELECT * FROM ${lotFactRows(unshared)} project_key = ?1 AND lot_id ${AMONG_LOTS} ORDER BY seq`)
     .all(projectKey, asked) as (LotFactRow & { written_here: number; replica_id: string | null; received_at: string | null })[];
-  const controllers = db
-    .query(
-      `SELECT execution_ref, controller_peer_id FROM roadmap_lot_executions
-        WHERE project_key = ?1 AND lot_id ${AMONG_LOTS} AND execution_ref IS NOT NULL`
-    )
-    .all(projectKey, asked) as { execution_ref: string; controller_peer_id: string }[];
+  const controllers = unshared
+    ? lotControllersOf(projectKey, asked, new Set(rows.map((row) => row.execution_ref)))
+    : (db
+        .query(
+          `SELECT execution_ref, controller_peer_id FROM roadmap_lot_executions
+            WHERE project_key = ?1 AND lot_id ${AMONG_LOTS} AND execution_ref IS NOT NULL`
+        )
+        .all(projectKey, asked) as LotController[]);
   const { waiting } = db
     .query(
       `SELECT COUNT(*) AS waiting FROM roadmap_lot_pending_facts p
@@ -11502,6 +11505,31 @@ function lotConflictEffects(
     waiting
   );
   return { effects };
+}
+
+interface LotController {
+  execution_ref: string;
+  controller_peer_id: string;
+}
+
+/** The controllers of these executions alone, one search for each: a lot keeps every execution it ever had. */
+function lotControllersOf(projectKey: string, lots: string, executionRefs: ReadonlySet<string>): LotController[] {
+  if (executionRefs.size === 0) return [];
+  return db
+    .query(
+      `SELECT e.execution_ref, e.controller_peer_id FROM json_each(?3) told
+         CROSS JOIN roadmap_lot_executions e ON e.execution_ref = told.value
+        WHERE e.project_key = ?1 AND e.lot_id ${AMONG_LOTS}`
+    )
+    .all(projectKey, lots, JSON.stringify([...executionRefs])) as LotController[];
+}
+
+function unsharedLotEffects(
+  projectKey: string,
+  lotIds: readonly string[]
+): Pick<RoadmapLotConflictDetail, "own_effects" | "own_effects_omitted"> {
+  const { effects, effects_omitted } = lotConflictEffects(projectKey, lotIds, true);
+  return effects_omitted === undefined ? { own_effects: effects } : { own_effects_omitted: effects_omitted };
 }
 
 /** Where this broker holds the cards a conflict cites, those a current snapshot of its lots holds left out. */
@@ -11782,7 +11810,7 @@ async function replicaLotConflicts(
   if (conflict_id === undefined) return { ...served("pulled", pulledLotConflicts(projectKey, null)), complete: true };
   if (typeof conflict_id !== "string") return { error: "conflict_id must be a string", status: 400 };
   const detail = await upstreamConflictDetail(projectKey, conflict_id);
-  if (detail) return served("upstream", [detail]);
+  if (detail) return served("upstream", [{ ...detail, ...unsharedLotEffects(projectKey, detail.lot_ids) }]);
   const pulled = pulledLotConflicts(projectKey, conflict_id);
   return pulled.length === 0 ? { error: "unknown lot conflict", status: 404 } : served("pulled", pulled);
 }

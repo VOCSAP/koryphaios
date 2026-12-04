@@ -1,6 +1,6 @@
 // Types shared across the main, preload and renderer processes.
 
-import type { LotAdoptRefusal, LotConflictInput, LotConflictSnapshot, LotEffectsReading } from './roadmap-lot-conflict'
+import type { LotAdoptRefusal, LotConflictInput, LotConflictSnapshot, LotEffectsReading, LotOwnEffectsReading } from './roadmap-lot-conflict'
 import type { WindowsPtyInfo } from './windows-pty'
 
 export type SessionStatus = 'starting' | 'running' | 'exited'
@@ -1157,7 +1157,7 @@ export interface RoadmapSyncConflict {
 export type RoadmapSyncResolution = 'remote' | 'local' | 'merge_reopen'
 
 export type LotConflictDetailRead =
-  | { kind: 'read'; input: LotConflictInput; effects: LotEffectsReading; broker_id: string }
+  | { kind: 'read'; input: LotConflictInput; effects: LotEffectsReading; own?: LotOwnEffectsReading; broker_id: string }
   /** A replica holding the summary alone: its principal gave no detail. */
   | { kind: 'unavailable' }
   /** The broker knows no such conflict. */

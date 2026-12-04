@@ -3,6 +3,7 @@ import type { LotConflictDetailRead, RoadmapItem } from '@shared/types'
 import {
   lotConflictChoices,
   lotConflictModel,
+  effectsView,
   type LotAdoptChoice,
   type LotConflictBase,
   type LotConflictBranchView,
@@ -10,7 +11,8 @@ import {
   type LotConflictInput,
   type LotConflictLot,
   type LotEffectsReading,
-  type LotEffectsView
+  type LotEffectsView,
+  type LotOwnEffectsReading
 } from '../../../shared/roadmap-lot-conflict'
 import { conflictBadge, knownLotConflicts, type KnownLotConflicts } from '../../../shared/status-banner'
 // Every string of a conflict comes from another broker or an agent: what it hides is shown.
@@ -129,10 +131,12 @@ function Branch({
   )
 }
 
-function Execution({ t, execution, cards }: { t: TFn; execution: LotConflictExecution; cards: Cards }): React.JSX.Element {
-  const { controller, relayed_by, state, interrupt_reason, sends, sends_total, last_fact } = execution
+type ExecutionProps = { t: TFn; execution: LotConflictExecution; cards: Cards }
+
+function ExecutionOrigin({ t, execution }: { t: TFn; execution: LotConflictExecution }): React.JSX.Element {
+  const { controller, relayed_by } = execution
   return (
-    <div className="rm-lc-execution">
+    <>
       <Row label={t('roadmap.lotConflict.effects.execution')}>
         <Wire value={execution.execution_ref} />
       </Row>
@@ -150,6 +154,15 @@ function Execution({ t, execution, cards }: { t: TFn; execution: LotConflictExec
           <Wire value={relayed_by} />
         </Row>
       )}
+    </>
+  )
+}
+
+function Execution({ t, execution, cards }: ExecutionProps): React.JSX.Element {
+  const { state, interrupt_reason, sends, sends_total, last_fact } = execution
+  return (
+    <div className="rm-lc-execution">
+      <ExecutionOrigin t={t} execution={execution} />
       <Row label={t('roadmap.lotConflict.effects.stateLabel')}>
         {t(`roadmap.lotConflict.effects.state.${state}`)}
         {interrupt_reason !== null && <> ({t(`roadmap.lotConflict.effects.interrupt.${interrupt_reason}`)})</>}
@@ -176,40 +189,150 @@ function Execution({ t, execution, cards }: { t: TFn; execution: LotConflictExec
   )
 }
 
-function Effects({ t, view, lots, cards }: { t: TFn; view: LotEffectsView; lots: LotConflictLot[]; cards: Cards }): React.JSX.Element {
+function WaitingExecution({ t, execution, cards }: ExecutionProps): React.JSX.Element {
+  const { state, interrupt_reason, sends, sends_total, last_fact } = execution
+  return (
+    <div className="rm-lc-execution">
+      <ExecutionOrigin t={t} execution={execution} />
+      {state === 'closed' && <p>{t('roadmap.lotConflict.own.closeWaiting')}</p>}
+      {interrupt_reason !== null && (
+        <p>
+          {t('roadmap.lotConflict.own.interruptWaiting')} ({t(`roadmap.lotConflict.effects.interrupt.${interrupt_reason}`)})
+        </p>
+      )}
+      {sends.length < sends_total && (
+        <p className="rm-lc-warn">
+          {t('roadmap.lotConflict.effects.sendsCut')} <code>{`${sends.length}/${sends_total}`}</code>
+        </p>
+      )}
+      <ul className="rm-lc-sends">
+        {sends.map((send) => (
+          <li key={`${send.card_id} ${send.operation_id}`}>
+            <CardRef id={send.card_id} cards={cards} /> <Wire value={send.operation_id} />{' '}
+            {send.claimed && <span>{t('roadmap.lotConflict.own.claimWaiting')}</span>}{' '}
+            {send.settled && <span>{t('roadmap.lotConflict.own.settleWaiting')}</span>}
+            {!send.claimed && !send.settled && <span>{t('roadmap.lotConflict.own.sendWaiting')}</span>}
+          </li>
+        ))}
+      </ul>
+      <Row label={t('roadmap.lotConflict.own.lastFact')}>
+        {t(`roadmap.lotConflict.effects.fact.${last_fact.kind}`)}{' '}
+        {last_fact.received_at === null ? t('roadmap.lotConflict.effects.noDate') : <Wire value={last_fact.received_at} />}
+      </Row>
+    </div>
+  )
+}
+
+function ExecutionList({
+  t,
+  view,
+  lots,
+  cards,
+  Entry,
+  none,
+  unreadableEntries
+}: {
+  t: TFn
+  view: Extract<LotEffectsView, { kind: 'read' }>
+  lots: LotConflictLot[]
+  cards: Cards
+  Entry: (props: ExecutionProps) => React.JSX.Element
+  none: string
+  unreadableEntries: string
+}): React.JSX.Element {
+  return (
+    <>
+      {view.truncated && (
+        <p className="rm-lc-warn">
+          {t('roadmap.lotConflict.effects.truncated')}{' '}
+          <code>{`${view.lots.reduce((sum, lot) => sum + lot.executions.length, 0)}/${view.executions_total}`}</code>
+        </p>
+      )}
+      {view.unreadable > 0 && (
+        <p className="rm-lc-warn">
+          {t(unreadableEntries)} <code>{view.unreadable}</code>
+        </p>
+      )}
+      {view.executions_total === 0 && view.unreadable === 0 && <p>{t(none)}</p>}
+      {view.lots.map((own) => (
+        <div key={own.lot_id}>
+          <LotTitle t={t} name={lots.find((lot) => lot.lot_id === own.lot_id)?.name ?? null} lotId={own.lot_id} />
+          {own.executions.map((execution) => (
+            <Entry key={`${execution.origin_broker_id} ${execution.execution_ref}`} t={t} execution={execution} cards={cards} />
+          ))}
+        </div>
+      ))}
+    </>
+  )
+}
+
+function Effects({
+  t,
+  view,
+  withOwn,
+  lots,
+  cards
+}: {
+  t: TFn
+  view: LotEffectsView
+  withOwn: boolean
+  lots: LotConflictLot[]
+  cards: Cards
+}): React.JSX.Element {
   return (
     <section className="rm-lc-effects">
       <h3>{t('roadmap.lotConflict.effects.title')}</h3>
-      {view.kind === 'read' && <p className="rm-lc-note">{t('roadmap.lotConflict.effects.principalOnly')}</p>}
+      {view.kind === 'read' && (
+        <p className="rm-lc-note">
+          {t(withOwn ? 'roadmap.lotConflict.effects.principalOnlyWithOwn' : 'roadmap.lotConflict.effects.principalOnly')}
+        </p>
+      )}
       {view.kind !== 'read' ? (
         <p className="rm-lc-warn">{t(`roadmap.lotConflict.effects.${view.kind}`)}</p>
       ) : (
+        <ExecutionList
+          t={t}
+          view={view}
+          lots={lots}
+          cards={cards}
+          Entry={Execution}
+          none="roadmap.lotConflict.effects.none"
+          unreadableEntries="roadmap.lotConflict.effects.unreadableEntries"
+        />
+      )}
+    </section>
+  )
+}
+
+function OwnEffects({
+  t,
+  reading,
+  lots,
+  cards
+}: {
+  t: TFn
+  reading: LotOwnEffectsReading
+  lots: LotConflictLot[]
+  cards: Cards
+}): React.JSX.Element {
+  const view = effectsView(reading)
+  return (
+    <section className="rm-lc-own">
+      <h3>{t('roadmap.lotConflict.own.title')}</h3>
+      {view.kind !== 'read' ? (
+        <p className="rm-lc-warn">{t(`roadmap.lotConflict.own.${view.kind}`)}</p>
+      ) : (
         <>
-          {view.truncated && (
-            <p className="rm-lc-warn">
-              {t('roadmap.lotConflict.effects.truncated')}{' '}
-              <code>{`${view.lots.reduce((sum, lot) => sum + lot.executions.length, 0)}/${view.executions_total}`}</code>
-            </p>
-          )}
-          {view.unreadable > 0 && (
-            <p className="rm-lc-warn">
-              {t('roadmap.lotConflict.effects.unreadableEntries')} <code>{view.unreadable}</code>
-            </p>
-          )}
-          {view.executions_total === 0 && view.unreadable === 0 && <p>{t('roadmap.lotConflict.effects.none')}</p>}
-          {view.lots.map((own) => (
-            <div key={own.lot_id}>
-              <LotTitle t={t} name={lots.find((lot) => lot.lot_id === own.lot_id)?.name ?? null} lotId={own.lot_id} />
-              {own.executions.map((execution) => (
-                <Execution
-                  key={`${execution.origin_broker_id} ${execution.execution_ref}`}
-                  t={t}
-                  execution={execution}
-                  cards={cards}
-                />
-              ))}
-            </div>
-          ))}
+          <p className="rm-lc-note">{t('roadmap.lotConflict.own.note')}</p>
+          <ExecutionList
+            t={t}
+            view={view}
+            lots={lots}
+            cards={cards}
+            Entry={WaitingExecution}
+            none="roadmap.lotConflict.own.none"
+            unreadableEntries="roadmap.lotConflict.own.unreadableEntries"
+          />
         </>
       )}
     </section>
@@ -220,12 +343,14 @@ function Conflict({
   t,
   input,
   effects,
+  own,
   cards,
   moves
 }: {
   t: TFn
   input: LotConflictInput
   effects: LotEffectsReading
+  own: LotOwnEffectsReading | undefined
   cards: Cards
   moves: LotDialogMoves
 }): React.JSX.Element {
@@ -267,7 +392,8 @@ function Conflict({
       {model.branches.map((branch, index) => (
         <Branch key={index} t={t} branch={branch} choice={adopt[index]!} lots={model.lots} cards={cards} />
       ))}
-      <Effects t={t} view={model.effects} lots={model.lots} cards={cards} />
+      <Effects t={t} view={model.effects} withOwn={own !== undefined} lots={model.lots} cards={cards} />
+      {own && <OwnEffects t={t} reading={own} lots={model.lots} cards={cards} />}
       <LotResolutionPanel model={model} choices={choices} cards={cards} moves={moves} />
     </>
   )
@@ -285,7 +411,7 @@ function Detail({
   moves: LotDialogMoves
 }): React.JSX.Element {
   if (detail.kind === 'read') {
-    return <Conflict t={t} input={detail.input} effects={detail.effects} cards={cards} moves={moves} />
+    return <Conflict t={t} input={detail.input} effects={detail.effects} own={detail.own} cards={cards} moves={moves} />
   }
   return <p className="rm-lc-state">{t(`roadmap.lotConflict.detail.${detail.kind}`)}</p>
 }

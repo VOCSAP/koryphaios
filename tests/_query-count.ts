@@ -9,10 +9,10 @@ export const COUNT_QUERIES_HEADER = "x-count-queries";
 export const QUERY_COUNT_HEADER = "x-query-count";
 /**
  * Names the file a broker appends one JSON line to for each `all()` it runs on
- * the upstream card places or the lot facts, a timer's reads included.
+ * the upstream card places, the lot facts or the lot controllers, a timer's reads included.
  */
 export const ROW_LOG_ENV = "TEST_LOT_ROW_LOG";
-const ROW_LOGGED = /\b(roadmap_lot_upstream_places|roadmap_lot_facts)\b/;
+const ROW_LOGGED = /\b(roadmap_lot_upstream_places|roadmap_lot_facts)\b|\bcontroller_peer_id FROM\b/;
 /**
  * Names the file a broker appends one JSON line of query plan to, for each relayed creator lookup and each
  * reading of the pulled conflict heads.

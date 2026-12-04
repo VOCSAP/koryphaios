@@ -4002,7 +4002,8 @@ svg.glyph {
   border-radius: var(--radius);
 }
 
-.rm-lc-effects {
+.rm-lc-effects,
+.rm-lc-own {
   border-top: 1px solid var(--border);
 }
 
