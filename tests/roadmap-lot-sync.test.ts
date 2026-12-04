@@ -185,6 +185,14 @@ describe("fact identity", () => {
   const opened = start("s", "run");
   const wire = (value: unknown) => value as LotFact;
 
+  test("a start without a date keeps its text, and a date is read as toISOString writes it, whatever the clock says", () => {
+    const ahead: LotStartFact = { ...opened, payload: { epoch: 1, started_at: "2999-01-01T00:00:00.000Z" } };
+
+    expect(canonicalLotFact(opened).endsWith('"payload":{"epoch":1}}')).toBe(true);
+    expect(canonicalLotFact(ahead).endsWith('"payload":{"epoch":1,"started_at":"2999-01-01T00:00:00.000Z"}}')).toBe(true);
+    expect(judgeFact(canonicalLotFact(opened), canonicalLotFact(ahead))).toBe("diverged");
+  });
+
   test.each<[string, unknown]>([
     ["a run reference in a payload", { ...fact, payload: { ...payload, run_ref: "dummy" } }],
     ["a PID in a payload", { ...fact, payload: { ...payload, pid: 123 } }],
@@ -205,6 +213,11 @@ describe("fact identity", () => {
     ["an epoch that is Infinity", { ...opened, payload: { epoch: Number.POSITIVE_INFINITY } }],
     ["a card id that is a number", { ...fact, payload: { ...payload, card_id: Number.NaN } }],
     ["a parent that is no string", { ...fact, parents: [Number.NaN] }],
+    ["a start date that is null", { ...opened, payload: { epoch: 1, started_at: null } }],
+    ["a start date that is a number", { ...opened, payload: { epoch: 1, started_at: 1 } }],
+    ["a start date without milliseconds", { ...opened, payload: { epoch: 1, started_at: "2026-12-04T10:00:00Z" } }],
+    ["a start date its month lacks", { ...opened, payload: { epoch: 1, started_at: "2026-02-30T00:00:00.000Z" } }],
+    ["another key beside a start date", { ...opened, payload: { epoch: 1, started_at: "2026-12-04T10:00:00.000Z", pid: 1 } }],
     ["a listed key left out", { ...fact, payload: { operator_id: "operator", operation_id: "operation" } }],
   ])("%s refuses the fact", (_, refused) => {
     expect(() => canonicalLotFact(wire(refused))).toThrow(TypeError);

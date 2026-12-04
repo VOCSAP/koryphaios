@@ -1392,6 +1392,62 @@ test("fetchLotExecutionState keeps the reference and the declared origin of a fo
   expect((answer as { branches: { foreign: unknown } }).branches.foreign).toStrictEqual([FOREIGN]);
 });
 
+const DATED_FOREIGN = [
+  { execution_ref: "n1-capture-run-dated", origin_broker_id: "broker-origin-1", started_at: "2026-12-04T21:30:00.000Z" },
+  { execution_ref: "n1-capture-run-undated", origin_broker_id: "broker-origin-1" }
+];
+
+test("fetchLotExecutionState keeps the start date a foreign execution declares, and no key where it declares none", async () => {
+  const told = { ...BRANCHES, foreign: DATED_FOREIGN, foreign_total: 2 };
+  const { answer } = await readRegisterFrom({ ...REGISTER_ANSWER, branches: told });
+  expect((answer as { branches: { foreign: unknown } }).branches.foreign).toStrictEqual(DATED_FOREIGN);
+});
+
+test.each<[string, unknown]>([
+  ["a word", "yesterday"],
+  ["a date without milliseconds", "2026-12-04T21:30:00Z"],
+  ["a day its month lacks", "2026-02-30T00:00:00.000Z"],
+  ["a null", null],
+  ["a number", 1796420000000]
+])("fetchLotExecutionState drops a start date made of %s and still reads the lot", async (_name, started_at) => {
+  const { answer } = await readRegisterFrom({ ...REGISTER_ANSWER, branches: { ...BRANCHES, foreign: [{ ...FOREIGN, started_at }] } });
+  expect(answer as unknown).toEqual({ ...REGISTER_ANSWER, branches: BRANCHES });
+  expect((answer as { branches: { foreign: unknown } }).branches.foreign).toStrictEqual([FOREIGN]);
+});
+
+test("an unreadable start date is traced once per lot of a project, and again after the dates of that lot read", async () => {
+  const told = new Map<string, unknown>();
+  const stub = Bun.serve({
+    port: 0,
+    fetch: async (req) => {
+      const { lot_id } = (await req.json()) as { lot_id: string };
+      return Response.json({ ...REGISTER_ANSWER, lot_id, branches: { ...BRANCHES, foreign: [{ ...FOREIGN, started_at: told.get(lot_id) }] } });
+    }
+  });
+  const traces = listenToRoadmapTraces();
+  const marked = "SECRET-DATE-CANARY";
+  const read = async (lot: string, date: unknown, project = "p"): Promise<number> => {
+    told.set(lot, date);
+    await fetchLotExecutionState({ url: `http://127.0.0.1:${stub.port}`, token: null }, project, lot);
+    return traces.length;
+  };
+  try {
+    expect(await read("lot-dated-a", marked)).toBe(1);
+    expect(traces[0]).toContain("lot lot-dated-a");
+    expect(await read("lot-dated-a", marked)).toBe(1);
+    expect(await read("lot-dated-a", marked, "other-project")).toBe(2);
+    expect(await read("lot-dated-b", marked)).toBe(3);
+    expect(await read("lot-dated-a", "2026-12-04T21:30:00.000Z")).toBe(3);
+    expect(await read("lot-dated-a", marked)).toBe(4);
+    expect(await read("lot-dated-a", undefined)).toBe(4);
+    expect(await read("lot-dated-a", marked)).toBe(5);
+    expect(traces.join("\n"), "the broker's text stays out of every trace").not.toContain(marked);
+  } finally {
+    onDeckError(() => {});
+    stub.stop(true);
+  }
+});
+
 test("fetchLotExecutionState keeps no branches a broker did not tell", async () => {
   const { answer } = await readRegisterFrom(REGISTER_ANSWER);
   expect(answer).not.toHaveProperty("branches");

@@ -1737,6 +1737,9 @@ describe("dispatching a named lot", () => {
         expect(first).toEqual(expect.any(String));
         const [start] = facts(s);
         const common = { origin_broker_id: brokerId, project_key: s.project, lot_id: s.lot.lotId };
+        const startedAt = (n: number) =>
+          readDb<{ started_at: string }>("SELECT started_at FROM roadmap_lot_executions WHERE project_key = ? ORDER BY epoch", s.project)[n]!
+            .started_at;
         expect(start!.fact).toEqual({
           ...common,
           fact_id: expect.any(String),
@@ -1744,7 +1747,7 @@ describe("dispatching a named lot", () => {
           kind: "start",
           parents: [],
           frontier: { seen_facts: [], accepted_closed_predecessors: [] },
-          payload: { epoch: 1 },
+          payload: { epoch: 1, started_at: startedAt(0) },
         });
         expect([start!.replica_id, start!.fingerprint]).toEqual([null, await sha256Hex(canonicalLotFact(start!.fact))]);
 
@@ -1767,7 +1770,7 @@ describe("dispatching a named lot", () => {
             kind: "start",
             parents: [shut!.fact_id],
             frontier: { seen_facts: [shut!.fact_id], accepted_closed_predecessors: [shut!.fact_id] },
-            payload: { epoch: 2 },
+            payload: { epoch: 2, started_at: startedAt(1) },
           },
         ]);
 
@@ -1877,13 +1880,14 @@ describe("dispatching a named lot", () => {
           accepted = [] as string[],
           project = s.project,
           lot = s.lot.lotId,
+          startedAt = undefined as string | undefined,
         } = {}
       ) =>
         `INSERT INTO roadmap_lot_facts
            (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload)
          VALUES ('${id}', '${"0".repeat(64)}', '${ELSEWHERE}', '${project}', '${lot}', '${ref}', 'start',
            '${JSON.stringify(seen)}', '${JSON.stringify({ seen_facts: seen, accepted_closed_predecessors: accepted })}',
-           '{"epoch":${epoch}}')`;
+           '${JSON.stringify({ epoch, started_at: startedAt })}')`;
       const branchesOf = async (s: LotScenario) => (await stateOf(s)).branches!;
       const confirmBranch = (s: LotScenario, digest: string, extra: Record<string, unknown> = {}) =>
         route("confirm-branch", { ...named(s), digest, ...extra });
@@ -1904,6 +1908,26 @@ describe("dispatching a named lot", () => {
           confirmed: false,
           suspended: true,
         });
+      });
+
+      test("a branch of another broker shows the date its first held start declares, which the digest does not sign", async () => {
+        const s = await started();
+        const [ahead, behind, redated] = ["2999-01-01T00:00:00.000Z", "2001-01-01T00:00:00.000Z", "2150-01-01T00:00:00.000Z"];
+        writeDb(
+          foreignStart(s, "dated-first", { ref: "run-dated", startedAt: ahead }),
+          foreignStart(s, "dated-second", { ref: "run-dated", startedAt: behind }),
+          foreignStart(s, "dated-never", { ref: "run-never-dated" })
+        );
+        const view = await branchesOf(s);
+        expect(view.foreign).toStrictEqual([
+          { execution_ref: "run-dated", origin_broker_id: ELSEWHERE, started_at: ahead },
+          { execution_ref: "run-never-dated", origin_broker_id: ELSEWHERE },
+        ]);
+
+        writeDb(`UPDATE roadmap_lot_facts SET payload = '${JSON.stringify({ epoch: 1, started_at: redated })}' WHERE fact_id = 'dated-never'`);
+        const after = await branchesOf(s);
+
+        expect([after.foreign[1]!.started_at, after.digest]).toEqual([redated, view.digest]);
       });
 
       test("a confirmed digest lets the lot go on, and a new branch holds it back again", async () => {

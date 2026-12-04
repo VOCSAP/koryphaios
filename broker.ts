@@ -3582,7 +3582,7 @@ function wholeCitation<T extends { ok: true }>(citation: T | Extract<LotCitation
  * closure settles its sends, so having seen it is knowing the execution ended. A start held without its
  * closure is only seen. The caller holds the transaction.
  */
-function recordLotStart(projectKey: string, lotId: string, executionRef: string, epoch: number): void {
+function recordLotStart(projectKey: string, lotId: string, executionRef: string, epoch: number, startedAt: string): void {
   const held = heldLotFacts(projectKey, lotId);
   const closed = held.filter((fact) => fact.kind === "close").map((fact) => fact.fact_id);
   const { parents, frontier } = wholeCitation(
@@ -3598,7 +3598,7 @@ function recordLotStart(projectKey: string, lotId: string, executionRef: string,
     kind: "start",
     parents,
     frontier,
-    payload: { epoch },
+    payload: { epoch, started_at: startedAt },
   });
 }
 
@@ -6539,6 +6539,7 @@ function openNextLotExecution(
     .query("SELECT COALESCE(MAX(epoch), 0) + 1 AS next FROM roadmap_lot_executions WHERE project_key = ? AND lot_id = ?")
     .get(projectKey, lotId) as { next: number };
   const executionRef = LOT_OFFLINE_UPSTREAM || LOT_OFFLINE_REPLICA ? randomUUID() : null;
+  const startedAt = new Date().toISOString();
   db.run(
     `INSERT INTO roadmap_lot_executions
        (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id,
@@ -6553,11 +6554,11 @@ function openNextLotExecution(
       controller.run_ref,
       controller.instance_ref,
       peerId,
-      new Date().toISOString(),
+      startedAt,
       executionRef,
     ]
   );
-  if (executionRef !== null) recordLotStart(projectKey, lotId, executionRef, next);
+  if (executionRef !== null) recordLotStart(projectKey, lotId, executionRef, next, startedAt);
   log.info(`lot execution held by '${peerId}'`, { lot_id: lotId, epoch: next });
   return next;
 }
@@ -6599,8 +6600,8 @@ function lotBranchesOver(projectKey: string, lotId: string, facts: readonly LotF
   const starts = facts.filter((fact) => fact.kind === "start");
   const open = starts.filter((fact) => !closed.has(fact.execution_ref)).map((fact) => fact.execution_ref);
   const foreign = [...new Set([...branches.executions, ...open])].filter((ref) => !own.has(ref)).sort();
-  // Reversed, so that of two starts naming one execution the first held names its origin.
-  const origins = new Map([...starts].reverse().map((fact) => [fact.execution_ref, fact.origin_broker_id]));
+  // Reversed, so that of two starts naming one execution the first held names its origin and date.
+  const named = new Map([...starts].reverse().map((fact) => [fact.execution_ref, fact]));
   const plan = storedLotSnapshots(projectKey, [lotId]).get(lotId);
   const digest = createHash("sha256")
     .update(JSON.stringify({ foreign, plan: plan ? lotPlanText(plan) : null }))
@@ -6615,7 +6616,11 @@ function lotBranchesOver(projectKey: string, lotId: string, facts: readonly LotF
     concurrent_total: branches.executions.length,
     awaiting: branches.awaiting,
     awaiting_total: branches.awaiting.length,
-    foreign: foreign.map((ref) => ({ execution_ref: ref, origin_broker_id: origins.get(ref)! })),
+    foreign: foreign.map((ref) => {
+      const { origin_broker_id, payload } = named.get(ref)!;
+      const dated = payload.started_at === undefined ? {} : { started_at: payload.started_at };
+      return { execution_ref: ref, origin_broker_id, ...dated };
+    }),
     foreign_total: foreign.length,
     digest,
     confirmed,

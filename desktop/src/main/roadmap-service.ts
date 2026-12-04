@@ -10,6 +10,7 @@ import { normalizeRemoteUrl, projectKeyCaseRefusal, resolveProjectKey, validateP
 import { INBOX_GATES } from '../../../shared/approval'
 import {
   BROKER_ID_REGEX,
+  isIsoInstant,
   LOT_CONFLICT_LOTS_MAX,
   QUEUE_MUTATION_ID_REGEX
 } from '../../../shared/roadmap-lot-sync'
@@ -882,9 +883,9 @@ const executionRef = (v: unknown): string | null => (isExecutionRef(v) ? v : nul
 
 function foreignBranch(v: unknown): RoadmapLotForeignBranch | null {
   const f = recordOf(v)
-  return f && isExecutionRef(f.execution_ref) && typeof f.origin_broker_id === 'string' && BROKER_ID_REGEX.test(f.origin_broker_id)
-    ? { execution_ref: f.execution_ref, origin_broker_id: f.origin_broker_id }
-    : null
+  if (!f || !isExecutionRef(f.execution_ref) || typeof f.origin_broker_id !== 'string' || !BROKER_ID_REGEX.test(f.origin_broker_id)) return null
+  const dated = isIsoInstant(f.started_at) ? { started_at: f.started_at } : {}
+  return { execution_ref: f.execution_ref, origin_broker_id: f.origin_broker_id, ...dated }
 }
 
 /** A list the broker cut itself: null unless it holds exactly as many entries as its total leaves in an answer. */
@@ -967,6 +968,28 @@ function lotDoneElsewhere(raw: unknown, projectKey: string, lotId: string): Road
   return undefined
 }
 
+// Told once per lot until its dates read again.
+const unreadableStartDates = new Set<string>()
+
+/** A start date is only shown, so an unreadable one is dropped from its branch alone: this traces it. */
+function traceUnreadableStartDates(branches: unknown, projectKey: string, lotId: string): void {
+  const foreign = recordOf(branches)?.foreign
+  const unreadable =
+    Array.isArray(foreign) &&
+    foreign.some((entry) => {
+      const date = recordOf(entry)?.started_at
+      return date !== undefined && !isIsoInstant(date)
+    })
+  // A lot id is unique within its project only.
+  const lot = JSON.stringify([projectKey, lotId])
+  if (!unreadable) {
+    unreadableStartDates.delete(lot)
+  } else if (!unreadableStartDates.has(lot)) {
+    unreadableStartDates.add(lot)
+    reportError('roadmap', 'a start date of a lot branch is unreadable and dropped', new Error(`lot ${lotId}`))
+  }
+}
+
 function lotQueuedCard(q: Record<string, unknown>): RoadmapLotQueuedCard | null {
   if (
     !isText(q.card_id) ||
@@ -1026,6 +1049,7 @@ export async function fetchLotExecutionState(
   ) {
     throw new Error(`${path}: the answer for lot "${lotId}" is not readable`)
   }
+  traceUnreadableStartDates(res.branches, projectKey, lotId)
   const doneElsewhere = lotDoneElsewhere(res.done_elsewhere, projectKey, lotId)
   return {
     lot_id: lotId,

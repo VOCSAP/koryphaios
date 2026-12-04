@@ -1720,6 +1720,8 @@ export interface RoadmapLotForeignBranch {
   execution_ref: string
   /** As its start fact declares it, unattested: shown as declared, never trusted nor filtered on. */
   origin_broker_id: string
+  /** As that fact declares it, unattested and outside the digest; absent from a start that carries no readable date. */
+  started_at?: string
 }
 
 /** The executions of a lot this broker cannot order; `digest` is what a confirmation signs. */

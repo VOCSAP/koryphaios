@@ -710,9 +710,12 @@ export function useLotLane({
         <ConfirmDialog
           title={t('roadmap.lot.branches.title')}
           message={t('roadmap.lot.branches.message')}
-          details={branchDialog.foreign.map((f) =>
-            t('roadmap.lot.branches.entry', { execution: f.execution_ref, origin: f.origin_broker_id.slice(0, 8) })
-          )}
+          details={branchDialog.foreign.map((f) => {
+            const named = { execution: f.execution_ref, origin: f.origin_broker_id.slice(0, 8) }
+            return f.started_at === undefined
+              ? t('roadmap.lot.branches.entry', named)
+              : t('roadmap.lot.branches.entryStarted', { ...named, date: f.started_at })
+          })}
           monoDetails
           confirmLabel={t('roadmap.lot.branches.confirm')}
           tone="neutral"

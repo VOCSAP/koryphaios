@@ -697,6 +697,27 @@ test.each<[string, Record<string, string>, string]>([
   expect(toastKeys()).toEqual(["roadmap.lot.branches.confirmed"]);
 });
 
+test.each<[string, Record<string, string>, string[]]>([
+  [
+    "English",
+    en,
+    ["run-dated, declared by broker foreign-, declared start 2026-12-04T21:30:00.000Z", "run-undated, declared by broker foreign-"],
+  ],
+  [
+    "French",
+    fr,
+    ["run-dated, origine déclarée : broker foreign-, début déclaré : 2026-12-04T21:30:00.000Z", "run-undated, origine déclarée : broker foreign-"],
+  ],
+])("in %s the dialog shows a declared start in the text the broker told, and an undated branch without one", async (_name, dict, lines) => {
+  const foreign = [
+    { execution_ref: "run-dated", origin_broker_id: "foreign-broker-01", started_at: "2026-12-04T21:30:00.000Z" },
+    { execution_ref: "run-undated", origin_broker_id: "foreign-broker-01" },
+  ];
+  await openBranchLot(dict, branches({ foreign, foreign_total: 2 }));
+  await click(buttonWith(dict["roadmap.lot.branches.confirm"]!, headActions()));
+  expect([...dialog()!.querySelectorAll("li")].map((li) => li.textContent)).toEqual(lines);
+});
+
 test("the dialog writes each signed reference whole, so two sharing a long prefix read apart", async () => {
   const refs = [`aaaaaaaa${"1".repeat(56)}`, `aaaaaaaa${"2".repeat(56)}`];
   const foreign = refs.map((execution_ref) => ({ execution_ref, origin_broker_id: "foreign-broker-01" }));

@@ -217,6 +217,8 @@ export interface RoadmapLotForeignBranch {
   execution_ref: string;
   /** As its start fact declares it, unattested. */
   origin_broker_id: string;
+  /** As that fact declares it, unattested and outside the branch-confirmation digest; absent from a start that carries none. */
+  started_at?: string;
 }
 
 /** The executions of a lot this broker cannot order, from the facts it holds of it. Lists are sorted by reference. */

@@ -1229,6 +1229,7 @@
   "roadmap.lot.branches.title": "Avancer à côté de ces exécutions ?",
   "roadmap.lot.branches.message": "D'autres brokers déclarent ces exécutions du lot, et leur déclarant n'est pas vérifié. Confirmer laisse le lot avancer à côté d'elles.",
   "roadmap.lot.branches.entry": "{execution}, origine déclarée : broker {origin}",
+  "roadmap.lot.branches.entryStarted": "{execution}, origine déclarée : broker {origin}, début déclaré : {date}",
   "roadmap.lot.branches.confirmed": "Branches confirmées.",
   "roadmap.lot.state.here": "En cours",
   "roadmap.lot.state.hereHint": "Le lead de cette fenêtre exécute ce lot.",

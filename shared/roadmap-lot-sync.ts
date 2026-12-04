@@ -93,7 +93,8 @@ interface LotFactBase extends LotRef {
 export type LotStartFact = LotFactBase & {
   kind: "start";
   frontier: StartFrontier;
-  payload: { epoch: number };
+  /** `started_at` is unattested; part of fact identity, but never used for branch ordering, branch digest or confirmation. */
+  payload: { epoch: number; started_at?: string };
 };
 
 export type LotFact =
@@ -119,7 +120,7 @@ const FACT_KEYS = [
 ];
 const SEND_KEYS = ["origin_broker_id", "operator_id", "operation_id", "card_id"];
 const PAYLOAD_KEYS: Record<LotFact["kind"], readonly string[]> = {
-  start: ["epoch"],
+  start: ["epoch", "started_at"],
   interrupt: ["reason"],
   close: [],
   send: ["operator_id", "operation_id", "card_id"],
@@ -163,7 +164,9 @@ function canonicalPayload(kind: LotFact["kind"], raw: unknown): object {
   if (kind === "start") {
     // JSON writes NaN and Infinity as null, which would give two contents one text.
     if (!Number.isSafeInteger(payload.epoch)) throw new TypeError("epoch must be a finite integer");
-    return { epoch: payload.epoch };
+    // A start stored without a date keeps its text, so that its fingerprint holds.
+    if (payload.started_at === undefined) return { epoch: payload.epoch };
+    return { epoch: payload.epoch, started_at: readDate(payload.started_at, "started_at") };
   }
   if (kind === "send") {
     return {
@@ -750,14 +753,17 @@ function readColor(value: unknown): number | null {
   return value;
 }
 
-/** Only the text `toISOString` writes, so that one instant has one text. */
+/** True for the text `toISOString` writes alone, so that one instant has one text. */
+export function isIsoInstant(value: unknown): value is string {
+  if (typeof value !== "string" || !ISO_INSTANT_REGEX.test(value)) return false;
+  const instant = Date.parse(value);
+  // A day its month lacks parses, then comes back as another date.
+  return !Number.isNaN(instant) && new Date(instant).toISOString() === value;
+}
+
 function readDate(value: unknown, where: string): string {
   const date = text(value, where);
-  const instant = ISO_INSTANT_REGEX.test(date) ? Date.parse(date) : Number.NaN;
-  // A day its month lacks parses, then comes back as another date.
-  if (Number.isNaN(instant) || new Date(instant).toISOString() !== date) {
-    throw new TypeError(`${where} must be an ISO date as toISOString writes it`);
-  }
+  if (!isIsoInstant(date)) throw new TypeError(`${where} must be an ISO date as toISOString writes it`);
   return date;
 }
 

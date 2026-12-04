@@ -1446,6 +1446,7 @@ export const EN_DEFAULTS: Record<string, string> = {
   'roadmap.lot.branches.title': 'Go on beside these executions?',
   'roadmap.lot.branches.message': 'Other brokers declare these executions of the lot, and who declares them is not verified. Confirming lets the lot go on beside them.',
   'roadmap.lot.branches.entry': '{execution}, declared by broker {origin}',
+  'roadmap.lot.branches.entryStarted': '{execution}, declared by broker {origin}, declared start {date}',
   'roadmap.lot.branches.confirmed': 'Branches confirmed.',
   'roadmap.lot.branches.quarantined': 'Quarantined',
   'roadmap.lot.state.here': 'Running',
