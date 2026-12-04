@@ -193,9 +193,15 @@ describe("keeping the principal", () => {
     expect(refusal(compose(request, { kind: "keep" }, { seen }))).toEqual({ code: "read_moved" });
   });
 
-  test("a detail without effects is composed from its revision alone", () => {
-    const blind = world({ current: [held(L, snapshot())], branch: [offline(snapshot())], effects: { kind: "unsupported" } });
+  test.each(["unsupported", "omitted"] as const)("a detail with effects %s is composed from its revision alone", (kind) => {
+    const blind = world({ current: [held(L, snapshot())], branch: [offline(snapshot())], effects: { kind } });
     accepted(blind, compose(blind, { kind: "keep" }));
+    expect(refusal(compose(blind, { kind: "keep" }, { seen: { revision: 1, facts_seq: null } }))).toEqual({ code: "read_moved" });
+  });
+
+  test("effects omitted since the read refuse a keep as moved", () => {
+    const blind = world({ current: [held(L, snapshot())], branch: [offline(snapshot())], effects: { kind: "omitted" } });
+    expect(refusal(compose(blind, { kind: "keep" }, { seen: { revision: 2, facts_seq: 12 } }))).toEqual({ code: "read_moved" });
   });
 });
 
@@ -321,6 +327,13 @@ describe("a lot closed on the principal", () => {
 
   test("adopting is refused: it takes no change", () => {
     expect(refusal(compose(stranded(), { kind: "adopt", branch: 0 }))).toEqual({ code: "principal_closed", lot_ids: [L] });
+  });
+
+  test.each(["adopt", "new_lot"] as const)("effects omitted refuse %s", (kind) => {
+    expect(refusal(compose(stranded({ effects: { kind: "omitted" } }), { kind, branch: 0 }))).toEqual({
+      code: "refused_by_choices",
+      reasons: ["effects_omitted"]
+    });
   });
 
   test("the open work goes to a new lot named as offline and the closed one is left alone", () => {

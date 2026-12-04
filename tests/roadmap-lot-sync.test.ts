@@ -47,6 +47,7 @@ import {
   validateResolution,
   foldLotEffects,
   readLotEffects,
+  readLotEffectsPart,
   type HeldLotFact,
   type AutonomousDelta,
   type LotResolutionHeld,
@@ -2372,5 +2373,38 @@ describe("what the held facts tell of executions", () => {
     ];
     for (const [what, read] of refused) expect(read, what).toThrow(TypeError);
     expect(listing(full)).not.toThrow();
+  });
+
+  test("effects listing fewer sends than a total and the room left allow, in the order served, are refused whole", () => {
+    const effects = told(...cards(10).flatMap((ref) => running(ref, 30)));
+    const altered = (alter: (executions: typeof effects.executions) => void) => () => {
+      const copy = structuredClone(effects);
+      alter(copy.executions);
+      return readLotEffects(copy);
+    };
+
+    expect(altered(() => {})).not.toThrow();
+    expect(altered((all) => all[0]!.sends.pop())).toThrow(TypeError);
+    expect(altered((all) => all[8]!.sends.pop())).toThrow(TypeError);
+    expect(altered((all) => all.reverse())).toThrow(TypeError);
+  });
+
+  test("a conflict detail says its effects, why they are omitted, or neither, and never both", () => {
+    const effects = told(opened("run"));
+    expect(readLotEffectsPart({})).toEqual({});
+    expect(readLotEffectsPart(structuredClone({ effects, other: 1 }))).toEqual({ effects });
+    for (const effects_omitted of ["facts_over_limit", "facts_over_bytes"]) {
+      expect(readLotEffectsPart({ effects_omitted }) as unknown).toEqual({ effects_omitted });
+    }
+
+    for (const raw of [
+      { effects, effects_omitted: "facts_over_limit" },
+      { effects: null },
+      { effects_omitted: null },
+      { effects_omitted: "facts_over_time" },
+      { effects_omitted: "toString" },
+    ]) {
+      expect(() => readLotEffectsPart(raw), JSON.stringify(raw)).toThrow(TypeError);
+    }
   });
 });

@@ -197,6 +197,22 @@ describe("a lot conflict detail", () => {
     expect(traces[0]).toContain(CONFLICT);
   });
 
+  test.each(["facts_over_limit", "facts_over_bytes"])("effects omitted as %s are read as omitted, and said nowhere", (effects_omitted) => {
+    const [result, traces] = traced(() => read(answer({}, detail({ effects: undefined, effects_omitted }))));
+    expect([result.effects, traces]).toEqual([{ kind: "omitted" }, []]);
+  });
+
+  test.each([
+    ["omitted for a reason outside the set", { effects: undefined, effects_omitted: "facts_over_age" }],
+    ["omitted for no reason", { effects: undefined, effects_omitted: null }],
+    ["both served and omitted", { effects_omitted: "facts_over_limit" }]
+  ])("effects %s leave the detail read, unreadable and traced", (_what, over) => {
+    const [result, traces] = traced(() => read(answer({}, detail(over))));
+    expect(result.effects).toEqual({ kind: "unreadable" });
+    expect(traces).toHaveLength(1);
+    expect(traces[0]).toContain(CONFLICT);
+  });
+
   test("the journal of unreadable effects quotes nothing the broker sent", () => {
     const [result, traces] = traced(() => read(answer({}, detail({ effects: { ...EFFECTS, "marker-from-the-wire": 1 } }))));
     expect([result.effects, traces.length]).toEqual([{ kind: "unreadable" }, 1]);

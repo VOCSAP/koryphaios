@@ -8,7 +8,7 @@ import {
   parseAutonomousDelta,
   pickLotConflictSummary,
   proposeLots,
-  readLotEffects,
+  readLotEffectsPart,
   type LotBase,
   type LotSnapshot
 } from '../../../shared/roadmap-lot-sync'
@@ -137,10 +137,11 @@ function detailInput(raw: unknown): LotConflictInput {
 }
 
 /** The effects alone may be unreadable: keeping the principal takes nothing from them. */
-function effectsReading(raw: unknown, lotIds: readonly string[], conflictId: string): LotEffectsReading {
-  if (raw === undefined) return { kind: 'unsupported' }
+function effectsReading(detail: Record<string, unknown>, lotIds: readonly string[], conflictId: string): LotEffectsReading {
   try {
-    const effects = readLotEffects(raw)
+    const { effects, effects_omitted } = readLotEffectsPart(detail)
+    if (effects_omitted !== undefined) return { kind: 'omitted' }
+    if (effects === undefined) return { kind: 'unsupported' }
     if (effects.executions.some((execution) => !lotIds.includes(execution.lot_id))) {
       throw new TypeError('effects name a lot outside the conflict')
     }
@@ -170,7 +171,7 @@ export function readLotConflictDetailAnswer(raw: unknown, projectKey: string, co
     return {
       kind: 'read',
       input,
-      effects: effectsReading(record(served[0], 'the detail').effects, input.lot_ids, conflictId),
+      effects: effectsReading(record(served[0], 'the detail'), input.lot_ids, conflictId),
       broker_id: matching(answer.broker_id, BROKER_ID_REGEX, 'broker_id')
     }
   } catch (error) {

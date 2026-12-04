@@ -28,10 +28,12 @@ import {
 import { projectKeyCaseRefusal, validateProjectKey } from "./project-key-rules.ts";
 import type { LotExecutionState, LotInterruptionReason } from "./roadmap-execution.ts";
 import type {
+  RoadmapLotConflictDetail,
   RoadmapLotConflictEffects,
   RoadmapLotConflictSummary,
   RoadmapLotEffectExecution,
   RoadmapLotEffectSend,
+  RoadmapLotEffectsOmission,
   RoadmapLotMutationResponse,
   RoadmapLotTombstone,
   RoadmapLotUpstreamRev,
@@ -1943,6 +1945,9 @@ export const LOT_EFFECT_EXECUTIONS_MAX = 32;
 export const LOT_EFFECT_SENDS_MAX = 32;
 /** The most sends the entries of one answer list together. */
 export const LOT_EFFECT_SENDS_TOTAL_MAX = 256;
+/** Past either bound on the fact rows held of the lots of one conflict, none of their effects is served. */
+export const LOT_EFFECT_FACTS_MAX = 10_000;
+export const LOT_EFFECT_FACT_BYTES_MAX = 8 * 1024 * 1024;
 const LOT_EFFECT_OPERATION_REGEX = /^[A-Za-z0-9:_-]{1,128}$/;
 
 /** One stored fact with what its database alone knows of it; `fact` is null for one it cannot serve. */
@@ -2094,7 +2099,7 @@ function readEffectExecution(raw: unknown): RoadmapLotEffectExecution {
   const origin_broker_id = text(o.origin_broker_id, "origin_broker_id");
   if (!BROKER_ID_REGEX.test(origin_broker_id)) throw new TypeError("origin_broker_id is malformed");
   const sends_total = readCursor(o.sends_total, 0, "sends_total");
-  const sends = boundedList(o.sends, Math.min(sends_total, LOT_EFFECT_SENDS_MAX), "sends").map(readEffectSend);
+  const sends = boundedList(o.sends, LOT_EFFECT_SENDS_MAX, "sends").map(readEffectSend);
   const last = exactly(o.last_fact, LAST_FACT_KEYS, "last_fact");
   return {
     lot_id: readNamedLotId(o.lot_id),
@@ -2123,8 +2128,13 @@ export function readLotEffects(raw: unknown): RoadmapLotConflictEffects {
   if (executions.length !== Math.min(executions_total, LOT_EFFECT_EXECUTIONS_MAX)) {
     throw new TypeError("executions does not list what executions_total counts");
   }
-  if (executions.reduce((sends, execution) => sends + execution.sends.length, 0) > LOT_EFFECT_SENDS_TOTAL_MAX) {
-    throw new TypeError(`the executions list more than ${LOT_EFFECT_SENDS_TOTAL_MAX} sends`);
+  // In the order served, each execution lists all it can: a shorter list would pass for the whole.
+  let room = LOT_EFFECT_SENDS_TOTAL_MAX;
+  for (const { sends, sends_total } of executions) {
+    if (sends.length !== Math.min(sends_total, LOT_EFFECT_SENDS_MAX, room)) {
+      throw new TypeError("sends does not list what sends_total and the room left count");
+    }
+    room -= sends.length;
   }
   return {
     facts_seq: readCursor(o.facts_seq, 0, "facts_seq"),
@@ -2132,4 +2142,20 @@ export function readLotEffects(raw: unknown): RoadmapLotConflictEffects {
     executions_total,
     executions: distinct(executions, (e) => JSON.stringify([e.lot_id, e.execution_ref, e.origin_broker_id]), "executions"),
   };
+}
+
+const EFFECTS_OMISSIONS: Record<RoadmapLotEffectsOmission, true> = { facts_over_limit: true, facts_over_bytes: true };
+
+/**
+ * What a conflict detail served by another broker says of its executions: the effects, why they are omitted,
+ * or neither from a broker that serves neither. Throws TypeError, on both too.
+ */
+export function readLotEffectsPart(raw: {
+  effects?: unknown;
+  effects_omitted?: unknown;
+}): Pick<RoadmapLotConflictDetail, "effects" | "effects_omitted"> {
+  const { effects, effects_omitted } = raw;
+  if (effects_omitted === undefined) return effects === undefined ? {} : { effects: readLotEffects(effects) };
+  if (effects !== undefined) throw new TypeError("effects are either served or omitted");
+  return { effects_omitted: readListed(effects_omitted, EFFECTS_OMISSIONS, "effects_omitted") };
 }

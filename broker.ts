@@ -27,6 +27,8 @@ import {
   LOT_CONFLICT_PAGE,
   LOT_CONFLICT_PAGE_BYTES,
   LOT_DELTA_EXECUTIONS_MAX,
+  LOT_EFFECT_FACT_BYTES_MAX,
+  LOT_EFFECT_FACTS_MAX,
   LOT_EXECUTIONS_LOCAL_MAX,
   LOT_FACT_PAGE,
   LOT_FRONTIER_MAX,
@@ -59,7 +61,7 @@ import {
   pickLotConflictSummary,
   planApply,
   proposeLots,
-  readLotEffects,
+  readLotEffectsPart,
   readLotMutationReceipt,
   readLotPullPage,
   readWireLotFact,
@@ -83,6 +85,7 @@ import {
   type PendingLotSettlement,
   type UpstreamLotSnapshot,
 } from "./shared/roadmap-lot-sync.ts";
+import { weighHeldLotFacts } from "./shared/roadmap-lot-fact-weight.ts";
 import {
   MAX_OPEN_DELEGATED_TASKS,
   isDelegationTaskAction,
@@ -498,7 +501,6 @@ import type {
   RoadmapLotMutationResponse,
   RoadmapLotMutationState,
   RoadmapLotConflictDetail,
-  RoadmapLotConflictEffects,
   RoadmapLotConflictSummary,
   RoadmapLotFactBranch,
   RoadmapLotMutationBranch,
@@ -11405,8 +11407,17 @@ function projectFactBranch(raw: unknown): RoadmapLotFactBranch {
   return { fingerprint, fact: JSON.parse(text, (key, value) => (key === "operator_id" ? undefined : value)) as object };
 }
 
-/** What the facts held of these lots tell of their executions. The waiting rows are drained before a request is read. */
-function lotConflictEffects(projectKey: string, lotIds: readonly string[]): RoadmapLotConflictEffects {
+/**
+ * What the facts held of these lots tell of their executions, or the bound their stored rows pass, judged
+ * before any of them is read. The waiting rows are drained before a request is read.
+ */
+function lotConflictEffects(
+  projectKey: string,
+  lotIds: readonly string[]
+): Pick<RoadmapLotConflictDetail, "effects" | "effects_omitted"> {
+  const held = weighHeldLotFacts(db, projectKey, lotIds);
+  if (held.facts > LOT_EFFECT_FACTS_MAX) return { effects_omitted: "facts_over_limit" };
+  if (held.bytes > LOT_EFFECT_FACT_BYTES_MAX) return { effects_omitted: "facts_over_bytes" };
   const asked = JSON.stringify(lotIds);
   const rows = db
     .query(`SELECT * FROM roadmap_lot_facts WHERE project_key = ?1 AND lot_id ${AMONG_LOTS} ORDER BY seq`)
@@ -11425,7 +11436,7 @@ function lotConflictEffects(projectKey: string, lotIds: readonly string[]): Road
         WHERE s.project_key = ?1 AND s.lot_id ${AMONG_LOTS}`
     )
     .get(projectKey, asked) as { waiting: number };
-  return foldLotEffects(
+  const effects = foldLotEffects(
     rows.map((row) => ({
       seq: row.seq,
       fact: storedLotFact(row),
@@ -11436,6 +11447,7 @@ function lotConflictEffects(projectKey: string, lotIds: readonly string[]): Road
     new Map(controllers.map((execution) => [execution.execution_ref, execution.controller_peer_id])),
     waiting
   );
+  return { effects };
 }
 
 function lotConflictDetail(row: LotConflictSummaryRow & { bases: string; branches: string }): RoadmapLotConflictDetail {
@@ -11454,7 +11466,7 @@ function lotConflictDetail(row: LotConflictSummaryRow & { bases: string; branche
   const purged = standingTombstones(row.project_key, summary.lot_ids, snapshots);
   return {
     ...summary,
-    effects: lotConflictEffects(row.project_key, summary.lot_ids),
+    ...lotConflictEffects(row.project_key, summary.lot_ids),
     bases,
     branches,
     unreadable: storedBases.length - bases.length + storedBranches.length - branches.length,
@@ -11587,13 +11599,13 @@ function readUpstreamConflictDetail(raw: unknown): RoadmapLotConflictDetail {
     };
   });
   const dropped = storedBases.length - bases.length + storedBranches.length - branches.length;
-  const effects = o.effects === undefined ? undefined : readLotEffects(o.effects);
-  if (effects?.executions.some((execution) => !summary.lot_ids.includes(execution.lot_id))) {
+  const told = readLotEffectsPart(o);
+  if (told.effects?.executions.some((execution) => !summary.lot_ids.includes(execution.lot_id))) {
     throw new TypeError("effects names a lot outside the conflict");
   }
   return {
     ...summary,
-    ...(effects === undefined ? {} : { effects }),
+    ...told,
     bases,
     branches,
     unreadable: count(o.unreadable, "unreadable") + dropped,

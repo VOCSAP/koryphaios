@@ -5568,6 +5568,8 @@ test(
       ["an operator in an execution", telling({}, { operator_id: "leaked" })],
       ["an execution of a lot outside the conflict", telling({}, { lot_id: randomUUID() })],
       ["one of two executions outside the conflict", telling({ executions_total: 2, executions: [execution, { ...execution, lot_id: randomUUID() }] })],
+      ["an omission of effects that is not a listed one", altered({ effects: undefined, effects_omitted: "facts_over_time" })],
+      ["effects both served and omitted", altered({ effects_omitted: "facts_over_limit" })],
       ["no answer", later],
       ["another broker", () => Response.json({ ...genuine, broker_id: "broker-somebody-else" })],
       ["another conflict", altered({ conflict_id: randomUUID() })],
@@ -5590,6 +5592,12 @@ test(
     conflictAnswer = altered({ effects: undefined });
     const older = await conflictsHere({ conflict_id: conflict });
     expect([older.lot_conflicts_source, "effects" in older.lot_conflicts[0]]).toEqual(["upstream", false]);
+    expect("effects_omitted" in older.lot_conflicts[0]).toBe(false);
+    for (const effects_omitted of ["facts_over_limit", "facts_over_bytes"]) {
+      conflictAnswer = altered({ effects: undefined, effects_omitted });
+      const [cut] = (await conflictsHere({ conflict_id: conflict })).lot_conflicts;
+      expect([cut.effects_omitted, "effects" in cut]).toEqual([effects_omitted, false]);
+    }
     conflictAnswer = null;
 
     await expect(conflictsHere({ conflict_id: randomUUID() })).rejects.toThrow("answered 404");

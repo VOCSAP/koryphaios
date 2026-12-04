@@ -84,6 +84,7 @@ interface Shape {
   proposed?: LotConflictSnapshot;
   proposal?: "replayed" | "invalid";
   facts_seq?: number;
+  omitted?: boolean;
 }
 
 function detail(id: string, over: Shape = {}): LotConflictDetailRead {
@@ -104,7 +105,9 @@ function detail(id: string, over: Shape = {}): LotConflictDetailRead {
   return {
     kind: "read",
     broker_id: "principal",
-    effects: { kind: "read", effects: { facts_seq: over.facts_seq ?? 12, unreadable: 0, executions_total: 0, executions: [] } },
+    effects: over.omitted
+      ? { kind: "omitted" }
+      : { kind: "read", effects: { facts_seq: over.facts_seq ?? 12, unreadable: 0, executions_total: 0, executions: [] } },
     input: {
       conflict_id: id,
       project_key: "p",
@@ -276,6 +279,16 @@ test("a new lot is offered only when the principal closed what the change leaves
   expect(choiceText("adopt:0")).toContain(`roadmap.lotConflict.resolve.closure Release ${LOT.slice(0, 8)}`);
   await compose("new_lot:0");
   expect(composes).toEqual([[A, { kind: "new_lot", branch: 0 }]]);
+});
+
+test.each<[string, Shape, string[]]>([
+  ["an open lot", {}, ["adopt:0"]],
+  ["a lot closed on the principal", { principal: shut }, ["adopt:0", "new_lot:0"]],
+])("omitted effects leave keeping alone to take, and say why under each change of %s", async (_name, over, changes) => {
+  shape = { ...over, omitted: true };
+  await open();
+  expect([radio("keep")!.disabled, ...changes.map((value) => radio(value)!.disabled)]).toEqual([false, ...changes.map(() => true)]);
+  for (const value of changes) expect(choiceText(value)).toContain("roadmap.lotConflict.refusal.effects_omitted");
 });
 
 test("a colour the change does not carry over is said on its choice", async () => {

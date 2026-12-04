@@ -257,6 +257,28 @@ describe("composing and signing", () => {
     expect([code(result), sent]).toEqual(["read_moved", []]);
   });
 
+  const OMITTED = { code: "refused_by_choices", reasons: ["effects_omitted"] };
+  const SHUT = snapshot({ color: null, closed_at: "2026-12-01T10:00:00.000Z", members: [], waves: [] });
+
+  test.each([
+    ["keep", KEEP, snapshot(), { code: "read_moved" }],
+    ["adopt", ADOPT, snapshot(), OMITTED],
+    ["new_lot", { kind: "new_lot", branch: 0 }, SHUT, OMITTED]
+  ])("a preview of %s is not signed once the effects are omitted", async (_kind, choice, principal, refusal) => {
+    const { gestures, world, script, sent } = harness();
+    const served = (conflict: string) => {
+      const detail = detailOf(world, conflict) as Extract<LotConflictDetailRead, { kind: "read" }>;
+      return { ...detail, input: { ...detail.input, current: [{ ...detail.input.current[0]!, snapshot: principal }] } };
+    };
+    script.detail = served;
+    const composed = await shown(gestures, choice);
+    script.detail = (conflict) => ({ ...served(conflict), effects: { kind: "omitted" } });
+
+    const result = await gestures.resolve(composed.preview);
+
+    expect([result, sent]).toEqual([{ ok: false, code: "composition", refusal } as LotResolveResult, []]);
+  });
+
   test("a detail not available, unknown or too wide is told apart and nothing is sent", async () => {
     const { gestures, script, sent } = harness();
     const composed = await shown(gestures, ADOPT);

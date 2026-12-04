@@ -6404,6 +6404,93 @@ test("a conflict in detail tells the executions the held facts of its lots show,
   ]);
 }, 30_000);
 
+const SEEDED_SEND = JSON.stringify({ operator_id: "operator", operation_id: "operation", card_id: "seeded-card" });
+
+/** Fact rows written straight into the offline upstream, ids `prefix` 1 to `count`; `unseedFacts` removes them all. */
+function seedFacts(
+  project: string,
+  lotId: string,
+  prefix: string,
+  count: number,
+  row: { written_here?: number; parents?: string; frontier?: string; payload?: string } = {}
+): void {
+  lotSql(
+    offline,
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+     INSERT INTO roadmap_lot_facts
+       (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload, written_here)
+     SELECT ?2 || i, 'seeded', 'replica-broker-one', ?3, ?4, 'seeded-run', 'send', ?5, ?6, ?7, ?8 FROM n`,
+    count,
+    prefix,
+    project,
+    lotId,
+    row.parents ?? "[]",
+    row.frontier ?? null,
+    row.payload ?? SEEDED_SEND,
+    row.written_here ?? 0
+  );
+}
+
+const unseedFacts = () => lotSql(offline, "DELETE FROM roadmap_lot_facts WHERE fingerprint = 'seeded'");
+
+const detailOnOffline = async (project: string, conflict_id: string) =>
+  (await readConflicts(offline, { project_key: project, lot_offline_protocol: 1, conflict_id })).body
+    .lot_conflicts![0] as RoadmapLotConflictDetail;
+
+const offlineLog = () => Bun.file(join(offline.tmpDir, "logs", "broker.log")).text();
+
+test("past 10 000 fact rows held of the lots of a conflict its detail tells no execution and says so, none of them read", async () => {
+  const { project, lot } = await offlineProject("omit-count", ["a", "b", "c"]);
+  const shape = (await unseen(project, [lot("a"), lot("b")])).body.conflict_id!;
+  try {
+    seedFacts(project, lot("a"), "omit-a-", 6000);
+    seedFacts(project, lot("b"), "omit-b-", 4000, { written_here: 1 });
+    seedFacts(project, lot("c"), "omit-other-lot-", 1);
+    seedFacts(queueProject("omit-elsewhere"), lot("a"), "omit-other-project-", 1);
+
+    const whole = await detailOnOffline(project, shape);
+
+    expect(["effects_omitted" in whole, whole.effects?.executions_total]).toEqual([false, 2]);
+
+    seedFacts(project, lot("b"), "omit-over-", 1, { payload: "{}" });
+    const cut = await detailOnOffline(project, shape);
+
+    expect([cut.effects_omitted, "effects" in cut]).toEqual(["facts_over_limit", false]);
+    expect(cut.current.map((now) => now.lot_id).sort()).toEqual([lot("a"), lot("b")]);
+    expect(await offlineLog()).not.toContain("omit-over-1");
+  } finally {
+    unseedFacts();
+  }
+}, 30_000);
+
+test("past 8 MiB of stored text in the fact rows of a conflict its detail tells no execution and says so", async () => {
+  const { project, lot } = await offlineProject("omit-bytes", ["a"]);
+  const shape = (await unseen(project, [lot("a")])).body.conflict_id!;
+  const twoMiB = "é".repeat(1 << 20);
+  try {
+    // 8 MiB exactly: three parts of one row in two-byte characters, and a row without a frontier.
+    seedFacts(project, lot("a"), "weighed-whole-", 1, { parents: twoMiB, frontier: twoMiB, payload: twoMiB });
+    seedFacts(project, lot("a"), "weighed-bare-", 1, { payload: twoMiB.slice(1) });
+
+    const whole = await detailOnOffline(project, shape);
+
+    expect(["effects_omitted" in whole, whole.effects?.unreadable]).toEqual([false, 2]);
+    expect(await offlineLog()).toContain("weighed-bare-1");
+
+    seedFacts(project, lot("a"), "weighed-over-", 1, { parents: "", payload: "x" });
+    const cut = await detailOnOffline(project, shape);
+
+    expect([cut.effects_omitted, "effects" in cut]).toEqual(["facts_over_bytes", false]);
+    expect(await offlineLog()).not.toContain("weighed-over-1");
+
+    seedFacts(project, lot("a"), "weighed-many-", 10_000);
+
+    expect((await detailOnOffline(project, shape)).effects_omitted).toBe("facts_over_limit");
+  } finally {
+    unseedFacts();
+  }
+}, 30_000);
+
 test("a replayed copy and a copy past a bound are judged without loading the branches of their conflict", async () => {
   const project = queueProject("fingerprints");
   const [held, copy] = twice(project, "fingerprint-fact");

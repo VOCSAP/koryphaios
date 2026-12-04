@@ -419,21 +419,22 @@ test("what a string of the wire hides is shown", async () => {
 const EFFECT_STATES: [string, LotEffectsReading, string[]][] = [
   ["unsupported", { kind: "unsupported" }, ["roadmap.lotConflict.effects.unsupported"]],
   ["unreadable", { kind: "unreadable" }, ["roadmap.lotConflict.effects.unreadable"]],
+  ["omitted", { kind: "omitted" }, ["roadmap.lotConflict.effects.omitted"]],
   ["read without execution", effects([]), ["roadmap.lotConflict.effects.none"]],
   ["cut", effects([execution()], { executions_total: 3 }), ["roadmap.lotConflict.effects.truncated 1/3"]],
   ["cut sends", effects([execution({ sends_total: 4 })]), ["roadmap.lotConflict.effects.truncated", "roadmap.lotConflict.effects.sendsCut 1/4"]],
   ["holding unreadable entries", effects([], { unreadable: 2 }), ["roadmap.lotConflict.effects.unreadableEntries 2"]],
 ];
 
-const EFFECT_SENTENCES = ["unsupported", "unreadable", "none", "truncated", "sendsCut", "unreadableEntries"].map(
+const EFFECT_SENTENCES = ["unsupported", "unreadable", "omitted", "none", "truncated", "sendsCut", "unreadableEntries"].map(
   (name) => `roadmap.lotConflict.effects.${name}`,
 );
 
-test.each(EFFECT_STATES)("effects %s are told as themselves, under the mention of whose they are", async (_name, reading, told) => {
+test.each(EFFECT_STATES)("effects %s are told as themselves, whose they are being said of a list alone", async (_name, reading, told) => {
   answer = async (id) => read(id, {}, reading);
   await openDialog();
   const shown = text(".rm-lc-effects");
-  expect(shown).toContain("roadmap.lotConflict.effects.principalOnly");
+  expect(shown.includes("roadmap.lotConflict.effects.principalOnly")).toBe(reading.kind === "read");
   for (const sentence of told) expect(shown).toContain(sentence);
   const said = EFFECT_SENTENCES.filter((sentence) => new RegExp(`${sentence.replaceAll(".", "\\.")}(?![A-Za-z])`).test(shown));
   expect(said).toEqual(told.map((sentence) => sentence.split(" ")[0]!));
@@ -509,13 +510,14 @@ const FAMILIES: Record<string, string[]> = {
     "fact_conflict",
     "effects_unsupported",
     "effects_unreadable",
+    "effects_omitted",
     "effects_truncated",
     "effects_unreadable_entries",
     "unreadable_entries",
     "branch_not_replayable",
   ],
   detail: ["unavailable", "unknown", "too_wide"],
-  effects: ["unsupported", "unreadable", "claimed", "unclaimed", "settled", "unsettled"],
+  effects: ["unsupported", "unreadable", "omitted", "claimed", "unclaimed", "settled", "unsettled"],
   "effects.state": ["running", "interrupted", "closed"],
   "effects.interrupt": ["run-ended", "controller-gone", "controller-silent"],
   "effects.fact": ["start", "send", "settle", "claim", "interrupt", "close"],

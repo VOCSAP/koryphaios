@@ -210,6 +210,7 @@ describe("lot conflict choices", () => {
     ["fact_conflict", { conflict_id: "fact:f-1" }, effects()],
     ["effects_unsupported", {}, { kind: "unsupported" }],
     ["effects_unreadable", {}, { kind: "unreadable" }],
+    ["effects_omitted", {}, { kind: "omitted" }],
     ["effects_truncated", {}, effects([execution({ sends_total: 2 })])],
     ["effects_unreadable_entries", {}, effects(undefined, { unreadable: 1 })],
     ["unreadable_entries", { unreadable: 1 }, effects()]

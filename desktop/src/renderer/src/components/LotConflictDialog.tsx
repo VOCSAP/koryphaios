@@ -180,7 +180,7 @@ function Effects({ t, view, lots, cards }: { t: TFn; view: LotEffectsView; lots:
   return (
     <section className="rm-lc-effects">
       <h3>{t('roadmap.lotConflict.effects.title')}</h3>
-      <p className="rm-lc-note">{t('roadmap.lotConflict.effects.principalOnly')}</p>
+      {view.kind === 'read' && <p className="rm-lc-note">{t('roadmap.lotConflict.effects.principalOnly')}</p>}
       {view.kind !== 'read' ? (
         <p className="rm-lc-warn">{t(`roadmap.lotConflict.effects.${view.kind}`)}</p>
       ) : (

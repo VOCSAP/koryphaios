@@ -830,9 +830,13 @@ export interface RoadmapLotConflictEffects {
   executions: RoadmapLotEffectExecution[];
 }
 
+/** The bound the facts held of the lots of a conflict pass, past which none of their executions is told. */
+export type RoadmapLotEffectsOmission = "facts_over_limit" | "facts_over_bytes";
+
 export interface RoadmapLotConflictDetail extends RoadmapLotConflictSummary {
-  /** Absent from an answer relayed for a broker that does not serve it. */
+  /** Absent beside `effects_omitted`, and from an answer relayed for a broker that does not serve it. */
   effects?: RoadmapLotConflictEffects;
+  effects_omitted?: RoadmapLotEffectsOmission;
   bases: { lot_id: string; base: LotBase | null }[];
   branches: (RoadmapLotMutationBranch | RoadmapLotFactBranch)[];
   /** How many stored bases and branches are left out because their grammar refuses them. */

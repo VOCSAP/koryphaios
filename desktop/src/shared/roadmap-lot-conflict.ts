@@ -97,6 +97,8 @@ export type LotEffectsReading =
   /** The broker that served the detail tells no effects. */
   | { kind: 'unsupported' }
   | { kind: 'unreadable' }
+  /** The broker leaves them out: the facts held of these lots pass a bound on what it serves. */
+  | { kind: 'omitted' }
   | { kind: 'read'; effects: LotConflictEffects }
 
 export interface LotDifference {
@@ -129,6 +131,7 @@ export type LotConflictBranchView =
 export type LotEffectsView =
   | { kind: 'unsupported' }
   | { kind: 'unreadable' }
+  | { kind: 'omitted' }
   | {
       kind: 'read'
       facts_seq: number
@@ -250,6 +253,7 @@ export type LotAdoptRefusal =
   | 'fact_conflict'
   | 'effects_unsupported'
   | 'effects_unreadable'
+  | 'effects_omitted'
   | 'effects_truncated'
   | 'effects_unreadable_entries'
   | 'unreadable_entries'
@@ -283,6 +287,7 @@ export function lotConflictChoices(model: LotConflictModel): LotConflictChoices 
   if (model.fact) shared.push('fact_conflict')
   if (model.effects.kind === 'unsupported') shared.push('effects_unsupported')
   if (model.effects.kind === 'unreadable') shared.push('effects_unreadable')
+  if (model.effects.kind === 'omitted') shared.push('effects_omitted')
   if (model.effects.kind === 'read' && model.effects.truncated) shared.push('effects_truncated')
   if (model.effects.kind === 'read' && model.effects.unreadable > 0) shared.push('effects_unreadable_entries')
   if (model.unreadable > 0) shared.push('unreadable_entries')
