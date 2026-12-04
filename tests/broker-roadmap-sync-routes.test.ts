@@ -26,6 +26,7 @@ import { COUNT_QUERIES_HEADER, QUERY_COUNT_HEADER } from "./_query-count.ts";
 import { buildRoadmapAppendHeader } from "../shared/roadmap-append.ts";
 import { ROADMAP_TITLE_MAX } from "../shared/roadmap-title.ts";
 import {
+  LOT_DELTA_EXECUTIONS_MAX,
   LOT_FRONTIER_MAX,
   canonicalAutonomousDelta,
   canonicalLotFact,
@@ -4600,6 +4601,95 @@ test("the head bound counts a lot of its own project, though another project hol
   expect([refused.status, refused.body.code, refused.body.fact_index]).toEqual([409, "lot_frontier_too_wide", 0]);
   expect([factCount(offline, a), factCount(offline, b)]).toEqual([LOT_FRONTIER_MAX, 0]);
 }, 30_000);
+
+test("a pushed batch takes a lot to its bound of executions and no further, naming the first start past it", async () => {
+  const project = queueProject("facts-executions");
+  const max = LOT_DELTA_EXECUTIONS_MAX;
+  /** Starts of one execution ref, each citing the one before: a single head however many. */
+  const starts = (lot: string, from: number, n: number, owner = project, tag = lot): LotFact[] =>
+    Array.from({ length: n }, (_, i) => from + i).map((k) => ({
+      ...factIdentity(owner, `${tag}-start-${k}`),
+      lot_id: lot,
+      execution_ref: `${tag}-run`,
+      parents: k === 0 ? [] : [`${tag}-start-${k - 1}`],
+      kind: "start",
+      frontier: { seen_facts: [], accepted_closed_predecessors: [] },
+      payload: { epoch: k + 1 },
+    }));
+  const closure = (id: string, cited: number): LotFact => ({
+    ...factIdentity(project, id),
+    lot_id: "exec-full",
+    execution_ref: "exec-full-run",
+    parents: [`exec-full-start-${cited}`],
+    kind: "close",
+    payload: {},
+  });
+  const bystander: LotFact = { ...sendFact(project, "exec-bystander", "bystander-card"), lot_id: "exec-bystander" };
+  const noise: LotFact = { ...sendFact(project, "exec-full-send", "full-card"), lot_id: "exec-full" };
+
+  const filled = await pushFacts(offline, [...starts("exec-full", 0, max - 1), noise]);
+  expect([filled.status, filled.body.accepted?.length]).toEqual([200, max]);
+
+  // Between the lot's last start within the bound and the first past it: a fact of the lot and one of another.
+  const between: LotFact = { ...sendFact(project, "exec-full-between", "between-card"), lot_id: "exec-full" };
+  const aside: LotFact = { ...sendFact(project, "exec-bystander-between", "aside-card"), lot_id: "exec-bystander" };
+  const over = await pushFacts(offline, [bystander, ...starts("exec-full", max - 1, 1), between, aside, ...starts("exec-full", max, 2)]);
+  expect([over.status, over.body.code, over.body.fact_index]).toEqual([409, "lot_executions_full", 4]);
+  expect(factCount(offline, project), "the batch wrote nothing, the other lot's facts included").toBe(max);
+
+  const last = await pushFacts(offline, starts("exec-full", max - 1, 1));
+  expect([last.status, last.body.accepted?.length]).toEqual([200, 1]);
+  const one = await pushFacts(offline, starts("exec-full", max, 1));
+  expect([one.status, one.body.code, one.body.fact_index]).toEqual([409, "lot_executions_full", 0]);
+
+  const elsewhere = queueProject("facts-executions-elsewhere");
+  const neighbours = [...starts("exec-other", 0, 1), ...starts("exec-full", 0, 1, elsewhere, "exec-abroad")];
+  const beside = await pushFacts(offline, neighbours);
+  expect([beside.status, beside.body.accepted?.length], "another lot and another project hold their own").toEqual([200, 2]);
+
+  // A lot a database already holds past the bound: one more start, written past the door.
+  const db = openBrokerDb(offline.dbPath);
+  try {
+    db.run(
+      `INSERT INTO roadmap_lot_facts (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload)
+       SELECT 'exec-legacy', fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload
+         FROM roadmap_lot_facts WHERE fact_id = 'exec-full-start-0'`
+    );
+  } finally {
+    db.close();
+  }
+  const ended = await pushFacts(offline, [closure("exec-full-close", max - 1), ...starts("exec-full", 0, 1)]);
+  expect([ended.status, ended.body.accepted?.length, ended.body.replayed?.length], "what adds no execution passes").toEqual([200, 1, 1]);
+  const more = await pushFacts(offline, [closure("exec-full-close-again", max - 2), ...starts("exec-full", max, 1)]);
+  expect([more.status, more.body.code, more.body.fact_index]).toEqual([409, "lot_executions_full", 1]);
+
+  /** A start this broker holds, sent again under another content. */
+  const twin = (k: number, epoch: number) => ({ ...starts("exec-full", k, 1)[0]!, payload: { epoch } }) as LotFact;
+  const conflicts = () =>
+    offlineRows<{ conflict_id: string; revision: number; resolution_id: string | null }>(
+      offline,
+      "SELECT conflict_id, revision, resolution_id FROM roadmap_sync_conflicts WHERE project_key = ? ORDER BY conflict_id",
+      project
+    );
+  try {
+    const diverged = await pushFacts(offline, [twin(0, 901)]);
+    expect([diverged.status, diverged.body.diverged?.length], "a diverged copy of a start adds no execution").toEqual([200, 1]);
+    const held = conflicts();
+    expect(held).toEqual([{ conflict_id: "fact:exec-full-start-0", revision: 1, resolution_id: null }]);
+
+    const opening = await pushFacts(offline, [twin(1, 902), ...starts("exec-full", max, 1)]);
+    expect([opening.status, opening.body.code, opening.body.fact_index]).toEqual([409, "lot_executions_full", 1]);
+    expect(conflicts(), "the conflict the refused batch opened left with it").toEqual(held);
+
+    lotSql(offline, "UPDATE roadmap_sync_conflicts SET resolution_id = 'settled' WHERE conflict_id = 'fact:exec-full-start-0'");
+    const reopening = await pushFacts(offline, [twin(0, 903), ...starts("exec-full", max, 1)]);
+    expect([reopening.status, reopening.body.code]).toEqual([409, "lot_executions_full"]);
+    expect(conflicts(), "the conflict the refused batch reopened stays resolved").toEqual([{ ...held[0]!, resolution_id: "settled" }]);
+  } finally {
+    lotSql(offline, "DELETE FROM roadmap_sync_conflict_lots WHERE project_key = ?", project);
+    lotSql(offline, "DELETE FROM roadmap_sync_conflicts WHERE project_key = ?", project);
+  }
+}, 60_000);
 
 test("an identifier list past the bound, or a malformed frontier, is refused on the wire with nothing written", async () => {
   const project = queueProject("facts-lists");

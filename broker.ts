@@ -26,6 +26,8 @@ import {
   LOT_CONFLICT_LOTS_MAX,
   LOT_CONFLICT_PAGE,
   LOT_CONFLICT_PAGE_BYTES,
+  LOT_DELTA_EXECUTIONS_MAX,
+  LOT_EXECUTIONS_LOCAL_MAX,
   LOT_FACT_PAGE,
   LOT_FRONTIER_MAX,
   LOT_STATE_PAGE,
@@ -3544,6 +3546,14 @@ function lotHeadCount(projectKey: string, lotId: string): number {
   return row.n;
 }
 
+/** The start facts held of a lot, whoever wrote them: what judging its branches costs grows with. */
+function lotStartCount(projectKey: string, lotId: string): number {
+  const row = db
+    .query("SELECT COUNT(*) AS n FROM roadmap_lot_facts WHERE project_key = ? AND lot_id = ? AND kind = 'start'")
+    .get(projectKey, lotId) as { n: number };
+  return row.n;
+}
+
 /** Throws rather than write a fact citing less than its writer holds. */
 function wholeCitation<T extends { ok: true }>(citation: T | Extract<LotCitation, { ok: false }>, lotId: string): T {
   if (!citation.ok) throw new LotFrontierTooWide(lotId, citation.count);
@@ -6615,17 +6625,32 @@ function renewBranchConfirmation(projectKey: string, lotId: string, before: stri
   ]);
 }
 
+/** Refuses one more execution of a lot holding as many as one may; null while it takes one, and without offline lots. */
+function lotExecutionsRefusal(
+  route: string,
+  projectKey: string,
+  lotId: string
+): (LotRouteRefusal & { code: "lot_executions_full" }) | null {
+  if (!LOT_OFFLINE_UPSTREAM && !LOT_OFFLINE_REPLICA) return null;
+  const count = lotStartCount(projectKey, lotId);
+  if (count < LOT_EXECUTIONS_LOCAL_MAX) return null;
+  const error = `lot_executions_full: lot ${lotId} already holds ${count} executions, ${LOT_EXECUTIONS_LOCAL_MAX} at most: create a new lot`;
+  log.warn(`${route}: ${error}`);
+  return { error, status: 409, code: "lot_executions_full", count, limit: LOT_EXECUTIONS_LOCAL_MAX };
+}
+
 /**
  * Judges the operator's send of a named lot, the receiving session read from the
  * binding of its own token, and writes the execution a start opens. The caller
- * holds the transaction.
+ * holds the transaction. `digest` is that of the branches read to admit a send
+ * into an open execution, which nothing has written over since.
  */
 function admitNamedLotSend(
   author: RoadmapAuthor,
   runRef: unknown,
   intent: AtomicDispatchIntent,
   targetToken: string
-): { epoch: number } | { refusal: AtomicDispatchRefusal } {
+): { epoch: number; digest?: string } | { refusal: AtomicDispatchRefusal } {
   const send = intent.lot!;
   const lotId = send.lot_id;
   const lot = db
@@ -6651,9 +6676,13 @@ function admitNamedLotSend(
   if ("error" in judged) return { refusal: judged.code };
   if (lotInQuarantine(intent.project_key, lotId)) return { refusal: quarantineRefusal("/roadmap/dispatch-atomic", lotId).code };
   if (judged.execution) {
-    if (lotBranchState(intent.project_key, lotId)?.suspended) return { refusal: "lot_execution_concurrent" };
-    return { epoch: judged.execution.epoch };
+    const branches = lotBranchState(intent.project_key, lotId);
+    if (branches?.suspended) return { refusal: "lot_execution_concurrent" };
+    return { epoch: judged.execution.epoch, digest: branches?.digest };
   }
+  // Ahead of the branches: the operator is not asked to confirm for a start refused anyway.
+  const full = lotExecutionsRefusal("/roadmap/dispatch-atomic", intent.project_key, lotId);
+  if (full) return { refusal: full.code };
   if (startNeedsConfirmation(intent.project_key, lotId)) return { refusal: "lot_execution_concurrent" };
   try {
     return { epoch: openNextLotExecution(intent.project_key, lotId, target!, intent.to_peer_id) };
@@ -6718,7 +6747,8 @@ function atomicDispatchDeps(author: RoadmapAuthor, runRef: unknown): AtomicDispa
       const confirmed = db
         .query("SELECT 1 FROM roadmap_lot_branch_confirmations WHERE project_key = ? AND lot_id = ?")
         .get(projectKey, lotId);
-      const before = "epoch" in admitted && confirmed ? lotBranchState(projectKey, lotId)?.digest : undefined;
+      const before =
+        "epoch" in admitted && confirmed ? (admitted.digest ?? lotBranchState(projectKey, lotId)?.digest) : undefined;
       renewal = before === undefined ? null : { projectKey, lotId, before };
       return admitted;
     },
@@ -9749,6 +9779,8 @@ function handleRoadmapLotExecutionResume(
     );
     if ("error" in judged) return judged;
     if (lotInQuarantine(projectKey, lotId)) return quarantineRefusal(route, lotId);
+    const full = lotExecutionsRefusal(route, projectKey, lotId);
+    if (full) return full;
     closeLotExecution(projectKey, lotId, epoch);
     return { lot_id: lotId, epoch: openNextLotExecution(projectKey, lotId, controller!, toPeerId) };
   });
@@ -11655,6 +11687,13 @@ class LotFrontierFull extends Error {
   }
 }
 
+/** Thrown inside the ingestion so that a batch starting a lot past its bound of executions writes nothing. */
+class LotExecutionsFull extends Error {
+  constructor(readonly factIndex: number, message: string) {
+    super(message);
+  }
+}
+
 function indexConflictLots(projectKey: string, conflictId: string, lotIds: Iterable<string>): void {
   for (const lotId of lotIds) {
     db.run("INSERT OR IGNORE INTO roadmap_sync_conflict_lots (project_key, lot_id, conflict_id) VALUES (?, ?, ?)", [
@@ -12009,7 +12048,8 @@ function handleRoadmapSyncFacts(
   }
   const ingest = db.transaction((): RoadmapSyncFactsResponse => {
     const response: RoadmapSyncFactsResponse = { accepted: [], replayed: [], diverged: [] };
-    const grown = new Map<string, { projectKey: string; lotId: string; index: number }>();
+    // `index` is the last fact the batch adds to the lot, `starts` those of its starts.
+    const grown = new Map<string, { projectKey: string; lotId: string; index: number; starts: number[] }>();
     for (const [index, { fact, text }] of facts.entries()) {
       const fingerprint = lotFactFingerprint(text);
       const held = db.query("SELECT * FROM roadmap_lot_facts WHERE fact_id = ?").get(fact.fact_id) as LotFactRow | null;
@@ -12024,14 +12064,27 @@ function handleRoadmapSyncFacts(
       } else {
         insertLotFact(fact, fingerprint, replicaId);
         response.accepted.push(fact.fact_id);
-        grown.set(JSON.stringify([fact.project_key, fact.lot_id]), { projectKey: fact.project_key, lotId: fact.lot_id, index });
+        const key = JSON.stringify([fact.project_key, fact.lot_id]);
+        const starts = grown.get(key)?.starts ?? [];
+        if (fact.kind === "start") starts.push(index);
+        grown.set(key, { projectKey: fact.project_key, lotId: fact.lot_id, index, starts });
       }
     }
-    for (const { projectKey, lotId, index } of grown.values()) {
+    for (const { projectKey, lotId, index, starts } of grown.values()) {
       const heads = lotHeadCount(projectKey, lotId);
       if (heads > LOT_FRONTIER_MAX) {
         throw new LotFrontierFull(index, `lot '${lotId}' would hold ${heads} heads, ${LOT_FRONTIER_MAX} at most`);
       }
+      // A lot already past the bound still takes what adds no execution, its closures among them.
+      if (starts.length === 0) continue;
+      const executions = lotStartCount(projectKey, lotId);
+      if (executions <= LOT_DELTA_EXECUTIONS_MAX) continue;
+      // The first start past the bound is named: its sender keeps the lot from it on and sends what came before.
+      const room = Math.max(0, LOT_DELTA_EXECUTIONS_MAX - (executions - starts.length));
+      throw new LotExecutionsFull(
+        starts[room]!,
+        `lot '${lotId}' would hold ${executions} executions, ${LOT_DELTA_EXECUTIONS_MAX} at most`
+      );
     }
     return response;
   });
@@ -12046,6 +12099,9 @@ function handleRoadmapSyncFacts(
     }
     if (error instanceof LotFrontierFull) {
       return { ...refuse(error.message, "lot_frontier_too_wide", error.factIndex), status: 409 };
+    }
+    if (error instanceof LotExecutionsFull) {
+      return { ...refuse(error.message, "lot_executions_full", error.factIndex), status: 409 };
     }
     if (!(error instanceof LotConflictFull)) throw error;
     lotConflictRefusals += 1;
@@ -17200,13 +17256,12 @@ async function syncLotFactPass(): Promise<void> {
     return;
   }
   const refused = typeof answer.fact_index === "number" ? batch[answer.fact_index] : undefined;
-  if (
-    res.status === 400 &&
-    refused !== undefined &&
-    answersFor(request, answer) &&
-    (answer.code === "lot_fact_invalid" || answer.code === "lot_fact_origin")
-  ) {
-    refusedLotFacts.set(refused.fact.fact_id, answer.code);
+  // For good: a fact the upstream cannot read or place, and a start past its bound, since a lot loses no execution.
+  const forGood =
+    (res.status === 400 && (answer.code === "lot_fact_invalid" || answer.code === "lot_fact_origin")) ||
+    (res.status === 409 && answer.code === "lot_executions_full");
+  if (forGood && refused !== undefined && answersFor(request, answer)) {
+    refusedLotFacts.set(refused.fact.fact_id, String(answer.code));
     log.error(`roadmap sync: the upstream refused lot fact ${refused.fact.fact_id} (${answer.code}), it and the later facts of its lot stay here`);
     if (typeof answer.held_origin === "string" && BROKER_ID_REGEX.test(answer.held_origin)) {
       recordLotOriginQuarantine(refused.fact, answer.held_origin, "push-refused");

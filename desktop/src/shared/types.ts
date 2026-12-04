@@ -1429,7 +1429,7 @@ export interface DispatchResult {
   /**
    * Why nothing was sent: 'empty-queue' | 'no-lead' | 'error', or the broker's refusal
    * ('card-changed' | 'card-locked' | 'queue-changed' | 'ineligible' | 'write-failed' | 'cancelled-before-execution'
-   * | a 'lot_execution_*' code for a named lot)
+   * | a 'lot_*' code for a named lot)
    * when `delivery` is 'not-sent', or 'unconfirmed' when it is 'unknown'.
    */
   reason?: string
@@ -1777,6 +1777,7 @@ export type LotGestureCode =
   | 'lot_execution_replica'
   | 'lot_execution_concurrent'
   | 'lot_frontier_too_wide'
+  | 'lot_executions_full'
   | 'lot_broker_mismatch'
   | 'lot_quarantined'
   | 'no_lead'

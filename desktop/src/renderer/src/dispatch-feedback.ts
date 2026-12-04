@@ -33,6 +33,7 @@ export function dispatchFeedback(r: DispatchResult): ToastFeedback {
   if (r.reason === 'no-lead') return { key: 'toast.dispatchNoLead', level: 'info' }
   if (r.reason === 'lot_directive') return { key: 'toast.lotDirective', level: 'info' }
   if (r.reason === 'lot_quarantined') return { key: 'roadmap.lot.refused.lot_quarantined', level: 'info' }
+  if (r.reason === 'lot_executions_full') return { key: 'roadmap.lot.refused.lot_executions_full', level: 'info' }
   if (r.reason === 'card-locked') return { key: 'toast.orderCardLocked', level: 'info' }
   if (r.reason && CHANGED_REASONS.has(r.reason)) return { key: 'toast.orderCardChanged', level: 'info' }
   if (r.reason && isRefused(r.reason)) return { key: 'toast.orderNotSent', level: 'info' }
@@ -47,6 +48,7 @@ export function assignFeedback(r: AssignResult): ToastFeedback {
     return { key: 'toast.assignSent', level: 'success' }
   }
   if (r.reason === 'lot_quarantined') return { key: 'roadmap.lot.refused.lot_quarantined', level: 'info' }
+  if (r.reason === 'lot_executions_full') return { key: 'roadmap.lot.refused.lot_executions_full', level: 'info' }
   if (r.reason === 'card-locked') return { key: 'toast.orderCardLocked', level: 'info' }
   if (r.reason && CHANGED_REASONS.has(r.reason)) return { key: 'toast.orderCardChanged', level: 'info' }
   if (r.reason && isRefused(r.reason)) return { key: 'toast.orderNotSent', level: 'info' }

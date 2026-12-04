@@ -908,8 +908,9 @@ export interface RoadmapSyncFactsResponse {
 }
 
 /**
- * 400 body code of a refused batch, with `fact_index` when one fact is at fault. A `lot_fact_origin` over an
- * execution held under another origin also names it as `held_origin`.
+ * Body code of a refused batch, answered 400, or 409 for a bound the batch would pass and for another broker,
+ * with `fact_index` when one fact is at fault. A `lot_fact_origin` over an execution held under another origin
+ * also names it as `held_origin`.
  */
 export type RoadmapSyncFactsRefusalCode =
   | "lot_offline_unsupported"
@@ -917,6 +918,7 @@ export type RoadmapSyncFactsRefusalCode =
   | "lot_fact_origin"
   | "lot_conflict_full"
   | "lot_frontier_too_wide"
+  | "lot_executions_full"
   | "lot_broker_mismatch";
 
 /**
@@ -2399,6 +2401,7 @@ export type AtomicDispatchRefusal =
   | "cancelled-before-execution"
   | "write-failed"
   | "lot_frontier_too_wide"
+  | "lot_executions_full"
   | "lot_execution_held"
   | "lot_execution_interrupted"
   | "lot_execution_not_started"

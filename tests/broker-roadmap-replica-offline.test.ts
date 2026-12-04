@@ -10,6 +10,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  LOT_DELTA_EXECUTIONS_MAX,
   LOT_FACT_PAGE,
   LOT_READING_ITEMS_MAX,
   LOT_STATE_PAGE,
@@ -6251,6 +6252,71 @@ test.each(["lot_fact_invalid", "lot_fact_origin"])(
       factsAnswer = null;
       forgetSeededFacts();
       forgetRefusedLot(held);
+      for (const fact of own) forgetOwnFact(fact);
+    }
+    await replicaPasses(2);
+    expect((await syncStatus()).lot_blocked_facts, "a fact that left the journal is no longer counted").toBeUndefined();
+  },
+  SLOW
+);
+
+/** `count` start facts of a lot written in SQL, each of its own execution. */
+function seedStarts(broker: TestBroker, lot: string, count: number, origin: string, writtenHere: 0 | 1): string[] {
+  const ids = Array.from({ length: count }, () => randomUUID());
+  const db = openBrokerDb(broker.dbPath);
+  try {
+    db.transaction(() => {
+      for (const id of ids) {
+        db.run(
+          `INSERT INTO roadmap_lot_facts
+             (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload, written_here)
+           VALUES (?, ?, ?, ?, ?, ?, 'start', '[]', '{"seen_facts":[],"accepted_closed_predecessors":[]}', '{"epoch":1}', ?)`,
+          [id, "0".repeat(64), origin, PK, lot, `bound-${id}`, writtenHere]
+        );
+      }
+    })();
+  } finally {
+    db.close();
+  }
+  return ids;
+}
+
+test(
+  "a start past the executions the upstream takes keeps its lot here from it on, counted, the others going on and the pull taking every start",
+  async () => {
+    holdFacts();
+    const before = await ownFact();
+    const held = waitingSend();
+    const own = [before];
+    try {
+      claimAndSettle(held.lot);
+      await until("both facts of the lot are written", () => ownFactsOf(held.lot).length === 2);
+      const [start] = seedStarts(replica, held.lot, 1, meta(replica, "broker_id")!, 1);
+      seedOwnFacts(1, "send", 0, held.lot);
+      const upstreamStarts = LOT_DELTA_EXECUTIONS_MAX + 1;
+      seedStarts(upstream, held.lot, upstreamStarts, "broker-origin-1", 0);
+      const behind = await ownFact();
+      own.push(behind);
+      const pulled = () =>
+        rows(replica, "SELECT 1 FROM roadmap_lot_facts WHERE lot_id = ? AND kind = 'start' AND written_here = 0", held.lot).length;
+
+      factsAnswer = null;
+      await until("every start the upstream holds is pulled, past its own bound of pushed ones", () => pulled() === upstreamStarts);
+      await until("the facts of the other lots are taken", () => upstreamHolds(before.fact) && upstreamHolds(behind.fact));
+      await until("the facts before the refused start leave", () => ownFactsOf(held.lot).filter((fact) => fact.shared === 1).length === 2);
+      await replicaPasses(3);
+
+      expect(ownFactsOf(held.lot).map((fact) => fact.shared)).toEqual([1, 1, 0, 0]);
+      expect([upstreamHolds(start!), (await syncStatus()).lot_blocked_facts]).toEqual([false, 1]);
+      expect(replicaLog()).toContain(`refused lot fact ${start} (lot_executions_full)`);
+      const sent = pushesOf(start!).length;
+      await replicaPasses(2);
+      expect(pushesOf(start!).length, "a refusal for good is not asked again").toBe(sent);
+    } finally {
+      factsAnswer = null;
+      forgetSeededFacts();
+      forgetRefusedLot(held);
+      sql(replica, "DELETE FROM roadmap_lot_facts WHERE lot_id = ?", held.lot);
       for (const fact of own) forgetOwnFact(fact);
     }
     await replicaPasses(2);

@@ -666,26 +666,28 @@ export async function upsertRoadmap(
   return sanitizeOne(res?.item, '/roadmap/upsert')
 }
 
-const ATOMIC_REFUSALS: readonly AtomicDispatchRefusal[] = [
-  'no-target',
-  'card-changed',
-  'card-locked',
-  'queue-changed',
-  'ineligible',
-  'cancelled-before-execution',
-  'write-failed',
-  'lot_frontier_too_wide',
-  'lot_execution_held',
-  'lot_execution_interrupted',
-  'lot_execution_not_started',
-  'lot_execution_unproven',
-  'lot_execution_grantee',
-  'lot_execution_controller',
-  'lot_execution_stale',
-  'lot_execution_replica',
-  'lot_execution_concurrent',
-  'lot_quarantined'
-]
+// Keyed by the union, so a refusal added there fails the typecheck here instead of reading as an unknown delivery.
+const ATOMIC_REFUSALS = Object.keys({
+  'no-target': true,
+  'card-changed': true,
+  'card-locked': true,
+  'queue-changed': true,
+  ineligible: true,
+  'cancelled-before-execution': true,
+  'write-failed': true,
+  lot_frontier_too_wide: true,
+  lot_executions_full: true,
+  lot_execution_held: true,
+  lot_execution_interrupted: true,
+  lot_execution_not_started: true,
+  lot_execution_unproven: true,
+  lot_execution_grantee: true,
+  lot_execution_controller: true,
+  lot_execution_stale: true,
+  lot_execution_replica: true,
+  lot_execution_concurrent: true,
+  lot_quarantined: true
+} satisfies Record<AtomicDispatchRefusal, true>) as readonly AtomicDispatchRefusal[]
 
 function atomicOutcome(raw: Record<string, unknown>, operationId: string, memberIds: string[]): AtomicDispatchOutcome | null {
   if (raw.operation_id !== operationId) return null

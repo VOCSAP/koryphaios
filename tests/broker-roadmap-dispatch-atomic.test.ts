@@ -14,6 +14,7 @@ import {
 import { OPERATOR_INSTANCE_TOKEN, type AtomicDispatchCapability, type AtomicDispatchIntent, type RoadmapItem } from "../shared/types.ts";
 import type { RoadmapLotExecutionStateResponse } from "../shared/roadmap-lot.ts";
 import {
+  LOT_EXECUTIONS_LOCAL_MAX,
   LOT_FRONTIER_MAX,
   canonicalLotFact,
   readWireLotFact,
@@ -43,6 +44,7 @@ import {
   type TestBroker,
 } from "./_helper.ts";
 import { reachedWithin } from "./_bounded-await.ts";
+import { COUNT_QUERIES_HEADER, QUERY_COUNT_HEADER } from "./_query-count.ts";
 
 const otherOperator = generateCredential();
 let broker: TestBroker;
@@ -1690,7 +1692,13 @@ describe("dispatching a named lot", () => {
         brokerId = health.body.atomic_dispatch.broker_id;
       }
       const offlineBroker = (env: Record<string, string> = {}) =>
-        startBroker({ ...OFFLINE, ...env }, { trustedOperators: [FIXTURE_OPERATOR.publicKey, otherOperator.publicKey] });
+        startBroker(
+          { ...OFFLINE, ...env },
+          {
+            trustedOperators: [FIXTURE_OPERATOR.publicKey, otherOperator.publicKey],
+            command: ["bun", "--preload", "./tests/_query-count.ts", "broker.ts"],
+          }
+        );
 
       beforeAll(async () => {
         plain = { broker, brokerId };
@@ -1862,11 +1870,18 @@ describe("dispatching a named lot", () => {
       const foreignStart = (
         s: LotScenario,
         id: string,
-        { ref = `run-${id}`, epoch = 1, seen = [] as string[], accepted = [] as string[] } = {}
+        {
+          ref = `run-${id}`,
+          epoch = 1,
+          seen = [] as string[],
+          accepted = [] as string[],
+          project = s.project,
+          lot = s.lot.lotId,
+        } = {}
       ) =>
         `INSERT INTO roadmap_lot_facts
            (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload)
-         VALUES ('${id}', '${"0".repeat(64)}', '${ELSEWHERE}', '${s.project}', '${s.lot.lotId}', '${ref}', 'start',
+         VALUES ('${id}', '${"0".repeat(64)}', '${ELSEWHERE}', '${project}', '${lot}', '${ref}', 'start',
            '${JSON.stringify(seen)}', '${JSON.stringify({ seen_facts: seen, accepted_closed_predecessors: accepted })}',
            '{"epoch":${epoch}}')`;
       const branchesOf = async (s: LotScenario) => (await stateOf(s)).branches!;
@@ -2490,6 +2505,144 @@ describe("dispatching a named lot", () => {
         expect([refs(s).map((r) => r[1]), written(s).map((f) => f.kind), traces(s)]).toEqual(before);
         expect(before[0]).toEqual(["interrupted"]);
       });
+
+      /** `n` executions of another broker, each closed and followed by the next: one head, nothing awaiting. */
+      const closedElsewhere = (s: LotScenario, n: number): string[] =>
+        Array.from({ length: n }, (_, k) => {
+          const [id, ref] = [`${s.lot.lotId}-${k}`, `run-${s.lot.lotId}-${k}`];
+          return [
+            foreignStart(s, `start-${id}`, { ref, accepted: k === 0 ? [] : [`close-${s.lot.lotId}-${k - 1}`] }),
+            foreignClose(s, `close-${id}`, { ref, parents: [`start-${id}`] }),
+          ];
+        }).flat();
+
+      test("a lot takes its last execution at the bound and no further one, by a resume or a start, while the open one sends", async () => {
+        const s = await lotScenario();
+        writeDb("BEGIN", ...closedElsewhere(s, LOT_EXECUTIONS_LOCAL_MAX - 1), "COMMIT");
+        const startsHeld = () => written(s).filter((fact) => fact.kind === "start").length;
+
+        const first = await send(s, 0, null);
+        expect(first.body.delivery, JSON.stringify(first.body)).toBe("sent");
+        expect(startsHeld()).toBe(LOT_EXECUTIONS_LOCAL_MAX);
+        const second = await send(s, 1, 1);
+        expect(second.body.delivery, JSON.stringify(second.body)).toBe("sent");
+
+        endRun(s.run);
+        await stateOf(s);
+        const next = await nextWindow(s);
+        const before = [refs(s).map((r) => r[1]), written(s).length, traces(s)];
+        const resumed = await route("resume", resumeBody(s, next.lead, next.run, 1));
+        expect([resumed.status, resumed.body.code, resumed.body.count, resumed.body.limit]).toEqual([
+          409,
+          "lot_executions_full",
+          LOT_EXECUTIONS_LOCAL_MAX,
+          LOT_EXECUTIONS_LOCAL_MAX,
+        ]);
+        expect(resumed.body.error).toContain("create a new lot");
+        expect([refs(s).map((r) => r[1]), written(s).length, traces(s)]).toEqual(before);
+        expect(before[0]).toEqual(["interrupted"]);
+
+        await ok(close(s, 1, { confirm_card_ids: s.lot.ids }));
+        s.lot.ids.forEach((id, n) => writeDb(`UPDATE roadmap_items SET queue = ${n + 1} WHERE id = '${id}'`));
+        const again = { ...s, run: next.run, lead: next.lead };
+        const closed = traces(s);
+        await expectRefused([
+          ["a start past the bound", () => send(again, 0, null, { lot: { lot_id: s.lot.lotId, epoch: null, closed_epoch: 1 } }), "lot_executions_full"],
+        ]);
+        expect([traces(s), startsHeld()]).toEqual([closed, LOT_EXECUTIONS_LOCAL_MAX]);
+      }, 30_000);
+
+      test("the bound counts the start facts of this lot alone, whatever their ref, and is judged ahead of the branches", async () => {
+        const s = await lotScenario();
+        const open = (prefix: string, n: number, over: { project?: string; lot?: string } = {}) =>
+          Array.from({ length: n }, (_, k) => foreignStart(s, `${prefix}-${s.lot.lotId}-${k}`, { ref: "run-one-ref", ...over }));
+        writeDb(
+          "BEGIN",
+          ...open("abroad", LOT_EXECUTIONS_LOCAL_MAX, { project: `${s.project}-elsewhere` }),
+          ...open("beside", LOT_EXECUTIONS_LOCAL_MAX, { lot: "another-lot" }),
+          "COMMIT"
+        );
+        // Held open and unconfirmed: a lot below the bound asks the operator about the branch.
+        writeDb(...open("here", 1));
+        await expectRefused([["a start beside an open execution", () => send(s, 0, null), "lot_execution_concurrent"]]);
+
+        writeDb("BEGIN", ...open("more", LOT_EXECUTIONS_LOCAL_MAX - 1), "COMMIT");
+        const before = traces(s);
+
+        await expectRefused([["a start on a full lot", () => send(s, 0, null), "lot_executions_full"]]);
+        expect(traces(s)).toEqual(before);
+      }, 30_000);
+
+      test("with the flag off a lot holding more start facts than the bound still starts and resumes", async () => {
+        const offline = { broker, brokerId };
+        await use(plain.broker);
+        try {
+          const s = await lotScenario();
+          writeDb("BEGIN", ...closedElsewhere(s, LOT_EXECUTIONS_LOCAL_MAX + 1), "COMMIT");
+          const sent = await send(s, 0, null);
+          expect(sent.body.delivery, JSON.stringify(sent.body)).toBe("sent");
+          endRun(s.run);
+          await stateOf(s);
+          const next = await nextWindow(s);
+          await ok(route("resume", resumeBody(s, next.lead, next.run, 1)));
+        } finally {
+          ({ broker, brokerId } = offline);
+        }
+      }, 30_000);
+
+      test("a lot both quarantined and full is refused as quarantined, at the resume and at the start", async () => {
+        const s = await lotScenario();
+        writeDb("BEGIN", ...closedElsewhere(s, LOT_EXECUTIONS_LOCAL_MAX - 1), "COMMIT");
+        const first = await send(s, 0, null);
+        expect(first.body.delivery, JSON.stringify(first.body)).toBe("sent");
+        endRun(s.run);
+        await stateOf(s);
+        const next = await nextWindow(s);
+        writeDb(quarantined(s.project, s.lot.lotId, "run-two-origins", "pull"));
+
+        const resumed = await route("resume", resumeBody(s, next.lead, next.run, 1));
+        expect([resumed.status, resumed.body.code]).toEqual([409, "lot_quarantined"]);
+
+        await ok(close(s, 1, { confirm_card_ids: [s.lot.ids[0]] }));
+        s.lot.ids.forEach((id, n) => writeDb(`UPDATE roadmap_items SET queue = ${n + 1} WHERE id = '${id}'`));
+        const again = { ...s, run: next.run, lead: next.lead };
+        await expectRefused([
+          ["a start", () => send(again, 0, null, { lot: { lot_id: s.lot.lotId, epoch: null, closed_epoch: 1 } }), "lot_quarantined"],
+        ]);
+      }, 30_000);
+
+      /** The statements the broker asks its database for to send one card of a lot. */
+      async function statements(s: LotScenario, index: 0 | 1, epoch: number | null): Promise<number> {
+        const lot = epoch === null ? { lot_id: s.lot.lotId, epoch, closed_epoch: 0 } : { lot_id: s.lot.lotId, epoch };
+        const intent = intentFor(s, await reread(s, [s.lot.ids[index]!]), { lot });
+        const res = await fetch(`${broker.url}/roadmap/dispatch-atomic`, {
+          method: "POST",
+          headers: { "content-type": "application/json", [COUNT_QUERIES_HEADER]: "1" },
+          body: JSON.stringify(deckAuthored({ action: "execute", intent, group_secret_hash: s.group.hash, run_ref: s.run.run })),
+        });
+        expect(((await res.json()) as Reply).delivery).toBe("sent");
+        return Number(res.headers.get(QUERY_COUNT_HEADER) ?? Number.NaN);
+      }
+
+      test("a send into an open execution reads its branches once less than a start to renew a confirmation", async () => {
+        /** A start, then a send into the execution it opened, with or without a confirmation row to renew. */
+        async function costs(underConfirmation: boolean): Promise<[number, number]> {
+          const s = await lotScenario();
+          if (underConfirmation) {
+            writeDb(
+              `INSERT INTO roadmap_lot_branch_confirmations (project_key, lot_id, digest, operator_id, confirmed_at)
+               VALUES ('${s.project}', '${s.lot.lotId}', '${"0".repeat(64)}', 'operator', '2026-01-01T00:00:00.000Z')`
+            );
+          }
+          return [await statements(s, 0, null), await statements(s, 1, 1)];
+        }
+        const [bare, held] = [await costs(false), await costs(true)];
+        const [start, open] = [held[0] - bare[0], held[1] - bare[1]];
+
+        expect(open, "the renewal reads the branches the send leaves").toBeGreaterThan(0);
+        // A confirmation row costs a start a reading before its renewal and one after, an open send the latter alone.
+        expect(start).toBe(2 * open);
+      }, 30_000);
 
       /** The rows of the lot still waiting for their fact, blocked ones with their code. */
       const waiting = (s: LotScenario) =>

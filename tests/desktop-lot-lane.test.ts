@@ -222,6 +222,7 @@ test("a refusal code reads its own locale key", () => {
   expect(lotRefusalKey("lot_directive")).toBe("roadmap.lot.refused.lot_directive");
   expect(lotRefusalKey("branches_awaiting")).toBe("roadmap.lot.refused.branches_awaiting");
   expect(lotRefusalKey("lot_quarantined")).toBe("roadmap.lot.refused.lot_quarantined");
+  expect(lotRefusalKey("lot_executions_full")).toBe("roadmap.lot.refused.lot_executions_full");
 });
 
 function branches(over: Partial<NonNullable<RoadmapLotState["branches"]>> = {}): NonNullable<RoadmapLotState["branches"]> {

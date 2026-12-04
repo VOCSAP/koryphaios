@@ -316,6 +316,12 @@ test.each<[string, (g: LotGestures) => Promise<unknown>]>([
   expect(await gesture(harness().gestures)).toStrictEqual({ ok: false, code: "lot_quarantined" });
 });
 
+test("a resume the broker refuses for a lot at its execution limit answers its code", async () => {
+  const full = { error: "lot_executions_full: lot lot-1 already holds 200 executions, 200 at most: create a new lot", code: "lot_executions_full", count: 200, limit: 200 };
+  respond = (path) => (path.endsWith("/resume") ? Response.json(full, { status: 409 }) : Response.json(ANSWERS[path]));
+  expect(await harness().gestures.resume("lot-1", 3)).toStrictEqual({ ok: false, code: "lot_executions_full" });
+});
+
 test.each<[string, Record<string, unknown>]>([
   ["a third list longer than the bound", { abandoned: executions(LOT_BRANCH_LIST_MAX + 8) }],
   ["a third list that is empty", { abandoned: [] }],

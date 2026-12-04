@@ -709,8 +709,13 @@ const META_KEYS: Record<LotDeltaMeta["op"], readonly string[]> = {
 };
 const SNAPSHOT_KEYS = ["name", "color", "closed_at", "created_by", "created_at", "members", "waves", "execution_refs"];
 const ISO_INSTANT_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-/** Executions one lot of an envelope lists, its base and its own together. */
-const LOT_DELTA_EXECUTIONS_MAX = 500;
+/**
+ * Executions one lot of an envelope lists, its base and its own together. An upstream takes no pushed start
+ * past the same count, since a lot holding more would not fit an envelope.
+ */
+export const LOT_DELTA_EXECUTIONS_MAX = 500;
+/** The start facts past which a broker starts and resumes no execution of a lot, whoever wrote them. */
+export const LOT_EXECUTIONS_LOCAL_MAX = 200;
 
 const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;

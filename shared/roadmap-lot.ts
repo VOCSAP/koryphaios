@@ -101,6 +101,8 @@ export type RoadmapLotRefusalCode =
   | "lot_open_send"
   | "lot_execution_open_sends"
   | "lot_frontier_too_wide"
+  /** The lot holds as many executions as one may: no start and no resume, the work goes on in a new lot. */
+  | "lot_executions_full"
   | "lot_broker_mismatch"
   /** One execution of the lot is claimed under two origins: no send, start, resume or branch confirmation. */
   | "lot_quarantined";

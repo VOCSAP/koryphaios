@@ -45,6 +45,7 @@ const LOT_NOTHING_RAN: Record<string, string> = {
   lot_execution_interrupted: "the execution is interrupted until the operator resumes it",
   lot_execution_concurrent: "the lot also ran on another broker and the operator has not confirmed the branch",
   lot_quarantined: "the lot holds one execution under two origins and takes no new work",
+  lot_executions_full: "the lot holds as many executions as one lot may, the work goes on in a new lot",
 };
 
 export function renderDispatchOutcome(request: DispatchRequest): string {

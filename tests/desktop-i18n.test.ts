@@ -119,6 +119,13 @@ test("fr.json key set is identical to en.json (no missing/extra keys)", async ()
   expect(Object.keys(fr).sort()).toEqual(Object.keys(en).sort());
 });
 
+test("the refusal of a lot at its execution limit sends the operator to a new lot", async () => {
+  const key = "roadmap.lot.refused.lot_executions_full";
+  const fr = (await Bun.file(join(import.meta.dir, "..", "desktop", "locales", "fr.json")).json()) as Record<string, string>;
+  expect(EN_DEFAULTS[key]).toContain("create a new lot");
+  expect(fr[key]).toContain("créez un nouveau lot");
+});
+
 // Blocking gate for the whole team: the range list is deliberately biased
 // toward false negatives (missing a rare emoji) over false positives, so it
 // excludes the arrows block, em/en dashes, curly quotes/guillemets, and

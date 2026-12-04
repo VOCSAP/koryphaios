@@ -1264,6 +1264,7 @@
   "roadmap.lot.refused.lot_execution_replica": "Réplique hors ligne : un lot ne s'exécute pas d'ici.",
   "roadmap.lot.refused.lot_execution_concurrent": "Ce lot a aussi tourné sur un autre broker : confirmez le travail qui continue avant d'envoyer.",
   "roadmap.lot.refused.lot_frontier_too_wide": "Ce lot contient trop de faits non fusionnés pour redémarrer.",
+  "roadmap.lot.refused.lot_executions_full": "Ce lot a atteint sa limite d'exécutions : créez un nouveau lot.",
   "roadmap.lot.refused.lot_broker_mismatch": "Ce broker n'est pas celui pour lequel le geste a été signé : réessayez.",
   "roadmap.lot.refused.lot_quarantined": "Ce lot porte une même exécution sous deux brokers et ne prend plus de travail : fermez-le, le travail reprend dans un autre lot.",
   "roadmap.lot.refused.no_lead": "Aucune session team-lead à qui confier le lot.",
