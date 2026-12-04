@@ -377,6 +377,64 @@ test("the open conflicts of an older database are indexed by lot, sized and give
   }
 }, 30_000);
 
+test("the own facts the sent cursor of a database has passed are marked shared at each start", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cp-legacy-shared-facts-"));
+  seededDirs.push(dir);
+  const dbPath = join(dir, "peers.db");
+  const start = async () => {
+    const broker = await startBroker({ CLAUDE_PEERS_DB: dbPath });
+    brokers.push(broker);
+    broker.proc.kill();
+    await broker.proc.exited;
+  };
+  await start();
+
+  const downgrade = openBrokerDb(dbPath);
+  downgrade.run("DROP INDEX idx_roadmap_lot_facts_unshared");
+  downgrade.run("ALTER TABLE roadmap_lot_facts DROP COLUMN shared");
+  for (const [id, writtenHere] of [["own-passed", 1], ["pulled", 0], ["own-waiting", 1]] as const) {
+    downgrade.run(
+      `INSERT INTO roadmap_lot_facts (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload, written_here)
+       VALUES (?, 'f', 'broker', 'github.com/test/legacy', 'a', 'run-a', 'close', '[]', '{}', ?)`,
+      [id, writtenHere]
+    );
+  }
+  const cursorOn = (db: ReturnType<typeof openBrokerDb>, fact: string) =>
+    db.run(
+      `INSERT OR REPLACE INTO roadmap_sync_meta (key, value)
+       SELECT 'lot_facts_sent_seq', CAST(seq AS TEXT) FROM roadmap_lot_facts WHERE fact_id = ?`,
+      [fact]
+    );
+  cursorOn(downgrade, "pulled");
+  downgrade.close();
+  const marks = (): unknown[] => {
+    const db = openBrokerDb(dbPath);
+    try {
+      return db.query("SELECT fact_id, shared FROM roadmap_lot_facts ORDER BY seq").all();
+    } finally {
+      db.close();
+    }
+  };
+
+  await start();
+  expect(marks()).toEqual([
+    { fact_id: "own-passed", shared: 1 },
+    { fact_id: "pulled", shared: 0 },
+    { fact_id: "own-waiting", shared: 0 },
+  ]);
+
+  // A broker without the column moves the cursor alone.
+  const older = openBrokerDb(dbPath);
+  cursorOn(older, "own-waiting");
+  older.close();
+  await start();
+  expect(marks()).toEqual([
+    { fact_id: "own-passed", shared: 1 },
+    { fact_id: "pulled", shared: 0 },
+    { fact_id: "own-waiting", shared: 1 },
+  ]);
+}, 30_000);
+
 test("every lot of an older database gets a state row and a change number, twice over", async () => {
   const dir = mkdtempSync(join(tmpdir(), "cp-legacy-lot-changes-"));
   seededDirs.push(dir);
