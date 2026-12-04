@@ -4910,12 +4910,13 @@ async function legacyFile(
   return file;
 }
 
-/** A broker started over the file, then stopped, so that the file can be read as it left it. */
-async function startOnAndStop(file: TestBroker): Promise<void> {
+async function startStopAndReadLog(file: TestBroker): Promise<string> {
   const started = await startPlainBroker({ ...LEGACY_FLAGS, CLAUDE_PEERS_DB: file.dbPath });
   started.proc.kill();
   await started.proc.exited;
+  const log = await Bun.file(join(started.env.CLAUDE_PEERS_LOG_DIR!, "broker.log")).text();
   await stopBroker(started);
+  return log;
 }
 
 /** Both head tables of the file, as sorted text. */
@@ -4931,7 +4932,7 @@ function headTables(file: TestBroker) {
   return { heads: heads.map((row) => row.line), cites: cites.map((row) => row.line) };
 }
 
-test("a restart over a database whose facts cite nothing starts, and leaves both head tables as the first start made them", async () => {
+test("a restart over a database whose facts cite nothing starts, leaves both head tables as the first start made them, and only that one logs filling them", async () => {
   const project = queueProject("facts-restart");
   const file = await legacyFile([
     { id: "restart-0", project },
@@ -4940,8 +4941,13 @@ test("a restart over a database whose facts cite nothing starts, and leaves both
   try {
     const first = [`${project}/fact-lot/restart-0`, `${project}/fact-lot/restart-1`];
     for (const start of [1, 2, 3]) {
-      await startOnAndStop(file);
+      const log = await startStopAndReadLog(file);
       expect([start, headTables(file)]).toEqual([start, { heads: first, cites: [] }]);
+      const told = log.split("\n").filter((line) => line.includes("head tables"));
+      expect([start, told.map((line) => line.replace(/^.*lot facts: /, "").replace(/\d+ ms\s*$/, "N ms").trim())]).toEqual([
+        start,
+        start === 1 ? ["filling the head tables from 2 stored facts", "head tables filled in N ms"] : [],
+      ]);
     }
   } finally {
     await stopBroker(file);
@@ -4956,7 +4962,7 @@ test("a legacy citation by another project or another lot leaves the head of the
     { id: "legacy-other-lot", project: a, lot: "fact-lot-two", parents: ["legacy-named"] },
   ]);
   try {
-    await startOnAndStop(file);
+    await startStopAndReadLog(file);
 
     expect(headTables(file)).toEqual({
       heads: [`${a}/fact-lot-two/legacy-other-lot`, `${a}/fact-lot/legacy-named`, `${b}/fact-lot/legacy-other-project`].sort(),
@@ -4995,7 +5001,7 @@ test("a backfill that fails leaves neither head table filled, and the next start
     } finally {
       db.close();
     }
-    await startOnAndStop(file);
+    await startStopAndReadLog(file);
     expect(headTables(file)).toEqual({
       heads: [`${project}/fact-lot/atomic-1`],
       cites: [`${project}/fact-lot/atomic-0`],

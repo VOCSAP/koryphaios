@@ -1544,6 +1544,9 @@ if (
   db.query("SELECT 1 FROM roadmap_lot_fact_cites LIMIT 1").get() === null &&
   db.query("SELECT 1 FROM roadmap_lot_fact_heads LIMIT 1").get() === null
 ) {
+  const from = performance.now();
+  const { facts } = db.query("SELECT COUNT(*) AS facts FROM roadmap_lot_facts").get() as { facts: number };
+  log.info(`lot facts: filling the head tables from ${facts} stored facts`);
   db.transaction(() => {
     db.run(
       `INSERT OR IGNORE INTO roadmap_lot_fact_cites
@@ -1559,6 +1562,7 @@ if (
                              WHERE c.project_key = f.project_key AND c.lot_id = f.lot_id AND c.cited_id = f.fact_id)`
     );
   })();
+  log.info(`lot facts: head tables filled in ${Math.round(performance.now() - from)} ms`);
 }
 db.run(`
   CREATE TABLE IF NOT EXISTS roadmap_sync_conflicts (
@@ -3439,6 +3443,8 @@ db.run(`
 db.run("UPDATE roadmap_lot_pending_facts SET blocked_code = NULL");
 /** The most waiting rows one drain turns into facts; the next one takes up where it stopped. */
 const LOT_DRAIN_MAX = 200;
+/** The most rows of one lot drained ahead of a fact written of it: past them, that fact goes ahead of the rest. */
+const LOT_WRITE_DRAIN_MAX = 5000;
 for (const [column, kind] of [["claimed_at", "claim"], ["settled_at", "settle"]] as const) {
   db.run(`DROP TRIGGER IF EXISTS roadmap_lot_pending_${kind}`);
   db.run(`
@@ -3607,13 +3613,15 @@ function executionRefOf(projectKey: string, lotId: string, epoch: number): strin
 }
 
 /**
- * Turns waiting claims and settlements into facts, oldest first and a batch at most, in one write transaction:
- * a row leaves with its fact or stays, blocked under the code of its failure, which fails no caller. To run
- * before the journal is read, never between two reads of one answer.
+ * Turns waiting claims and settlements into facts, oldest first, in one write transaction: a row leaves with
+ * its fact or stays, blocked under the code of its failure, which fails no caller. It takes a batch of any
+ * lot, or, ahead of a fact written of the lot `ahead`, the rows of that lot, so that they are told first.
+ * To run before the journal is read, never between two reads of one answer.
  */
-function drainLotPendingFacts(): void {
+function drainLotPendingFacts(ahead?: { project_key: string; lot_id: string }): void {
   if (db.query("SELECT 1 FROM roadmap_lot_pending_facts WHERE blocked_code IS NULL LIMIT 1").get() === null) return;
   db.transaction(() => {
+    const most = ahead ? LOT_WRITE_DRAIN_MAX : LOT_DRAIN_MAX;
     const rows = db
       .query(
         `SELECT p.seq, p.kind, s.project_key, s.lot_id, e.execution_ref, s.operator_id, s.operation_id, s.card_id
@@ -3622,12 +3630,20 @@ function drainLotPendingFacts(): void {
              ON s.operator_id = p.operator_id AND s.operation_id = p.operation_id AND s.card_id = p.card_id
            JOIN roadmap_lot_executions e
              ON e.project_key = s.project_key AND e.lot_id = s.lot_id AND e.epoch = s.epoch
-          WHERE p.blocked_code IS NULL ORDER BY p.seq LIMIT ?`
+          WHERE p.blocked_code IS NULL ${ahead ? "AND s.project_key = ? AND s.lot_id = ?" : ""} ORDER BY p.seq LIMIT ?`
       )
-      .all(LOT_DRAIN_MAX) as (PendingLotSettlement & { seq: number; kind: "claim" | "settle" })[];
+      .all(...(ahead ? [ahead.project_key, ahead.lot_id] : []), most + 1) as (PendingLotSettlement & {
+      seq: number;
+      kind: "claim" | "settle";
+    })[];
+    if (ahead && rows.length > most) {
+      log.warn(`lot fact: more than ${most} rows of lot ${ahead.lot_id} wait, its next fact is written ahead of the rest`, {
+        project_key: ahead.project_key,
+      });
+    }
     // Each execution's heads, read once: a fact citing them all is then the only one.
     const heads = new Map<string, string[]>();
-    for (const { seq, kind, ...send } of rows) {
+    for (const { seq, kind, ...send } of rows.slice(0, most)) {
       const { project_key, lot_id, execution_ref, operator_id, operation_id, card_id } = send;
       try {
         // Nested, so that a failure undoes this row's writes alone.
@@ -3671,7 +3687,7 @@ function drainLotPendingFacts(): void {
 function recordLotSend(send: LotSendRecord): void {
   const { project_key, lot_id, operator_id, operation_id, card_id } = send;
   // The resend that settled the card's earlier send is told first.
-  drainLotPendingFacts();
+  drainLotPendingFacts(send);
   const execution_ref = executionRefOf(project_key, lot_id, send.epoch);
   if (execution_ref === null) return;
   writeOwnLotFact({
@@ -3695,7 +3711,7 @@ type LotEnd =
  * the flag: a start once written gets its end. The caller holds the transaction.
  */
 function recordLotEnd(projectKey: string, lotId: string, epoch: number, end: LotEnd): void {
-  drainLotPendingFacts();
+  drainLotPendingFacts({ project_key: projectKey, lot_id: lotId });
   const execution_ref = executionRefOf(projectKey, lotId, epoch);
   if (execution_ref === null) return;
   writeOwnLotFact({

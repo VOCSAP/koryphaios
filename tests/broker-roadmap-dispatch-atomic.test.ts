@@ -2879,6 +2879,138 @@ describe("dispatching a named lot", () => {
         }
       }, 40_000);
 
+      const manySends = (project: string, lotId: string, prefix: string, count: number) =>
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count})
+         INSERT INTO roadmap_lot_dispatched
+           (project_key, lot_id, epoch, card_id, operator_id, operation_id, mode, target_peer_id, sent_at)
+         SELECT '${project}', '${lotId}', 1, '${prefix}-card-' || i, '${FIXTURE_OPERATOR_ID}', '${prefix}-' || i, 'wave', 'peer', 'then' FROM n`;
+      /** Settles them where nothing drains, so that each leaves a row waiting for its fact. */
+      const settledElsewhere = (prefix: string) =>
+        `UPDATE roadmap_lot_dispatched SET settled_at = 'now' WHERE operation_id LIKE '${prefix}-%'`;
+      /** An execution holding a ref, without which a settlement leaves nothing to write. */
+      const seededExecution = (project: string, lotId: string) =>
+        `INSERT INTO roadmap_lot_executions
+           (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id, started_at, execution_ref)
+         VALUES ('${project}', '${lotId}', 1, 'closed', 'op', 'g', 'run', 'ref', 'peer', 'then', '${project}-${lotId}')`;
+      const waitingOf = (project: string, lotId: string) =>
+        readDb(
+          `SELECT 1 FROM roadmap_lot_pending_facts p JOIN roadmap_lot_dispatched d USING (operator_id, operation_id, card_id)
+            WHERE d.project_key = ? AND d.lot_id = ?`,
+          project,
+          lotId
+        ).length;
+
+      test("a close writes every settlement of its lot before itself, oldest first, and drains no row of another lot", async () => {
+        const s = await started();
+        const namesake = "github.com/aaa/namesake";
+        // Older rows, more than one batch: the head of the request takes the first 200 of them.
+        writeDb(
+          seededExecution(s.project, "sibling-lot"),
+          seededExecution(namesake, s.lot.lotId),
+          manySends(s.project, "sibling-lot", "sibling", 300),
+          manySends(namesake, s.lot.lotId, "namesake", 10),
+          settledElsewhere("sibling"),
+          settledElsewhere("namesake"),
+          manySends(s.project, s.lot.lotId, "own", 250),
+          ...["own-7", "own-3", "own-5"].map(
+            (operation) => `UPDATE roadmap_lot_dispatched SET settled_at = 'now' WHERE operation_id = '${operation}'`
+          )
+        );
+
+        await ok(close(s, 1, { confirm_card_ids: [s.lot.ids[0]] }));
+
+        const all = written(s);
+        const kinds = all.map((fact) => fact.kind);
+        const settled = all.flatMap((fact) => (fact.kind === "settle" ? fact.payload.sends.map((sent) => sent.card_id) : []));
+        expect(settled.slice(0, 3)).toEqual(["own-card-7", "own-card-3", "own-card-5"]);
+        expect([kinds.indexOf("close"), kinds.length, kinds.filter((kind) => kind === "settle").length]).toEqual([253, 254, 251]);
+        expect(all.at(-1)!.parents).toEqual([all.at(-2)!.fact_id]);
+        expect([waiting(s).length, waitingOf(s.project, "sibling-lot"), waitingOf(namesake, s.lot.lotId)]).toEqual([0, 100, 10]);
+      });
+
+      test("a resend writes the settlement of the send it replaces before itself, behind rows of another lot", async () => {
+        const s = await started();
+        writeDb(
+          seededExecution(s.project, "backlog-lot"),
+          manySends(s.project, "backlog-lot", "backlog", 1000),
+          settledElsewhere("backlog")
+        );
+
+        expect((await send(s, 0, 1, assignTo(s.lead))).body.delivery).toBe("sent");
+
+        expect(story(s).slice(2)).toEqual([["settle", [1], 0], ["send", [2], 0]]);
+        expect(waitingOf(s.project, "backlog-lot")).toBeGreaterThan(0);
+      });
+
+      test("past 5000 waiting rows of its lot a close goes ahead of the rest, and the log says so", async () => {
+        const s = await started();
+        writeDb(manySends(s.project, s.lot.lotId, "deep", 5250), settledElsewhere("deep"));
+
+        await ok(close(s, 1, { confirm_card_ids: [s.lot.ids[0]] }));
+
+        const kinds = written(s).map((fact) => fact.kind);
+        expect([kinds.indexOf("close"), kinds.length, waiting(s).length]).toEqual([5202, 5203, 51]);
+        const log = await Bun.file(`${broker.env.CLAUDE_PEERS_LOG_DIR}/broker.log`).text();
+        expect(log).toContain(`more than 5000 rows of lot ${s.lot.lotId} wait`);
+        expect((await list(s)).status).toBe(200);
+        expect(waiting(s)).toEqual([]);
+      }, 60_000);
+
+      test("exactly 5000 waiting rows of its lot all go ahead of a close, with no word of more", async () => {
+        const s = await started();
+        writeDb(manySends(s.project, s.lot.lotId, "brim", 200 + 5000 - 1), settledElsewhere("brim"));
+
+        await ok(close(s, 1, { confirm_card_ids: [s.lot.ids[0]] }));
+
+        const kinds = written(s).map((fact) => fact.kind);
+        expect([kinds.indexOf("close"), kinds.length, waiting(s).length]).toEqual([5202, 5203, 0]);
+        const log = await Bun.file(`${broker.env.CLAUDE_PEERS_LOG_DIR}/broker.log`).text();
+        expect(log).not.toContain(`rows of lot ${s.lot.lotId} wait`);
+      }, 60_000);
+
+      /** Rows of the lot written here wait behind enough older ones that no request head reaches them. */
+      const ownRowsBehind = (s: LotScenario, older: number) =>
+        writeDb(
+          seededExecution(s.project, "backlog-lot"),
+          manySends(s.project, "backlog-lot", `older-${s.lot.lotId}`, older),
+          settledElsewhere(`older-${s.lot.lotId}`),
+          manySends(s.project, s.lot.lotId, `held-${s.lot.lotId}`, 3),
+          settledElsewhere(`held-${s.lot.lotId}`)
+        );
+
+      test("a close whose own fact cannot be written gives back the rows it drained along with their facts", async () => {
+        const s = await started();
+        ownRowsBehind(s, 300);
+        const held = () => [written(s).map((fact) => fact.kind), waiting(s), refs(s)];
+        const before = held();
+
+        let status = 0;
+        await underFault(s, "close", async () => {
+          status = (await close(s, 1, { confirm_card_ids: [s.lot.ids[0]] })).status;
+        });
+
+        expect(status).toBe(500);
+        expect(held()).toEqual(before);
+        expect(waitingOf(s.project, "backlog-lot")).toBe(100);
+      });
+
+      test("a resend whose own fact cannot be written gives back the rows it drained along with their facts", async () => {
+        const s = await started();
+        ownRowsBehind(s, 1000);
+        const held = () => [written(s).map((fact) => fact.kind), waiting(s)];
+        const before = held();
+
+        let outcome: unknown[] = [];
+        await underFault(s, "send", async () => {
+          const { body } = await send(s, 0, 1, assignTo(s.lead));
+          outcome = [body.delivery, body.reason];
+        });
+
+        expect(outcome).toEqual(["not-sent", "write-failed"]);
+        expect(held()).toEqual(before);
+        expect(waitingOf(s.project, "backlog-lot")).toBeGreaterThan(0);
+      });
+
       test("a drain takes a bounded batch, the next takes the rest, and no row leaves without its fact", async () => {
         const s = await started();
         const many = 250;
