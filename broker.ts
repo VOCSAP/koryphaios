@@ -17430,6 +17430,11 @@ async function syncPushPass(): Promise<void> {
       ...(lotBase ? { lot_base: lotBase } : {}),
     };
     const res = await upstreamPost<RoadmapSyncPushResponse | RoadmapSyncPushConflict>("/roadmap/sync/push", request);
+    const answered = answersFor(request, res.body);
+    if (res.status === 200 && !answered) {
+      noteRefusedPush(row.id, sentContentRev, `push of card ${row.id} answered 200 without naming the bound broker`);
+      continue;
+    }
     if (res.status === 200) {
       clearRefusedPush(row.id);
       // A terminal card has its rank cleared upstream, covered by a mutation or
@@ -17454,8 +17459,8 @@ async function syncPushPass(): Promise<void> {
       });
       continue;
     }
-    // Another broker refusing a request not meant for it says nothing about the card: no divergence.
-    if (res.status === 409 && (Object(res.body) as { code?: unknown }).code !== "lot_broker_mismatch") {
+    // Another broker's refusal, or one carrying no row of this card, says nothing about it: no divergence.
+    if (res.status === 409 && answered && refusalSpeaksOf(row, (Object(res.body) as { item?: unknown }).item)) {
       clearRefusedPush(row.id);
       const conflict = res.body as RoadmapSyncPushConflict;
       // An upstream that does not send a reason says nothing beyond the 409;
@@ -17559,18 +17564,29 @@ function settleCardLotBases(projectKey: string, cardId: string, sent: RoadmapSyn
 }
 
 /**
+ * Whether the row a refused push carries speaks of the card pushed: that card in its project, or the explicit
+ * null of an upstream holding no row for it. An answer carrying no row at all says neither.
+ */
+function refusalSpeaksOf(pushed: RoadmapRow, item: unknown): boolean {
+  if (item === null) return true;
+  if (item === undefined) return false;
+  const remote = parseSyncRemote(pushed.id, JSON.stringify(item));
+  return remote !== null && remote.id === pushed.id && remote.project_key === pushed.project_key;
+}
+
+/**
  * Adopts the upstream row of a refused push when it closed the card as it is closed here, and says whether it
  * did. Only the bound broker can say it holds a closure, so a replica bound to none adopts nothing. The card is
  * read again: the one pushed is older than the answer.
  */
 function adoptConvergedPush(pushed: RoadmapRow, request: RoadmapSyncPushRequest, conflict: RoadmapSyncPushConflict): boolean {
-  if (request.expected_broker_id === undefined || !answersFor(request, conflict)) return false;
+  if (request.expected_broker_id === undefined) return false;
   // Until a whole reading of the bound upstream, the rows here may be another broker's.
   if (syncMetaGet("lot_foreign_rows") === "1") return false;
   const id = pushed.id;
   const current = getRoadmapRow(id);
   const remote = parseSyncRemote(id, JSON.stringify(conflict.item));
-  if (!current || !remote || remote.id !== id || remote.project_key !== pushed.project_key) return false;
+  if (!current || !remote) return false;
   const here = pickSyncContent(rowToRoadmapItem(current));
   const there = pickSyncContent(remote);
   if (!isConvergedClosure(here, there)) return false;

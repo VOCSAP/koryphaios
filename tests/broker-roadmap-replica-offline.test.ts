@@ -3029,13 +3029,13 @@ async function archivedOnBothUnpulled(title: string, judge: (card: string) => Pr
 }
 
 /** Passes the principal's answer to each content push of `card` through `change` before the replica reads it. */
-function onPushAnswer(card: string, change: (answer: Answer) => void): void {
+function onPushAnswer(card: string, change: (answer: Answer) => void, status?: number): void {
   contentPush = async (request, forward) => {
     const res = await forward(request);
     if (request.item.id !== card) return res;
     const answer = (await res.json()) as Answer;
     change(answer);
-    return Response.json(answer, { status: res.status });
+    return Response.json(answer, { status: status ?? res.status });
   };
 }
 
@@ -3049,26 +3049,140 @@ test(
   SLOW
 );
 
-const UNTRUSTED_REFUSALS: [string, (answer: Answer) => void][] = [
+test(
+  "a refused push of a closure stating no reason is parked as a conflict, the contents being equal",
+  () =>
+    archivedOnBothUnpulled(
+      "pushed closure: stating no reason",
+      async (card) => {
+        await closuresJudgedHere(card);
+        expect(closureOn(card).sync_state).toBe("conflict");
+      },
+      (card) => onPushAnswer(card, (answer) => void delete answer.reason)
+    ),
+  SLOW
+);
+
+/** Refusals that say nothing of the card pushed: not the bound principal's, or carrying no row of that card. */
+const UNATTESTED_REFUSALS: [string, (answer: Answer) => void][] = [
   ["from another broker", (answer) => void (answer.broker_id = OTHER_BROKER)],
   ["naming no broker", (answer) => void delete answer.broker_id],
-  ["stating no reason", (answer) => void delete answer.reason],
+  ["from another broker that says the card is gone", (answer) => void Object.assign(answer, { broker_id: OTHER_BROKER, item: null })],
+  ["carrying no row at all", (answer) => void delete answer.item],
   ["carrying another card", (answer) => void (answer.item.id = randomUUID())],
   ["carrying a card of another project", (answer) => void (answer.item.project_key = "github.com/vocsap/somewhere-else")],
   ["carrying a deletion stamp that is no date", (answer) => void (answer.item.deleted_at = 5)],
 ];
 
-test.each(UNTRUSTED_REFUSALS)(
-  "a refused push answered %s is not taken for a closure, the contents being equal",
-  (name, change) =>
-    archivedOnBothUnpulled(
-      `pushed closure: ${name}`,
+test.each(UNATTESTED_REFUSALS)(
+  "a refused push answered %s records nothing on the card, which stays pending over its base",
+  async (name, change) => {
+    let read = 0;
+    let base = 0;
+    await archivedOnBothUnpulled(
+      `refused push: ${name}`,
       async (card) => {
-        await closuresJudgedHere(card);
-        expect(closureOn(card).sync_state).toBe("conflict");
+        await until("the replica reads the refusal", () => read > 0);
+        await furtherPulls(2);
+        expect(closureOn(card)).toEqual({ sync_state: "clean", sync_dirty: 1, sync_remote: null, sync_base_rev: base });
+        expect(replicaLog()).toContain(`push refused (409) for card ${card}`);
+        expect(replicaLog(), "a refused answer parks no row").not.toContain(`card ${card} is flagged conflict`);
       },
-      (card) => onPushAnswer(card, change)
+      (card) => {
+        base = closureOn(card).sync_base_rev;
+        onPushAnswer(card, (answer) => {
+          change(answer);
+          read += 1;
+        });
+      }
+    );
+  },
+  SLOW
+);
+
+test.each<[string, (answer: Answer) => void]>([
+  ["stating it is missing", (answer) => void (answer.reason = "missing")],
+  ["stating no reason", (answer) => void delete answer.reason],
+  ["stating a content refusal", (answer) => void (answer.reason = "content")],
+])(
+  "a refused push the bound principal answers with a null row, %s, drops the merge base of the card",
+  (name, state) =>
+    archivedOnBothUnpulled(
+      `refused push of a card gone: ${name}`,
+      async (card) => {
+        await until("the replica drops the base", () => closureOn(card).sync_base_rev === null);
+        expect(closureOn(card)).toMatchObject({ sync_state: "clean", sync_dirty: 1, sync_remote: null });
+      },
+      (card) =>
+        onPushAnswer(card, (answer) => {
+          state(answer);
+          answer.item = null;
+        })
     ),
+  SLOW
+);
+
+test.each<[string, (answer: Answer) => void]>([
+  ["with the card row", () => {}],
+  ["with a null row", (answer) => void (answer.item = null)],
+])(
+  "a 400 of the bound principal %s is a refused push, never a divergence",
+  async (name, change) => {
+    let read = 0;
+    let base = 0;
+    await archivedOnBothUnpulled(
+      `push answered 400: ${name}`,
+      async (card) => {
+        await until("the replica reads the refusal", () => read > 0);
+        await furtherPulls(2);
+        expect(closureOn(card)).toEqual({ sync_state: "clean", sync_dirty: 1, sync_remote: null, sync_base_rev: base });
+        expect(replicaLog()).toContain(`push refused (400) for card ${card}`);
+      },
+      (card) => {
+        base = closureOn(card).sync_base_rev;
+        onPushAnswer(
+          card,
+          (answer) => {
+            change(answer);
+            read += 1;
+          },
+          400
+        );
+      }
+    );
+  },
+  SLOW
+);
+
+test.each<[string, (answer: Answer) => void]>([
+  ["naming no broker", (answer) => void delete answer.broker_id],
+  ["from another broker", (answer) => void (answer.broker_id = OTHER_BROKER)],
+])(
+  "an accepted push answered %s is not applied: the card stays pending over its base",
+  async (name, change) => {
+    const [card] = (await pulledCards(`accepted push: ${name}`)) as [string];
+    let read = 0;
+    try {
+      rewrite = (answer) => {
+        answer.items = answer.items.filter((item: Answer) => item.id !== card);
+      };
+      await furtherPulls(1);
+      const base = closureOn(card).sync_base_rev;
+      onPushAnswer(card, (answer) => {
+        change(answer);
+        read += 1;
+      });
+      sql(replica, "UPDATE roadmap_items SET title = 'edited here' WHERE id = ?", card);
+      await until("the replica reads the answer", () => read > 0);
+      await furtherPulls(2);
+      expect(closureOn(card)).toEqual({ sync_state: "clean", sync_dirty: 1, sync_remote: null, sync_base_rev: base });
+      expect(replicaLog()).toContain(`push of card ${card} answered 200 without naming the bound broker`);
+    } finally {
+      contentPush = null;
+      rewrite = null;
+      sql(replica, "UPDATE roadmap_items SET sync_state = 'clean', sync_remote = NULL, sync_dirty = 0 WHERE id = ?", card);
+    }
+  },
   SLOW
 );
 

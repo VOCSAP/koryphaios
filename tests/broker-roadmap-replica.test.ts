@@ -75,6 +75,8 @@ let documentPullExtra: unknown[] = [];
 let roadmapPullExtra: unknown[] = [];
 /** Runs once between the upstream accepting a push and the replica reading the answer. */
 let duringNextPush: (() => Promise<void>) | null = null;
+/** Changes each upstream answer to a push before the replica reads it. */
+let pushRewrite = null as ((cardId: string, answer: { item?: { id: string; project_key: string } | null }) => void) | null;
 /** Answers every pull as an upstream that predates `queue_revs` would. */
 let pullStripQueueRevs = false;
 /**
@@ -233,6 +235,11 @@ beforeAll(async () => {
         const hook = duringNextPush;
         duringNextPush = null;
         await hook();
+      }
+      if (pushRewrite && url.pathname === "/roadmap/sync/push" && req.method === "POST") {
+        const answer = (await response.json()) as { item?: { id: string; project_key: string } | null };
+        pushRewrite((JSON.parse(body!) as { item: { id: string } }).item.id, answer);
+        return Response.json(answer, { status: response.status });
       }
       if (
         (pullStripQueueRevs || pullPadRev !== null || pullQueueRevsOverride !== undefined || pullDropRows) &&
@@ -6654,3 +6661,63 @@ test("a replica bound to no broker never takes a refused push for a closure, the
     await takeUpstream([card]);
   }
 }, 90_000);
+
+test("a replica bound to no broker drops the merge base when a refused push says the upstream holds no row", async () => {
+  const card = await createOn(upstream, { by: "agent-upstream", title: "refused push: no row upstream" });
+  await waitForItem("the card reaches the replica", replica, card.id, (i) => i.title === card.title);
+  await waitPasses(2);
+
+  pullDropRows = true;
+  try {
+    pushRewrite = (cardId, answer) => {
+      if (cardId === card.id) answer.item = null;
+    };
+    await createOn(upstream, { id: card.id, by: "agent-upstream", description: "the upstream's version" });
+    await createOn(replica, { id: card.id, by: "agent-local", description: "the replica's version" });
+    await pollUntil("the replica drops the base", 20_000, async () => {
+      const base = closureRow(replica, card.id).sync_base_rev;
+      return { done: base === null, value: base };
+    });
+
+    expect(closureRow(replica, card.id)).toMatchObject({ sync_state: "clean", sync_dirty: 1, sync_remote: null });
+  } finally {
+    pushRewrite = null;
+    pullDropRows = false;
+    sqlOn(replica, "UPDATE roadmap_items SET sync_state = 'clean', sync_remote = NULL, sync_dirty = 0 WHERE id = ?", card.id);
+  }
+}, 90_000);
+
+test.each<[string, (answer: { item?: { id: string; project_key: string } | null }) => void]>([
+  ["carrying another card", (answer) => void (answer.item!.id = "some-other-card")],
+  ["carrying a card of another project", (answer) => void (answer.item!.project_key = "github.com/vocsap/somewhere-else")],
+  ["carrying no row at all", (answer) => void delete answer.item],
+])(
+  "a replica bound to no broker records nothing from a refused push %s",
+  async (name, change) => {
+    const card = await createOn(upstream, { by: "agent-upstream", title: `refused push ${name}` });
+    await waitForItem("the card reaches the replica", replica, card.id, (i) => i.title === card.title);
+    await waitPasses(2);
+    const base = closureRow(replica, card.id).sync_base_rev;
+    let read = 0;
+
+    pullDropRows = true;
+    try {
+      pushRewrite = (cardId, answer) => {
+        if (cardId !== card.id) return;
+        change(answer);
+        read += 1;
+      };
+      await createOn(upstream, { id: card.id, by: "agent-upstream", description: "the upstream's version" });
+      await createOn(replica, { id: card.id, by: "agent-local", description: "the replica's version" });
+      await pollUntil("the replica reads the refusal", 20_000, async () => ({ done: read > 0, value: read }));
+      await waitPasses(2);
+
+      expect(closureRow(replica, card.id)).toMatchObject({ sync_state: "clean", sync_dirty: 1, sync_remote: null, sync_base_rev: base });
+    } finally {
+      pushRewrite = null;
+      pullDropRows = false;
+      sqlOn(replica, "UPDATE roadmap_items SET sync_state = 'clean', sync_remote = NULL, sync_dirty = 0 WHERE id = ?", card.id);
+    }
+  },
+  90_000
+);
