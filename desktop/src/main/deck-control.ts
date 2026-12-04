@@ -386,6 +386,7 @@ function sessionView(s: SessionRuntime): Record<string, unknown> {
     model: live?.model ?? null,
     context_pct: live?.contextPct ?? null,
     context_window: live?.contextWindow ?? null,
+    context_tokens: live?.contextTokens ?? null,
     status_age_s: live ? Math.max(0, Math.round((Date.now() - live.at) / 1000)) : null
   }
 }

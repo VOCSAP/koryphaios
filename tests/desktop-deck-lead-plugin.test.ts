@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { sessionHandoffAllowedTools } from "../desktop/src/main/session-handoff.ts";
 
 const PLUGIN_DIR = join(import.meta.dir, "..", "desktop", "deck-lead-plugin");
 const MANIFEST_PATH = join(PLUGIN_DIR, ".claude-plugin", "plugin.json");
@@ -43,6 +44,38 @@ test("autonomous-mode is operator-only and keeps its complete Kory command contr
     "clear_reload"
   ]) {
     expect(skill, required).toContain(required);
+  }
+});
+
+test("autonomous-mode resumes from the handoff, reads its messages, and only then sends", () => {
+  const skill = readFileSync(SKILL_PATH, "utf8");
+  const resume = skill.slice(skill.indexOf("### Reprise"), skill.indexOf("## 8."));
+  const steps = ["relis le handoff", "`check_messages`", "`send_message`"].map((step) => resume.indexOf(step));
+  expect(Math.min(...steps), "a resume step is missing").toBeGreaterThan(-1);
+  expect(steps).toEqual([...steps].sort((a, b) => a - b));
+});
+
+test("autonomous-mode clears itself without a deposit and reloads a peer only with the peer's own", () => {
+  const skill = readFileSync(SKILL_PATH, "utf8");
+  expect(skill).toContain('directive: "clear_reload", peer_ids: [<ton propre peer_id>], workstream })');
+  expect(skill).toContain('directive: "clear_reload", peer_ids: [<son peer_id>], workstream, context_deposit_id })');
+  expect(skill).toContain("dernier handoff Kory du projet");
+  for (const alert of ["`Context alert (warn)`", "`Context alert (high)`", "`Context reminder (high)`", "`Critical context alert`"]) {
+    expect(skill, alert).toContain(alert);
+  }
+});
+
+test("autonomous-mode names only helper commands a lead tile has pre-approved", () => {
+  const skill = readFileSync(SKILL_PATH, "utf8");
+  const allowed = sessionHandoffAllowedTools("/tmp/handoff.md");
+  const commands = skill.match(/"\$KORY_SESSION_HELPER" [^`]+/g) ?? [];
+  expect(commands.length).toBeGreaterThanOrEqual(2);
+  for (const command of commands) {
+    const [helper, operation] = command.split(" ");
+    expect(
+      allowed.includes(`Bash(${command})`) || allowed.includes(`Bash(${helper} ${operation}:*)`),
+      `${command} would raise a permission prompt`
+    ).toBe(true);
   }
 });
 

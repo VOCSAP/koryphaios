@@ -16,7 +16,7 @@ import { DEFAULT_CONFIG } from "../desktop/src/main/store-defaults.ts";
 
 const { act, React, createRoot, create } = await import("../desktop/tests-support/react-test-harness");
 
-for (const name of ["models", "palette", "spawn-cap-limits", "link-policy", "graph", "ttsr-types", "broker-panel"]) {
+for (const name of ["models", "palette", "spawn-cap-limits", "link-policy", "graph", "ttsr-types", "broker-panel", "context-thresholds"]) {
   const real = await import(`../desktop/src/shared/${name}.ts`);
   mock.module(`@shared/${name}`, () => real);
 }
@@ -902,4 +902,170 @@ test("a moment already holding the most lines main accepts cannot take another, 
   await press(rowButton(commandRows(stop)[7]!, "skills.commandRemove"));
   expect(addCommandButton(stop).disabled, "one row under the limit must be addable again").toBe(false);
   expect(addCommandButton(momentSection(panel, "/kory-session-start")).disabled, "the limit is per moment").toBe(false);
+});
+
+const STORED_THRESHOLDS = { warn: 300_000, high: 600_000, critical: 900_000 };
+
+async function mountThresholds(thresholds: AppConfig["contextAlertThresholds"]): Promise<void> {
+  const state = deckState(DEFAULT_CONFIG.enabledMods);
+  fakeUseDeck.setState(
+    {
+      ...state,
+      dict: { "settings.contextThresholdValue": "{k} k tokens" },
+      config: { ...state.config, contextAlertThresholds: thresholds },
+    },
+    true,
+  );
+  await act(async () => {
+    root.render(React.createElement(SettingsView));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+function thresholdHandle(name: string): HTMLElement {
+  const handle = [...container.querySelectorAll<HTMLElement>("[role=slider]")].find(
+    (el) => el.getAttribute("aria-label") === name,
+  );
+  if (!handle) throw new Error(`no slider handle named ${name}`);
+  return handle;
+}
+
+async function keyOn(el: HTMLElement, key: string): Promise<void> {
+  await act(async () => {
+    el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  });
+}
+
+function thresholdReset(): HTMLButtonElement {
+  const button = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent === "settings.contextThresholdsReset",
+  );
+  if (!button) throw new Error("no threshold reset button");
+  return button;
+}
+
+test("the three threshold handles show the stored thresholds, each bounded by its neighbours", async () => {
+  await mountThresholds(STORED_THRESHOLDS);
+  const warn = thresholdHandle("settings.contextThresholdWarn");
+  const high = thresholdHandle("settings.contextThresholdHigh");
+  const critical = thresholdHandle("settings.contextThresholdCritical");
+  expect([warn, high, critical].map((h) => h.getAttribute("aria-valuenow"))).toEqual(["300000", "600000", "900000"]);
+  expect(warn.getAttribute("aria-valuemax"), "warn may not reach high").toBe("590000");
+  expect(high.getAttribute("aria-valuemin"), "high may not reach warn").toBe("310000");
+  expect(high.getAttribute("aria-valuemax"), "high may not reach critical").toBe("890000");
+});
+
+test("an arrow key on a handle saves all three thresholds with that handle moved one step", async () => {
+  await mountThresholds(STORED_THRESHOLDS);
+  await keyOn(thresholdHandle("settings.contextThresholdHigh"), "ArrowRight");
+  expect(updateConfigCalls).toEqual([{ contextAlertThresholds: { warn: 300_000, high: 610_000, critical: 900_000 } }]);
+});
+
+test("two arrow presses made before the stored config changes both count", async () => {
+  await mountThresholds(STORED_THRESHOLDS);
+  const high = thresholdHandle("settings.contextThresholdHigh");
+  await keyOn(high, "ArrowRight");
+  await keyOn(high, "ArrowRight");
+  expect(updateConfigCalls.at(-1), "the second press must chain on the first, not on the stored value").toEqual({
+    contextAlertThresholds: { warn: 300_000, high: 620_000, critical: 900_000 },
+  });
+});
+
+test("a handle against its neighbour ignores a key toward it and saves nothing", async () => {
+  await mountThresholds({ warn: 590_000, high: 600_000, critical: 900_000 });
+  await keyOn(thresholdHandle("settings.contextThresholdWarn"), "ArrowUp");
+  expect(updateConfigCalls).toEqual([]);
+});
+
+test("the restore button saves the default thresholds, and is disabled once they are in place", async () => {
+  await mountThresholds(STORED_THRESHOLDS);
+  expect(thresholdReset().disabled).toBe(false);
+  await press(thresholdReset());
+  expect(updateConfigCalls).toEqual([{ contextAlertThresholds: { warn: 400_000, high: 700_000, critical: 850_000 } }]);
+  expect(thresholdReset().disabled, "the restore button must turn off once the defaults show").toBe(true);
+});
+
+// happy-dom has no layout: the track is given a 950 px box at x=0, so clientX N maps to 50k + N*1000 tokens.
+function stubTrackGeometry(): HTMLElement {
+  const track = container.querySelector<HTMLElement>(".ctx-thr-track");
+  if (!track) throw new Error("no threshold track");
+  track.getBoundingClientRect = () =>
+    ({ left: 0, x: 0, top: 0, y: 0, width: 950, height: 6, right: 950, bottom: 6, toJSON: () => ({}) }) as DOMRect;
+  track.setPointerCapture = () => {};
+  return track;
+}
+
+async function pointer(el: HTMLElement, type: string, clientX: number, pointerId = 1): Promise<void> {
+  await act(async () => {
+    el.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX, button: 0, pointerId }));
+  });
+}
+
+test("a pointer drag saves the three thresholds once, on release, and nothing while moving", async () => {
+  await mountThresholds(STORED_THRESHOLDS);
+  const track = stubTrackGeometry();
+  const warn = thresholdHandle("settings.contextThresholdWarn");
+  await pointer(warn, "pointerdown", 250);
+  await pointer(track, "pointermove", 400);
+  expect(warn.getAttribute("aria-valuenow"), "the handle follows the pointer").toBe("450000");
+  expect(updateConfigCalls, "nothing is saved before the pointer is released").toEqual([]);
+  await pointer(track, "pointerup", 400);
+  expect(updateConfigCalls).toEqual([{ contextAlertThresholds: { warn: 450_000, high: 600_000, critical: 900_000 } }]);
+});
+
+test("a cancelled pointer drag saves nothing and puts the handle back on the stored value", async () => {
+  await mountThresholds(STORED_THRESHOLDS);
+  const track = stubTrackGeometry();
+  const warn = thresholdHandle("settings.contextThresholdWarn");
+  await pointer(warn, "pointerdown", 250);
+  await pointer(track, "pointermove", 400);
+  await pointer(track, "pointercancel", 400);
+  expect(updateConfigCalls, "a cancelled gesture must not be persisted").toEqual([]);
+  expect(warn.getAttribute("aria-valuenow"), "the handle returns to the stored threshold").toBe("300000");
+});
+
+test("a second pointer can neither steer, end, cancel nor take over a drag owned by the first", async () => {
+  await mountThresholds(STORED_THRESHOLDS);
+  const track = stubTrackGeometry();
+  const warn = thresholdHandle("settings.contextThresholdWarn");
+  const high = thresholdHandle("settings.contextThresholdHigh");
+  await pointer(warn, "pointerdown", 250, 1);
+  await pointer(track, "pointermove", 400, 1);
+  await pointer(high, "pointerdown", 550, 2);
+  await pointer(track, "pointermove", 700, 2);
+  await pointer(track, "pointerup", 700, 2);
+  await pointer(track, "pointercancel", 700, 2);
+  await pointer(track, "lostpointercapture", 700, 2);
+  expect(updateConfigCalls, "the second pointer must not save anything").toEqual([]);
+  expect([warn, high].map((h) => h.getAttribute("aria-valuenow")), "only the first pointer's handle moved").toEqual(["450000", "600000"]);
+  await pointer(track, "pointerup", 400, 1);
+  await pointer(track, "lostpointercapture", 400, 1);
+  expect(updateConfigCalls).toEqual([{ contextAlertThresholds: { warn: 450_000, high: 600_000, critical: 900_000 } }]);
+  expect(warn.getAttribute("aria-valuenow"), "the capture loss that follows a release must not undo it").toBe("450000");
+});
+
+test("a drag whose pointer capture is lost saves nothing and puts the handle back on the stored value", async () => {
+  await mountThresholds(STORED_THRESHOLDS);
+  const track = stubTrackGeometry();
+  const warn = thresholdHandle("settings.contextThresholdWarn");
+  await pointer(warn, "pointerdown", 250);
+  await pointer(track, "pointermove", 400);
+  await pointer(track, "lostpointercapture", 400);
+  expect(updateConfigCalls, "a lost capture must not be persisted").toEqual([]);
+  expect(warn.getAttribute("aria-valuenow"), "the handle returns to the stored threshold").toBe("300000");
+  await pointer(track, "pointermove", 600);
+  expect(warn.getAttribute("aria-valuenow"), "the gesture is over: later moves do nothing").toBe("300000");
+});
+
+test("a pointer release with no drag in progress saves nothing", async () => {
+  await mountThresholds(STORED_THRESHOLDS);
+  const track = stubTrackGeometry();
+  await pointer(track, "pointerup", 400);
+  expect(updateConfigCalls).toEqual([]);
+});
+
+test("each handle names its value in thousands of tokens for a screen reader", async () => {
+  await mountThresholds(STORED_THRESHOLDS);
+  expect(thresholdHandle("settings.contextThresholdWarn").getAttribute("aria-valuetext")).toBe("300 k tokens");
 });

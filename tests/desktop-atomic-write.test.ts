@@ -9,7 +9,8 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { tempFileName, writeFileAtomic } from "../desktop/src/main/atomic-write.ts";
+import { readJsonOr, tempFileName, writeFileAtomic } from "../desktop/src/main/atomic-write.ts";
+import { initDeckLog, onDeckError } from "../desktop/src/main/log.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -59,6 +60,61 @@ test("mode is applied to the temp file, so the published file is never briefly w
   const file = join(freshDir(), "secret.json");
   writeFileAtomic(file, "{}", { mode: 0o600 });
   expect(statSync(file).mode & 0o777).toBe(0o600);
+});
+
+function reportedWhile(read: () => unknown): { value: unknown; scopes: string[] } {
+  const scopes: string[] = [];
+  onDeckError((scope) => scopes.push(scope));
+  try {
+    return { value: read(), scopes };
+  } finally {
+    onDeckError(() => {});
+  }
+}
+
+test("a stored file that is absent or parses is read in silence", () => {
+  const dir = freshDir();
+  const file = join(dir, "state.json");
+  expect(reportedWhile(() => readJsonOr(file, { fallback: true }))).toEqual({ value: { fallback: true }, scopes: [] });
+  writeFileSync(file, '{"stored":1}', "utf-8");
+  expect(reportedWhile(() => readJsonOr(file, { fallback: true }))).toEqual({ value: { stored: 1 }, scopes: [] });
+});
+
+test.each<[string, (file: string) => void]>([
+  ["torn", (file) => writeFileSync(file, '{"stored":', "utf-8")],
+  ["not a file", (file) => mkdirSync(file)],
+])("a stored file that is %s yields the fallback and is reported once", (_name, lay) => {
+  const file = join(freshDir(), "state.json");
+  lay(file);
+  expect(reportedWhile(() => readJsonOr(file, "fallback"))).toEqual({ value: "fallback", scopes: ["store"] });
+});
+
+function tracedWhile(dir: string, read: () => unknown): string {
+  initDeckLog(join(dir, "logs"));
+  const journal: string[] = [];
+  onDeckError((_scope, text) => journal.push(text));
+  try {
+    read();
+    return `${journal.join("\n")}\n${readFileSync(join(dir, "logs", "main.log"), "utf-8")}`;
+  } finally {
+    onDeckError(() => {});
+  }
+}
+
+test("the trace of a torn file names the failure and quotes none of its content", () => {
+  const dir = freshDir();
+  const file = join(dir, "config.json");
+  writeFileSync(file, '{"token":SECRET-CANARY', "utf-8");
+  const traced = tracedWhile(dir, () => readJsonOr(file, {}));
+  expect(traced).toContain("SyntaxError");
+  expect(traced).not.toContain("SECRET");
+});
+
+test("the trace of a file that cannot be read keeps the error code", () => {
+  const dir = freshDir();
+  const file = join(dir, "config.json");
+  mkdirSync(file);
+  expect(tracedWhile(dir, () => readJsonOr(file, {}))).toContain("EISDIR");
 });
 
 test("a failed write removes its own temp file and rethrows the original failure", () => {

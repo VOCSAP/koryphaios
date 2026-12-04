@@ -528,6 +528,8 @@ export interface AnnounceDeps {
   endpoint: BrokerEndpoint
   /** Injectable for tests; defaults to global fetch. */
   fetchFn?: typeof fetch
+  /** Ends a sendAnnounce request; no other call reads it. */
+  signal?: AbortSignal
 }
 
 /**
@@ -991,7 +993,7 @@ export async function sendAnnounce(
 ): Promise<{ sent: number }> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (deps.endpoint.token) headers['Authorization'] = `Bearer ${deps.endpoint.token}`
-  const init = { method: 'POST', headers, body: JSON.stringify(buildAnnouncePayload(params)) }
+  const init = { method: 'POST', headers, body: JSON.stringify(buildAnnouncePayload(params)), signal: deps.signal }
   const res = await brokerFetch(deps.endpoint.url, '/announce', init, deps.fetchFn)
   if (!res.ok) throw new Error(`announce failed: ${res.status}`)
   return (await res.json()) as { sent: number }

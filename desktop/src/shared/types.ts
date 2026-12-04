@@ -207,6 +207,8 @@ export interface SessionLiveStatus {
   contextPct: number | null
   /** `context_window.context_window_size` in tokens, null when absent. */
   contextWindow: number | null
+  /** Tokens held in the context, null until measured. Refreshed without a broadcast: no view shows it. */
+  contextTokens: number | null
   /** Epoch ms the statusLine run wrote this report. */
   at: number
 }
@@ -532,6 +534,8 @@ export interface AppConfig {
   startSupervisorOnLaunch: boolean
   /** Live-session ceiling for agent-initiated spawns (deck-control); operator gestures are not capped. */
   agentSpawnCap: number
+  /** Context sizes past which the lead is alerted, in tokens. */
+  contextAlertThresholds: import('./context-thresholds').ContextThresholds
   /** File types Ctrl/Cmd+click on a terminal link may launch (dot-prefixed, lower case). */
   linkOpenExtensions: string[]
   /** Never launched by a terminal link: a bare name matches any path segment, a `~/` or absolute path matches that file or directory and what is under it. */

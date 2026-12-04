@@ -99,6 +99,7 @@ test("encode then decode round-trips a realistic doc payload", () => {
     modelId: "claude-opus-4-1",
     contextPct: 8,
     contextWindow: 200000,
+    contextTokens: 15234,
     at: 1234,
   });
 });
@@ -142,6 +143,7 @@ test("measure encoder prefers the current model over the previous report", () =>
     modelId: "claude-sonnet-5-5",
     contextPct: 7,
     contextWindow: 200000,
+    contextTokens: null,
     at: 2,
   });
   const sameId = encodeStatusFromMeasure(file({}), { percent: 7 }, 2, { modelId: "claude-opus-4-1", displayName: "claude-opus-4-1" });
@@ -166,6 +168,7 @@ test("measure encoder builds a report from the current model when none is readab
       modelId: "claude-unlisted-99-9",
       contextPct: 3,
       contextWindow: 1_000_000,
+      contextTokens: null,
       at: 2,
     });
   }
@@ -195,6 +198,7 @@ test("model identity encoder emits an empty-context report and falls back to the
     modelId: "claude-unlisted-99-9",
     contextPct: null,
     contextWindow: null,
+    contextTokens: null,
     at: 5,
   });
   expect(encodeStatusFromModelIdentity("a;rm -rf", "x", 5), "hostile model id is rejected").toBeNull();
@@ -223,6 +227,23 @@ test("decoder: invalid size degrades to null", () => {
   }
   expect(decodeStatusFile(fileWithRaw("size", "1e400"))?.contextWindow, "infinite size -> null").toBeNull();
   expect(decodeStatusFile(file({ size: 10_000_000 }))?.contextWindow, "size at the cap accepted").toBe(10_000_000);
+});
+
+test("decoder: a token count is read only as a safe integer above zero", () => {
+  for (const tokens of [-1, 1.5, "429926", null, 2 ** 60, {}]) {
+    expect(decodeStatusFile(file({ tokens }))?.contextTokens, `tokens ${String(tokens)} -> null`).toBeNull();
+  }
+  expect(decodeStatusFile(fileWithRaw("tokens", "1e400"))?.contextTokens, "infinite tokens -> null").toBeNull();
+  expect(decodeStatusFile(file({}))?.contextTokens, "a report without the field still reads").toBeNull();
+  expect(decodeStatusFile(file({ tokens: 0 }))?.contextTokens, "zero is no measure here either").toBeNull();
+  expect(decodeStatusFile(file({ tokens: 429926 }))?.contextTokens).toBe(429926);
+});
+
+test("a zero count served by either producer is no measure", () => {
+  const fromStatusLine = encodeStatusFromPayload({ ...DOC_PAYLOAD, context_window: { ...DOC_PAYLOAD.context_window, total_input_tokens: 0 } }, 5);
+  expect(decodeStatusFile(fromStatusLine!)?.contextTokens, "statusLine").toBeNull();
+  const measured = encodeStatusFromMeasure(file({ tokens: 500 }), { window: 200000, tokens: 0 }, 2);
+  expect(decodeStatusFile(measured!)?.contextTokens, "module").toBeNull();
 });
 
 test("decoder: model / model_id outside the charset are rejected, never sanitized", () => {
@@ -377,7 +398,7 @@ test.skipIf(process.platform === "win32")("readStatusFile refuses a FIFO without
 
 const OK: StatusFileRead = {
   kind: "ok",
-  status: { model: "Opus", modelId: "claude-opus-4-1", contextPct: 10, contextWindow: 200000, at: 1000 },
+  status: { model: "Opus", modelId: "claude-opus-4-1", contextPct: 10, contextWindow: 200000, contextTokens: null, at: 1000 },
 };
 
 test("pollStatusFile never reads for a dead tile or a tile spawned without the statusLine", () => {

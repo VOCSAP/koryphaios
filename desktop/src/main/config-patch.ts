@@ -36,6 +36,7 @@ export const CONFIG_KEY_ACCESS = {
   supervisorSpawnMode: 'patch',
   startSupervisorOnLaunch: 'patch',
   agentSpawnCap: 'patch',
+  contextAlertThresholds: 'patch',
   linkOpenExtensions: 'patch',
   linkOpenExclusions: 'patch',
   joinAnnounceLevel: 'patch',

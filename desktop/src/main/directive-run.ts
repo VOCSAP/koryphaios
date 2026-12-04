@@ -79,7 +79,7 @@ export function runClearReloadInTurn(
         return cleared
       }
       const reloaded = await inject(
-        `Reprends le workstream "${workstream}". D’abord, appelle handoffs_latest(project, workstream) avec project et workstream="${workstream}". Ensuite, appelle check_messages et lis tous les messages reçus. Seulement après ces deux étapes, appelle send_message. Retrouve dans le handoff la prochaine tâche puis exécute-la.`
+        `Reprends le workstream "${workstream}". 1) Lance seule "$KORY_SESSION_HELPER" context. storage.mode kory : "$KORY_SESSION_HELPER" read latest ; custom : storage.instructions ; code 77 ou helper absent : handoffs_latest Kleos, ce workstream, project = sortie de kleos-cli space resolve (vide ou erreur : arrête et signale). 2) check_messages ; les alertes d’avant la reprise sur ton propre contexte sont périmées. 3) Alors seulement send_message.`
       )
       journal(`clear_reload -> "${peerId}": ${reloaded}`)
       return reloaded

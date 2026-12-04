@@ -11,6 +11,7 @@ import {
   type ProviderCatalog
 } from '@shared/models'
 import { ModelPicker } from './ModelPicker'
+import { ContextThresholdsField } from './ContextThresholdsField'
 import { DEFAULT_GLOW, DEFAULT_PALETTE } from '@shared/palette'
 import { SPAWN_CAP_MAX, SPAWN_CAP_MIN } from '@shared/spawn-cap-limits'
 import { sanitizeLinkExclusions, sanitizeLinkExtensions } from '@shared/link-policy'
@@ -447,6 +448,11 @@ export function SettingsView(): React.JSX.Element {
                   </small>
                 </div>
               ))}
+
+              <ContextThresholdsField
+                value={config.contextAlertThresholds}
+                onChange={(next) => set('contextAlertThresholds', next)}
+              />
             </>
           )}
 

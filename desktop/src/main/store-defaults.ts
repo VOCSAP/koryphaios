@@ -4,6 +4,7 @@ import { DEFAULT_PALETTE } from '../shared/palette'
 import { DEFAULT_HELP_TARGET, DEFAULT_WAND_TARGET } from '../shared/models'
 import { SPAWN_CAP } from './spawn-cap'
 import { DEFAULT_LINK_EXCLUSIONS, DEFAULT_LINK_EXTENSIONS } from '../shared/link-policy'
+import { DEFAULT_CONTEXT_THRESHOLDS } from '../shared/context-thresholds'
 
 export const DEFAULT_CONFIG: AppConfig = {
   projectDir: homedir(),
@@ -40,6 +41,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   supervisorSpawnMode: 'hands-free',
   startSupervisorOnLaunch: true,
   agentSpawnCap: SPAWN_CAP,
+  contextAlertThresholds: { ...DEFAULT_CONTEXT_THRESHOLDS },
   linkOpenExtensions: [...DEFAULT_LINK_EXTENSIONS],
   linkOpenExclusions: [...DEFAULT_LINK_EXCLUSIONS],
   joinAnnounceLevel: 'off',

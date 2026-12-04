@@ -77,6 +77,15 @@ function validSize(v: unknown): number | null {
   return v > 0 && v <= STATUS_MAX_CONTEXT_WINDOW ? v : null
 }
 
+function validTokens(v: unknown): number | null {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null
+}
+
+/** Producers serve zero for a context not measured yet: after /clear or /compact, and before the first answer. */
+function measuredTokens(v: unknown): number | null {
+  return v === 0 ? null : validTokens(v)
+}
+
 /**
  * Build the file content from a statusLine stdin payload, or null when the
  * payload carries no usable model (nothing worth writing). Applies the same
@@ -97,6 +106,7 @@ export function encodeStatusFromPayload(payload: unknown, now: number): string |
     model,
     pct: validPct(ctx.used_percentage),
     size: validSize(ctx.context_window_size),
+    tokens: measuredTokens(ctx.total_input_tokens),
     at: now
   })
 }
@@ -112,6 +122,7 @@ export function encodeStatusFromModelIdentity(modelId: unknown, displayName: unk
     model,
     pct: null,
     size: null,
+    tokens: null,
     at: now
   })
 }
@@ -119,6 +130,7 @@ export function encodeStatusFromModelIdentity(modelId: unknown, displayName: unk
 export interface MeasuredContext {
   window?: unknown
   percent?: unknown
+  tokens?: unknown
 }
 
 export interface CurrentModel {
@@ -153,6 +165,7 @@ export function encodeStatusFromMeasure(
     model: identity.model,
     pct: validPct(context.percent),
     size: validSize(context.window) ?? previous?.contextWindow ?? null,
+    tokens: measuredTokens(context.tokens),
     at: now
   })
 }
@@ -182,6 +195,7 @@ export function decodeStatusFile(raw: string): SessionLiveStatus | null {
     modelId,
     contextPct: validPct(parsed.pct),
     contextWindow: validSize(parsed.size),
+    contextTokens: measuredTokens(parsed.tokens),
     at
   }
 }

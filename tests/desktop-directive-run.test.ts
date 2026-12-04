@@ -23,6 +23,7 @@ import {
 } from "../desktop/src/main/broker-client";
 import { DIRECTIVE_ACCEPTS_PROMPT, directiveCommands, isDirectiveCommand } from "../desktop/src/main/directive";
 import { ROADMAP_TOOLS } from "../shared/roadmap-tools.ts";
+import { sessionHandoffAllowedTools } from "../desktop/src/main/session-handoff";
 import { extractBracedBody } from "./_braced-body";
 import type { RoadmapDirective, SessionRuntime } from "../desktop/src/shared/types";
 
@@ -183,9 +184,34 @@ test("clear_reload serializes clear then the fixed recovery order", async () => 
   expect(outcome).toBe("written");
   expect(typed).toEqual([
     "/clear",
-    'Reprends le workstream "night-shift". D’abord, appelle handoffs_latest(project, workstream) avec project et workstream="night-shift". Ensuite, appelle check_messages et lis tous les messages reçus. Seulement après ces deux étapes, appelle send_message. Retrouve dans le handoff la prochaine tâche puis exécute-la.'
+    'Reprends le workstream "night-shift". 1) Lance seule "$KORY_SESSION_HELPER" context. storage.mode kory : "$KORY_SESSION_HELPER" read latest ; custom : storage.instructions ; code 77 ou helper absent : handoffs_latest Kleos, ce workstream, project = sortie de kleos-cli space resolve (vide ou erreur : arrête et signale). 2) check_messages ; les alertes d’avant la reprise sur ton propre contexte sont périmées. 3) Alors seulement send_message.'
   ]);
   expect(journal).toEqual(['clear_reload -> "lead-a1b2": written']);
+});
+
+test("the recovery instruction is one line within the directive limit and names only pre-approved helper commands", async () => {
+  const typed: string[] = [];
+  await runClearReloadInTurn(
+    { serializeTile: (_id, fn) => fn(async (keys) => { typed.push(keys); return "written" as const; }) },
+    () => {},
+    "tile-1",
+    "lead-a1b2",
+    "w".repeat(directiveRun.CLEAR_RELOAD_WORKSTREAM_MAX)
+  );
+  const instruction = typed[1]!;
+
+  expect(Array.from(instruction).length).toBeLessThanOrEqual(DIRECTIVE_PROMPT_MAX);
+  expect(instruction).not.toMatch(/[\r\n]/);
+  const allowed = sessionHandoffAllowedTools("/tmp/handoff.md");
+  const commands = instruction.match(/"\$KORY_SESSION_HELPER" [a-z]+(?: latest)?/g) ?? [];
+  expect(commands).toHaveLength(2);
+  for (const command of commands) {
+    const [helper, operation] = command.split(" ");
+    expect(
+      allowed.includes(`Bash(${command})`) || allowed.includes(`Bash(${helper} ${operation}:*)`),
+      `${command} would raise a permission prompt`
+    ).toBe(true);
+  }
 });
 
 test("internal context deposit id reaches clear_reload without widening MCP arguments", async () => {

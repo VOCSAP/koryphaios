@@ -1,5 +1,5 @@
 import { app } from 'electron'
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   JOIN_ANNOUNCE_LEVELS,
@@ -7,7 +7,7 @@ import {
   type AppConfig,
   type SessionDef
 } from '@shared/types'
-import { writeFileAtomic } from './atomic-write'
+import { readJsonOr, writeFileAtomic } from './atomic-write'
 import { normalizeCountBadgeStyle } from './count-badge-style'
 import { sanitizeGlowColor } from '@shared/palette'
 import {
@@ -24,6 +24,7 @@ import { WF_LANE_H_DEFAULT, WF_LANE_H_MIN } from '@shared/workflow'
 import { sanitizeTtsrDisabled } from './ttsr-toggles'
 import { SPAWN_CAP, sanitizeSpawnCap } from './spawn-cap'
 import { linkListsFromStored } from '@shared/link-policy'
+import { contextThresholdsFromStored } from '@shared/context-thresholds'
 import { DEFAULT_CONFIG } from './store-defaults'
 
 function dataDir(): string {
@@ -33,15 +34,6 @@ function dataDir(): string {
   const dir = join(app.getPath('userData'), APP_STATE_SUBDIR)
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
   return dir
-}
-
-function readJson<T>(file: string, fallback: T): T {
-  try {
-    if (!existsSync(file)) return fallback
-    return JSON.parse(readFileSync(file, 'utf8')) as T
-  } catch {
-    return fallback
-  }
 }
 
 function writeJson(file: string, value: unknown): void {
@@ -61,7 +53,7 @@ const sessionsPath = (): string => join(dataDir(), 'sessions.json')
 
 export function loadConfig(): AppConfig {
   // Legacy pre-lot-A configs carry `helpModel: '<alias>'` instead of targets.
-  const raw = readJson<Partial<AppConfig> & { helpModel?: string }>(configPath(), {})
+  const raw = readJsonOr<Partial<AppConfig> & { helpModel?: string }>(configPath(), {})
   const cfg = { ...DEFAULT_CONFIG, ...raw }
   // Utility inferences spawn the plain CLI: sanitizeUtilityTarget also refuses
   // a bridge provider, which the spawned binary would ignore.
@@ -82,6 +74,9 @@ export function loadConfig(): AppConfig {
     reportError('store', `invalid agentSpawnCap (${String(raw.agentSpawnCap).slice(0, 40)}) in config.json, using ${SPAWN_CAP}`)
   }
   cfg.agentSpawnCap = agentSpawnCap ?? SPAWN_CAP
+  cfg.contextAlertThresholds = contextThresholdsFromStored(raw, (error) =>
+    reportError('store', 'invalid contextAlertThresholds in config.json, using the defaults', error)
+  )
   // What a terminal link may launch is not decided by a stray value in the file.
   Object.assign(cfg, linkListsFromStored(raw, (message) => reportError('store', message)))
   // Unknown/absent join-announce level (older config, hand-edited file) -> default.

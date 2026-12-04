@@ -19,6 +19,7 @@ import { pathToFileURL } from "node:url";
 import { decidePeerAnnounce } from "../desktop/src/main/peer-rotation.ts";
 import { hasPlainProviderKey } from "../desktop/src/main/provider-secrets.ts";
 import { restrictConfigPatch } from "../desktop/src/main/config-patch.ts";
+import { parseContextThresholds } from "../desktop/src/shared/context-thresholds.ts";
 import { extractBracedBody } from "./_braced-body";
 
 const INDEX =
@@ -161,7 +162,7 @@ const registerSetConfig = await evaluate<{
   let config = env.config
   const { reportError, sanitizeGlowColor, sanitizeSpawnCap, sanitizeLinkPatch, restrictConfigPatch,
     hasPlainProviderKey, sanitizeTtsrDisabled, prewarmClaudeVersion,
-    saveConfig, nativeTheme, applyClodexAutoStart, ttsr, broadcast, sanitizeConfigForRenderer } = env
+    saveConfig, nativeTheme, applyClodexAutoStart, ttsr, broadcast, sanitizeConfigForRenderer, parseContextThresholds } = env
 ${SET_CONFIG}
   return { setConfig }
 }`,
@@ -673,6 +674,45 @@ test("config:set removes a non-boolean thalposAutostart patch and keeps a boolea
   expect(setConfig({ thalposAutostart: "true" }).thalposAutostart).toBe(false);
   expect(reports).toEqual([["config", "rejected config:set thalposAutostart (true)"]]);
   expect(setConfig({ thalposAutostart: true }).thalposAutostart).toBe(true);
+  expect(reports).toHaveLength(1);
+});
+
+test("config:set refuses context thresholds out of order whole, and saves ordered ones picked", () => {
+  const reports: Array<[string, string]> = [];
+  const saved: Array<Record<string, unknown>> = [];
+  const held = { warn: 400_000, high: 700_000, critical: 850_000 };
+  const config: Record<string, unknown> = { theme: "dark", agentSpawnCap: 4, clodexAutoStart: false, ttsrDisabled: [], contextAlertThresholds: held };
+  const { setConfig } = registerSetConfig({
+    config,
+    reportError: (scope: string, message: string) => reports.push([scope, message]),
+    sanitizeGlowColor: (value: string) => value,
+    sanitizeSpawnCap: () => 4,
+    sanitizeLinkPatch: (patch: Record<string, unknown>) => patch,
+    restrictConfigPatch,
+    parseContextThresholds,
+    hasPlainProviderKey,
+    sanitizeTtsrDisabled: (value: unknown) => value,
+    prewarmClaudeVersion: () => undefined,
+    saveConfig: (value: Record<string, unknown>) => saved.push(value),
+    nativeTheme: { themeSource: "" },
+    applyClodexAutoStart: () => undefined,
+    ttsr: { recompileAll: () => undefined },
+    broadcast: () => undefined,
+    sanitizeConfigForRenderer: (value: Record<string, unknown>) => value
+  });
+
+  expect(setConfig({ contextAlertThresholds: { warn: 300_000 } }).contextAlertThresholds, "a partial patch is no setting").toEqual(held);
+  expect(reports).toEqual([["config", "rejected config:set contextAlertThresholds, kept the previous ones"]]);
+  reports.length = 0;
+
+  const refused = setConfig({ theme: "light", contextAlertThresholds: { warn: 700_000, high: 400_000, critical: 850_000 } });
+  expect(refused.contextAlertThresholds, "an unordered patch leaves the held value").toEqual(held);
+  expect(refused.theme, "the rest of the patch lands").toBe("light");
+  expect(reports).toEqual([["config", "rejected config:set contextAlertThresholds, kept the previous ones"]]);
+
+  const moved = { warn: 300_000, high: 500_000, critical: 600_000 };
+  expect(setConfig({ contextAlertThresholds: { ...moved, extra: 1 } }).contextAlertThresholds).toStrictEqual(moved);
+  expect(saved.at(-1)!.contextAlertThresholds, "the new value is persisted").toStrictEqual(moved);
   expect(reports).toHaveLength(1);
 });
 

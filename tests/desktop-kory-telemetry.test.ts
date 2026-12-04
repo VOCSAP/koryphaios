@@ -181,8 +181,17 @@ test('measure telemetry keeps the fallback label for an unchanged model and upda
     modelId: 'claude-opus-4-1',
     contextPct: 7,
     contextWindow: 1_000_000,
+    contextTokens: null,
     at: 2,
   })
+})
+
+test('session.measure reports the token count the event carries', async () => {
+  const probe = host(REPORT_AT_20_PERCENT, [], 'claude-opus-4-1')
+
+  await registeredHandlers().get('session.measure')!(probe.value, { context: { window: 1_000_000, percent: 43, tokens: 429_926 } }, async () => 'continued')
+
+  expect(decodeStatusFile(probe.writes[0]!)?.contextTokens).toBe(429_926)
 })
 
 test('fallback marker suppresses every module writer', async () => {
@@ -249,6 +258,7 @@ test('session.compact continues before it writes the unknown context', async () 
   expect(decodeStatusFile(probe.writes[0]!), 'post-compact context is unknown').toMatchObject({
     contextPct: null,
     contextWindow: 1_000_000,
+    contextTokens: null,
   })
 })
 
@@ -266,7 +276,7 @@ function registeredHandlers(): Map<string, (...args: unknown[]) => Promise<unkno
 const REPORT_AT_20_PERCENT = encodeStatusFromPayload(
   {
     model: { id: 'claude-opus-4-1', display_name: 'Opus' },
-    context_window: { context_window_size: 1_000_000, used_percentage: 20 },
+    context_window: { context_window_size: 1_000_000, used_percentage: 20, total_input_tokens: 200_000 },
   },
   1,
 )!
@@ -287,6 +297,7 @@ test('a /clear empties the context gauge and keeps the model and window', async 
     modelId: 'claude-opus-4-1',
     contextPct: null,
     contextWindow: 1_000_000,
+    contextTokens: null,
   })
 })
 
@@ -324,6 +335,7 @@ test('a measure after /model reports the new model', async () => {
     modelId: 'claude-opus-4-8',
     contextPct: 5,
     contextWindow: 1_000_000,
+    contextTokens: null,
     at: 2,
   })
 })

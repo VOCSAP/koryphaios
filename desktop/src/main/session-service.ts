@@ -1638,6 +1638,11 @@ export class SessionService extends EventEmitter {
     return this.runtime.get(id)?.mintedCallerId ?? null
   }
 
+  /** True for an embedded lead too, whose caller id the runtime state does not hold. */
+  hasDeckLeadTools(id: string): boolean {
+    return this.deckLeadPluginTiles.has(id)
+  }
+
   setLocked(id: string, locked: boolean): void {
     const r = this.runtime.get(id)
     if (!r) throw new Error(`unknown session: ${id}`)
@@ -2619,7 +2624,9 @@ export class SessionService extends EventEmitter {
       })
     }
     if (sameLiveStatus(r.liveStatus, next)) {
-      if (r.liveStatus && next && next.at > r.liveStatus.at) r.liveStatus = { ...r.liveStatus, at: next.at }
+      if (r.liveStatus && next && next.at > r.liveStatus.at) {
+        r.liveStatus = { ...r.liveStatus, at: next.at, contextTokens: next.contextTokens }
+      }
       return false
     }
     r.liveStatus = next

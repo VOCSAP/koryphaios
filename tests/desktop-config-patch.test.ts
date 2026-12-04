@@ -32,6 +32,13 @@ test("the look of the row counts is a patchable key that lands without a trace",
   expect(reports).toEqual([]);
 });
 
+test("the context alert thresholds are a patchable key that lands without a trace", () => {
+  const contextAlertThresholds = { warn: 100_000, high: 200_000, critical: 300_000 };
+  const { kept, reports } = restrict({ contextAlertThresholds });
+  expect(kept).toEqual({ contextAlertThresholds });
+  expect(reports).toEqual([]);
+});
+
 test("a key outside the config is dropped and traced, the rest of the patch lands", () => {
   const { kept, reports } = restrict({ shellHook: "x", theme: "light" });
   expect(kept).toEqual({ theme: "light" });

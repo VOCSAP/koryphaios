@@ -11,8 +11,21 @@
 // still leaves a trace instead of silently replacing the caller's error.
 
 import { randomBytes } from 'node:crypto'
-import { renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { reportError } from './log'
+
+/** The parsed JSON of `file`, else `fallback`: in silence while the file is absent, with a report when it cannot be read. */
+export function readJsonOr<T>(file: string, fallback: T): T {
+  try {
+    if (!existsSync(file)) return fallback
+    return JSON.parse(readFileSync(file, 'utf8')) as T
+  } catch (err) {
+    // A parse message quotes the file, which holds the operator's settings: only the kind of failure is traced.
+    const kind = (err as NodeJS.ErrnoException).code ?? (err as Error).name
+    reportError('store', 'a stored file is unreadable, using its default', new Error(`${file}: ${kind}`))
+    return fallback
+  }
+}
 
 /**
  * The sibling this helper writes through: `<file>.<pid>.<random>.tmp`. Both

@@ -134,7 +134,7 @@ const TOOLS = [
   {
     name: 'deck_list_sessions',
     description:
-      'List the Deck sessions (id, name, peer_id, status, thinking, rate_limited, needs_attention, cwd, worktree_branch, model, context_pct, context_window, status_age_s). needs_attention true: the tile waits for the operator; do not nudge it, tell the operator. The last four come from the tile statusLine: status_age_s is the seconds since its last report; all four are null when the tile has none.',
+      'List the Deck sessions (id, name, peer_id, status, thinking, rate_limited, needs_attention, cwd, worktree_branch, model, context_pct, context_window, context_tokens, status_age_s). needs_attention true: the tile waits for the operator; do not nudge it, tell the operator. The last five come from the tile statusLine: status_age_s is the seconds since its last report; all five are null when the tile has none.',
     inputSchema: { type: 'object', properties: {} }
   },
   {

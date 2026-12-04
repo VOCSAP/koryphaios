@@ -2283,6 +2283,104 @@ small.field-error {
   accent-color: var(--accent, #4f86ff);
 }
 
+/* Three-handle context threshold slider (Settings > General). The tier
+   colours follow the ContextRing bands; "high" has no token of its own and is
+   mixed from its two neighbours. */
+.ctx-thr-warn {
+  --ctx-thr-c: var(--action-prompt);
+}
+.ctx-thr-high {
+  --ctx-thr-c: color-mix(in srgb, var(--action-prompt) 50%, var(--danger));
+}
+.ctx-thr-critical {
+  --ctx-thr-c: var(--danger);
+}
+
+/* The 7px side margin keeps a handle at MIN or MAX inside the field box. */
+.ctx-thr-track {
+  position: relative;
+  height: 6px;
+  margin: 10px 7px 4px;
+  border-radius: 3px;
+  background: var(--bg-3);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  touch-action: none;
+}
+
+.ctx-thr-seg {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: color-mix(in srgb, var(--ctx-thr-c) 35%, transparent);
+}
+
+.ctx-thr-thumb {
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--ctx-thr-c);
+  border: 2px solid var(--bg-2);
+  box-sizing: border-box;
+  cursor: grab;
+}
+
+/* Widens the hit area to 24px without growing the drawn handle. */
+.ctx-thr-thumb::before {
+  content: '';
+  position: absolute;
+  inset: -7px;
+  border-radius: 50%;
+}
+
+.ctx-thr-thumb:hover,
+.ctx-thr-thumb:active {
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--ctx-thr-c) 25%, transparent);
+}
+
+.ctx-thr-thumb:active {
+  cursor: grabbing;
+}
+
+/* At the minimum gap two handles overlap; the one in play stays on top. */
+.ctx-thr-thumb:focus {
+  z-index: 1;
+}
+
+.ctx-thr-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+
+.ctx-thr-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ctx-thr-legend-item strong {
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.ctx-thr-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ctx-thr-c);
+}
+
+.ctx-thr-reset {
+  margin-left: auto;
+}
+
 /* ---------- Templates picker + export ---------- */
 .template-list {
   list-style: none;

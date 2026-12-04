@@ -220,6 +220,8 @@ import { createPersistentJournal, initDeckLog, logInfo, logWarn, onDeckError, re
 import { installProcessFailureGuard } from './process-failure-guard'
 import { sanitizeSpawnCap } from './spawn-cap'
 import { restrictConfigPatch } from './config-patch'
+import { parseContextThresholds } from '../shared/context-thresholds'
+import { createContextAlertTick, type ContextCriticalNotice } from './context-alert'
 import {
   startDeckControl,
   type DeckControlDeps,
@@ -550,6 +552,12 @@ const setConfig = (patch: Partial<AppConfig>): AppConfig => {
     reportError('config', `rejected config:set agentSpawnCap (${String(patch.agentSpawnCap).slice(0, 40)}), kept ${config.agentSpawnCap}`)
     const { agentSpawnCap: _ignored, ...rest } = patch
     patch = rest
+  }
+  if (patch.contextAlertThresholds !== undefined) {
+    const thresholds = parseContextThresholds(patch.contextAlertThresholds)
+    if (thresholds === null) reportError('config', 'rejected config:set contextAlertThresholds, kept the previous ones')
+    const { contextAlertThresholds: _ignored, ...rest } = patch
+    patch = thresholds === null ? rest : { ...rest, contextAlertThresholds: thresholds }
   }
   if (patch.normalizeTerminalCopy !== undefined && typeof patch.normalizeTerminalCopy !== 'boolean') {
     reportError('config', `rejected config:set normalizeTerminalCopy (${String(patch.normalizeTerminalCopy).slice(0, 40)})`)
@@ -1714,6 +1722,7 @@ service.on('attention', ({ id, waiting }: { id: string; waiting: boolean }) => {
 // spawns). Drained batches go to the renderer inbox + a system notification.
 const INBOX_POLL_MS = DECK_POLL_CADENCE_MS
 let inboxTimer: NodeJS.Timeout | null = null
+let contextAlertTimer: NodeJS.Timeout | null = null
 const currentInboxSessionId = createInboxSessionTracker(() => activeScope.groupId)
 
 // Broker reachability (PLAN O5): fed by the inbox poll below (one signal per
@@ -2010,6 +2019,23 @@ const pollGraphDrafts = async (): Promise<void> => {
 // ----- Roadmap sync poll -----
 const roadmapSyncPoll = createDeckRoadmapSyncPoll({ projectDir: () => config.projectDir, broadcast })
 const pollRoadmapSync = (): Promise<void> => roadmapSyncPoll.poll()
+
+// ----- Context alerts to the lead -----
+function notifyCriticalContext({ tileId, tileName, tokens }: ContextCriticalNotice): void {
+  journal.add('session', `context of "${tileName}" is critical (${tokens} tokens)`)
+  if (!config.notifyAttention || !Notification.isSupported()) return
+  const isFr = (config.locale || app.getLocale()).toLowerCase().startsWith('fr')
+  const n = new Notification({
+    title: tileName,
+    body: isFr ? `contexte critique : ${tokens} tokens` : `context is critical: ${tokens} tokens`
+  })
+  n.on('click', () => {
+    mainWindow?.show()
+    mainWindow?.focus()
+    mainWindow?.webContents.send('session:focus', tileId)
+  })
+  n.show()
+}
 
 // ----- Pending approvals poll (card 469f3176: the local Courrier) -----
 // Producer for 'approvals:pending' -- the questions ask_operator (or the
@@ -3754,6 +3780,19 @@ app.whenReady().then(async () => {
     // Sync state of the broker; only a legacy one is skipped.
     void pollRoadmapSync()
   }, INBOX_POLL_MS)
+  contextAlertTimer = setInterval(
+    createContextAlertTick({
+      sessions: service,
+      config: getConfig,
+      scope: () => activeScope,
+      endpoint: () => resolveBrokerEndpoint(),
+      sendAnnounce,
+      journal,
+      reportError,
+      notifyOperator: notifyCriticalContext
+    }),
+    INBOX_POLL_MS
+  )
   // A first read now, so a send settling before the first interval still advances the queue. Not
   // awaited: a broker that does not answer must not delay the window.
   void dispatchWatcher.tick()
@@ -3801,6 +3840,7 @@ const runBeforeQuit = createBeforeQuitHandler({
       label: 'timers',
       run: () => {
         if (inboxTimer) clearInterval(inboxTimer)
+        if (contextAlertTimer) clearInterval(contextAlertTimer)
         if (dispatchTimer) clearInterval(dispatchTimer)
         if (lockWatchTimer) clearInterval(lockWatchTimer)
         if (sessionStateKeepaliveTimer) clearInterval(sessionStateKeepaliveTimer)

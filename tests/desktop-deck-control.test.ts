@@ -2499,8 +2499,9 @@ test("deck-control-mcp speaks MCP over stdio and forwards tools/call", async () 
   expect(init.result.serverInfo.name).toBe("deck-control");
 
   sendMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-  const tools = (await readMessage()) as { result: { tools: { name: string }[] } };
+  const tools = (await readMessage()) as { result: { tools: { name: string; description?: string }[] } };
   const names = tools.result.tools.map((t) => t.name);
+  expect(tools.result.tools.find((t) => t.name === "deck_list_sessions")?.description, "an agent learns of context_tokens from this description alone").toContain("context_tokens");
   expect(names).toContain("deck_spawn_session");
   expect(names).toContain("deck_announce");
   expect(names).toContain("deck_team_playbook");
@@ -3346,16 +3347,13 @@ test("deck_list_sessions: sessionView's `thinking` field carries 'working'/'idle
   expect(byId).toEqual({ a: "working", b: "idle", c: "unknown" });
 });
 
-// Mutants: `?? 0` on context_pct/context_window turns the null cases red; dropping
-// Math.max(0, ...) turns the clock-skew case red; spreading `...s` into the view
-// turns the exact key set red; reading `modelId` instead of `model` turns the
-// value case red.
 test("deck_list_sessions: model, context and observation age come from liveStatus, null (never 0) when the source has none", async () => {
   const live = (extra: Partial<NonNullable<SessionRuntime["liveStatus"]>>): SessionRuntime["liveStatus"] => ({
     model: "Opus",
     modelId: "claude-opus-x",
     contextPct: 42,
     contextWindow: 200000,
+    contextTokens: 84_321,
     at: Date.now() - 90_000,
     ...extra
   });
@@ -3363,7 +3361,7 @@ test("deck_list_sessions: model, context and observation age come from liveStatu
     sessions: [
       fakeSession("rep", { liveStatus: live({}) }),
       fakeSession("none", { liveStatus: null }),
-      fakeSession("compact", { liveStatus: live({ contextPct: null, contextWindow: null }) }),
+      fakeSession("compact", { liveStatus: live({ contextPct: null, contextWindow: null, contextTokens: null }) }),
       fakeSession("skew", { liveStatus: live({ at: Date.now() + 60_000 }) }),
       fakeSession("waiting", { needsAttention: true, rateLimited: false })
     ]
@@ -3376,18 +3374,19 @@ test("deck_list_sessions: model, context and observation age come from liveStatu
   const byId = Object.fromEntries(rows.map((r) => [r.id as string, r]));
   const pick = (id: string) => {
     const r = byId[id]!;
-    return { model: r.model, context_pct: r.context_pct, context_window: r.context_window };
+    return { model: r.model, context_pct: r.context_pct, context_window: r.context_window, context_tokens: r.context_tokens };
   };
 
-  expect(pick("rep")).toEqual({ model: "Opus", context_pct: 42, context_window: 200000 });
+  expect(pick("rep")).toEqual({ model: "Opus", context_pct: 42, context_window: 200000, context_tokens: 84_321 });
   expect(byId.rep!.status_age_s as number, "age is now minus the observation instant").toBeGreaterThanOrEqual(90);
   expect(byId.rep!.status_age_s as number).toBeLessThanOrEqual(91);
-  expect(pick("none")).toEqual({ model: null, context_pct: null, context_window: null });
+  expect(pick("none")).toEqual({ model: null, context_pct: null, context_window: null, context_tokens: null });
   expect(byId.none!.status_age_s, "no source: age is null, not 0").toBeNull();
   expect(pick("compact"), "a null percentage stays null while the model is known").toEqual({
     model: "Opus",
     context_pct: null,
-    context_window: null
+    context_window: null,
+    context_tokens: null
   });
   expect(byId.skew!.status_age_s, "a source clock ahead of the Deck never yields a negative age").toBe(0);
   expect(byId.waiting!.needs_attention, "a tile waiting for the operator reads true").toBe(true);
@@ -3396,6 +3395,7 @@ test("deck_list_sessions: model, context and observation age come from liveStatu
   expect(Object.keys(byId.rep!).sort(), "the view is an explicit pick: no modelId, path or token joins it").toEqual(
     [
       "context_pct",
+      "context_tokens",
       "context_window",
       "cwd",
       "id",

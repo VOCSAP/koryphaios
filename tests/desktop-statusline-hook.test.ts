@@ -178,10 +178,11 @@ test("real script: zeroed post-compact context reports an unknown percentage", a
     modelId: "claude-opus-5-5",
     contextPct: null,
     contextWindow: 1000000,
+    contextTokens: null,
   });
 }, 20000);
 
-test("real script: nonzero input tokens preserve the reported percentage", async () => {
+test("real script: nonzero input tokens preserve the reported percentage and are reported", async () => {
   const home = tmpDir();
   const res = await runHook(home, { CLAUDE_PEERS_DESK_SESSION: "tile-nonzero-total" }, NONZERO_TOTAL_PAYLOAD);
   expect(res.exitCode, "exits 0").toBe(0);
@@ -189,6 +190,7 @@ test("real script: nonzero input tokens preserve the reported percentage", async
   expect(decodeStatusFile(readFileSync(written, "utf-8")), "nonzero input tokens keep the measured percentage").toMatchObject({
     contextPct: 8,
     contextWindow: 1000000,
+    contextTokens: 1,
   });
 }, 20000);
 
@@ -211,6 +213,7 @@ test("real script: unmeasured first-turn context reports an unknown percentage",
   expect(decodeStatusFile(readFileSync(written, "utf-8")), "first-turn payload has no measured percentage").toMatchObject({
     contextPct: null,
     contextWindow: 1000000,
+    contextTokens: null,
   });
 }, 20000);
 

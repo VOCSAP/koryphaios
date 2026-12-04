@@ -105,17 +105,33 @@ La directive attend que la tuile cible soit inactive (jusqu'à 120 s) : un peer 
 
 S'il enchaîne sur le même sous-système, tu ne fais rien : un contexte chaud coûte moins qu'une redécouverte. Une compaction peut servir de moyen terme sur une grosse session qui reste sur le même sujet.
 
-## 7. Vider ton propre contexte
+Pour qu'un peer reprenne son travail après avoir été vidé : `deck_run_directive({ directive: "clear_reload", peer_ids: [<son peer_id>], workstream, context_deposit_id })`, avec le `deposit_id` qu'il a lui-même produit et rendu. Sans `deposit_id` de sa part, tu ne le recharges pas.
 
-Fais-le à une frontière de carte, après réception du rapport et écriture de la mémoire durable, seulement si aucun commit n'est en cours de séquencement. Fais-le aussi vers 70 % de contexte si tu peux le mesurer. Mesure d'abord ce que le lead voit lui-même : statusLine, jauge du Deck ou `/context`. Si aucune mesure n'est disponible depuis la tuile, la frontière de carte suffit.
+## 7. Alertes de contexte et vidage
 
-1. Sauvegarde un handoff Kleos sous un workstream dédié au lead, par exemple `lead-autonome`, limité à `[a-z0-9-]`. Il contient l'état des cartes, les peers en attente avec l'âge de chaque attente, la prochaine action, et l'état du mode (`start`, `verbose`). Enregistre-le sous le projet Kleos courant (`KLEOS_SPACE`, sinon le nom du dépôt) : c'est ce même projet que tu passes à `handoffs_latest` après le rechargement.
-2. Appelle `deck_run_directive({ directive: "clear_reload", peer_ids: [<ton propre peer_id>], workstream })`.
-3. Termine immédiatement le tour, sans autre outil, sinon `busy-timeout`.
-4. Si l'appel rend `pending`, ne le renvoie jamais : il est déjà en file.
-5. Une annonce `clear_reload was not applied` signifie que rien n'a été vidé : reprends normalement.
+Le Deck t'envoie une alerte quand ton contexte ou celui d'un peer franchit un palier. Sur un peer, applique le même barème avec la section 6.
 
-Après le rechargement, la consigne impose l'ordre `handoffs_latest`, puis `check_messages`, puis `send_message`. Respecte cet ordre avant d'exécuter la prochaine tâche du handoff.
+| Alerte | Ce que tu fais |
+|---|---|
+| `Context alert (warn)` | Tu écris l'état durable au fil de l'eau (mémoire, cartes) et tu continues. |
+| `Context alert (high)`, `Context reminder (high)` | Tu coupes au prochain point calme. |
+| `Critical context alert` | Tu coupes maintenant, sans rien commencer, et jamais sans handoff écrit. |
+
+Point calme : attendre un peer est calme, une question en attente chez l'opérateur aussi. Ne sont pas calmes : un sous-agent en arrière-plan (son résultat arriverait dans la session vidée, sans ta demande), une spec ouverte non vérifiée, un commit à moitié séquencé, une fenêtre de gate. Sans alerte, une frontière de carte reste un bon moment pour vider.
+
+1. Lance `"$KORY_SESSION_HELPER" context`, seule dans son appel Bash, et écris le handoff complet dans le stockage configuré :
+   - `storage.mode` `kory` : écris-le avec Write dans le fichier `draft`, puis lance `"$KORY_SESSION_HELPER" publish`, seule ;
+   - `custom` : suis `storage.instructions`, puis relis ce que tu as écrit ;
+   - code 77 ou helper absent : handoff Kleos sous ton workstream, dans le projet rendu par `kleos-cli space resolve`.
+   Tout autre échec : tu ne vides rien et tu le dis.
+2. Le handoff porte au moins : le workstream (`[a-z0-9-]`, par exemple `lead-autonome`), les tâches ouvertes et leur âge, les md5 des fichiers figés, le gate en vol, les questions en attente chez l'opérateur, les sous-agents en vol (id et motif), le mode autonome et son niveau, la prochaine action. Ce skill ne sera plus dans ton contexte après le vidage : recopie dans le handoff le barème et le point calme ci-dessus.
+3. `read latest` rend le dernier handoff Kory du projet, pas forcément le tien : deux leads sur le même dépôt, ou un `kory-session-end` avant ta reprise, peuvent se croiser. Si un autre lead est dans le roster, demande-lui de ne rien publier avant ta reprise.
+4. Appelle `deck_run_directive({ directive: "clear_reload", peer_ids: [<ton propre peer_id>], workstream })`, puis termine immédiatement le tour, sans autre outil, sinon `busy-timeout`.
+5. `pending` : ne renvoie jamais l'appel, il est déjà en file. Une annonce `clear_reload was not applied` signifie que rien n'a été vidé : reprends normalement.
+
+### Reprise
+
+Dans cet ordre : relis le handoff, puis `check_messages`, puis seulement `send_message`. Les alertes sur ton propre contexte antérieures à la reprise sont périmées ; celles sur un peer restent valables. Au helper, le code 77 ou un helper absent renvoie à Kleos, le code 66 signifie aucun handoff (repars du seul état réel : `check_messages`, roadmap, git) ; tout autre échec : arrête-toi et dis-le.
 
 ## 8. Compte rendu de fin de carte ou de lot
 
@@ -131,4 +147,4 @@ Carte <id8> -- <titre court> : CLOSE (commit <sha>)
 
 ## 9. Fin de session
 
-Handoff Kleos : cartes closes, lots en vol avec leur porteur et leur état, questions en attente chez l'opérateur, état et niveau du mode, première action à la reprise. Tu mémorises les faits durables, pas le récit.
+Handoff dans le stockage configuré, selon la règle du point 1 de la section 7, échec dit à l'opérateur : cartes closes, lots en vol avec leur porteur et leur état, questions en attente chez l'opérateur, état et niveau du mode, première action à la reprise. Tu mémorises les faits durables, pas le récit.

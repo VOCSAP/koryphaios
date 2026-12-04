@@ -334,6 +334,17 @@ test("sendAnnounce omits the Authorization header when there is no token", async
   expect(headers["Authorization"]).toBeUndefined();
 });
 
+test("sendAnnounce hands the caller's signal to the request", async () => {
+  let seen: AbortSignal | null | undefined;
+  const fetchFn = (async (_url: string | URL | Request, init?: RequestInit) => {
+    seen = init?.signal;
+    return new Response(JSON.stringify({ sent: 1 }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const { signal } = new AbortController();
+  await sendAnnounce({ groupId: "g", secret: "s", text: "t" }, { endpoint: { url: "http://x", token: null }, fetchFn, signal });
+  expect(seen).toBe(signal);
+});
+
 test("sendAnnounce throws on a non-2xx response", async () => {
   const fetchFn = (async () => new Response("nope", { status: 401 })) as unknown as typeof fetch;
   await expect(

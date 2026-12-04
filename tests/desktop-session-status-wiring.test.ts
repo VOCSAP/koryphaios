@@ -144,11 +144,11 @@ function hostSettings(line = lastLine()): string {
   return readFileSync(match[1]!, "utf-8");
 }
 
-function writeStatus(peersDir: string, id: string, model: string, at: number): void {
+function writeStatus(peersDir: string, id: string, model: string, at: number, tokens?: number): void {
   mkdirSync(peersDir, { recursive: true });
   writeFileSync(
     join(peersDir, `desk-status-${id}.json`),
-    JSON.stringify({ v: STATUS_FILE_VERSION, model_id: `id-${model}`, model, pct: 10, size: 200000, at }),
+    JSON.stringify({ v: STATUS_FILE_VERSION, model_id: `id-${model}`, model, pct: 10, size: 200000, tokens, at }),
   );
 }
 
@@ -1526,9 +1526,6 @@ test("poll: model A then B reach the broadcast; a report older than the spawn is
   expect(modelOf(), "a /model switch reaches the broadcast").toBe("Sonnet");
 });
 
-// Mutants: dropping the in-place refresh leaves `at` at the first observation
-// (first expect red); returning true after it rebroadcasts every tick (second
-// expect red); dropping the `next.at >` guard lets an older report move it back.
 test("poll: an unchanged report refreshes the observation instant without a broadcast, and never moves it backwards", () => {
   const { svc, broadcasts, peersDir } = setup();
   const rt = svc.create({});
@@ -1548,6 +1545,27 @@ test("poll: an unchanged report refreshes the observation instant without a broa
   writeStatus(peersDir, rt.id, "Opus", first + 2000);
   poll(svc);
   expect(atOf(), "an older report never moves the instant back").toBe(first + 5000);
+});
+
+test("poll: a token count that moves under the same displayed values is kept without a broadcast", () => {
+  const { svc, broadcasts, peersDir } = setup();
+  const rt = svc.create({});
+  const tokensOf = (): number | null | undefined => svc.list().find((s) => s.id === rt.id)!.liveStatus?.contextTokens;
+
+  const first = Date.now() + 1000;
+  writeStatus(peersDir, rt.id, "Opus", first, 20000);
+  poll(svc);
+  expect(tokensOf()).toBe(20000);
+
+  const before = broadcasts.length;
+  writeStatus(peersDir, rt.id, "Opus", first + 5000, 20900);
+  poll(svc);
+  expect(tokensOf(), "the count follows the newer report").toBe(20900);
+  expect(broadcasts.length, "a count no view shows is not broadcast").toBe(before);
+
+  writeStatus(peersDir, rt.id, "Opus", first + 2000, 18000);
+  poll(svc);
+  expect(tokensOf(), "an older report never moves the count back").toBe(20900);
 });
 
 test("the status file is removed when the tile is closed for good", async () => {

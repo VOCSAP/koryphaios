@@ -12,6 +12,7 @@ import { LaunchAttemptRegistry } from "../desktop/src/main/mod-launch-plan.ts";
 import { screenMayBecomeReadable } from "../desktop/src/main/startup-ack.ts";
 import { parseTemplate, toTemplate, templateToInputs } from "../desktop/src/shared/template.ts";
 import { effectiveAgent, isTeamLeadAgent } from "../desktop/src/main/team-lead-bridge.ts";
+import { createContextAlertWatcher } from "../desktop/src/main/context-alert.ts";
 import { ADD_DIR_LINES, COMPOSER_LINES, UD_COLS, UD_ROWS } from "./_unknown-dialog-fixture.ts";
 
 const SESSION_SERVICE_PATH = join(import.meta.dir, "..", "desktop", "src", "main", "session-service.ts");
@@ -1435,6 +1436,55 @@ test.each([
     expect(probe.mints).toBe(mints);
     expect(mcpConfigOf(service)).toBe(BRIDGE_FILE);
     expect(bridgeRefusals(service)).toEqual([]);
+  });
+});
+
+test("a count climbing under unchanged displayed values reaches an embedded lead of deck_spawn_team, with nothing broadcast", async () => {
+  await withBridgeService(false, async (service) => {
+    service.setStatusLineSettingsProvider(() => JSON.stringify({ statusLine: { type: "command", command: "x" } }));
+    const leadTile = service.create({ name: "lead", mcpConfig: BRIDGE_FILE }, { hasDeckLeadTools: true } as never);
+    const worker = service.create({ name: "worker" });
+    expect(service.mintedCallerOf(leadTile.id), "its caller id is minted by deck-control, not here").toBeNull();
+    // No broker here: the peer ids and the lead role are laid over the runtime state the poll fills.
+    const peers = (id: string) => (id === leadTile.id ? { peerId: "peer-lead", role: "team-lead" } : { peerId: "peer-worker" });
+    const told: string[] = [];
+    const watcher = createContextAlertWatcher({
+      sessions: Object.assign(Object.create(service) as typeof service, {
+        list: () => service.list().map((s) => ({ ...s, ...peers(s.id) }))
+      }),
+      thresholds: () => ({ warn: 400_000, high: 700_000, critical: 850_000 }),
+      scope: () => ({ groupId: "group-1", secret: "secret-1" }),
+      endpoint: () => ({ url: "http://127.0.0.1:1", token: null }),
+      sendAnnounce: async (params) => {
+        told.push(`${params.toPeerId}: ${params.text.split("\n")[0]!.split(" Sent ")[0]}`);
+        return { sent: 1 };
+      },
+      notifyOperator: () => undefined,
+      journal: () => undefined,
+      reportRefusal: () => undefined,
+      now: () => new Date(0)
+    });
+    const peersDir = (service as unknown as { peersDir(): string }).peersDir();
+    const first = Date.now() + 1000;
+    const report = (tokens: number, at: number): void => {
+      mkdirSync(peersDir, { recursive: true });
+      writeFileSync(
+        join(peersDir, `desk-status-${worker.id}.json`),
+        JSON.stringify({ v: 1, model_id: "claude-opus-x", model: "Opus", pct: 40, size: 1_000_000, tokens, at })
+      );
+      (service as unknown as { pollPeerIds(): void }).pollPeerIds();
+    };
+    let broadcasts = 0;
+    report(399_000, first);
+    service.on("changed", () => broadcasts++);
+    await watcher.tick();
+    expect(told).toEqual([]);
+
+    report(401_000, first + 4000);
+    await watcher.tick();
+
+    expect(broadcasts, "only the count moved").toBe(0);
+    expect(told).toEqual(['peer-lead: Context alert (warn): peer "peer-worker" holds 401000 tokens, past the warn threshold of 400000.']);
   });
 });
 
