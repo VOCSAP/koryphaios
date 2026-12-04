@@ -5,8 +5,9 @@
 // across the boundary.
 
 import { test, expect, beforeAll, afterAll } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { connect } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reachedWithin } from "./_bounded-await.ts";
 import {
@@ -22,7 +23,7 @@ import {
   seedLotExecution,
 } from "./_helper.ts";
 import { buildAuthProof, deriveOperatorId, generateCredential } from "../shared/approval.ts";
-import { COUNT_QUERIES_HEADER, QUERY_COUNT_HEADER } from "./_query-count.ts";
+import { COUNT_QUERIES_HEADER, PLAN_LOG_ENV, QUERY_COUNT_HEADER } from "./_query-count.ts";
 import { buildRoadmapAppendHeader } from "../shared/roadmap-append.ts";
 import { ROADMAP_TITLE_MAX } from "../shared/roadmap-title.ts";
 import {
@@ -74,6 +75,7 @@ const R2 = "replica-two";
 const TOKEN = "sync-routes-token";
 /** A second operator the offline upstream trusts beside the fixture one. */
 const SECOND_OPERATOR = generateCredential();
+const planLog = join(tmpdir(), `cp-plan-${crypto.randomUUID()}.log`);
 
 function startBroker(env: Record<string, string> = {}): Promise<TestBroker> {
   return startPlainBroker({
@@ -203,7 +205,12 @@ beforeAll(async () => {
       CLAUDE_PEERS_SYNC_TICK_MS: "60000",
     }),
     startPlainBroker(
-      { CLAUDE_PEERS_BROKER_TOKEN: TOKEN, CLAUDE_PEERS_SERVE_REPLICAS: "1", CLAUDE_PEERS_LOT_OFFLINE: "1" },
+      {
+        CLAUDE_PEERS_BROKER_TOKEN: TOKEN,
+        CLAUDE_PEERS_SERVE_REPLICAS: "1",
+        CLAUDE_PEERS_LOT_OFFLINE: "1",
+        [PLAN_LOG_ENV]: planLog,
+      },
       {
         command: ["bun", "--preload", "./tests/_query-count.ts", "broker.ts"],
         trustedOperators: [FIXTURE_OPERATOR.publicKey, SECOND_OPERATOR.publicKey],
@@ -217,6 +224,7 @@ afterAll(async () => {
   await Promise.all(
     [shared, openUpstream, noRole, bare, deadReplica, offline, openOffline].map((b) => (b ? stopBroker(b) : undefined))
   );
+  rmSync(planLog, { force: true });
 });
 
 test.concurrent("pull pages by rev, answers a cursor, and caps the page size at 500", async () => {
@@ -6974,6 +6982,16 @@ test("a mutation is judged in as many reads for 1000 lots as for one", async () 
   expect([short.body.reasons, long.body.reasons]).toEqual([["remote_absent"], ["remote_absent"]]);
   expect([one.queries > 0, thousand.queries]).toEqual([true, one.queries]);
   expect([short.queries > 0, long.queries]).toEqual([true, short.queries]);
+}, 30_000);
+
+test("the relayed creator lookup walks the bases a mutation lists and reaches each lot by its id", async () => {
+  const { project, lot } = await offlineProject("creator-plan", ["a"]);
+  await mutate(envelope(project, [lotEntry(project, lot("a"))], [renameLot(lot("a"), "mine")], []));
+
+  const plan = JSON.parse(readFileSync(planLog, "utf8").trim().split("\n").at(-1)!) as string[];
+  const lotRow = plan.find((row) => /\bl\b/.test(row)) ?? "";
+
+  expect([/\bseen\b/.test(plan[0]!), /\bid=\?/.test(lotRow)], plan.join(" | ")).toEqual([true, true]);
 }, 30_000);
 
 test("the closed lot sweep counts retention from the later of closure and keeping, which a new insert forgets", async () => {

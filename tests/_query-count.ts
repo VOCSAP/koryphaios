@@ -13,6 +13,9 @@ export const QUERY_COUNT_HEADER = "x-query-count";
  */
 export const ROW_LOG_ENV = "TEST_LOT_ROW_LOG";
 const ROW_LOGGED = /\b(roadmap_lot_upstream_places|roadmap_lot_facts)\b/;
+/** Names the file a broker appends the query plan of the relayed creator lookup to, one JSON line per lookup. */
+export const PLAN_LOG_ENV = "TEST_LOT_PLAN_LOG";
+const PLAN_LOGGED = /\brelayed_created_by = json_extract\(/;
 
 type Handler = (this: unknown, req: Request, server: unknown) => Response | undefined | Promise<Response | undefined>;
 
@@ -21,6 +24,23 @@ if (Bun.main.endsWith("broker.ts")) {
   countBrokerQueries();
   const rowLog = process.env[ROW_LOG_ENV];
   if (rowLog) logLotRowsRead(rowLog);
+  const planLog = process.env[PLAN_LOG_ENV];
+  if (planLog) logQueryPlans(planLog);
+}
+
+function logQueryPlans(path: string): void {
+  const query = Database.prototype.query;
+  Database.prototype.query = function (this: Database, ...args: Parameters<typeof query>) {
+    const sql = String(args[0]);
+    if (PLAN_LOGGED.test(sql)) {
+      const explain = this.prepare(`EXPLAIN QUERY PLAN ${sql}`);
+      const plan = explain.all() as { detail: string }[];
+      // Left to the statement cache, it keeps a read open and the broker's next write is refused as locked.
+      explain.finalize();
+      appendFileSync(path, `${JSON.stringify(plan.map((row) => row.detail))}\n`);
+    }
+    return query.apply(this, args);
+  } as typeof query;
 }
 
 function logLotRowsRead(path: string): void {

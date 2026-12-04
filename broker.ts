@@ -13402,11 +13402,12 @@ function standingTombstones(
 /** A base built from what this broker shows names the relayed creator: it is read back as the canonical one. */
 function withCanonicalCreators(projectKey: string, delta: AutonomousDelta): AutonomousDelta {
   const seen = delta.lots.flatMap(({ lot_id, base }) => (base?.kind === "known" ? [[lot_id, base.snapshot.created_by]] : []));
+  // CROSS JOIN pins `seen` as the outer loop: the request bounds it, nothing bounds the lots of a project.
   const rows = db
     .query(
       `SELECT l.id AS lot_id, l.created_by FROM json_each(?2) seen
-         JOIN roadmap_lots l ON l.project_key = ?1 AND l.id = json_extract(seen.value, '$[0]')
-         JOIN roadmap_lot_sync_state s ON s.project_key = l.project_key AND s.lot_id = l.id
+         CROSS JOIN roadmap_lots l ON l.project_key = ?1 AND l.id = json_extract(seen.value, '$[0]')
+         CROSS JOIN roadmap_lot_sync_state s ON s.project_key = l.project_key AND s.lot_id = l.id
         WHERE s.relayed_created_by = json_extract(seen.value, '$[1]')`
     )
     .all(projectKey, JSON.stringify(seen)) as { lot_id: string; created_by: string }[];
