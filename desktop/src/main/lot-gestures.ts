@@ -58,7 +58,8 @@ const BROKER_CODES: Record<BrokerLotCode, LotGestureCode> = {
   lot_execution_replica: 'lot_execution_replica',
   lot_execution_concurrent: 'lot_execution_concurrent',
   lot_frontier_too_wide: 'lot_frontier_too_wide',
-  lot_broker_mismatch: 'lot_broker_mismatch'
+  lot_broker_mismatch: 'lot_broker_mismatch',
+  lot_quarantined: 'lot_quarantined'
 }
 
 const MAX_IDS = 500
@@ -306,6 +307,9 @@ export function createLotGestures(deps: LotGestureDeps): LotGestures {
         // Read to refuse alone: the digest signed stays the one the renderer sent back.
         const { branches } = await fetchLotExecutionState(endpoint, projectKey, request.lotId)
         if (!branches) throw new LotRefused('unsupported', 'the broker tells no branch of this lot')
+        if (branches.quarantined) {
+          throw new LotRefused('lot_quarantined', 'the lot holds one execution under two origins')
+        }
         if (branches.digest !== request.digest) {
           throw new LotRefused('lot_execution_stale', 'the branches moved since they were read')
         }

@@ -1,5 +1,6 @@
 import { test, expect, afterAll } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startBroker, stopBroker, post, type TestBroker, openBrokerDb } from "./_helper.ts";
@@ -178,6 +179,7 @@ test("the offline lot tables, columns and index are added to an older database, 
     "roadmap_lot_pending_facts",
     "roadmap_lot_fact_cites",
     "roadmap_lot_fact_heads",
+    "roadmap_lot_origin_quarantine",
   ];
   const downgrade = openBrokerDb(dbPath);
   downgrade.run("DROP TRIGGER IF EXISTS roadmap_lot_tombstone_ad");
@@ -251,6 +253,112 @@ test("the offline lot tables, columns and index are added to an older database, 
     db.close();
   }
 }, 30_000);
+
+test("offline lots refuses legacy execution origin collisions: each is recorded at startup, no fact removed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cp-legacy-lot-origins-"));
+  seededDirs.push(dir);
+  const dbPath = join(dir, "peers.db");
+  const flags = { CLAUDE_PEERS_BROKER_TOKEN: randomUUID(), CLAUDE_PEERS_SERVE_REPLICAS: "1", CLAUDE_PEERS_LOT_OFFLINE: "1" };
+  const stop = async (b: TestBroker) => {
+    b.proc.kill();
+    await b.proc.exited;
+  };
+  const first = await startBroker({ CLAUDE_PEERS_DB: dbPath });
+  brokers.push(first);
+  await stop(first);
+
+  const withDb = <T>(read: (db: Database) => T): T => {
+    const db = openBrokerDb(dbPath);
+    try {
+      return read(db);
+    } finally {
+      db.close();
+    }
+  };
+  const quarantine = () =>
+    withDb((db) =>
+      db
+        .query(
+          "SELECT lot_id, execution_ref, held_origin, other_origin, source, refusals FROM roadmap_lot_origin_quarantine ORDER BY lot_id"
+        )
+        .all()
+    );
+  withDb((db) => {
+    const fact = (id: string, lot: string, ref: string, origin: string) =>
+      db.run(
+        `INSERT INTO roadmap_lot_facts (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload)
+         VALUES (?, 'print', ?, 'github.com/test/legacy', ?, ?, 'close', '[]', '{}')`,
+        [id, origin, lot, ref]
+      );
+    fact("one", "lot-a", "exec-a", "broker-one");
+    fact("two", "lot-a", "exec-a", "broker-two");
+    fact("cased-one", "lot-b", "exec-b", "broker-one");
+    fact("cased-two", "lot-b", "exec-b", "BROKER-ONE");
+    fact("elsewhere", "lot-c", "exec-a", "broker-two");
+  });
+
+  const off = await startBroker({ CLAUDE_PEERS_DB: dbPath });
+  brokers.push(off);
+  await stop(off);
+  expect(quarantine(), "without offline lots nothing is judged").toEqual([]);
+
+  // A run nothing proves live, which the startup sweep interrupts by writing a fact of its own.
+  withDb((db) => {
+    db.run(
+      `INSERT INTO roadmap_lot_executions
+         (project_key, lot_id, epoch, state, operator_id, group_id, run_ref, controller_ref, controller_peer_id, started_at, execution_ref)
+       VALUES ('github.com/test/legacy', 'lot-a', 1, 'running', 'op', 'g', 'run', 'ref', 'peer', 'then', 'exec-a')`
+    );
+    db.run("CREATE TABLE quarantine_seen_by_interrupt (n INTEGER)");
+    db.run(
+      `CREATE TRIGGER witness_interrupt AFTER INSERT ON roadmap_lot_facts WHEN NEW.kind = 'interrupt'
+         BEGIN INSERT INTO quarantine_seen_by_interrupt SELECT COUNT(*) FROM roadmap_lot_origin_quarantine; END`
+    );
+  });
+
+  const recorded = {
+    lot_id: "lot-a",
+    execution_ref: "exec-a",
+    held_origin: "broker-one",
+    other_origin: "broker-two",
+    source: "startup",
+    refusals: 0,
+  };
+  for (const start of ["first", "second"]) {
+    const on = await startBroker({ CLAUDE_PEERS_DB: dbPath, ...flags });
+    brokers.push(on);
+    const log = readFileSync(join(on.env.CLAUDE_PEERS_LOG_DIR!, "broker.log"), "utf8");
+    await stop(on);
+    expect(quarantine(), `${start} start`).toEqual([recorded]);
+    expect(log).toContain("1 execution(s) stored under two origins");
+  }
+  expect(
+    withDb((db) => db.query("SELECT n FROM quarantine_seen_by_interrupt").all()),
+    "the collision is recorded before the startup sweep writes its interruption"
+  ).toEqual([{ n: 1 }]);
+  expect(withDb((db) => db.query("SELECT COUNT(*) AS n FROM roadmap_lot_facts").get()), "the five stored and the interruption").toEqual({
+    n: 6,
+  });
+
+  withDb((db) => {
+    db.run("UPDATE roadmap_lot_origin_quarantine SET source = 'push-refused', push_refused = 1, refusals = 3");
+    db.run(
+      "CREATE TRIGGER refuse_quarantine BEFORE UPDATE ON roadmap_lot_origin_quarantine BEGIN SELECT RAISE(ABORT, 'refused by the test'); END"
+    );
+  });
+  const started = startBroker({ CLAUDE_PEERS_DB: dbPath, ...flags }).then((b) => brokers.push(b));
+  await expect(started, "a collision that cannot be recorded stops the start").rejects.toThrow();
+  withDb((db) => db.run("DROP TRIGGER refuse_quarantine"));
+  const promoted = await startBroker({ CLAUDE_PEERS_DB: dbPath, ...flags });
+  brokers.push(promoted);
+  await stop(promoted);
+  expect(quarantine(), "a stored collision suspends the lot a refused push had only recorded").toEqual([
+    { ...recorded, refusals: 3 },
+  ]);
+  expect(withDb((db) => db.query("SELECT push_refused FROM roadmap_lot_origin_quarantine").all()), "the refused push stays told").toEqual([
+    { push_refused: 1 },
+  ]);
+}, 60_000);
 
 test("the open conflicts of an older database are indexed by lot, sized and given their creating replica, its facts left undated, twice over", async () => {
   const dir = mkdtempSync(join(tmpdir(), "cp-legacy-conflict-index-"));

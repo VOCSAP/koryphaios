@@ -122,6 +122,22 @@ test("an execution running in another window of this operator can be neither sen
   expect([g.dispatch, g.closeExecution, g.order]).toEqual([false, false, true]);
 });
 
+test.each([
+  ["no execution", null],
+  ["its own running execution", running()],
+  ["its own interrupted execution", running({ state: "interrupted" })],
+])("a quarantined lot with %s takes no send nor resume, every other gesture standing", (_name, execution) => {
+  const mine = { card_id: "c", epoch: 3, mode: "wave" as const, target_peer_id: "p", sent_at: "", claimed_at: null, own: true };
+  const gatesOf = (s: RoadmapLotState) => {
+    const g = lotGates({ state: s, leadPeerIds: LEADS, writable: true, hasLead: true });
+    return { dispatch: g.dispatch, resume: g.resume, kept: [g.order, g.closeExecution, g.deleteLot, g.removeSend(mine)] };
+  };
+  const free = gatesOf(state(execution));
+  expect(free.dispatch || free.resume).toBe(true);
+  const held = gatesOf({ ...state(execution), branches: branches({ quarantined: true }) });
+  expect(held).toEqual({ dispatch: false, resume: false, kept: free.kept });
+});
+
 // One row per execution state: each gate's every operand is read by at least one row.
 // Mutations: `dispatch` forced false; dispatch limited to 'here' (the first send impossible);
 // `writable` dropped from resume; 'interrupted' dropped from closeExecution; `send.own` or
@@ -205,6 +221,7 @@ test("taking a card out of a lot's queue drops the wave it leaves empty", () => 
 test("a refusal code reads its own locale key", () => {
   expect(lotRefusalKey("lot_directive")).toBe("roadmap.lot.refused.lot_directive");
   expect(lotRefusalKey("branches_awaiting")).toBe("roadmap.lot.refused.branches_awaiting");
+  expect(lotRefusalKey("lot_quarantined")).toBe("roadmap.lot.refused.lot_quarantined");
 });
 
 function branches(over: Partial<NonNullable<RoadmapLotState["branches"]>> = {}): NonNullable<RoadmapLotState["branches"]> {
@@ -233,6 +250,8 @@ test.each<[string, string, string, RoadmapLotState["branches"]]>([
   ["no foreign execution", "none", "none", branches({ foreign: [], foreign_total: 0 })],
   ["more foreign executions than listed", "truncated", "truncated", branches({ foreign_total: 33 })],
   ["an execution awaiting its facts", "awaiting", "awaiting", branches(awaiting)],
+  ["a quarantine over awaiting and unconfirmed executions", "quarantined", "quarantined", branches({ ...awaiting, quarantined: true })],
+  ["a quarantine over confirmed branches", "quarantined", "quarantined", branches({ confirmed: true, quarantined: true })],
   ["an execution awaiting its facts beside confirmed ones", "awaiting", "awaiting", branches({ ...awaiting, confirmed: true })],
 ])("a lot with %s offers %s in the Deck and %s on a remote client", (_name, deck, remote, told) => {
   expect([lotBranchView(told, false), lotBranchView(told, true)] as string[]).toEqual([deck, remote]);

@@ -105,6 +105,7 @@ const EXPECTED_PROJECT_KEY_TABLES = [
   "roadmap_lot_fact_cites",
   "roadmap_lot_fact_heads",
   "roadmap_lot_facts",
+  "roadmap_lot_origin_quarantine",
   "roadmap_lot_participants",
   "roadmap_lot_pending_resolutions",
   "roadmap_lot_resolutions",
@@ -251,6 +252,11 @@ test("the offline lot tables are lowered with the others", () => {
     "INSERT INTO roadmap_lot_branch_confirmations (project_key, lot_id, digest, operator_id, confirmed_at) VALUES (?, 'lot', 'digest', 'op1', 'then')",
     [mixed]
   );
+  db.run(
+    `INSERT INTO roadmap_lot_origin_quarantine (project_key, lot_id, execution_ref, held_origin, other_origin, source, refusals, seen_at)
+     VALUES (?, 'lot', 'run', 'one', 'two', 'pull', 1, 'then')`,
+    [mixed]
+  );
 
   expect(migrateAll(db, true).status).toBe("written");
 
@@ -263,6 +269,7 @@ test("the offline lot tables are lowered with the others", () => {
     "roadmap_lot_resolutions",
     "roadmap_lot_sync_state",
     "roadmap_lot_facts",
+    "roadmap_lot_origin_quarantine",
     "roadmap_lot_tombstones",
     "roadmap_sync_conflicts",
     "roadmap_sync_conflict_lots",

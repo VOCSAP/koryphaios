@@ -4,7 +4,7 @@ import { useT } from '../i18n'
 import { AmphoraGauge, GLYPHS, PithosGlyph } from './icons'
 import { sessionRemainingFraction, usageTone } from '@shared/usage'
 import { sumDirty } from '@shared/worktree-count'
-import { conflictBadge, conflictReading, lotFactsText } from '@shared/status-banner'
+import { conflictBadge, conflictReading, lotFactsText, lotQuarantineText } from '@shared/status-banner'
 import type { DeckView } from '@shared/types'
 
 const VIEWS: { id: DeckView; key: string }[] = [
@@ -88,9 +88,9 @@ export function NavRail(): React.JSX.Element {
   // carries a red dot, so the outage stays visible even once the top banner
   // is dismissed (the dot clears on its own when the broker comes back).
   const brokerStatus = useDeck((s) => s.brokerStatus)
-  // Stuck lot facts leave the same dot; an outage takes it over.
+  // A quarantined lot or stuck lot facts leave the same dot; an outage takes it over.
   const syncStatus = useDeck((s) => s.roadmapSync.status)
-  const lotFacts = lotFactsText(syncStatus)
+  const lotDot = lotQuarantineText(syncStatus) ?? lotFactsText(syncStatus)
 
   const remote = useDeck((s) => s.remote)
   const usageOpen = useDeck((s) => s.usageOpen)
@@ -223,8 +223,8 @@ export function NavRail(): React.JSX.Element {
                 time: new Date(brokerStatus.since).toLocaleTimeString()
               })}
             />
-          ) : lotFacts ? (
-            <span className="nav-rail-offline-dot" title={t(lotFacts.key, { count: lotFacts.count })} />
+          ) : lotDot ? (
+            <span className="nav-rail-offline-dot" title={t(lotDot.key, { count: lotDot.count })} />
           ) : null}
         </span>
         <span className="nav-rail-label">{t('nav.inbox')}</span>

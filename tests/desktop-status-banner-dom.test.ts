@@ -603,6 +603,46 @@ test("the rail keeps a dot while lot facts are stuck, and none once the counts a
   expect(await mountRail()).toEqual([]);
 });
 
+const QUARANTINE_SENTENCES = { ...FACT_SENTENCES, "banner.lotQuarantined": "quarantined {count}", "banner.lotPushRefused": "push refused {count}" };
+
+function reportQuarantine(sources: ("pull" | "push-refused")[], lot_blocked_facts?: number, lot = "lot"): void {
+  const lots = sources.map((source, i) => ({ project_key: "own", lot_id: `${lot}-${i}`, source }));
+  const lot_quarantine = lots.length > 0 ? { total: lots.length, lots } : undefined;
+  act(() => fakeUseDeck.setState({ roadmapSync: { status: { mode: "local", lot_quarantine, lot_blocked_facts }, conflicts: [] } }));
+}
+
+test("the quarantine banner is amber with a single Dismiss, which holds until a lot or where it was seen moves", () => {
+  fakeUseDeck.setState({ dict: QUARANTINE_SENTENCES });
+  reportQuarantine(["push-refused"], 2);
+  mountBanner();
+  expect(bannerLine()).toEndWith("push refused 1");
+  expect(container.querySelector(".status-banner")?.className).toContain("status-banner-warn");
+  expect([...container.querySelectorAll(".status-banner button")].map((b) => b.textContent)).toEqual(["banner.dismiss"]);
+
+  act(() => bannerButton("banner.dismiss").click());
+  expect(bannerLine()).toEndWith("blocked 2");
+  reportQuarantine(["push-refused"], 2);
+  expect(bannerLine()).toEndWith("blocked 2");
+
+  reportQuarantine(["pull"], 2);
+  expect(bannerLine()).toEndWith("quarantined 1");
+  act(() => bannerButton("banner.dismiss").click());
+  reportQuarantine([]);
+  reportQuarantine(["pull"]);
+  expect(bannerLine()).toEndWith("quarantined 1");
+
+  act(() => bannerButton("banner.dismiss").click());
+  expect(bannerLine()).toBeNull();
+  reportQuarantine(["pull"], undefined, "another");
+  expect(bannerLine()).toEndWith("quarantined 1");
+});
+
+test("the rail keeps a dot for a quarantined lot, over stuck lot facts", async () => {
+  fakeUseDeck.setState({ dict: QUARANTINE_SENTENCES });
+  reportQuarantine(["pull", "pull"], 4);
+  expect(await mountRail()).toEqual(["quarantined 2"]);
+});
+
 test("an unreachable broker takes the rail dot over stuck lot facts", async () => {
   fakeUseDeck.setState({ dict: { ...FACT_SENTENCES, "banner.brokerDown": "down" }, brokerStatus: { up: false, since: 0, lastError: null } });
   reportFacts({ lot_blocked_facts: 4 });

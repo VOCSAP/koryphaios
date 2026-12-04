@@ -57,6 +57,8 @@ import type {
   RoadmapLotDoneElsewhere,
   RoadmapLotForeignBranch,
   RoadmapLotOfflineView,
+  RoadmapLotQuarantineSource,
+  RoadmapLotQuarantineStatus,
   RoadmapLotState,
   RoadmapQueueOutboxRefusal,
   RoadmapQuery,
@@ -675,7 +677,8 @@ const ATOMIC_REFUSALS: readonly AtomicDispatchRefusal[] = [
   'lot_execution_controller',
   'lot_execution_stale',
   'lot_execution_replica',
-  'lot_execution_concurrent'
+  'lot_execution_concurrent',
+  'lot_quarantined'
 ]
 
 function atomicOutcome(raw: Record<string, unknown>, operationId: string, memberIds: string[]): AtomicDispatchOutcome | null {
@@ -893,7 +896,8 @@ const LOT_BRANCH_FIELDS: ReadonlySet<string> = new Set([
   'foreign_total',
   'digest',
   'confirmed',
-  'suspended'
+  'suspended',
+  'quarantined'
 ])
 
 /** An unknown field is marked, never rejected: the watcher and every send read this same state. */
@@ -910,7 +914,8 @@ function lotBranches(raw: unknown): RoadmapLotBranches | null {
     typeof b.digest !== 'string' ||
     !LOT_BRANCH_DIGEST.test(b.digest) ||
     typeof b.confirmed !== 'boolean' ||
-    typeof b.suspended !== 'boolean'
+    typeof b.suspended !== 'boolean' ||
+    (b.quarantined !== undefined && b.quarantined !== true)
   ) {
     return null
   }
@@ -924,6 +929,7 @@ function lotBranches(raw: unknown): RoadmapLotBranches | null {
     digest: b.digest,
     confirmed: b.confirmed,
     suspended: b.suspended,
+    ...(b.quarantined === true ? { quarantined: true as const } : {}),
     ...(Object.keys(b).every((field) => LOT_BRANCH_FIELDS.has(field)) ? {} : { unread_fields: true as const })
   }
 }
@@ -1531,12 +1537,21 @@ const isConflictId = (v: unknown): v is string => typeof v === 'string' && isId(
 const isMutationId = (v: unknown): v is string => typeof v === 'string' && QUEUE_MUTATION_ID_REGEX.test(v)
 const isProjectKey = (v: unknown): v is string => typeof v === 'string' && validateProjectKey(v).ok && !projectKeyCaseRefusal(v)
 
+const QUARANTINE_SOURCES = {
+  pull: true,
+  'push-refused': true,
+  startup: true
+} satisfies Record<RoadmapLotQuarantineSource, true>
+
+type CoreLotQuarantine = NonNullable<CoreSyncStatus['lot_quarantine']>
+
 // The web project cannot compile the core types, so the Deck mirrors them: these fail once a field differs.
 type SameShape<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false
 type Proven<T extends true> = T
 export type LotStatusMirrorsCore = [
   Proven<SameShape<Omit<RoadmapLotOfflineView, 'blocked_total' | 'conflicts_total' | 'resolutions_total'>, RoadmapLotOfflineStatus>>,
-  Proven<SameShape<Exclude<RoadmapSyncStatus['lot_conflicts'], 'unreadable' | undefined>, CoreLotConflictCounts>>
+  Proven<SameShape<Exclude<RoadmapSyncStatus['lot_conflicts'], 'unreadable' | undefined>, CoreLotConflictCounts>>,
+  Proven<SameShape<RoadmapLotQuarantineStatus, CoreLotQuarantine>>
 ]
 
 function blockedMutation(b: Record<string, unknown>): RoadmapLotOfflineStatus['blocked'][number] | null {
@@ -1590,12 +1605,23 @@ function lotConflictCounts(o: Record<string, unknown>): CoreLotConflictCounts | 
   return isCount(open_shape, 0) && isCount(open_fact, 0) && isCount(refused, 0) ? { open_shape, open_fact, refused } : null
 }
 
+const quarantinedLot = (q: Record<string, unknown>): RoadmapLotQuarantineStatus['lots'][number] | null =>
+  isProjectKey(q.project_key) && isId(q.lot_id) && isListed(QUARANTINE_SOURCES, q.source)
+    ? { project_key: q.project_key, lot_id: q.lot_id, source: q.source }
+    : null
+
+function lotQuarantine(o: Record<string, unknown>): RoadmapLotQuarantineStatus | null {
+  const lots = wholeList(o.lots, quarantinedLot)
+  if (!lots || !isCount(o.total, 1) || o.total < lots.length) return null
+  return { total: o.total, lots: lots.slice(0, LOT_STATUS_LIST_MAX) }
+}
+
 // Told once per field until it reads again: the status is polled for as long as the Deck runs.
 const unreadableLotStatus = new Set<string>()
 
 /** Absent stays absent, and a value that is served but not understood says so. */
 function lotStatusField<T>(
-  field: 'lot_conflicts' | 'lot_offline',
+  field: 'lot_conflicts' | 'lot_offline' | 'lot_quarantine',
   raw: unknown,
   read: (o: Record<string, unknown>) => T | null,
   route: string
@@ -1648,6 +1674,7 @@ export function sanitizeSyncStatus(raw: unknown, route = '/roadmap/sync/status')
     lot_unreadable_facts: factCount(r.lot_unreadable_facts),
     lot_conflicts: lotStatusField('lot_conflicts', r.lot_conflicts, lotConflictCounts, route),
     lot_offline: lotStatusField('lot_offline', r.lot_offline, lotOfflineView, route),
+    lot_quarantine: lotStatusField('lot_quarantine', r.lot_quarantine, lotQuarantine, route),
     queue_replaced: counter(r.queue_replaced),
     queue_outbox: queueOutbox(r.queue_outbox),
     locks: lockCounts(r.locks)

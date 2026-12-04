@@ -1,7 +1,7 @@
 // The banner strip renders one state, so its priority must preserve the operator's next action.
 
 import { expect, test } from "bun:test";
-import { bannerKind, conflictBadge, conflictReading, knownLotConflicts, lotFactsKey, lotFactsText, replicaOfflineTextKey } from "../desktop/src/shared/status-banner.ts";
+import { bannerKind, conflictBadge, conflictReading, knownLotConflicts, lotFactsKey, lotFactsText, lotQuarantineKey, lotQuarantineText, replicaOfflineTextKey } from "../desktop/src/shared/status-banner.ts";
 import type { RoadmapLotOfflineView, RoadmapSyncEvent, RoadmapSyncStatus } from "../desktop/src/shared/types.ts";
 
 const LOCAL: RoadmapSyncStatus = { mode: "local" };
@@ -60,6 +60,48 @@ test("the lot fact state is keyed by both counts and told by the unreadable one 
     key: "banner.lotFactsUnreadable",
     count: 5,
   });
+});
+
+const quarantined = (...sources: ("pull" | "push-refused" | "startup")[]): RoadmapSyncStatus => ({
+  mode: "replica",
+  online: true,
+  lot_quarantine: { total: sources.length, lots: sources.map((source, i) => ({ project_key: "own", lot_id: `lot-${i}`, source })) },
+});
+const QUARANTINE_AND_FACTS: RoadmapSyncStatus = { ...quarantined("push-refused"), lot_blocked_facts: 1 };
+
+test.each<[string, Parameters<typeof input>[0], string | null]>([
+  ["conflicts", { conflicts: 1, status: QUARANTINE_AND_FACTS }, "conflicts"],
+  ["refused pushes", { status: { ...QUARANTINE_AND_FACTS, refused: 1 } }, "refused"],
+  ["stuck lot facts", { status: QUARANTINE_AND_FACTS }, "lot-quarantine"],
+  ["a dismissal, which uncovers the stuck facts", { status: QUARANTINE_AND_FACTS, lotQuarantineDismissed: true }, "lot-facts-stuck"],
+  ["degraded operator trust", { operatorTrust: "unreachable", status: quarantined("pull") }, "lot-quarantine"],
+  ["a stopped broker", { brokerManualStop: true, status: quarantined("pull") }, "broker-stopped"],
+  ["an unreadable value", { status: { mode: "local", lot_quarantine: "unreadable" } }, null],
+])("a quarantined lot against %s", (_name, over, kind) => {
+  expect(bannerKind(input(over)) as string | null).toBe(kind);
+});
+
+test.each<[string, RoadmapSyncStatus, { key: string; count: number } | null]>([
+  ["nothing told", LOCAL, null],
+  ["a pulled lot", quarantined("pull"), { key: "banner.lotQuarantined", count: 1 }],
+  ["a lot found at startup beside a refused push", quarantined("startup", "push-refused"), { key: "banner.lotQuarantined", count: 1 }],
+  ["refused pushes alone", quarantined("push-refused", "push-refused"), { key: "banner.lotPushRefused", count: 2 }],
+  [
+    "lots past the cut of the list",
+    { mode: "local", lot_quarantine: { total: 9, lots: [{ project_key: "own", lot_id: "lot-0", source: "push-refused" }] } },
+    { key: "banner.lotQuarantined", count: 8 },
+  ],
+])("the quarantine sentence of %s", (_name, status, text) => {
+  expect(lotQuarantineText(status)).toEqual(text);
+});
+
+test("a quarantine dismissal holds for the lots told and where each was seen", () => {
+  const keys = [quarantined("push-refused"), quarantined("pull"), quarantined("push-refused", "pull")].map(lotQuarantineKey);
+  expect(new Set(keys).size).toBe(3);
+  expect(lotQuarantineKey(quarantined("pull"))).toBe(keys[1]!);
+  const another: RoadmapSyncStatus = { mode: "local", lot_quarantine: { total: 1, lots: [{ project_key: "own", lot_id: "lot-9", source: "pull" }] } };
+  expect(lotQuarantineKey(another)).not.toBe(keys[1]!);
+  expect(lotQuarantineKey(LOCAL)).toBeNull();
 });
 
 const OFFLINE: RoadmapLotOfflineView = {

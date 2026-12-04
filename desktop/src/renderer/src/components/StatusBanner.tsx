@@ -1,5 +1,13 @@
 import { useEffect, useState } from 'react'
-import { bannerKind, conflictReading, lotFactsKey, lotFactsText, replicaOfflineTextKey } from '@shared/status-banner'
+import {
+  bannerKind,
+  conflictReading,
+  lotFactsKey,
+  lotFactsText,
+  lotQuarantineKey,
+  lotQuarantineText,
+  replicaOfflineTextKey
+} from '@shared/status-banner'
 import { errorText, roadmapConflictCount, useDeck } from '../store'
 import { useT } from '../i18n'
 import { GLYPH_BADGES } from './icons'
@@ -43,6 +51,11 @@ export function StatusBanner(): React.JSX.Element | null {
   useEffect(() => {
     setHiddenFacts((hidden) => (hidden === factsKey ? hidden : null))
   }, [factsKey])
+  const quarantineKey = lotQuarantineKey(sync)
+  const [hiddenQuarantine, setHiddenQuarantine] = useState<string | null>(null)
+  useEffect(() => {
+    setHiddenQuarantine((hidden) => (hidden === quarantineKey ? hidden : null))
+  }, [quarantineKey])
 
   const startBroker = async (): Promise<void> => {
     setBrokerStarting(true)
@@ -70,7 +83,8 @@ export function StatusBanner(): React.JSX.Element | null {
     reading,
     status: sync,
     hostRoadmapMcp,
-    lotFactsDismissed: factsKey !== null && hiddenFacts === factsKey
+    lotFactsDismissed: factsKey !== null && hiddenFacts === factsKey,
+    lotQuarantineDismissed: quarantineKey !== null && hiddenQuarantine === quarantineKey
   })
 
   // The operator's own choice, so the amber of a state only they can move, not
@@ -210,15 +224,20 @@ export function StatusBanner(): React.JSX.Element | null {
     )
   }
 
-  const factsText = kind === 'lot-facts-stuck' ? lotFactsText(sync) : null
-  if (factsText) {
-    const sentence = t(factsText.key, { count: factsText.count })
+  const lotText =
+    kind === 'lot-quarantine' ? lotQuarantineText(sync) : kind === 'lot-facts-stuck' ? lotFactsText(sync) : null
+  if (lotText) {
+    const sentence = t(lotText.key, { count: lotText.count })
     return (
       <div className="status-banner status-banner-warn" role="status">
         <span className="status-banner-text" title={sentence}>
           {GLYPH_BADGES.warning} {sentence}
         </span>
-        <button type="button" className="status-banner-action" onClick={() => setHiddenFacts(factsKey)}>
+        <button
+          type="button"
+          className="status-banner-action"
+          onClick={() => (kind === 'lot-quarantine' ? setHiddenQuarantine(quarantineKey) : setHiddenFacts(factsKey))}
+        >
           {t('banner.dismiss')}
         </button>
       </div>

@@ -63,21 +63,23 @@ export function lotGates(input: {
   const exec = lotExec(state, leadPeerIds)
   const own = state?.execution?.own ?? false
   const foreign = exec === 'other' || (exec === 'interrupted' && !own)
+  const takesWork = writable && hasLead && !state?.branches?.quarantined
   return {
     order: writable && !foreign,
-    dispatch: writable && hasLead && (exec === 'none' || exec === 'here'),
-    resume: writable && hasLead && exec === 'interrupted' && own,
+    dispatch: takesWork && (exec === 'none' || exec === 'here'),
+    resume: takesWork && exec === 'interrupted' && own,
     closeExecution: writable && own && (exec === 'here' || exec === 'interrupted'),
     deleteLot: writable && !foreign,
     removeSend: (send) => writable && send.own && !foreign
   }
 }
 
-export type LotBranchView = 'none' | 'awaiting' | 'truncated' | 'remote' | 'confirm'
+export type LotBranchView = 'none' | 'quarantined' | 'awaiting' | 'truncated' | 'remote' | 'confirm'
 
 /** A foreign execution left unconfirmed holds the next send or start back, whether or not the lot reads suspended. */
 export function lotBranchView(branches: RoadmapLotBranches | undefined, remote: boolean): LotBranchView {
   if (!branches) return 'none'
+  if (branches.quarantined) return 'quarantined'
   if (branches.awaiting_total > 0) return 'awaiting'
   if (branches.confirmed || branches.foreign_total === 0) return 'none'
   if (branches.foreign_total > branches.foreign.length) return 'truncated'
@@ -155,6 +157,7 @@ const REFUSAL_KEYS: Record<LotGestureCode, string> = {
   lot_execution_concurrent: 'roadmap.lot.refused.lot_execution_concurrent',
   lot_frontier_too_wide: 'roadmap.lot.refused.lot_frontier_too_wide',
   lot_broker_mismatch: 'roadmap.lot.refused.lot_broker_mismatch',
+  lot_quarantined: 'roadmap.lot.refused.lot_quarantined',
   no_lead: 'roadmap.lot.refused.no_lead',
   branches_truncated: 'roadmap.lot.refused.branches_truncated',
   branches_unread: 'roadmap.lot.refused.branches_unread',

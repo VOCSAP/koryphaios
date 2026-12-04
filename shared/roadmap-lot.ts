@@ -90,7 +90,9 @@ export type RoadmapLotRefusalCode =
   | "lot_open_send"
   | "lot_execution_open_sends"
   | "lot_frontier_too_wide"
-  | "lot_broker_mismatch";
+  | "lot_broker_mismatch"
+  /** One execution of the lot is claimed under two origins: no send, start, resume or branch confirmation. */
+  | "lot_quarantined";
 
 /** Rename and close take an operator-signed body naming a lot other than the default one. */
 export interface RoadmapLotRenameRequest extends RoadmapLotAuthorFields {
@@ -215,8 +217,10 @@ export interface RoadmapLotBranches {
   /** What a confirmation signs: the whole foreign list, past what an answer carries, and the lot's plan. */
   digest: string;
   confirmed: boolean;
-  /** No send of the lot goes: concurrent executions the operator has not confirmed, or one awaiting. */
+  /** No send of the lot goes: concurrent executions the operator has not confirmed, one awaiting, or a quarantine. */
   suspended: boolean;
+  /** An execution of the lot is claimed under two origins, which no confirmation lifts. Absent otherwise. */
+  quarantined?: true;
 }
 
 /** A card of a lot still open here that the upstream of this replica holds closed. */

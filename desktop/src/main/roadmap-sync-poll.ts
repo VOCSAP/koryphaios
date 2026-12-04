@@ -85,23 +85,28 @@ function isolatedRead<T>(report: (error: unknown) => void, redirected: () => voi
   }
 }
 
-/** The replica's lot status covers every project: only the open one's entries leave this process. */
+/** The lot lists of a status cover every project: only the open one's entries leave this process. */
 function ownLotStatus(status: RoadmapSyncStatus, project: () => string): RoadmapSyncStatus {
-  const offline = status.lot_offline
-  if (typeof offline !== 'object') return status
+  const { lot_offline: offline, lot_quarantine: quarantine } = status
+  if (typeof offline !== 'object' && typeof quarantine !== 'object') return status
   const key = project()
   const own = <T extends { project_key: string }>(list: T[], total: number): [T[], number] => {
     const kept = list.filter((entry) => entry.project_key === key)
     // Entries past the cut may be this project's, so they stay in the total.
     return [kept, kept.length + total - list.length]
   }
-  const [blocked, blocked_total] = own(offline.blocked, offline.blocked_total)
-  const [conflicts, conflicts_total] = own(offline.conflicts, offline.conflicts_total)
-  const [resolutions, resolutions_total] = own(offline.resolutions, offline.resolutions_total)
-  return {
-    ...status,
-    lot_offline: { sharing: offline.sharing, blocked, blocked_total, conflicts, conflicts_total, resolutions, resolutions_total }
+  const told = { ...status }
+  if (typeof offline === 'object') {
+    const [blocked, blocked_total] = own(offline.blocked, offline.blocked_total)
+    const [conflicts, conflicts_total] = own(offline.conflicts, offline.conflicts_total)
+    const [resolutions, resolutions_total] = own(offline.resolutions, offline.resolutions_total)
+    told.lot_offline = { sharing: offline.sharing, blocked, blocked_total, conflicts, conflicts_total, resolutions, resolutions_total }
   }
+  if (typeof quarantine === 'object') {
+    const [lots, total] = own(quarantine.lots, quarantine.total)
+    told.lot_quarantine = total > 0 ? { total, lots } : undefined
+  }
+  return told
 }
 
 export interface RoadmapSyncCurrent {
@@ -157,7 +162,7 @@ function roadmapSyncSignature({ status, conflicts, conflicts_stale, lot_list }: 
   const rows = conflicts
     .map((c) => `${c.local.id}:${c.remote.content_rev}:${c.local.updated_at}`)
     .join(',')
-  const lots = JSON.stringify([status.lot_conflicts, status.lot_offline, conflicts_stale, lot_list])
+  const lots = JSON.stringify([status.lot_conflicts, status.lot_offline, status.lot_quarantine, conflicts_stale, lot_list])
   return `${health}#${rows}#${lots}`
 }
 

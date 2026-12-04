@@ -758,6 +758,7 @@ test.each<[string, Partial<Branches>, boolean, string]>([
   ["an execution awaiting its facts", { awaiting: ["run-c"], awaiting_total: 1 }, false, "Waiting on facts (1)"],
   ["more foreign executions than the broker lists", { foreign_total: 40 }, false, "Too many to confirm (40)"],
   ["an unconfirmed execution, on a remote client", {}, true, "Confirm in the Deck (1)"],
+  ["a quarantine over an unconfirmed execution", { quarantined: true }, false, "Quarantined"],
 ])("a lot with %s says so and offers no confirmation", async (_name, told, remote, chip) => {
   fakeUseDeck.setState({ remote });
   await openBranchLot(en, branches(told));

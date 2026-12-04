@@ -1974,6 +1974,215 @@ describe("dispatching a named lot", () => {
         expect(await branchesOf(s)).toMatchObject({ confirmed: true, suspended: false });
       });
 
+      const quarantined = (project: string, lotId: string, ref: string, source: string) =>
+        `INSERT INTO roadmap_lot_origin_quarantine
+           (project_key, lot_id, execution_ref, held_origin, other_origin, source, refusals, seen_at)
+         VALUES ('${project}', '${lotId}', '${ref}', 'origin-held', 'origin-other', '${source}', 1, 'then')`;
+
+      test.each(["pull", "startup"])(
+        "a lot quarantined by a %s collision takes no wave, start, resume or confirmation, and still removes a send and closes",
+        async (source) => {
+          const s = await started();
+          expect((await send(s, 1, 1)).body.delivery).toBe("sent");
+          const ref = refs(s)[0]![2]!;
+          // The stored facts hold the execution of this broker under a second origin.
+          writeDb(foreignStart(s, `claims-ours-${source}`, { ref }), quarantined(s.project, s.lot.lotId, ref, source));
+          const view = await branchesOf(s);
+          expect(view).toMatchObject({ quarantined: true, suspended: true });
+
+          await expectRefused([["a send of a quarantined lot", () => send(s, 0, 1, assignTo(s.lead)), "lot_quarantined"]]);
+          const confirmed = await confirmBranch(s, view.digest);
+          expect([confirmed.status, confirmed.body.code]).toEqual([409, "lot_quarantined"]);
+          expect(await branchesOf(s)).toMatchObject({ quarantined: true, suspended: true });
+          await ok(removeSend(s, 1, 1));
+
+          endRun(s.run);
+          expect((await stateOf(s)).execution?.state, "the interruption writes its fact").toBe("interrupted");
+          const next = await nextWindow(s);
+          const resumed = await route("resume", resumeBody(s, next.lead, next.run, 1));
+          expect([resumed.status, resumed.body.code]).toEqual([409, "lot_quarantined"]);
+          const again = { ...s, run: next.run, lead: next.lead };
+          await ok(close(again, 1, { confirm_card_ids: [s.lot.ids[0]] }));
+          writeDb(`UPDATE roadmap_items SET queue = 1 WHERE id = '${s.lot.ids[0]}'`);
+          const restart = { lot: { lot_id: s.lot.lotId, epoch: null, closed_epoch: 1 } };
+          await expectRefused([["a start of a quarantined lot", () => send(again, 0, null, restart), "lot_quarantined"]]);
+
+          expect(written(s).filter((fact) => fact.origin_broker_id === brokerId).map((fact) => fact.kind)).toEqual(
+            ["start", "send", "send", "settle", "interrupt", "settle", "close"]
+          );
+
+          await lotRoute(s, "close", { lot_id: s.lot.lotId });
+          writeDb(
+            `UPDATE roadmap_lots SET closed_at = '2000-01-01T00:00:00.000Z' WHERE project_key = '${s.project}' AND id = '${s.lot.lotId}'`
+          );
+          expect((await get(`${broker.url}/admin/purge-messages`)).status).toBe(200);
+          expect(readDb("SELECT id FROM roadmap_lots WHERE id = ?", s.lot.lotId), "the closed lot is purged").toEqual([]);
+          expect(
+            readDb("SELECT execution_ref, source FROM roadmap_lot_origin_quarantine WHERE project_key = ?", s.project),
+            "closing and purging a lot keeps its quarantine"
+          ).toEqual([{ execution_ref: ref, source }]);
+        }
+      );
+
+      test("a closed or purged lot of one project hides no quarantined lot of the same id in another", async () => {
+        const of = (name: string) => `github.com/000/twin-${name}`;
+        const [shared, gone] = [crypto.randomUUID(), crypto.randomUUID()];
+        const lotRow = (project: string, closedAt: string) =>
+          `INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at)
+           VALUES ('${project}', '${shared}', 'lot', 'deck', '2026-01-01T00:00:00.000Z', ${closedAt})`;
+        writeDb(
+          lotRow(of("closed"), "'2026-02-01T00:00:00.000Z'"),
+          lotRow(of("open"), "NULL"),
+          `INSERT INTO roadmap_lot_tombstones (project_key, lot_id, closed_at, final_queue_rev, deleted_at, seq)
+           VALUES ('${of("purged")}', '${gone}', 'then', 0, 'then', (SELECT COALESCE(MAX(seq), 0) + 1 FROM roadmap_lot_tombstones))`,
+          quarantined(of("closed"), shared, "run-twin", "pull"),
+          quarantined(of("open"), shared, "run-twin", "pull"),
+          quarantined(of("purged"), gone, "run-twin", "pull"),
+          quarantined(of("unknown"), gone, "run-twin", "pull")
+        );
+        try {
+          const { body } = await post<{ lot_quarantine: { lots: { project_key: string }[] } }>(`${broker.url}/roadmap/sync/status`, {});
+
+          const listed = body.lot_quarantine.lots.map((lot) => lot.project_key).filter((project) => project.startsWith(of("")));
+          expect(listed).toEqual([of("open"), of("unknown")]);
+        } finally {
+          writeDb(
+            ...["roadmap_lot_origin_quarantine", "roadmap_lots", "roadmap_lot_tombstones"].map(
+              (table) => `DELETE FROM ${table} WHERE project_key LIKE '${of("")}%'`
+            )
+          );
+        }
+      });
+
+      test("the sync status leaves a closed lot out, purged or not, while its quarantine stays stored", async () => {
+        const shared = broker;
+        const alone = await offlineBroker();
+        try {
+          await use(alone);
+          const s = await started();
+          const other = await createNamedLot(broker, s.project, "also-quarantined", [{ title: "third" }]);
+          writeDb(
+            quarantined(s.project, s.lot.lotId, refs(s)[0]![2]!, "pull"),
+            quarantined(s.project, other.lotId, "run-other", "startup")
+          );
+          const shown = async () => {
+            const { body } = await post<{ lot_quarantine?: { total: number; lots: { lot_id: string }[] } }>(
+              `${broker.url}/roadmap/sync/status`,
+              {}
+            );
+            return "lot_quarantine" in body ? [body.lot_quarantine!.total, body.lot_quarantine!.lots.map((lot) => lot.lot_id)] : null;
+          };
+          const both = [2, [s.lot.lotId, other.lotId].sort()];
+          expect(await shown()).toEqual(both);
+
+          await ok(close(s, 1, { confirm_card_ids: [s.lot.ids[0]] }));
+          expect(await shown(), "a closed execution leaves its open lot listed").toEqual(both);
+          await lotRoute(s, "close", { lot_id: s.lot.lotId });
+          expect(await shown()).toEqual([1, [other.lotId]]);
+          await lotRoute(s, "close", { lot_id: other.lotId });
+          expect(await shown(), "no open lot quarantined, no field").toBeNull();
+
+          writeDb("UPDATE roadmap_lots SET closed_at = '2000-01-01T00:00:00.000Z' WHERE closed_at IS NOT NULL");
+          expect((await get(`${broker.url}/admin/purge-messages`)).status).toBe(200);
+          expect(readDb("SELECT id FROM roadmap_lots"), "both lots are purged").toEqual([]);
+          expect(await shown(), "a purged lot stays out").toBeNull();
+          expect(readDb("SELECT lot_id FROM roadmap_lot_origin_quarantine")).toHaveLength(2);
+        } finally {
+          await stopBroker(alone);
+          await use(shared);
+        }
+      }, 40_000);
+
+      test("a push refused against an execution of this broker leaves its lot taking sends, a restart included", async () => {
+        const shared = broker;
+        const bearer = crypto.randomUUID();
+        const first = await offlineBroker();
+        const others: TestBroker[] = [];
+        const restarted = async (previous: TestBroker, env: Record<string, string> = {}) => {
+          previous.proc.kill();
+          await previous.proc.exited;
+          const next = await offlineBroker({ ...env, CLAUDE_PEERS_DB: first.dbPath });
+          others.push(next);
+          return next;
+        };
+        try {
+          await use(first);
+          const s = await started();
+          const rival = {
+            fact_id: "rival-of-a-live-run",
+            origin_broker_id: ELSEWHERE,
+            project_key: s.project,
+            lot_id: s.lot.lotId,
+            execution_ref: refs(s)[0]![2]!,
+            kind: "close",
+            parents: [],
+            payload: {},
+          };
+          const upstream = await restarted(first, { CLAUDE_PEERS_BROKER_TOKEN: bearer });
+          const pushed = await fetch(`${upstream.url}/roadmap/sync/push`, {
+            method: "POST",
+            headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+            body: JSON.stringify({ replica_id: "rival-replica-01", facts: [rival] }),
+          });
+          expect([pushed.status, ((await pushed.json()) as { code?: string }).code]).toEqual([400, "lot_fact_origin"]);
+          await use({ ...(await restarted(upstream)), dbPath: first.dbPath });
+
+          const sent = await send(s, 1, 1);
+
+          expect(sent.body.delivery, JSON.stringify(sent.body)).toBe("sent");
+          expect(await branchesOf(s)).not.toHaveProperty("quarantined");
+          expect(readDb("SELECT source FROM roadmap_lot_origin_quarantine")).toEqual([{ source: "push-refused" }]);
+        } finally {
+          for (const other of others) await stopBroker(other);
+          await stopBroker(first);
+          await use(shared);
+        }
+      }, 40_000);
+
+      test("a refused push suspends nothing, and a collision of another lot or project does not reach this one", async () => {
+        const s = await started();
+        writeDb(
+          quarantined(s.project, s.lot.lotId, "run-refused", "push-refused"),
+          quarantined(s.project, "another-lot", "run-other", "pull"),
+          quarantined("github.com/vocsap/another", s.lot.lotId, "run-abroad", "pull")
+        );
+
+        const sent = await send(s, 1, 1);
+
+        expect(sent.body.delivery, JSON.stringify(sent.body)).toBe("sent");
+        expect(await branchesOf(s)).toMatchObject({ suspended: false });
+        expect(await branchesOf(s)).not.toHaveProperty("quarantined");
+      });
+
+      test("the sync status counts every quarantined lot and names the first 256, a suspending source before a refused push", async () => {
+        const project = "github.com/000/quarantine-cap";
+        const lot = (n: number) => `cap-lot-${String(n).padStart(3, "0")}`;
+        writeDb(
+          "BEGIN",
+          ...Array.from({ length: 257 }, (_, n) => quarantined(project, lot(n), "run-one", "push-refused")),
+          quarantined(project, lot(0), "run-two", "pull"),
+          quarantined(project, lot(1), "run-two", "startup"),
+          "COMMIT"
+        );
+        try {
+          const status = (await post<{ lot_quarantine: { total: number; lots: { lot_id: string; source: string }[] } }>(
+            `${broker.url}/roadmap/sync/status`,
+            {}
+          )).body.lot_quarantine;
+
+          expect(status.total).toBeGreaterThanOrEqual(257);
+          expect(status.lots).toHaveLength(256);
+          expect(status.lots.slice(0, 3)).toEqual([
+            { project_key: project, lot_id: lot(0), source: "pull" },
+            { project_key: project, lot_id: lot(1), source: "startup" },
+            { project_key: project, lot_id: lot(2), source: "push-refused" },
+          ] as never);
+        } finally {
+          writeDb(`DELETE FROM roadmap_lot_origin_quarantine WHERE project_key = '${project}'`);
+        }
+      });
+
+      // Two origins of one execution: a state the push door refuses, held by a database written past it.
       const originOf = (id: string, origin: string) =>
         `UPDATE roadmap_lot_facts SET origin_broker_id = '${origin}' WHERE fact_id = '${id}'`;
 
@@ -2605,6 +2814,18 @@ describe("dispatching a named lot", () => {
           for (const origin of ["c".repeat(7), "d".repeat(65), "origin_underscore"]) {
             expect([origin, await pushed(origin)]).toEqual([origin, [400, "lot_fact_invalid"]]);
           }
+          const twin = (fact_id: string, origin_broker_id: string) => ({
+            fact_id,
+            origin_broker_id,
+            project_key: "github.com/vocsap/origin",
+            lot_id: "origin-lot",
+            execution_ref: `run-origin-8-a`,
+            kind: "close",
+            parents: [],
+            payload: {},
+          });
+          const rival = await replica("/roadmap/sync/push", { facts: [twin("run-twin-second", widest)] });
+          expect([rival.status, rival.body.code], "one execution under a second origin").toEqual([400, "lot_fact_origin"]);
 
           const db = openBrokerDb(guarded.dbPath, { readonly: true });
           try {

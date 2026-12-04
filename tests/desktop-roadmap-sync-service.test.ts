@@ -157,7 +157,42 @@ test("the lot conflict counts and the offline lot status of a broker survive, ea
 
 test("a broker that serves no lot conflict field gets none", () => {
   const status = sanitizeSyncStatus({ mode: "replica" });
-  expect([status.lot_conflicts, status.lot_offline]).toEqual([undefined, undefined]);
+  expect([status.lot_conflicts, status.lot_offline, status.lot_quarantine]).toEqual([undefined, undefined, undefined]);
+});
+
+const QUARANTINED = { project_key: LOT_PROJECT, lot_id: "lot-a", source: "pull" };
+
+test.each(["local", "upstream", "replica"])("the quarantine of a %s broker survives, every source of it", (mode) => {
+  const lots = ["startup", "pull", "push-refused"].map((source, i) => ({ ...QUARANTINED, lot_id: `lot-${i}`, source }));
+  const status = sanitizeSyncStatus({ mode, lot_quarantine: { total: 3, lots: [{ ...lots[0], extra: 1 }, ...lots.slice(1)], extra: 1 } });
+  expect(status.lot_quarantine).toStrictEqual({ total: 3, lots } as never);
+});
+
+test.each([LOT_STATUS_LIST_MAX, LOT_STATUS_LIST_MAX + 1])("a quarantine list of %i lots is cut at the bound beside its total", (count) => {
+  const lots = Array.from({ length: count }, (_, i) => ({ ...QUARANTINED, lot_id: `lot-${i}` }));
+  const status = sanitizeSyncStatus({ mode: "local", lot_quarantine: { total: count, lots } });
+  expect(status.lot_quarantine).toEqual({ total: count, lots: lots.slice(0, LOT_STATUS_LIST_MAX) } as never);
+});
+
+const quarantineWith = (over: Record<string, unknown>) => ({ total: 2, lots: [QUARANTINED, { ...QUARANTINED, ...over }] });
+
+test.each<[string, unknown]>([
+  ["null", null],
+  ["lots that are no list", { total: 1, lots: {} }],
+  ["an unknown source", quarantineWith({ source: "guessed" })],
+  ["a source naming a prototype member", quarantineWith({ source: "toString" })],
+  ["a lot id outside the grammar", quarantineWith({ lot_id: "lot a" })],
+  ["a project key in capitals", quarantineWith({ project_key: "github.com/VOCSAP/x" })],
+  ["a total of zero", { total: 0, lots: [] }],
+  ["a total under its list", { total: 1, lots: [QUARANTINED, QUARANTINED] }],
+  ["a textual total", { total: "1", lots: [QUARANTINED] }],
+  [
+    "a bad entry past the bound",
+    { total: LOT_STATUS_LIST_MAX + 1, lots: [...Array.from({ length: LOT_STATUS_LIST_MAX }, () => QUARANTINED), {}] },
+  ],
+])("a quarantine holding %s is said unreadable, never absent", (_name, lot_quarantine) => {
+  const status = sanitizeSyncStatus({ mode: "local", pending_push: 4, lot_quarantine });
+  expect([status.lot_quarantine, status.pending_push]).toEqual(["unreadable", 4]);
 });
 
 const OFFLINE_LISTS = {
@@ -1226,6 +1261,12 @@ test.each([
   const { outcome, read } = await answeredInChunks(status, notSentText, byteLength(notSentText) - 9, dispatch);
   expect(outcome).toEqual({ delivery: "unknown", operation_id: "op-1", reason });
   expect(read.cancelled).toBe(true);
+});
+
+test("an atomic dispatch refused for a quarantined lot is that refusal, never an unknown delivery", async () => {
+  const refused = { delivery: "not-sent", operation_id: "op-1", reason: "lot_quarantined", card_ids: [] };
+  const text = JSON.stringify(refused);
+  expect((await answeredInChunks(409, text, byteLength(text), dispatch)).outcome).toEqual(refused);
 });
 
 test("a body that stalls after its headers ends at the deadline, and the deadline is journalled", async () => {

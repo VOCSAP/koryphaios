@@ -100,6 +100,7 @@ describe("selection", () => {
     ["a directive in a lot wave", { sent: false, delivery: "not-sent", reason: "lot_directive" }, "toast.lotDirective", "info"],
     ["a card another session holds", { sent: false, delivery: "not-sent", reason: "card-locked" }, "toast.orderCardLocked", "info"],
     ["a lot card from a paired companion", { sent: false, delivery: "not-sent", reason: "lot_remote" }, "toast.orderNotSent", "info"],
+    ["a quarantined lot", { sent: false, delivery: "not-sent", reason: "lot_quarantined" }, "roadmap.lot.refused.lot_quarantined", "info"],
   ];
   for (const [name, result, key, level, params] of dispatchCases) {
     test(`dispatch, ${name} -> ${key} (${level})`, () => {
@@ -120,6 +121,7 @@ describe("selection", () => {
       (reason): [string, AssignResult, string, string] => [reason, { sent: false, delivery: "not-sent", reason }, "toast.orderNotSent", "info"]
     ),
     ["error", { sent: false, reason: "error" }, "toast.assignFailed", "info"],
+    ["a card of a quarantined lot", { sent: false, delivery: "not-sent", reason: "lot_quarantined" }, "roadmap.lot.refused.lot_quarantined", "info"],
   ];
   for (const [name, result, key, level] of assignCases) {
     test(`assign, ${name} -> ${key} (${level})`, () => {

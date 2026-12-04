@@ -7015,3 +7015,283 @@ test(
   },
   SLOW
 );
+
+// --- One execution claimed under two origins ---
+
+const quarantineOf = (broker: TestBroker, lot: string) =>
+  rows(
+    broker,
+    `SELECT execution_ref, held_origin, other_origin, source FROM roadmap_lot_origin_quarantine
+      WHERE lot_id = ? ORDER BY execution_ref`,
+    lot
+  );
+const forgetQuarantine = (lot: string): void => sql(replica, "DELETE FROM roadmap_lot_origin_quarantine WHERE lot_id = ?", lot);
+const quarantineEntries = async (lot: string): Promise<Answer[]> =>
+  (((await syncStatus()).lot_quarantine as Answer | undefined)?.lots ?? []).filter((entry: Answer) => entry.lot_id === lot);
+
+/** A start written straight into the upstream, whose push door refuses one claiming a held execution. */
+function storedUpstream(fact: ReturnType<typeof startFact>): number {
+  sql(
+    upstream,
+    `INSERT INTO roadmap_lot_facts (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload)
+     VALUES (?, ?, ?, ?, ?, ?, 'start', '[]', ?, ?)`,
+    fact.fact_id,
+    "0".repeat(64),
+    fact.origin_broker_id,
+    fact.project_key,
+    fact.lot_id,
+    fact.execution_ref,
+    JSON.stringify(fact.frontier),
+    JSON.stringify(fact.payload)
+  );
+  return rows<{ seq: number }>(upstream, "SELECT seq FROM roadmap_lot_facts WHERE fact_id = ?", fact.fact_id)[0]!.seq;
+}
+
+test(
+  "a pulled fact claiming a held execution under another origin is left out, its lot quarantined, and the page applies",
+  async () => {
+    const lot = upstreamLot();
+    const held = startFact(lot);
+    await upstreamFact(held);
+    await until("the replica holds the start", () => replicaHasFact(held.fact_id));
+    const rival = { ...startFact(lot), execution_ref: held.execution_ref, origin_broker_id: "broker-origin-2" };
+    const behind = startFact(lot);
+    try {
+      const rivalSeq = storedUpstream(rival);
+      storedUpstream(behind);
+      await until("the fact behind it arrives", () => replicaHasFact(behind.fact_id));
+
+      expect(replicaHasFact(rival.fact_id)).toBe(false);
+      expect(quarantineOf(replica, lot)).toEqual([
+        { execution_ref: held.execution_ref, held_origin: "broker-origin-1", other_origin: "broker-origin-2", source: "pull" },
+      ]);
+      expect(Number(meta(replica, "lot_facts_cursor"))).toBeGreaterThanOrEqual(rivalSeq);
+      expect(await quarantineEntries(lot)).toEqual([{ project_key: PK, lot_id: lot, source: "pull" }]);
+
+      sql(upstream, "UPDATE roadmap_lots SET closed_at = ?, color = NULL WHERE id = ?", CLOSED_AT, lot);
+      await until("the replica reads the closure", () => holds(replica, "roadmap_lots", "closed_at IS NOT NULL AND id", lot));
+      expect([await quarantineEntries(lot), quarantineOf(replica, lot).length], "a closed lot leaves the status, its row stays").toEqual(
+        [[], 1]
+      );
+    } finally {
+      sql(upstream, "DELETE FROM roadmap_lot_facts WHERE lot_id = ?", lot);
+      sql(replica, "DELETE FROM roadmap_lot_facts WHERE lot_id = ?", lot);
+      forgetQuarantine(lot);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a push refused after a pulled collision of the same execution leaves the lot suspended and keeps it whole here",
+  async () => {
+    holdFacts();
+    const held = waitingSend();
+    const rival = { ...startFact(held.lot), execution_ref: held.ref, origin_broker_id: "broker-origin-2" };
+    const refusals = () =>
+      rows<{ refusals: number }>(replica, "SELECT refusals FROM roadmap_lot_origin_quarantine WHERE lot_id = ?", held.lot)[0]
+        ?.refusals ?? 0;
+    try {
+      const [earlier] = seedOwnFacts(1, "send", 0, held.lot) as [string];
+      claimAndSettle(held.lot);
+      await until("the facts of the lot are written", () => ownFactsOf(held.lot).length === 3);
+      storedUpstream(rival);
+      await until("the pulled collision is recorded", () => refusals() === 1);
+      factsAnswer = null;
+      await until("the push is refused too", () => refusals() === 2);
+      await replicaPasses(3);
+
+      expect(
+        [upstreamHolds(earlier), ownFactsOf(held.lot).map((fact) => fact.shared)],
+        "the fact of another execution stays with its lot"
+      ).toEqual([false, [0, 0, 0]]);
+      expect(quarantineOf(replica, held.lot)).toEqual([
+        { execution_ref: held.ref, held_origin: meta(replica, "broker_id"), other_origin: "broker-origin-2", source: "pull" },
+      ]);
+    } finally {
+      factsAnswer = null;
+      forgetSeededFacts();
+      forgetRefusedLot(held);
+      forgetQuarantine(held.lot);
+    }
+    await replicaPasses(2);
+  },
+  SLOW
+);
+
+/** A quarantine row of the replica written as the broker would hold it, for states two gestures leave. */
+const quarantineRow = (lot: string, ref: string, source: string, pushRefused: number): void =>
+  sql(
+    replica,
+    `INSERT INTO roadmap_lot_origin_quarantine
+       (project_key, lot_id, execution_ref, held_origin, other_origin, source, push_refused, refusals, seen_at)
+     VALUES (?, ?, ?, 'origin-held', 'origin-other', ?, ?, 1, ?)`,
+    PK,
+    lot,
+    ref,
+    source,
+    pushRefused,
+    CLOSED_AT
+  );
+
+test(
+  "one execution with a refused push keeps its whole lot here, whatever another row of the lot records",
+  async () => {
+    holdFacts();
+    const held = waitingSend();
+    const own: OwnFact[] = [];
+    try {
+      seedOwnFacts(1, "send", 0, held.lot);
+      claimAndSettle(held.lot);
+      await until("the facts of the lot are written", () => ownFactsOf(held.lot).length === 3);
+      quarantineRow(held.lot, held.ref, "pull", 0);
+      quarantineRow(held.lot, `run-${randomUUID()}`, "push-refused", 1);
+      const behind = await ownFact();
+      own.push(behind);
+
+      factsAnswer = null;
+      await until("the other lot leaves", () => upstreamHolds(behind.fact));
+      await replicaPasses(3);
+
+      expect([factKinds(upstream, held.lot), ownFactsOf(held.lot).map((fact) => fact.shared)]).toEqual([[], [0, 0, 0]]);
+    } finally {
+      factsAnswer = null;
+      forgetSeededFacts();
+      forgetRefusedLot(held);
+      forgetQuarantine(held.lot);
+      for (const fact of own) forgetOwnFact(fact);
+    }
+    await replicaPasses(2);
+  },
+  SLOW
+);
+
+test(
+  "an open lot stays in the status though a tombstone of it is pulled",
+  async () => {
+    const lot = randomUUID();
+    try {
+      sql(replica, INSERT_LOT, PK, lot, null);
+      quarantineRow(lot, `run-${randomUUID()}`, "pull", 0);
+      sql(
+        upstream,
+        `INSERT INTO roadmap_lot_tombstones (project_key, lot_id, closed_at, final_queue_rev, deleted_at, seq)
+         VALUES (?, ?, ?, 0, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM roadmap_lot_tombstones))`,
+        PK,
+        lot,
+        CLOSED_AT,
+        CLOSED_AT
+      );
+      await until("the replica receives the tombstone", () => replicaHasTombstone(lot));
+
+      expect([holds(replica, "roadmap_lots", "closed_at IS NULL AND id", lot), await quarantineEntries(lot)]).toEqual([
+        true,
+        [{ project_key: PK, lot_id: lot, source: "pull" }],
+      ]);
+    } finally {
+      sql(upstream, "DELETE FROM roadmap_lot_tombstones WHERE lot_id = ?", lot);
+      for (const table of ["roadmap_lot_tombstones", "roadmap_lot_sync_state"]) {
+        sql(replica, `DELETE FROM ${table} WHERE lot_id = ?`, lot);
+      }
+      sql(replica, "DELETE FROM roadmap_lots WHERE id = ?", lot);
+      forgetQuarantine(lot);
+    }
+    await replicaPasses(2);
+  },
+  SLOW
+);
+
+test.each([
+  ["empty", ""],
+  ["underscored", "broker_origin_two"],
+  ["seven characters long", "a".repeat(7)],
+  ["sixty-five characters long", "a".repeat(65)],
+])(
+  "a refusal whose held_origin is %s records no quarantine and keeps the lot from the refused fact on only",
+  async (_, held_origin) => {
+    holdFacts();
+    const held = waitingSend();
+    try {
+      const [earlier] = seedOwnFacts(1, "send", 0, held.lot) as [string];
+      claimAndSettle(held.lot);
+      await until("the facts of the lot are written", () => ownFactsOf(held.lot).length === 3);
+      const refused = ownFactsOf(held.lot)[1]!.fact_id;
+      factsAnswer = (push) => {
+        const at = factIds(push).indexOf(refused);
+        return at < 0
+          ? null
+          : Response.json(
+              { broker_id: upstreamBrokerId, error: "refused for a test", code: "lot_fact_origin", fact_index: at, held_origin },
+              { status: 400 }
+            );
+      };
+      await replicaPasses(3);
+
+      expect(quarantineOf(replica, held.lot)).toEqual([]);
+      await until("the fact ahead of the refused one leaves", () => upstreamHolds(earlier));
+      expect(ownFactsOf(held.lot).map((fact) => fact.shared)).toEqual([1, 0, 0]);
+    } finally {
+      factsAnswer = null;
+      forgetSeededFacts();
+      forgetRefusedLot(held);
+      forgetQuarantine(held.lot);
+    }
+    await replicaPasses(2);
+  },
+  SLOW
+);
+
+test(
+  "a push the upstream refuses over an origin keeps that whole lot here, and the other lots go on",
+  async () => {
+    holdFacts();
+    const held = waitingSend();
+    const own: OwnFact[] = [];
+    const rival = { ...startFact(held.lot), execution_ref: held.ref, origin_broker_id: "broker-origin-2" };
+    // The pull would bring the rival and settle the matter first.
+    rewrite = (answer) => {
+      if (answer.facts) answer.facts = (answer.facts as Answer[]).filter((fact) => fact.fact_id !== rival.fact_id);
+    };
+    try {
+      storedUpstream(rival);
+      const [earlier] = seedOwnFacts(1, "send", 0, held.lot) as [string];
+      claimAndSettle(held.lot);
+      await until("the facts of the lot are written", () => ownFactsOf(held.lot).length === 3);
+      factsAnswer = null;
+      await until("the refusal is recorded", () => quarantineOf(replica, held.lot).length === 1);
+      const behind = await ownFact();
+      own.push(behind);
+      await until("the other lot leaves", () => upstreamHolds(behind.fact));
+      await replicaPasses(3);
+
+      expect(
+        [upstreamHolds(earlier), factKinds(upstream, held.lot), ownFactsOf(held.lot).map((fact) => fact.shared)],
+        "the fact ahead of the refused one stays with its lot"
+      ).toEqual([false, ["start"], [0, 0, 0]]);
+      expect(quarantineOf(replica, held.lot)).toEqual([
+        { execution_ref: held.ref, held_origin: "broker-origin-2", other_origin: meta(replica, "broker_id"), source: "push-refused" },
+      ]);
+      expect(await quarantineEntries(held.lot)).toEqual([{ project_key: PK, lot_id: held.lot, source: "push-refused" }]);
+
+      rewrite = null;
+      storedUpstream({ ...rival, fact_id: randomUUID() });
+      await until("the pulled collision suspends the lot", () =>
+        quarantineOf(replica, held.lot).some((row) => (row as { source: string }).source === "pull")
+      );
+      await replicaPasses(3);
+      expect(
+        [upstreamHolds(earlier), ownFactsOf(held.lot).map((fact) => fact.shared)],
+        "a suspension recorded after the refused push releases nothing of the lot"
+      ).toEqual([false, [0, 0, 0]]);
+    } finally {
+      factsAnswer = null;
+      rewrite = null;
+      forgetSeededFacts();
+      forgetRefusedLot(held);
+      forgetQuarantine(held.lot);
+      for (const fact of own) forgetOwnFact(fact);
+    }
+    await replicaPasses(2);
+  },
+  SLOW
+);

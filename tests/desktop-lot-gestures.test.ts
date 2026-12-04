@@ -250,6 +250,37 @@ test.each<[string, Record<string, unknown>, string]>([
 });
 
 test.each<[string, Record<string, unknown>]>([
+  ["alone", {}],
+  ["beside an execution awaiting its facts", { awaiting: ["run-c"], awaiting_total: 1 }],
+  ["under a digest that moved", { digest: "cd".repeat(32) }]
+])("a confirmation of a quarantined lot %s is refused for the quarantine and not sent", async (_name, told) => {
+  respond = lotReading({ ...BRANCHES, ...told, quarantined: true });
+  const h = harness();
+  expect(await h.gestures.confirmBranch("lot-1", DIGEST)).toStrictEqual({ ok: false, code: "lot_quarantined" });
+  expect(requests.map((r) => r.path)).toEqual([STATE_ROUTE]);
+});
+
+test("branches saying quarantined other than true make the whole state unreadable", async () => {
+  respond = lotReading({ ...BRANCHES, quarantined: false });
+  expect(await harness().gestures.state("lot-1")).toEqual({ ok: false, code: "failed" });
+});
+
+test("a quarantine reaches the lane with the branches of the state", async () => {
+  respond = lotReading({ ...BRANCHES, quarantined: true });
+  const read = await harness().gestures.state("lot-1");
+  expect(read.ok && [read.state.branches?.quarantined, read.state.branches?.unread_fields]).toEqual([true, undefined]);
+});
+
+test.each<[string, (g: LotGestures) => Promise<unknown>]>([
+  ["resume", (g) => g.resume("lot-1", 3)],
+  ["confirmation", (g) => g.confirmBranch("lot-1", DIGEST)]
+])("a %s the broker refuses for a quarantine answers its code", async (_name, gesture) => {
+  respond = (path) =>
+    /resume|confirm-branch/.test(path) ? Response.json({ error: DETAIL, code: "lot_quarantined" }, { status: 409 }) : Response.json(ANSWERS[path]);
+  expect(await gesture(harness().gestures)).toStrictEqual({ ok: false, code: "lot_quarantined" });
+});
+
+test.each<[string, Record<string, unknown>]>([
   ["a third list longer than the bound", { abandoned: executions(LOT_BRANCH_LIST_MAX + 8) }],
   ["a third list that is empty", { abandoned: [] }],
   ["a count it does not know", { abandoned_total: 40 }]

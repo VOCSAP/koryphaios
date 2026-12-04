@@ -53,6 +53,7 @@ import {
   type StopDeps
 } from "../desktop/src/main/dispatch.ts";
 import { fetchAtomicDispatchCapability, fetchDispatchRequests, resolveDispatchRequest } from "../desktop/src/main/broker-client.ts";
+import { assignFeedback } from "../desktop/src/renderer/src/dispatch-feedback.ts";
 import { findMatchingClose } from "./_braced-body.ts";
 import { reachedWithin } from "./_bounded-await.ts";
 import {
@@ -3116,6 +3117,21 @@ test("a dispatch of a lot under execution whose branches are confirmed sends und
   expect(posted.map((p) => p.intent.lot)).toEqual([{ lot_id: LOT, epoch: 4 }]);
 });
 
+const QUARANTINE_WORDS = "the lot holds one execution under two origins: close it, the work goes on in another lot";
+
+test.each([
+  ["a manual send under execution", openExecution(4), true],
+  ["an automatic send under execution", openExecution(4), false],
+  ["a manual start", null, true],
+  ["an automatic start", null, false]
+])("%s of a quarantined lot is refused for the quarantine before any post", async (_name, execution, manual) => {
+  const { port, posted } = lotPort([]);
+  const h = lotDispatch(port, lotState({ execution, branches: { ...SUSPENDED, quarantined: true } }));
+  expect(await h.dispatcher.dispatch(manual, LOT)).toEqual({ sent: false, delivery: "not-sent", reason: "lot_quarantined" });
+  expect(posted).toEqual([]);
+  expect(h.journal).toEqual([`lot "${LOT}" not sent: ${QUARANTINE_WORDS}`]);
+});
+
 test("a start beside a suspended branch is left to the broker, which judges it alone", async () => {
   const { port, posted } = lotPort([(_a, i) => notSentOf(i, "lot_execution_concurrent")]);
   const h = lotDispatch(port, lotState({ execution: null, branches: SUSPENDED }));
@@ -3604,6 +3620,16 @@ test("every line of a lot assignment names the lot: refused, unconfirmed, settle
   expect(lines[3]).toContain('assigned to "lead-1"');
 });
 
+test("an assignment the broker refuses for a quarantine is no success, takes no other way and is told in its own words", async () => {
+  const { port, posted } = lotPort([(_a, i) => notSentOf(i, "lot_quarantined", [NAMED_FIRST.id])]);
+  const h = lotAssign(port, NAMED_FIRST, lotState({ execution: openExecution(5) }), named);
+  const result = await h.assign(NAMED_FIRST.id, "lead-1", true);
+  expect(result).toEqual({ sent: false, delivery: "not-sent", reason: "lot_quarantined" });
+  expect([posted.map((p) => p.action), h.calls]).toEqual([["execute"], []]);
+  expect(h.journal.filter((line) => line.includes("assigned to"))).toEqual([]);
+  expect(assignFeedback(result)).toEqual({ key: "roadmap.lot.refused.lot_quarantined", level: "info" });
+});
+
 const REMOTE_REFUSAL = { sent: false, delivery: "not-sent", reason: "lot_remote" } as const;
 
 test.each<[string, boolean | undefined]>([
@@ -3938,6 +3964,26 @@ test("a lot whose branches are not suspended, or not told, advances as before", 
     expect(w.log.sent).toEqual([FIRST_ID, SECOND_ID]);
     expect(w.log.journal.filter((line) => line.includes(SUSPENSION_LINE))).toEqual([]);
   }
+});
+
+test("a quarantined lot is not advanced, releases its settled sends, says why once and stops being read", async () => {
+  const w = lotWorld();
+  await w.dispatcher.dispatch(true, LOT);
+  await w.watcher.tick();
+  w.broker.branches = { ...SUSPENDED, quarantined: true };
+  await w.watcher.tick();
+  await w.watcher.tick();
+  w.settle(FIRST_ID);
+  await w.watcher.tick();
+  const reads = w.log.reads.length;
+  await w.watcher.tick();
+  await w.watcher.tick();
+
+  expect(w.log.sent).toEqual([FIRST_ID]);
+  expect(w.log.journal).toContain(`${LOT_TAG}: dispatched item done: "Named first"`);
+  expect(w.log.journal.filter((line) => line.includes(`wave barrier: advance stopped, ${QUARANTINE_WORDS}`))).toHaveLength(1);
+  expect(w.log.journal.filter((line) => line.includes(SUSPENSION_LINE) || line.includes(" not sent: "))).toEqual([]);
+  expect(w.log.reads.slice(reads).filter((lot) => lot === LOT)).toEqual([]);
 });
 
 test("a lot never sent nor requested is not read by the watcher, nor started", async () => {

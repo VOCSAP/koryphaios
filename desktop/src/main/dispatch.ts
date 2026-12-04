@@ -820,6 +820,7 @@ export function waitingSends(openSends: RoadmapLotOpenSend[], items: RoadmapItem
 const BARRIER_READ_TIMEOUT_MS = 10_000
 
 const BRANCHES_UNCONFIRMED = 'the lot also ran on another broker and the operator has not confirmed the branch'
+const QUARANTINED = 'the lot holds one execution under two origins: close it, the work goes on in another lot'
 
 interface BarrierRead {
   openSends: RoadmapLotOpenSend[]
@@ -955,6 +956,7 @@ interface LotBarrier {
   blockers: string
   // The last read found the lot suspended by branches of other brokers; told once, not on every tick.
   suspended: boolean
+  quarantined: boolean
   failures: ReturnType<typeof createFailureReporter>
 }
 
@@ -991,6 +993,7 @@ export function createDispatchWatcher(deps: DispatchWatcherDeps): DispatchWatche
       ticking: false,
       blockers: '',
       suspended: false,
+      quarantined: false,
       failures: createFailureReporter((e) => reportFailure(lotId, e))
     }
     barriers.set(lotId, barrier)
@@ -1116,10 +1119,16 @@ export function createDispatchWatcher(deps: DispatchWatcherDeps): DispatchWatche
     barrier.blockers = blockers
     const say = speaker(lotId, source)
     for (const line of lines) await say(line)
-    const suspended = isNamedRoadmapLot(lotId) && branches?.suspended === true
+    const quarantined = isNamedRoadmapLot(lotId) && branches?.quarantined === true
+    if (quarantined && !barrier.quarantined) await say(`wave barrier: advance stopped, ${QUARANTINED}`)
+    barrier.quarantined = quarantined
+    // A quarantined lot reads suspended too, and no confirmation lifts it.
+    const suspended = !quarantined && isNamedRoadmapLot(lotId) && branches?.suspended === true
     if (suspended && !barrier.suspended) await say(`wave barrier: advance held, ${BRANCHES_UNCONFIRMED}`)
     barrier.suspended = suspended
-    if (suspended) {
+    if (quarantined) {
+      barrier.pending = false
+    } else if (suspended) {
       // Read again on every tick, so that the confirmation lets the head go without a gesture of its own.
       barrier.pending = firstQueued(items) !== null
     } else if (isNamedRoadmapLot(lotId) && !(execution?.state === 'running' && execution.held_by_window === true)) {
@@ -1539,6 +1548,7 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
       if (port?.capability.lots !== 1) return refuse('lot_execution_not_started', 'this broker takes no lot send')
       if (port.runRef === null) return refuse('lot_execution_unproven', 'this window has no live run for its group')
       const state = await run.state(lotId)
+      if (state.branches?.quarantined) return refuse('lot_quarantined', QUARANTINED)
       if (!state.execution && !manual) return refuse('lot_execution_not_started', 'only the operator starts a lot')
       if (!manual && state.execution?.state !== 'running') {
         return refuse('lot_execution_interrupted', 'its execution is interrupted until the operator resumes it')

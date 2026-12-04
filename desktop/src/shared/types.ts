@@ -1065,6 +1065,8 @@ export interface RoadmapSyncStatus {
   lot_conflicts?: { open_shape: number; open_fact: number; refused: number } | 'unreadable'
   /** Replica with offline lots only; 'unreadable' as above. */
   lot_offline?: RoadmapLotOfflineView | 'unreadable'
+  /** Lots holding one execution under two origins; absent while there is none, 'unreadable' as above. */
+  lot_quarantine?: RoadmapLotQuarantineStatus | 'unreadable'
   /**
    * Local dispatch-queue positions overwritten by the upstream order since the
    * broker started (the queue rides with each push, but every pulled row other
@@ -1081,6 +1083,16 @@ export interface RoadmapSyncStatus {
    */
   queue_outbox?: { pending: number; refused: RoadmapQueueOutboxRefusal[]; last_failure: string | null }
   locks?: { local: number; global: number; contested: number; remote: number }
+}
+
+/** Mirror of core RoadmapLotQuarantineSource. A 'push-refused' lot takes sends, the two others take no new work. */
+export type RoadmapLotQuarantineSource = 'pull' | 'push-refused' | 'startup'
+
+/** Mirror of core RoadmapLotQuarantineStatus. */
+export interface RoadmapLotQuarantineStatus {
+  /** Every quarantined lot, of which `lots` names the first ones. */
+  total: number
+  lots: { project_key: string; lot_id: string; source: RoadmapLotQuarantineSource }[]
 }
 
 /** Mirror of core RoadmapQueueBlockCode. */
@@ -1723,6 +1735,8 @@ export interface RoadmapLotBranches {
   digest: string
   confirmed: boolean
   suspended: boolean
+  /** An execution of the lot is claimed under two origins, which no confirmation lifts. */
+  quarantined?: true
   /** The broker told a field this Deck does not read, so the digest cannot be confirmed here. */
   unread_fields?: true
 }
@@ -1764,6 +1778,7 @@ export type LotGestureCode =
   | 'lot_execution_concurrent'
   | 'lot_frontier_too_wide'
   | 'lot_broker_mismatch'
+  | 'lot_quarantined'
   | 'no_lead'
   | 'branches_truncated'
   | 'branches_unread'

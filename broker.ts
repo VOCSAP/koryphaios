@@ -490,6 +490,7 @@ import type {
   RoadmapSyncPushRequest,
   RoadmapSyncPushResponse,
   RoadmapSyncFactsRefusalCode,
+  RoadmapLotQuarantineSource,
   RoadmapLotMutationReason,
   RoadmapLotMutationRefusalCode,
   RoadmapLotMutationResponse,
@@ -1680,6 +1681,24 @@ db.run(`
 db.run(
   "CREATE INDEX IF NOT EXISTS idx_roadmap_lot_facts_lot ON roadmap_lot_facts(project_key, lot_id, kind, execution_ref)"
 );
+db.run(
+  "CREATE INDEX IF NOT EXISTS idx_roadmap_lot_facts_origin ON roadmap_lot_facts(project_key, lot_id, execution_ref, origin_broker_id)"
+);
+// The executions claimed under two origins. `push_refused` stays set whatever `source` becomes. Nothing deletes a row.
+db.run(`
+  CREATE TABLE IF NOT EXISTS roadmap_lot_origin_quarantine (
+    project_key TEXT NOT NULL,
+    lot_id TEXT NOT NULL,
+    execution_ref TEXT NOT NULL,
+    held_origin TEXT NOT NULL,
+    other_origin TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('pull', 'push-refused', 'startup')),
+    push_refused INTEGER NOT NULL DEFAULT 0,
+    refusals INTEGER NOT NULL,
+    seen_at TEXT NOT NULL,
+    PRIMARY KEY (project_key, lot_id, execution_ref)
+  )
+`);
 
 /** A conflict is open until it is merged into another one or resolved. The row must be aliased `c`. */
 const OPEN_CONFLICT = "c.merged_into IS NULL AND c.resolution_id IS NULL";
@@ -3706,6 +3725,34 @@ function settleLotExecution(execution: LotExecution): LotExecution {
   });
   return { ...execution, state: "interrupted", interrupted_at: at, interrupted_reason: reason };
 }
+
+/**
+ * Records each execution already stored under two origins, which the guard on new facts never saw: no origin
+ * is chosen and no fact removed. A read that fails stops the start.
+ */
+function recordStoredOriginCollisions(): void {
+  db.transaction(() => {
+    const found = db
+      .query(
+        `SELECT project_key, lot_id, execution_ref, MIN(lower(origin_broker_id)) AS one, MAX(lower(origin_broker_id)) AS two
+           FROM roadmap_lot_facts GROUP BY project_key, lot_id, execution_ref
+          HAVING COUNT(DISTINCT lower(origin_broker_id)) > 1`
+      )
+      .all() as { project_key: string; lot_id: string; execution_ref: string; one: string; two: string }[];
+    const seenAt = new Date().toISOString();
+    for (const { project_key, lot_id, execution_ref, one, two } of found) {
+      db.run(
+        `INSERT INTO roadmap_lot_origin_quarantine
+           (project_key, lot_id, execution_ref, held_origin, other_origin, source, refusals, seen_at)
+         VALUES (?, ?, ?, ?, ?, 'startup', 0, ?)
+         ON CONFLICT(project_key, lot_id, execution_ref) DO UPDATE SET source = 'startup' WHERE source = 'push-refused'`,
+        [project_key, lot_id, execution_ref, one, two, seenAt]
+      );
+    }
+    if (found.length > 0) log.error(`lot facts: ${found.length} execution(s) stored under two origins, their lots take no new work`);
+  })();
+}
+if (LOT_OFFLINE_UPSTREAM || LOT_OFFLINE_REPLICA) recordStoredOriginCollisions();
 
 function sweepLotExecutions(): void {
   const running = db
@@ -6525,6 +6572,7 @@ function lotBranchesOver(projectKey: string, lotId: string, facts: readonly LotF
     .query("SELECT digest FROM roadmap_lot_branch_confirmations WHERE project_key = ? AND lot_id = ?")
     .get(projectKey, lotId) as { digest: string } | null;
   const confirmed = foreign.length > 0 && stored?.digest === digest;
+  const quarantined = lotInQuarantine(projectKey, lotId);
   return {
     concurrent: branches.executions,
     concurrent_total: branches.executions.length,
@@ -6534,7 +6582,8 @@ function lotBranchesOver(projectKey: string, lotId: string, facts: readonly LotF
     foreign_total: foreign.length,
     digest,
     confirmed,
-    suspended: branches.awaiting.length > 0 || (branches.executions.length >= 2 && !confirmed),
+    suspended: quarantined || branches.awaiting.length > 0 || (branches.executions.length >= 2 && !confirmed),
+    ...(quarantined ? { quarantined: true as const } : {}),
   };
 }
 
@@ -6600,6 +6649,7 @@ function admitNamedLotSend(
     `a send to '${intent.to_peer_id}'`
   );
   if ("error" in judged) return { refusal: judged.code };
+  if (lotInQuarantine(intent.project_key, lotId)) return { refusal: quarantineRefusal("/roadmap/dispatch-atomic", lotId).code };
   if (judged.execution) {
     if (lotBranchState(intent.project_key, lotId)?.suspended) return { refusal: "lot_execution_concurrent" };
     return { epoch: judged.execution.epoch };
@@ -9622,6 +9672,7 @@ function handleRoadmapLotExecutionConfirmBranch(
   const confirm = db.transaction((): RoadmapLotConfirmBranchResponse | LotRouteRefusal => {
     const state = lotBranchState(projectKey, lotId);
     if (state === null) return invalidLotRequest("branches are read on a broker with offline lots only");
+    if (state.quarantined) return quarantineRefusal(route, lotId);
     if (state.digest !== digest) {
       return {
         error: `lot_execution_stale: the executions of lot ${lotId} changed since the digest was read`,
@@ -9676,6 +9727,7 @@ function handleRoadmapLotExecutionResume(
       `a resume to '${toPeerId}'`
     );
     if ("error" in judged) return judged;
+    if (lotInQuarantine(projectKey, lotId)) return quarantineRefusal(route, lotId);
     closeLotExecution(projectKey, lotId, epoch);
     return { lot_id: lotId, epoch: openNextLotExecution(projectKey, lotId, controller!, toPeerId) };
   });
@@ -11572,6 +11624,13 @@ class LotConflictFull extends Error {
   }
 }
 
+/** Thrown before a fact of an execution held under another origin is stored. */
+class LotOriginCollision extends Error {
+  constructor(readonly fact: LotFact, readonly heldOrigin: string) {
+    super(`execution '${fact.execution_ref}' of lot '${fact.lot_id}' is held under another origin`);
+  }
+}
+
 /** Thrown inside the ingestion so that a batch leaving a lot too many heads writes nothing. */
 class LotFrontierFull extends Error {
   constructor(readonly factIndex: number, message: string) {
@@ -11702,7 +11761,14 @@ function lotFactsAfter(since: number): { page: { facts: LotFact[]; facts_next: n
   return { page: { facts, facts_next: next }, final: rows.length < LOT_FACT_PAGE };
 }
 
-type SyncFactsRefusal = { error: string; status: number; code?: RoadmapSyncFactsRefusalCode; fact_index?: number };
+type SyncFactsRefusal = {
+  error: string;
+  status: number;
+  code?: RoadmapSyncFactsRefusalCode;
+  fact_index?: number;
+  /** Set when the fact claims an execution held under this other origin. */
+  held_origin?: string;
+};
 
 /** A fact from the wire, judged on its shape, its identifiers and the origin it claims. */
 function readSyncFact(raw: unknown): { fact: LotFact; text: string } | { error: string; code: RoadmapSyncFactsRefusalCode } {
@@ -11731,6 +11797,16 @@ function insertLotFact(fact: LotFact, fingerprint: string, replicaId: string | n
   ]);
   const { project_key, lot_id, fact_id } = fact;
   db.transaction(() => {
+    // A fact written here is exempt: a collision already stored must not keep this broker from ending its own run.
+    if (!writtenHere) {
+      const other = db
+        .query(
+          `SELECT origin_broker_id FROM roadmap_lot_facts
+            WHERE project_key = ? AND lot_id = ? AND execution_ref = ? AND lower(origin_broker_id) <> lower(?) LIMIT 1`
+        )
+        .get(project_key, lot_id, fact.execution_ref, fact.origin_broker_id) as { origin_broker_id: string } | null;
+      if (other !== null) throw new LotOriginCollision(fact, other.origin_broker_id);
+    }
     db.run(
       `INSERT INTO roadmap_lot_facts
          (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, frontier, payload,
@@ -11755,6 +11831,73 @@ function insertLotFact(fact: LotFact, fingerprint: string, replicaId: string | n
       [project_key, lot_id, fact_id]
     );
   })();
+}
+
+/**
+ * One row per execution, counting what was refused; the origins first recorded stand. A pulled collision
+ * replaces a refused push, which suspends nothing.
+ */
+function recordLotOriginQuarantine(fact: LotFact, heldOrigin: string, source: "pull" | "push-refused"): void {
+  const { project_key, lot_id, execution_ref, origin_broker_id } = fact;
+  const known = db
+    .query("SELECT source FROM roadmap_lot_origin_quarantine WHERE project_key = ? AND lot_id = ? AND execution_ref = ?")
+    .get(project_key, lot_id, execution_ref) as { source: RoadmapLotQuarantineSource } | null;
+  db.run(
+    `INSERT INTO roadmap_lot_origin_quarantine
+       (project_key, lot_id, execution_ref, held_origin, other_origin, source, push_refused, refusals, seen_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+     ON CONFLICT(project_key, lot_id, execution_ref) DO UPDATE SET refusals = refusals + 1,
+       push_refused = MAX(push_refused, excluded.push_refused),
+       source = CASE WHEN source = 'push-refused' THEN excluded.source ELSE source END`,
+    [
+      project_key, lot_id, execution_ref, heldOrigin, origin_broker_id, source,
+      source === "push-refused" ? 1 : 0, new Date().toISOString(),
+    ]
+  );
+  if (known === null || (known.source === "push-refused" && source === "pull")) {
+    log.error(`lot facts: execution ${execution_ref} of lot ${lot_id} is claimed under two origins (${source})`, { project_key });
+  }
+}
+
+/** Whether the lot holds an execution under two origins, which takes no new work here. A refused push alone does not. */
+function lotInQuarantine(projectKey: string, lotId: string): boolean {
+  if (!LOT_OFFLINE_UPSTREAM && !LOT_OFFLINE_REPLICA) return false;
+  return (
+    db
+      .query(
+        "SELECT 1 FROM roadmap_lot_origin_quarantine WHERE project_key = ? AND lot_id = ? AND source <> 'push-refused' LIMIT 1"
+      )
+      .get(projectKey, lotId) !== null
+  );
+}
+
+function quarantineRefusal(route: string, lotId: string): LotRouteRefusal & { code: "lot_quarantined" } {
+  const error = `lot_quarantined: lot ${lotId} holds one execution under two origins and takes no new work: close it, the work goes on in another lot`;
+  log.warn(`${route}: ${error}`);
+  return { error, status: 409, code: "lot_quarantined" };
+}
+
+/** Most lots the sync status names; its total counts them all. */
+const LOT_QUARANTINE_STATUS_MAX = 256;
+
+/** A closed lot is left out; once purged its tombstone says so. A lot with neither row nor tombstone is listed. */
+function lotQuarantineStatus(): Pick<RoadmapSyncStatus, "lot_quarantine"> {
+  if (!LOT_OFFLINE_UPSTREAM && !LOT_OFFLINE_REPLICA) return {};
+  const rows = db
+    .query(
+      `SELECT q.project_key, q.lot_id, COUNT(*) OVER () AS total,
+              CASE WHEN SUM(q.source = 'startup') > 0 THEN 'startup' WHEN SUM(q.source = 'pull') > 0 THEN 'pull'
+                   ELSE 'push-refused' END AS source
+         FROM roadmap_lot_origin_quarantine q
+         LEFT JOIN roadmap_lots l ON l.project_key = q.project_key AND l.id = q.lot_id
+        WHERE l.closed_at IS NULL AND (l.id IS NOT NULL OR NOT EXISTS (
+                SELECT 1 FROM roadmap_lot_tombstones t WHERE t.project_key = q.project_key AND t.lot_id = q.lot_id))
+        GROUP BY q.project_key, q.lot_id ORDER BY q.project_key, q.lot_id LIMIT ?`
+    )
+    .all(LOT_QUARANTINE_STATUS_MAX) as { project_key: string; lot_id: string; total: number; source: RoadmapLotQuarantineSource }[];
+  if (rows.length === 0) return {};
+  const lots = rows.map(({ project_key, lot_id, source }) => ({ project_key, lot_id, source }));
+  return { lot_quarantine: { total: rows[0]!.total, lots } };
 }
 
 /**
@@ -11878,6 +12021,12 @@ function handleRoadmapSyncFacts(
   try {
     return { response: ingest() };
   } catch (error) {
+    if (error instanceof LotOriginCollision) {
+      // Recorded once the batch is rolled back, or the trace would leave with it.
+      recordLotOriginQuarantine(error.fact, error.heldOrigin, "push-refused");
+      const index = facts.findIndex(({ fact }) => fact === error.fact);
+      return { ...refuse(error.message, "lot_fact_origin", index), held_origin: error.heldOrigin };
+    }
     if (error instanceof LotFrontierFull) {
       return { ...refuse(error.message, "lot_frontier_too_wide", error.factIndex), status: 409 };
     }
@@ -14149,8 +14298,9 @@ function handleRoadmapSyncLock(body: RoadmapSyncLockRequest): SyncLockResult {
  * directly, so it holds no cursor and no conflicts of its own.
  */
 function handleRoadmapSyncStatus(): RoadmapSyncStatus {
-  if (BROKER_MODE === "local") return { mode: "local", ...lotConflictStatus(), ...lotBlockedFactStatus() };
-  if (BROKER_MODE === "remote") return { mode: "upstream", ...lotConflictStatus(), ...lotBlockedFactStatus() };
+  const lotStatus = { ...lotBlockedFactStatus(), ...lotQuarantineStatus() };
+  if (BROKER_MODE === "local") return { mode: "local", ...lotConflictStatus(), ...lotStatus };
+  if (BROKER_MODE === "remote") return { mode: "upstream", ...lotConflictStatus(), ...lotStatus };
   // `conflicts`, `pending_push` and `refused` are BROKER-WIDE, every project
   // included: a replica mirrors every project its upstream carries, and the
   // operator's badge must not hide work waiting under another project_key.
@@ -14195,7 +14345,7 @@ function handleRoadmapSyncStatus(): RoadmapSyncStatus {
       last_failure: syncPublished.queue_last_failure,
     },
     ...lotOfflineStatus(),
-    ...lotBlockedFactStatus(),
+    ...lotStatus,
     locks,
     federation: syncPublished.federation,
   };
@@ -15453,7 +15603,15 @@ function storeLotObservations(page: LotPullPage): void {
     // This broker writes its own facts here: one it does not hold already is another's claim to its identity.
     if (verdict === "new" && fact.origin_broker_id.toLowerCase() === BROKER_ID.toLowerCase()) {
       log.warn(`roadmap sync: lot fact ${fact.fact_id} claims this broker, which never wrote it, set aside`);
-    } else if (verdict === "new") insertLotFact(fact, fingerprint, null);
+    } else if (verdict === "new") {
+      try {
+        insertLotFact(fact, fingerprint, null);
+      } catch (error) {
+        if (!(error instanceof LotOriginCollision)) throw error;
+        // The fact is left out and the page applies: its cursor passes it.
+        recordLotOriginQuarantine(fact, error.heldOrigin, "pull");
+      }
+    }
     // The upstream alone opens conflicts.
     else if (verdict === "diverged") {
       log.warn(`roadmap sync: lot fact ${fact.fact_id} came with another content, the held copy stands`);
@@ -16923,7 +17081,8 @@ function lotsWithBlockedRows(): { project_key: string; lot_id: string }[] {
 
 /**
  * What stays here of the facts written here, as [project_key, lot_id, seq]: the facts of that lot from that
- * sequence number on. A lot with a blocked row stays whole, a lot with a fact refused or unreadable from that fact.
+ * sequence number on. A lot stays whole with a blocked row or a push refused over an origin, and from the fact
+ * on with a fact refused or unreadable.
  */
 function heldLotFactRanges(): [string, string, number][] {
   const waitingAmong = (factIds: Iterable<string>): LotFactRow[] =>
@@ -16941,8 +17100,11 @@ function heldLotFactRanges(): [string, string, number][] {
   }
   // Read again here: a row left out of the batches would otherwise never be seen to read.
   if (unreadableLotFacts.size > 0) stopping.push(...waitingAmong(unreadableLotFacts).filter((row) => storedLotFact(row) === null));
+  const refusedOrigin = db
+    .query("SELECT DISTINCT project_key, lot_id FROM roadmap_lot_origin_quarantine WHERE push_refused = 1")
+    .all() as { project_key: string; lot_id: string }[];
   return [
-    ...lotsWithBlockedRows().map((row): [string, string, number] => [row.project_key, row.lot_id, 0]),
+    ...[...lotsWithBlockedRows(), ...refusedOrigin].map((row): [string, string, number] => [row.project_key, row.lot_id, 0]),
     ...stopping.map((row): [string, string, number] => [row.project_key, row.lot_id, row.seq]),
   ];
 }
@@ -17008,7 +17170,7 @@ async function syncLotFactPass(): Promise<void> {
   } catch (error) {
     return noteLotFactsStuck(batch[0]!.fact.lot_id, "no answer", error);
   }
-  const answer = Object(res.body) as Record<"accepted" | "replayed" | "diverged" | "code" | "fact_index", unknown>;
+  const answer = Object(res.body) as Record<"accepted" | "replayed" | "diverged" | "code" | "fact_index" | "held_origin", unknown>;
   if (res.status === 200 && answersFor(request, answer)) {
     const diverged = listed(answer.diverged).map((entry) => Object(entry).fact_id as unknown);
     const placed = new Set([...listed(answer.accepted), ...listed(answer.replayed), ...diverged]);
@@ -17029,6 +17191,9 @@ async function syncLotFactPass(): Promise<void> {
   ) {
     refusedLotFacts.set(refused.fact.fact_id, answer.code);
     log.error(`roadmap sync: the upstream refused lot fact ${refused.fact.fact_id} (${answer.code}), it and the later facts of its lot stay here`);
+    if (typeof answer.held_origin === "string" && BROKER_ID_REGEX.test(answer.held_origin)) {
+      recordLotOriginQuarantine(refused.fact, answer.held_origin, "push-refused");
+    }
     return;
   }
   if (res.status === 409 && refused !== undefined && answersFor(request, answer) && LOT_FACT_PASSING_REFUSALS.has(answer.code)) {
@@ -22710,8 +22875,8 @@ const server = Bun.serve<WsData>({
           if (Object.hasOwn(wire, "facts") && (LOT_OFFLINE_UPSTREAM || !Object.hasOwn(wire, "item"))) {
             const received = handleRoadmapSyncFacts(wire as RoadmapSyncFactsRequest);
             if ("error" in received) {
-              const { error, code, fact_index, status } = received;
-              return namedAnswer(wire, { error, code, fact_index }, status);
+              const { status, ...refusal } = received;
+              return namedAnswer(wire, refusal, status);
             }
             return namedAnswer(wire, received.response);
           }

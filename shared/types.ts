@@ -907,7 +907,10 @@ export interface RoadmapSyncFactsResponse {
   broker_id?: string;
 }
 
-/** 400 body code of a refused batch, with `fact_index` when one fact is at fault. */
+/**
+ * 400 body code of a refused batch, with `fact_index` when one fact is at fault. A `lot_fact_origin` over an
+ * execution held under another origin also names it as `held_origin`.
+ */
 export type RoadmapSyncFactsRefusalCode =
   | "lot_offline_unsupported"
   | "lot_fact_invalid"
@@ -1200,8 +1203,22 @@ export type RoadmapSyncMode = "local" | "upstream" | "replica";
  */
 export type RoadmapSyncOfflineReason = "transport" | "stale_upstream" | "refused";
 
+/**
+ * Where an execution claimed under two origins was seen. A 'push-refused' lot takes sends, a 'pull' or
+ * 'startup' lot takes no new work. A replica whose push was refused keeps the lot's facts back under any of them.
+ */
+export type RoadmapLotQuarantineSource = "pull" | "push-refused" | "startup";
+
+export interface RoadmapLotQuarantineStatus {
+  /** Every quarantined lot not closed, of which `lots` names the first ones. */
+  total: number;
+  lots: { project_key: string; lot_id: string; source: RoadmapLotQuarantineSource }[];
+}
+
 export interface RoadmapSyncStatus {
   mode: RoadmapSyncMode;
+  /** Offline lots only, on both sides; absent while no lot still open is quarantined. */
+  lot_quarantine?: RoadmapLotQuarantineStatus;
   /** Upstream receiving offline lots only: conflicts open in every project, and refusals since it started. */
   lot_conflicts?: { open_shape: number; open_fact: number; refused: number };
   /** Waiting claims and settlements no fact could be written for; absent while there is none. */
@@ -2390,7 +2407,8 @@ export type AtomicDispatchRefusal =
   | "lot_execution_controller"
   | "lot_execution_stale"
   | "lot_execution_replica"
-  | "lot_execution_concurrent";
+  | "lot_execution_concurrent"
+  | "lot_quarantined";
 
 /** What the broker recorded for one operation; `unknown` is never stored. */
 export type AtomicDispatchOutcome =

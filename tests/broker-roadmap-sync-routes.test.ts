@@ -4702,6 +4702,86 @@ test("a parent repeated inside one list is cited once", async () => {
   ).toEqual([{ cited_id: "repeat-parent" }]);
 }, 30_000);
 
+const quarantineRows = (project: string) =>
+  offlineRows<{ lot_id: string; execution_ref: string; held_origin: string; other_origin: string; source: string; refusals: number }>(
+    offline,
+    `SELECT lot_id, execution_ref, lower(held_origin) AS held_origin, other_origin, source, refusals
+       FROM roadmap_lot_origin_quarantine WHERE project_key = ? ORDER BY lot_id, execution_ref`,
+    project
+  );
+
+type WireQuarantine = { project_key: string; lot_id: string; source: string };
+
+async function quarantineStatus(b: TestBroker, project: string): Promise<{ total?: number; lots: WireQuarantine[] }> {
+  const status = (await post<{ lot_quarantine?: { total: number; lots: WireQuarantine[] } }>(`${b.url}/roadmap/sync/status`, {})).body;
+  return { total: status.lot_quarantine?.total, lots: (status.lot_quarantine?.lots ?? []).filter((lot) => lot.project_key === project) };
+}
+
+test("an execution held under one origin is refused under another, with the whole batch, and the refusal is recorded", async () => {
+  const project = queueProject("facts-origin");
+  const send = (id: string, over: Partial<LotFact> = {}): LotFact => ({ ...sendFact(project, id, `${id}-card`), ...over }) as LotFact;
+  const first = send("origin-held", { origin_broker_id: "replica-broker-one" });
+  expect((await pushFacts(offline, [first])).status).toBe(200);
+
+  // The same origin in another case, and the same execution ref in another lot, are no collision.
+  const accepted = await pushFacts(offline, [
+    send("origin-recased", { origin_broker_id: "REPLICA-BROKER-ONE" }),
+    send("origin-other-lot", { origin_broker_id: "replica-broker-two", lot_id: "fact-lot-two" }),
+  ]);
+  expect([accepted.status, accepted.body.accepted]).toEqual([200, ["origin-recased", "origin-other-lot"]]);
+  const elsewhere = queueProject("facts-origin-elsewhere");
+  const abroad = await pushFacts(offline, [{ ...first, fact_id: "origin-abroad", project_key: elsewhere, origin_broker_id: "replica-broker-two" }]);
+  expect(abroad.status, "another project's execution of the same ref").toBe(200);
+
+  const held = factCount(offline, project);
+  const companion = send("origin-companion", { execution_ref: "free-run" });
+  for (const [id, kind] of [["origin-send", "send"], ["origin-close", "close"]] as const) {
+    const collision = {
+      ...send(id, { origin_broker_id: "replica-broker-two" }),
+      kind,
+      ...(kind === "close" ? { payload: {} } : {}),
+    } as LotFact;
+    const refused = await pushFacts(offline, [companion, collision]);
+    const heldOrigin = (refused.body as { held_origin?: string }).held_origin?.toLowerCase();
+    expect([kind, refused.status, refused.body.code, refused.body.fact_index, heldOrigin])
+      .toEqual([kind, 400, "lot_fact_origin", 1, "replica-broker-one"]);
+    expect(factCount(offline, project), "the batch wrote nothing, its companion included").toBe(held);
+  }
+  expect(quarantineRows(project)).toEqual([
+    {
+      lot_id: "fact-lot",
+      execution_ref: "fact-run",
+      held_origin: "replica-broker-one",
+      other_origin: "replica-broker-two",
+      source: "push-refused",
+      refusals: 2,
+    },
+  ]);
+  expect(await quarantineStatus(offline, project)).toMatchObject({
+    lots: [{ project_key: project, lot_id: "fact-lot", source: "push-refused" }],
+  });
+  expect((await pushFacts(offline, [first])).body.replayed, "a replay stays a replay").toEqual(["origin-held"]);
+
+  lotSql(offline, "UPDATE roadmap_lot_origin_quarantine SET source = 'startup' WHERE project_key = ?", project);
+  await pushFacts(offline, [send("origin-again", { origin_broker_id: "replica-broker-three" })]);
+  expect(
+    quarantineRows(project).map((row) => [row.source, row.refusals, row.other_origin]),
+    "a refused push never lifts a suspension"
+  ).toEqual([["startup", 3, "replica-broker-two"]]);
+}, 30_000);
+
+test("two origins of one execution inside a batch write no fact of it", async () => {
+  const project = queueProject("facts-origin-batch");
+  const one = { ...sendFact(project, "pair-one", "pair-one-card"), origin_broker_id: "replica-broker-one" };
+  const two = { ...sendFact(project, "pair-two", "pair-two-card"), origin_broker_id: "replica-broker-two" };
+
+  const refused = await pushFacts(offline, [one, two]);
+
+  expect([refused.status, refused.body.code, refused.body.fact_index]).toEqual([400, "lot_fact_origin", 1]);
+  expect(factCount(offline, project)).toBe(0);
+  expect(quarantineRows(project).map((row) => [row.source, row.refusals])).toEqual([["push-refused", 1]]);
+}, 30_000);
+
 const LEGACY_FLAGS = { CLAUDE_PEERS_BROKER_TOKEN: TOKEN, CLAUDE_PEERS_SERVE_REPLICAS: "1", CLAUDE_PEERS_LOT_OFFLINE: "1" };
 
 /** The file of a stopped broker, holding facts written by SQL alone as before the head tables, and the given statements. */
@@ -6212,7 +6292,20 @@ test("a conflict in detail tells the executions the held facts of its lots show,
   ]);
 
   const borrowed = fact("effects-borrowed", lot("a"), { execution_ref: "effects-own" });
-  expect((await pushFacts(offline, [borrowed])).body.accepted).toEqual(["effects-borrowed"]);
+  expect((await pushFacts(offline, [borrowed])).body.code).toBe("lot_fact_origin");
+  // A database that already holds both origins: the detail tells them apart.
+  lotSql(
+    offline,
+    `INSERT INTO roadmap_lot_facts (fact_id, fingerprint, origin_broker_id, project_key, lot_id, execution_ref, kind, parents, payload, replica_id)
+     VALUES ('effects-borrowed', ?, ?, ?, ?, 'effects-own', ?, '[]', ?, ?)`,
+    "0".repeat(64),
+    borrowed.origin_broker_id,
+    borrowed.project_key,
+    borrowed.lot_id,
+    borrowed.kind,
+    JSON.stringify(borrowed.payload),
+    R1
+  );
   const named = (await detail(shape)).effects!.executions.filter((e) => e.execution_ref === "effects-own");
   expect(named.map((e) => [e.origin_broker_id, e.controller])).toEqual([
     ["replica-broker-one", null],

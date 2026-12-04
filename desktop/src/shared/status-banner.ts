@@ -29,6 +29,7 @@ export type StatusBannerKind =
   | 'conflicts'
   | 'conflicts-partial'
   | 'refused'
+  | 'lot-quarantine'
   | 'lot-facts-stuck'
   | 'replica-offline'
   | 'queue-undelivered'
@@ -53,6 +54,8 @@ export interface StatusBannerInput {
   hostRoadmapMcp?: HostRoadmapMcpStatus | null
   /** The operator hid the lot fact banner at the counts now reported. */
   lotFactsDismissed?: boolean
+  /** The operator hid the quarantine banner for the lots now reported. */
+  lotQuarantineDismissed?: boolean
 }
 
 export function bannerKind(input: StatusBannerInput): StatusBannerKind | null {
@@ -65,6 +68,7 @@ export function bannerKind(input: StatusBannerInput): StatusBannerKind | null {
   if (input.status.online === true && (input.status.refused ?? 0) > 0) {
     return queueUndelivered(input) ? 'queue-undelivered' : 'refused'
   }
+  if (lotQuarantineKey(input.status) !== null && !input.lotQuarantineDismissed) return 'lot-quarantine'
   if (lotFactsKey(input.status) !== null && !input.lotFactsDismissed) return 'lot-facts-stuck'
   if (input.operatorTrust === 'unconfigured') return 'operator-unconfigured'
   if (input.operatorTrust === 'not-trusted') return 'operator-not-trusted'
@@ -122,6 +126,22 @@ export function conflictBadge(cards: number, { lots, partial }: ConflictReading)
   if (total === 0) return partial ? '!' : null
   if (total > 99) return '99+'
   return partial ? `${total}+` : `${total}`
+}
+
+/** The quarantined lots with where each was seen, which a dismissal holds for; null while there is none. */
+export function lotQuarantineKey({ lot_quarantine: told }: RoadmapSyncStatus): string | null {
+  if (typeof told !== 'object') return null
+  return `${told.total}:${told.lots.map((lot) => `${lot.lot_id}:${lot.source}`).join(',')}`
+}
+
+/** The one sentence of the quarantine: a lot taking no new work wins over a refused push, which suspends nothing. */
+export function lotQuarantineText({ lot_quarantine: told }: RoadmapSyncStatus): { key: string; count: number } | null {
+  if (typeof told !== 'object') return null
+  const refused = told.lots.filter((lot) => lot.source === 'push-refused').length
+  // A lot past the cut of the list is not known to take work, so it counts as stopped.
+  const stopped = told.total - refused
+  if (stopped > 0) return { key: 'banner.lotQuarantined', count: stopped }
+  return { key: 'banner.lotPushRefused', count: refused }
 }
 
 /** Both lot fact counts as one value, which a dismissal holds for; null while both are zero. */

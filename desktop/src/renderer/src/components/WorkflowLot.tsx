@@ -98,6 +98,7 @@ const EXEC_CHIP: Record<Exclude<LotExec, 'none'>, { label: string; hint: string 
 }
 
 const BRANCH_CHIP: Record<Exclude<LotBranchView, 'none'>, { label: string; hint: string }> = {
+  quarantined: { label: 'roadmap.lot.branches.quarantined', hint: 'roadmap.lot.refused.lot_quarantined' },
   awaiting: { label: 'roadmap.lot.branches.awaiting', hint: 'roadmap.lot.branches.awaitingHint' },
   confirm: { label: 'roadmap.lot.branches.unconfirmed', hint: 'roadmap.lot.branches.unconfirmedHint' },
   truncated: { label: 'roadmap.lot.branches.truncated', hint: 'roadmap.lot.branches.truncatedHint' },

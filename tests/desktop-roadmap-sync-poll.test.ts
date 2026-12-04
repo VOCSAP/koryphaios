@@ -263,6 +263,37 @@ test("a resolution of another project leaves neither its entry nor its place in 
   expect([sent.resolutions, sent.resolutions_total]).toEqual([[own!], 1]);
 });
 
+const quarantine = (...lots: [string, string, "pull" | "push-refused"][]) => ({
+  total: lots.length,
+  lots: lots.map(([project_key, lot_id, source]) => ({ project_key, lot_id, source }))
+});
+
+test("a quarantine appearing, changing where it was seen and leaving is broadcast each time", async () => {
+  const h = harness({ mode: "local" });
+  await h.ticks(1);
+  for (const lot_quarantine of [quarantine(["own", "lot-a", "push-refused"]), quarantine(["own", "lot-a", "pull"]), undefined]) {
+    h.answers({ mode: "local", lot_quarantine });
+    await h.ticks(2);
+  }
+  expect(h.events.map((event) => event.status.lot_quarantine)).toEqual([
+    undefined,
+    quarantine(["own", "lot-a", "push-refused"]),
+    quarantine(["own", "lot-a", "pull"]),
+    undefined
+  ]);
+});
+
+test("a principal's quarantine leaves with the open project's lots alone, the ones past the cut staying in the total", async () => {
+  const served = quarantine(["theirs", "lot-z", "pull"], ["own", "lot-a", "pull"]);
+  const h = harness({ mode: "local", lot_quarantine: { ...served, total: 300 } });
+  await h.ticks(1);
+  expect(h.events[0]!.status.lot_quarantine).toEqual({ total: 299, lots: [served.lots[1]!] });
+  expect(JSON.stringify(h.events[0])).not.toContain("theirs");
+  h.answers({ mode: "local", lot_quarantine: quarantine(["theirs", "lot-z", "pull"]) });
+  await h.ticks(1);
+  expect(h.events.at(-1)!.status.lot_quarantine).toBeUndefined();
+});
+
 test.each(["local", "upstream", "replica"] as const)("the status of a %s broker is read on every tick", async (mode) => {
   const h = harness({ mode });
   await h.ticks(3);
