@@ -26,8 +26,10 @@ import {
   type QueueDeltaOp,
 } from "./roadmap-queue-delta.ts";
 import { projectKeyCaseRefusal, validateProjectKey } from "./project-key-rules.ts";
+import { isValidQueueRank } from "./roadmap-queue.ts";
 import type { LotExecutionState, LotInterruptionReason } from "./roadmap-execution.ts";
 import type {
+  RoadmapLotCardPlace,
   RoadmapLotConflictDetail,
   RoadmapLotConflictEffects,
   RoadmapLotConflictSummary,
@@ -1700,6 +1702,8 @@ export const LOT_CONFLICT_LOTS_MAX = 1000;
 export const LOT_CONFLICT_BRANCH_MAX = 16;
 /** Each mutation of a conflict names the cards of its operations, and one anchor per operation at most. */
 export const LOT_CONFLICT_CARDS_MAX = LOT_CONFLICT_BRANCH_MAX * (QUEUE_DELTA_MAX_IDS + QUEUE_DELTA_MAX_OPS);
+/** The most cards a conflict cites: those of its operations, and the base members its mutations list. */
+export const LOT_CONFLICT_CARD_PLACES_MAX = LOT_CONFLICT_CARDS_MAX + LOT_CONFLICT_BRANCH_MAX * QUEUE_DELTA_MAX_IDS;
 
 /** The cursors a pull asks from. The lot state ones are absent on the first page of a reading. */
 export interface LotPullCursors {
@@ -2164,4 +2168,25 @@ export function readLotEffectsPart(raw: {
   if (effects_omitted === undefined) return effects === undefined ? {} : { effects: readLotEffects(effects) };
   if (effects !== undefined) throw new TypeError("effects are either served or omitted");
   return { effects_omitted: readListed(effects_omitted, EFFECTS_OMISSIONS, "effects_omitted") };
+}
+
+const CARD_PLACE_KEYS = keysOf<RoadmapLotCardPlace>({ card_id: true, lot_id: true, queue: true, terminal: true });
+
+function readCardPlace(raw: unknown): RoadmapLotCardPlace {
+  const o = exactly(raw, CARD_PLACE_KEYS, "card place");
+  const { queue } = o;
+  if (queue !== null && !isValidQueueRank(queue)) throw new TypeError("queue must be a positive integer or null");
+  return {
+    card_id: readId(o.card_id, "card_id"),
+    lot_id: o.lot_id === null ? null : readId(o.lot_id, "lot_id"),
+    queue,
+    terminal: readFlag(o.terminal, "terminal"),
+  };
+}
+
+/** The card places of a conflict detail served by another broker, or nothing from one that serves none. Throws TypeError. */
+export function readLotCardPlacesPart(raw: { card_places?: unknown }): Pick<RoadmapLotConflictDetail, "card_places"> {
+  if (raw.card_places === undefined) return {};
+  const places = boundedList(raw.card_places, LOT_CONFLICT_CARD_PLACES_MAX, "card_places").map(readCardPlace);
+  return { card_places: distinct(places, (place) => place.card_id, "card_places") };
 }

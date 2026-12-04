@@ -47,6 +47,8 @@ import {
   validateResolution,
   foldLotEffects,
   readLotEffects,
+  LOT_CONFLICT_CARD_PLACES_MAX,
+  readLotCardPlacesPart,
   readLotEffectsPart,
   type HeldLotFact,
   type AutonomousDelta,
@@ -2418,6 +2420,48 @@ describe("what the held facts tell of executions", () => {
       { effects_omitted: "toString" },
     ]) {
       expect(() => readLotEffectsPart(raw), JSON.stringify(raw)).toThrow(TypeError);
+    }
+  });
+
+  test("a list of card places longer than a conflict can cite is refused before any entry is read", () => {
+    const places = Array.from({ length: LOT_CONFLICT_CARD_PLACES_MAX + 1 }, (_, n) => ({
+      card_id: `card-${n}`,
+      lot_id: null,
+      queue: null,
+      terminal: false,
+    }));
+    const bound = `card_places holds ${places.length} entries, ${LOT_CONFLICT_CARD_PLACES_MAX} at most`;
+
+    expect(() => readLotCardPlacesPart({ card_places: places })).toThrow(bound);
+    expect(() => readLotCardPlacesPart({ card_places: places.map(() => null) })).toThrow(bound);
+    expect(readLotCardPlacesPart({ card_places: places.slice(1) }).card_places).toHaveLength(LOT_CONFLICT_CARD_PLACES_MAX);
+  });
+
+  test("a conflict detail lists the places of cards or none, and one entry out of grammar refuses the list", () => {
+    const held = { card_id: "card-1", lot_id: "lot-1", queue: 2, terminal: false };
+    const loose = { card_id: "card-2", lot_id: null, queue: null, terminal: true };
+    const queued = { card_id: "card-3", lot_id: "default", queue: 1, terminal: false };
+    const card_places = [held, loose, queued];
+    expect(readLotCardPlacesPart({})).toEqual({});
+    expect(readLotCardPlacesPart(structuredClone({ card_places, other: 1 }))).toEqual({ card_places });
+    expect(readLotCardPlacesPart({ card_places: [] })).toEqual({ card_places: [] });
+
+    for (const raw of [
+      null,
+      {},
+      [null],
+      [{ ...held, operator_id: "operator" }],
+      [{ ...held, card_id: "no id" }],
+      [{ ...held, lot_id: "" }],
+      [{ ...held, lot_id: undefined }],
+      [{ ...held, queue: 0 }],
+      [{ ...held, queue: 1.5 }],
+      [{ ...held, queue: Number.NaN }],
+      [{ ...held, queue: "2" }],
+      [{ ...held, terminal: 0 }],
+      [held, loose, { ...held, lot_id: null }],
+    ]) {
+      expect(() => readLotCardPlacesPart({ card_places: raw }), JSON.stringify(raw)).toThrow(TypeError);
     }
   });
 });

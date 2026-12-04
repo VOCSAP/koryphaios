@@ -1694,18 +1694,19 @@ test("a flagged principal and its replica serve a lot conflict the Deck reads, a
       [{ op: "move_members", ids: [finished.id], from: null, to: lot }]
     );
     if (!moved.ok) throw new Error(moved.error);
-    const seedConflict = (id: string, changes: object) =>
+    const seedConflict = (id: string, changes: object, cardIds: string[] = []) =>
       seedDb(
         principal,
         `INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
-         VALUES (?, ?, 1, ?, '[]', ?, ?, '["name"]')`,
+         VALUES (?, ?, 1, ?, ?, ?, ?, '["name"]')`,
         id,
         project,
         JSON.stringify([lot]),
+        JSON.stringify(cardIds),
         JSON.stringify([{ lot_id: lot, base }]),
         JSON.stringify([{ replica_id: "replica-0001", mutation_id: "mutation-0002", mutation: changes }])
       );
-    seedConflict("conflict-adopt", JSON.parse(canonicalAutonomousDelta(project, moved.delta)) as object);
+    seedConflict("conflict-adopt", JSON.parse(canonicalAutonomousDelta(project, moved.delta)) as object, [finished.id]);
     seedConflict("conflict-direct", mutation);
 
     const adopted = await gestures(upstream).compose("conflict-adopt", { kind: "adopt", branch: 0 });

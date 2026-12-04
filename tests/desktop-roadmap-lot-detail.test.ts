@@ -165,7 +165,9 @@ describe("a lot conflict detail", () => {
     ["with a textual purge date", answer({}, detail({ current: [{ ...current(), purged: { closed_at: 3 } }] }))],
     ["with a negative revision", answer({}, detail({ current: [{ ...current(), upstream_rev: -1 }] }))],
     ["with a negative default queue revision", answer({}, detail({ default_queue_rev: -1 }))],
-    ["with a fractional count of unreadable entries", answer({}, detail({ unreadable: 0.5 }))]
+    ["with a fractional count of unreadable entries", answer({}, detail({ unreadable: 0.5 }))],
+    ["with a card placed at rank zero", answer({}, detail({ card_places: [{ card_id: "card-a", lot_id: L, queue: 0, terminal: false }] }))],
+    ["with card places that are no list", answer({}, detail({ card_places: null }))]
   ];
   test.each(refused.map(([what, raw, project = PROJECT, conflict = CONFLICT]) => [what, raw, project, conflict] as const))(
     "an answer %s throws",
@@ -173,6 +175,18 @@ describe("a lot conflict detail", () => {
       expect(() => readLotConflictDetailAnswer(raw, project, conflict)).toThrow(/is not readable/);
     }
   );
+
+  const PLACES = [
+    { card_id: "card-done", lot_id: null, queue: null, terminal: true },
+    { card_id: "card-moved", lot_id: OTHER, queue: 5, terminal: false },
+    { card_id: "card-queued", lot_id: "default", queue: 2, terminal: false }
+  ];
+
+  test("keeps the places of cited cards a principal serves, and carries none from one that serves none", () => {
+    expect(read(answer({}, detail({ card_places: PLACES }))).input.card_places).toStrictEqual(PLACES);
+    expect(read(answer({}, detail({ card_places: [] }))).input.card_places).toStrictEqual([]);
+    expect(read(answer()).input).not.toHaveProperty("card_places");
+  });
 
   test("effects a broker does not serve are unsupported, and said nowhere", () => {
     const [result, traces] = traced(() => read(answer({}, detail({ effects: undefined }))));

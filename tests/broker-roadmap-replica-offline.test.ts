@@ -5665,6 +5665,7 @@ test(
       ["one of two executions outside the conflict", telling({ executions_total: 2, executions: [execution, { ...execution, lot_id: randomUUID() }] })],
       ["an omission of effects that is not a listed one", altered({ effects: undefined, effects_omitted: "facts_over_time" })],
       ["effects both served and omitted", altered({ effects_omitted: "facts_over_limit" })],
+      ["card places out of grammar", altered({ card_places: [{ ...read!.card_places[0], queue: 0 }] })],
       ["no answer", later],
       ["another broker", () => Response.json({ ...genuine, broker_id: "broker-somebody-else" })],
       ["another conflict", altered({ conflict_id: randomUUID() })],
@@ -5684,6 +5685,12 @@ test(
     conflictAnswer = telling();
     const told = await conflictsHere({ conflict_id: conflict });
     expect([told.lot_conflicts_source, told.lot_conflicts[0].effects.executions]).toEqual(["upstream", [execution]]);
+    const places = [{ card_id: "card-elsewhere", lot_id: "lot-elsewhere", queue: 3, terminal: false }];
+    conflictAnswer = altered({ card_places: places });
+    expect((await conflictsHere({ conflict_id: conflict })).lot_conflicts[0].card_places).toEqual(places);
+    conflictAnswer = altered({ card_places: undefined });
+    const unplaced = await conflictsHere({ conflict_id: conflict });
+    expect([unplaced.lot_conflicts_source, "card_places" in unplaced.lot_conflicts[0]]).toEqual(["upstream", false]);
     conflictAnswer = altered({ effects: undefined });
     const older = await conflictsHere({ conflict_id: conflict });
     expect([older.lot_conflicts_source, "effects" in older.lot_conflicts[0]]).toEqual(["upstream", false]);

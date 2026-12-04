@@ -459,7 +459,7 @@ describe("cards this broker still places in a lot of the conflict", () => {
   test.each([
     ["queued in the default queue", "default", "default_queue, source"],
     ["moved to a lot outside the conflict", OUTSIDE, "source"]
-  ])("a released card the principal has since %s is not seen by this broker and refused by the judge", (_what, lot_id, reasons) => {
+  ])("a released card a principal serving no places has since %s is composed and refused by the judge", (_what, lot_id, reasons) => {
     const principal = closedSince({ c: { lot_id } });
     const composition = compose(principal, newLot, { cards: here(principal) });
     expect(composition.ok).toBe(true);
@@ -480,6 +480,94 @@ describe("cards this broker still places in a lot of the conflict", () => {
     principal.input.current[0]!.upstream_rev = 0;
     const done = accepted(principal, compose(principal, { kind: "adopt", branch: 0 }, { cards: here(principal) }));
     expect(done.writes.get(L)).toEqual(plan(made));
+  });
+});
+
+describe("places the principal serves", () => {
+  const work = snapshot({ name: "Offline name", color: 4, members: ["a", "b", "c"], waves: [["b"], ["a"]] });
+  const newLot: LotResolutionChoice = { kind: "new_lot", branch: 0 };
+  /** This broker still places every card in the lot the principal closed. */
+  const stale = (principal: LotResolutionRequest, over: Record<string, Partial<LotResolutionCard>> = {}) =>
+    new Map([...principal.cards].map(([id, card]) => [id, { ...card, lot_id: L, ...over[id] }]));
+  function closedAndPlaced(cards: World["cards"] = {}, unheld: string[] = []): LotResolutionRequest {
+    const principal = world({ current: [held(L, shut())], branch: [offline(work)], cards });
+    principal.input.card_places = [...principal.cards]
+      .filter(([id]) => !unheld.includes(id))
+      .map(([card_id, card]) => ({ card_id, lot_id: card.lot_id, queue: card.lot_id === "default" ? 1 : null, terminal: card.terminal }));
+    return principal;
+  }
+
+  test("a released card the principal has moved to a lot outside the conflict is refused at composition", () => {
+    const principal = closedAndPlaced({ c: { lot_id: OUTSIDE } });
+    expect(refusal(compose(principal, newLot, { cards: stale(principal) }))).toEqual({ code: "card_elsewhere", card_ids: ["c"] });
+  });
+
+  test("a released card the principal has queued in the default queue is taken at the revision read", () => {
+    const principal = closedAndPlaced({ c: { lot_id: "default" } });
+    const done = accepted(principal, compose(principal, newLot, { cards: stale(principal) }));
+    expect(done.resolution.lots as unknown[]).toContainEqual({ lot_id: "default", expected_upstream_rev: 9 });
+    expect([...done.writes.values()].map((lot) => lot.members)).toEqual([["a", "b", "c"]]);
+  });
+
+  test("a cited card the principal holds no row of is unknown, whatever this broker still shows", () => {
+    const principal = closedAndPlaced({}, ["c"]);
+    expect(refusal(compose(principal, newLot, { cards: stale(principal) }))).toEqual({ code: "card_unknown", card_ids: ["c"] });
+  });
+
+  test("a card the principal holds finished is left out of the moved work, though open here", () => {
+    const principal = closedAndPlaced({ c: { terminal: true } });
+    const done = accepted(principal, compose(principal, newLot, { cards: stale(principal, { c: { terminal: false } }) }));
+    expect([...done.writes.values()].map((lot) => lot.members)).toEqual([["a", "b"]]);
+  });
+
+  test("a card set aside is read on this broker, the places carrying no such mark", () => {
+    const principal = closedAndPlaced();
+    const composition = compose(principal, newLot, { cards: stale(principal, { a: { inactive: true } }) });
+    expect(composition.ok && composition.writes.map((one) => one.after.waves)).toEqual([[["b"]]]);
+  });
+
+  /** The principal places `card` in `lot`, which no snapshot of the conflict says. */
+  function placedWithoutSnapshot(request: LotResolutionRequest, card: string, lot: string): LotResolutionRequest {
+    request.cards.get(card)!.lot_id = lot;
+    const snapshotted = new Set(request.input.current.flatMap((one) => one.snapshot?.members ?? []));
+    request.input.card_places = [...request.cards]
+      .filter(([id]) => !snapshotted.has(id))
+      .map(([card_id, held]) => ({ card_id, lot_id: held.lot_id, queue: null, terminal: held.terminal }));
+    return request;
+  }
+
+  test.each<[string, () => LotResolutionRequest, LotResolutionChoice]>([
+    ["moved to a new lot", () => world({ current: [held(L, shut())], branch: [offline(snapshot({ members: ["c"], waves: [["c"]] }))] }), newLot],
+    [
+      "taken into another lot of the conflict",
+      () =>
+        world({
+          current: [held(L, snapshot({ members: ["a", "b"], waves: [["a"], ["b"]] })), held(M, snapshot({ members: ["d"], waves: [["d"]] }))],
+          branch: [offline(snapshot({ members: ["d", "c"], waves: [["d"], ["c"]] }), snapshot({ members: ["d"], waves: [["d"]] }), M)],
+        }),
+      { kind: "adopt", branch: 0 },
+    ],
+  ])("a card the principal places in a lot of the conflict no snapshot lists is refused when %s", (_what, make, choice) => {
+    const request = placedWithoutSnapshot(make(), "c", L);
+    expect(refusal(compose(request, choice))).toEqual({ code: "card_elsewhere", card_ids: ["c"] });
+  });
+
+  test("a card the principal places in the very lot that takes it is composed, and the principal accepts", () => {
+    const lot = snapshot({ members: ["a", "b"], waves: [["a"], ["b"]] });
+    const request = placedWithoutSnapshot(world({ current: [held(L, lot)], branch: [offline(snapshot({ waves: [["b"], ["a"], ["c"]] }))] }), "c", L);
+    expect(accepted(request, compose(request, { kind: "adopt", branch: 0 })).writes.get(L)!.members).toEqual(["a", "b", "c"]);
+  });
+
+  test("a finished card the principal still places in a purged lot goes back to it", () => {
+    const principal = placedWithoutSnapshot(world({ current: [held(L, null, CLOSED)], branch: [offline(work)], cards: { c: { terminal: true } } }), "c", L);
+    const done = accepted(principal, compose(principal, newLot, { cards: stale(principal) }));
+    expect(done.restored).toEqual([{ lot_id: L, members: ["c"] }]);
+  });
+
+  test("a card a snapshot of the conflict holds needs no served place", () => {
+    const request = world({ current: [held(L, snapshot())], branch: [offline(snapshot({ waves: [["b"], ["a", "c"]] }))] });
+    request.input.card_places = [];
+    expect(accepted(request, compose(request, { kind: "adopt", branch: 0 })).writes.get(L)!.waves).toEqual([["b"], ["a", "c"]]);
   });
 });
 

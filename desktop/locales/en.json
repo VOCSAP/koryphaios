@@ -1169,7 +1169,7 @@
   "roadmap.lotConflict.composition.too_large": "The resolution is too large.",
   "roadmap.lotConflict.composition.principal_closed": "Lots closed on the principal:",
   "roadmap.lotConflict.composition.card_elsewhere": "Cards held by another lot:",
-  "roadmap.lotConflict.composition.card_unknown": "Cards the board does not hold:",
+  "roadmap.lotConflict.composition.card_unknown": "Cards whose current placement is unknown:",
   "roadmap.lotConflict.failure.invalid_request": "The request is not valid.",
   "roadmap.lotConflict.failure.detail_unavailable": "Detail unavailable: the principal gave none.",
   "roadmap.lotConflict.failure.detail_unknown": "The broker knows no such conflict.",

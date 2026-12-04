@@ -41,6 +41,15 @@ export type LotConflictBranch =
   /** One of the diverging copies of a fact; `origin_broker_id` is null for a copy the broker could not serve. */
   | { kind: 'fact'; fingerprint: string; origin_broker_id: string | null }
 
+/** Where the principal holds a card the conflict cites and no current snapshot of its lots holds. */
+export interface LotConflictCardPlace {
+  card_id: string
+  /** Null for a card in no lot. */
+  lot_id: string | null
+  queue: number | null
+  terminal: boolean
+}
+
 export interface LotConflictInput {
   conflict_id: string
   project_key: string
@@ -58,6 +67,8 @@ export interface LotConflictInput {
   /** One entry for each lot of the conflict. */
   current: LotConflictCurrent[]
   default_queue_rev: number
+  /** Absent from a principal that does not serve it; a cited card it holds no row of is left out. */
+  card_places?: LotConflictCardPlace[]
 }
 
 export interface LotConflictSend {

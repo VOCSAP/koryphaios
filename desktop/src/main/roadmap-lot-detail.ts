@@ -8,6 +8,7 @@ import {
   parseAutonomousDelta,
   pickLotConflictSummary,
   proposeLots,
+  readLotCardPlacesPart,
   readLotEffectsPart,
   type LotBase,
   type LotSnapshot
@@ -33,7 +34,8 @@ export type LotConflictMirrorsCore = [
   Proven<SameShape<LotConflictSnapshot, LotSnapshot>>,
   Proven<SameShape<Flat<LotConflictBase>, Flat<LotBase>>>,
   Proven<SameShape<Flat<LotConflictCurrent>, Flat<RoadmapLotConflictDetail['current'][number]>>>,
-  Proven<SameShape<Pick<LotConflictInput, keyof RoadmapLotConflictSummary>, RoadmapLotConflictSummary>>
+  Proven<SameShape<Pick<LotConflictInput, keyof RoadmapLotConflictSummary>, RoadmapLotConflictSummary>>,
+  Proven<SameShape<Flat<Pick<LotConflictInput, 'card_places'>>, Flat<Pick<RoadmapLotConflictDetail, 'card_places'>>>>
 ]
 
 const FINGERPRINT = /^[0-9a-f]{64}$/
@@ -132,7 +134,8 @@ function detailInput(raw: unknown): LotConflictInput {
     branches,
     unreadable: count(detail.unreadable, 'unreadable'),
     current,
-    default_queue_rev: count(detail.default_queue_rev, 'default_queue_rev')
+    default_queue_rev: count(detail.default_queue_rev, 'default_queue_rev'),
+    ...readLotCardPlacesPart(detail)
   }
 }
 

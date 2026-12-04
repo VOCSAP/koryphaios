@@ -136,11 +136,18 @@ export function composeLotResolution(request: LotResolutionRequest): LotResoluti
   const transfers = choice.kind === 'new_lot' ? touched.filter((lot) => offer.transfers.includes(lot.lot_id)) : []
   if (choice.kind === 'new_lot' && transfers.length === 0) return refuse({ code: 'nothing_closed' })
 
+  const holders = new Map(input.current.flatMap((lot) => (lot.snapshot?.members ?? []).map((id) => [id, lot] as const)))
+  const places = input.card_places && new Map(input.card_places.map((place) => [place.card_id, place]))
   const unknown = new Set<string>()
+  // Served places speak for the cards no snapshot of this conflict holds; they carry no `inactive`, read here alone.
   const known = (id: string): LotResolutionCard | undefined => {
     const card = cards.get(id)
-    if (!card) unknown.add(id)
-    return card
+    const place = places && !holders.has(id) ? places.get(id) : card
+    if (!card || !place) {
+      unknown.add(id)
+      return undefined
+    }
+    return { lot_id: place.lot_id, terminal: place.terminal, inactive: card.inactive }
   }
   const waved = (waves: LotSnapshot['waves']): string[][] =>
     waves
@@ -151,10 +158,14 @@ export function composeLotResolution(request: LotResolutionRequest): LotResoluti
         })
       )
       .filter((wave) => wave.length > 0)
-  const holders = new Map(input.current.flatMap((lot) => (lot.snapshot?.members ?? []).map((id) => [id, lot] as const)))
-  // A replica keeps its own places for a lot a conflict holds, so for the lots of this one the principal's snapshots alone say who is in.
+  // A replica keeps its own places for a lot a conflict holds, so without served places the principal's snapshots alone say who is in one.
   const beyondConflict = (lot: string | null): string | null => (lot !== null && standing.has(lot) ? null : lot)
-  const holder = (id: string): string | null => holders.get(id)?.lot_id ?? beyondConflict(known(id)?.lot_id ?? null)
+  const holder = (id: string): string | null => {
+    const snapshotted = holders.get(id)?.lot_id
+    if (snapshotted !== undefined) return snapshotted
+    const lot = known(id)?.lot_id ?? null
+    return places ? lot : beyondConflict(lot)
+  }
 
   const targets = new Map<string, Target>()
   for (const { lot_id, base, proposed, now } of touched) {
@@ -187,7 +198,7 @@ export function composeLotResolution(request: LotResolutionRequest): LotResoluti
   for (const { lot_id, base, proposed, now } of transfers) {
     const common = input.bases.find((entry) => entry.lot_id === lot_id)?.base
     if (now.purged !== null && common?.kind === 'known') {
-      restored.push({ lot_id, members: proposed.members.filter((id) => known(id)?.terminal === true && holder(id) === null) })
+      restored.push({ lot_id, members: proposed.members.filter((id) => known(id)?.terminal === true && (holder(id) ?? lot_id) === lot_id) })
     }
     const work = proposed.members.filter((id) => known(id)?.terminal === false)
     if (work.length === 0) continue
@@ -234,6 +245,7 @@ export function composeLotResolution(request: LotResolutionRequest): LotResoluti
       const source = holders.get(id)
       if (source && !lotClosedOnPrincipal(source)) continue
       const from = holder(id)
+      if (from === lot_id) continue
       if (source || (from !== null && isNamedRoadmapLot(from))) elsewhere.add(id)
       else if (from !== null) outside.set(id, { from, to: lot_id })
     }

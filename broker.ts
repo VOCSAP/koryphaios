@@ -61,6 +61,7 @@ import {
   pickLotConflictSummary,
   planApply,
   proposeLots,
+  readLotCardPlacesPart,
   readLotEffectsPart,
   readLotMutationReceipt,
   readLotPullPage,
@@ -501,6 +502,7 @@ import type {
   RoadmapLotMutationRefusalCode,
   RoadmapLotMutationResponse,
   RoadmapLotMutationState,
+  RoadmapLotCardPlace,
   RoadmapLotConflictDetail,
   RoadmapLotConflictSummary,
   RoadmapLotFactBranch,
@@ -11502,6 +11504,37 @@ function lotConflictEffects(
   return { effects };
 }
 
+/** Where this broker holds the cards a conflict cites, those a current snapshot of its lots holds left out. */
+function lotConflictCardPlaces(
+  projectKey: string,
+  cardIds: readonly string[],
+  detail: Pick<RoadmapLotConflictDetail, "bases" | "branches">,
+  snapshots: ReadonlyMap<string, LotSnapshot>
+): RoadmapLotCardPlace[] {
+  const mutated = detail.branches.flatMap((branch) =>
+    "mutation" in branch ? (branch.mutation as Pick<AutonomousDelta, "lots">).lots : []
+  );
+  const cited = new Set([
+    ...cardIds,
+    ...[...detail.bases, ...mutated].flatMap(({ base }) => (base?.kind === "known" ? base.snapshot.members : [])),
+  ]);
+  for (const { members } of snapshots.values()) for (const id of members) cited.delete(id);
+  // CROSS JOIN pins the cited cards as the outer loop: nothing bounds the cards of a project.
+  const rows = db
+    .query(
+      `SELECT i.id, i.lot_id, i.queue, i.status FROM json_each(?2) cited
+         CROSS JOIN roadmap_items i ON i.id = cited.value
+        WHERE i.project_key = ?1 ORDER BY i.id`
+    )
+    .all(projectKey, JSON.stringify([...cited])) as Pick<RoadmapRow, "id" | "lot_id" | "queue" | "status">[];
+  return rows.map((row) => ({
+    card_id: row.id,
+    lot_id: row.lot_id,
+    queue: row.queue,
+    terminal: isTerminalStatus(row.status),
+  }));
+}
+
 function lotConflictDetail(row: LotConflictSummaryRow & { bases: string; branches: string }): RoadmapLotConflictDetail {
   const id = row.conflict_id;
   const storedBases = JSON.parse(row.bases) as unknown[];
@@ -11527,6 +11560,7 @@ function lotConflictDetail(row: LotConflictSummaryRow & { bases: string; branche
       purged: purged.get(state.lot_id) ?? null,
     })),
     default_queue_rev: queueRev(row.project_key),
+    card_places: lotConflictCardPlaces(row.project_key, summary.card_ids, { bases, branches }, snapshots),
   };
 }
 
@@ -11686,6 +11720,7 @@ function readUpstreamConflictDetail(raw: unknown): RoadmapLotConflictDetail {
   return {
     ...summary,
     ...told,
+    ...readLotCardPlacesPart(o),
     bases,
     branches,
     unreadable: count(o.unreadable, "unreadable") + dropped,

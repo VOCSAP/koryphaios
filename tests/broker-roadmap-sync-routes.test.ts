@@ -6579,6 +6579,60 @@ const detailOnOffline = async (project: string, conflict_id: string) =>
 
 const offlineLog = () => Bun.file(join(offline.tmpDir, "logs", "broker.log")).text();
 
+test("a conflict detail tells where each card it cites is when no snapshot of its lots holds it", async () => {
+  const { project, lot, card } = await offlineProject("places", ["a", "b", "c"], [
+    ["x", "a", 1],
+    ["y", "b", 1],
+    ["moved", "a", 2],
+    ["queued", "a", 3],
+    ["done", "a", null],
+    ["gone", "a", null],
+    ["away", "a", null],
+    ["loose", null, null],
+    ["later", "c", null],
+    ["bystander", "c", null],
+  ]);
+  const seen = seenLot(project, lot("a"));
+  const entries = [lotEntry(project, lot("a"), seen), lotEntry(project, lot("b"))];
+  renameUpstream(project, lot("a"), "theirs");
+  const ops = [moveCards([card("x")], lot("a"), lot("b")), moveCards([card("loose")], null, lot("b"))];
+  const conflict = (await mutate(envelope(project, entries, [renameLot(lot("a"), "mine")], ops))).body.conflict_id!;
+  const wider = { ...seen, snapshot: { ...seen.snapshot, members: [...seen.snapshot.members, card("later")].sort() } };
+  const joined = await mutate(envelope(project, [lotEntry(project, lot("a"), wider)], [renameLot(lot("a"), "again")], []));
+  expect(joined.body.conflict_id).toBe(conflict);
+  const place = (key: string, set: string, ...values: Array<string | number>) =>
+    lotSql(offline, `UPDATE roadmap_items SET ${set} WHERE id = ?`, ...values, card(key));
+  place("moved", "lot_id = ?, queue = ?", lot("c"), 5);
+  place("queued", "lot_id = 'default', queue = 2");
+  place("done", "lot_id = NULL, queue = NULL, status = 'done'");
+  place("away", "lot_id = NULL, project_key = ?", queueProject("places-elsewhere"));
+  lotSql(offline, "DELETE FROM roadmap_items WHERE id = ?", card("gone"));
+  const at = (key: string, lot_id: string | null, queue: number | null = null, terminal = false) => ({
+    card_id: card(key),
+    lot_id,
+    queue,
+    terminal,
+  });
+
+  const detail = await detailOnOffline(project, conflict);
+
+  expect(detail.card_places).toEqual([
+    at("done", null, null, true),
+    at("later", lot("c")),
+    at("loose", null),
+    at("moved", lot("c"), 5),
+    at("queued", "default", 2),
+  ]);
+
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET branches = '[{}]' WHERE conflict_id = ?", conflict);
+  const bare = await detailOnOffline(project, conflict);
+
+  expect([bare.unreadable, bare.card_places?.map((one) => one.card_id)]).toEqual([
+    1,
+    [card("done"), card("loose"), card("moved"), card("queued")],
+  ]);
+}, 30_000);
+
 test("past 10 000 fact rows held of the lots of a conflict its detail tells no execution and says so, none of them read", async () => {
   const { project, lot } = await offlineProject("omit-count", ["a", "b", "c"]);
   const shape = (await unseen(project, [lot("a"), lot("b")])).body.conflict_id!;

@@ -1169,7 +1169,7 @@
   "roadmap.lotConflict.composition.too_large": "La résolution est trop grande.",
   "roadmap.lotConflict.composition.principal_closed": "Lots clos sur le principal :",
   "roadmap.lotConflict.composition.card_elsewhere": "Cartes détenues par un autre lot :",
-  "roadmap.lotConflict.composition.card_unknown": "Cartes absentes du tableau :",
+  "roadmap.lotConflict.composition.card_unknown": "Cartes dont l'emplacement actuel est inconnu :",
   "roadmap.lotConflict.failure.invalid_request": "La demande n'est pas valide.",
   "roadmap.lotConflict.failure.detail_unavailable": "Détail indisponible : le principal ne l'a pas donné.",
   "roadmap.lotConflict.failure.detail_unknown": "Le broker ne connaît pas ce conflit.",

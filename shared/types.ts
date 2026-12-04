@@ -833,7 +833,18 @@ export interface RoadmapLotConflictEffects {
 /** The bound the facts held of the lots of a conflict pass, past which none of their executions is told. */
 export type RoadmapLotEffectsOmission = "facts_over_limit" | "facts_over_bytes";
 
+/** Where the serving broker holds a card a conflict cites and no current snapshot of its lots holds. */
+export interface RoadmapLotCardPlace {
+  card_id: string;
+  /** Null for a card in no lot. */
+  lot_id: string | null;
+  queue: number | null;
+  terminal: boolean;
+}
+
 export interface RoadmapLotConflictDetail extends RoadmapLotConflictSummary {
+  /** Absent from a broker that does not serve it; a cited card it holds no row of is left out. */
+  card_places?: RoadmapLotCardPlace[];
   /** Absent beside `effects_omitted`, and from an answer relayed for a broker that does not serve it. */
   effects?: RoadmapLotConflictEffects;
   effects_omitted?: RoadmapLotEffectsOmission;
