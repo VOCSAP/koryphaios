@@ -5213,24 +5213,20 @@ test(
 );
 
 test(
-  "the principal takes the import of a lot it purged into a conflict and does not make the lot again",
+  "a replica refuses the import of a lot it read as purged, forced or not, and writes and journals nothing",
   async () => {
     forgetGestures();
     const purged = purgedLot();
-    await until("the tombstone arrives", () => replicaHasTombstone(purged));
+    await until("the tombstone arrives", () => replicaHasTombstone(purged) && !replicaHasLot(purged));
     const card = importCard("brought back with a purged lot");
+    const lot = fileLot([[card.id, null]], { id: purged, closed_at: CLOSED_AT });
 
     try {
-      await gesture("import-lots", importing([card], [fileLot([[card.id, null]], { id: purged })]));
-      expect(journal().map((entry) => entry.bases.map((lot) => lot.base))).toEqual([[{ kind: "new" }]]);
-      sendLots();
-      await drained();
-
-      expect(rows(upstream, "SELECT 1 FROM roadmap_lots WHERE id = ?", purged)).toEqual([]);
-      expect(rows(upstream, "SELECT reasons FROM roadmap_sync_conflicts WHERE conflict_id = ?", conflictOf(purged))).toEqual([
-        { reasons: '["purged"]' },
-      ]);
-      expect(replicaHasLot(purged)).toBe(true);
+      for (const force of [false, true]) {
+        const refused = await refusedGesture(replica, "import-lots", { ...importing([card], [lot]), force });
+        expect([force, ...refused]).toEqual([force, 409, "lot_purged"]);
+      }
+      expect([written([card], [lot]), journal()]).toEqual([[], []]);
     } finally {
       forgetGestures();
       sendLots();

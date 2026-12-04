@@ -107,6 +107,9 @@ export type RoadmapLotRefusalCode =
   /** One execution of the lot is claimed under two origins: no send, start, resume or branch confirmation. */
   | "lot_quarantined";
 
+/** Refused by /roadmap/import-lots alone, so left out of the codes every lot gesture can meet. */
+export type RoadmapImportLotsRefusalCode = "lot_purged";
+
 /** Rename and close take an operator-signed body naming a lot other than the default one. */
 export interface RoadmapLotRenameRequest extends RoadmapLotAuthorFields, RoadmapLotWriteBinding {
   project_key: string;
@@ -344,7 +347,7 @@ export interface RoadmapImportLotsRequest extends RoadmapLotAuthorFields {
   /** Absent: the lots are restored over the cards as they are stored. */
   items?: unknown[];
   lots: RoadmapLotFileEntry[];
-  /** Overrides the lock of a card, and nothing else. */
+  /** Overrides the lock of a card, and brings back closed a lot purged here, which a replica never does. */
   force?: boolean;
 }
 

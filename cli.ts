@@ -696,7 +696,8 @@ Usage:
   bun cli.ts roadmap-export <project_key> Print a project's roadmap as JSON (stdout)
   bun cli.ts roadmap-import <export.json> --by <name> [--project-key <key>] [--force]
                                           Bulk-import a roadmap export (ids kept);
-                                          skips locked cards unless --force
+                                          without --force, skips locked cards and
+                                          refuses a file naming a purged lot
   bun cli.ts roadmap-add --input <payload.json>
                                           Create one roadmap item (fallback for
                                           roadmap_add when the MCP tool is

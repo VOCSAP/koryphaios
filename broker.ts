@@ -250,6 +250,7 @@ import {
   type RoadmapLotOrderRequest,
   type RoadmapLotOrderResponse,
   type RoadmapLotRefusalCode,
+  type RoadmapImportLotsRefusalCode,
   type RoadmapLotRenameRequest,
   type RoadmapLotRenameResponse,
   type RoadmapLotShutRequest,
@@ -9207,7 +9208,7 @@ type LotBoundRefusal = Extract<RoadmapLotMutationRefusalCode, "lot_delta_too_lar
 interface LotRouteRefusal {
   error: string;
   status: number;
-  code: RoadmapLotRefusalCode | LotExecutionRefusal | LotBoundRefusal;
+  code: RoadmapLotRefusalCode | RoadmapImportLotsRefusalCode | LotExecutionRefusal | LotBoundRefusal;
   open_card_ids?: string[];
   queue_rev?: number;
   count?: number;
@@ -10529,7 +10530,20 @@ function handleRoadmapImportLots(body: RoadmapImportLotsRequest): RoadmapImportL
       const stored = db
         .query("SELECT closed_at FROM roadmap_lots WHERE project_key = ? AND id = ?")
         .get(projectKey, lot.id) as { closed_at: string | null } | null;
-      const closed = lot.closed_at !== null;
+      const purged = stored
+        ? null
+        : (db
+            .query("SELECT closed_at FROM roadmap_lot_tombstones WHERE project_key = ? AND lot_id = ?")
+            .get(projectKey, lot.id) as { closed_at: string } | null);
+      // Force does not travel with a journal entry: the principal would hold a lot brought back here in conflict.
+      if (purged && (!force || LOT_OFFLINE_REPLICA)) {
+        const remedy = LOT_OFFLINE_REPLICA ? "bring it back on the principal" : "import it with force to bring it back closed";
+        return { error: `lot '${lot.id}' was purged here (closed ${purged.closed_at}): ${remedy}`, status: 409, code: "lot_purged" };
+      }
+      const closedAt = lot.closed_at ?? purged?.closed_at ?? null;
+      const closed = closedAt !== null;
+      // A file taken before the lot closed still ranks its cards, which a closed lot cannot.
+      const unranked = purged !== null && lot.closed_at === null;
       if (stored && (stored.closed_at !== null) !== closed) {
         return {
           error: `lot '${lot.id}' is ${closed ? "open" : "closed"} here and ${closed ? "closed" : "open"} in the file`,
@@ -10539,7 +10553,8 @@ function handleRoadmapImportLots(body: RoadmapImportLotsRequest): RoadmapImportL
       }
       const moves: { row: RoadmapRow; rank: number | null }[] = [];
       const ranks = new Map<string, number>();
-      for (const { card, rank } of members) {
+      for (const { card, rank: filed } of members) {
+        const rank = unranked ? null : filed;
         const match = matchDependency(card, ids);
         if ("ambiguous" in match) {
           return invalidLotRequest(`ambiguous card prefix '${card}' (${match.ambiguous} matches)`);
@@ -10623,8 +10638,16 @@ function handleRoadmapImportLots(body: RoadmapImportLotsRequest): RoadmapImportL
         const color = closed ? null : (lot.color ?? allocateLotColor(open));
         db.run(
           "INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at, color) VALUES (?, ?, ?, ?, ?, ?, ?)",
-          [projectKey, lot.id, lot.name, lot.created_by, lot.created_at, lot.closed_at, color]
+          [projectKey, lot.id, lot.name, lot.created_by, lot.created_at, closedAt, color]
         );
+        // Kept as a resolution keeps it, which lifts the tombstone and restarts the retention.
+        if (purged) {
+          db.run("UPDATE roadmap_lot_sync_state SET kept_at = ? WHERE project_key = ? AND lot_id = ?", [
+            new Date().toISOString(),
+            projectKey,
+            lot.id,
+          ]);
+        }
         lotsCreated.push(lot.id);
       }
       // A lot listed as it stands is no gesture: journaled, it would carry what content writes did to its waves.

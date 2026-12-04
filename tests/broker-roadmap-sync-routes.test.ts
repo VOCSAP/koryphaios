@@ -36,7 +36,7 @@ import {
   type LotFact,
 } from "../shared/roadmap-lot-sync.ts";
 import { QUEUE_DELTA_MAX_IDS, queueToWaves } from "../shared/roadmap-queue-delta.ts";
-import type { RoadmapLot } from "../shared/roadmap-lot.ts";
+import { ROADMAP_FILE_FORMAT, type RoadmapLot } from "../shared/roadmap-lot.ts";
 import type {
   RoadmapLotConflictDetail,
   RoadmapLotMutationResponse,
@@ -6959,6 +6959,36 @@ test("a mutation on a lot kept after its purge is judged on the lot, not on the 
 
   expect([unkept.body.outcome, unkept.body.reasons]).toEqual(["conflict", ["purged"]]);
   expect([kept.body.outcome, kept.body.reasons]).toEqual(["applied", undefined]);
+}, 30_000);
+
+test("a lot an import brings back by force is judged on the lot, not on its tombstone", async () => {
+  const { project, lot, card } = await offlineProject("forced", ["gone", "gone-to"], [["a", null, null]]);
+  lotSql(offline, "UPDATE roadmap_items SET status = 'done' WHERE id = ?", card("a"));
+  purgeLot(project, lot("gone"), "2026-03-01T00:00:00.000Z");
+
+  const brought = await post<{ lots_created?: string[]; error?: string }>(`${offline.url}/roadmap/import-lots`, {
+    format: ROADMAP_FILE_FORMAT,
+    project_key: project,
+    by: "restorer",
+    force: true,
+    lots: [
+      {
+        id: lot("gone"),
+        name: "lot",
+        created_by: "deck",
+        created_at: "2026-01-01T00:00:00.000Z",
+        closed_at: null,
+        color: 0,
+        members: [{ card: card("a"), rank: null }],
+      },
+    ],
+  });
+  expect(brought.body.lots_created, brought.body.error).toEqual([lot("gone")]);
+  const moved = await mutate(
+    envelope(project, [lotEntry(project, lot("gone")), lotEntry(project, lot("gone-to"))], [], [moveCards([card("a")], lot("gone"), lot("gone-to"))])
+  );
+
+  expect([moved.body.outcome, moved.body.reasons]).toEqual(["applied", undefined]);
 }, 30_000);
 
 /**

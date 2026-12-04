@@ -1252,6 +1252,66 @@ test("two lots, one of them closed, come back from an export into an empty broke
   }
 }, 30_000);
 
+const LONG_CLOSED = "2020-01-02T00:00:00.000Z";
+
+/** Drops every closed lot of the broker past its retention, as the periodic sweep does. */
+const sweepLots = async () => void (await (await fetch(`${broker.url}/admin/purge-messages`)).json());
+
+/** A closed lot of done cards, then purged: only its tombstone and its cards are left. */
+async function purgedLot(titles: string[]) {
+  const pk = freshProject();
+  const lot = await createNamedLot(broker, pk, "purged", titles.map((title) => ({ title, status: "done" as const })));
+  onDb((db) => db.run("UPDATE roadmap_lots SET closed_at = ?, color = NULL WHERE id = ?", [LONG_CLOSED, lot.lotId]));
+  const dump = (await (await fetch(`${broker.url}/roadmap/export?project_key=${encodeURIComponent(pk)}`)).json()) as {
+    items: Record<string, unknown>[];
+    lots: RoadmapLotFileEntry[];
+  };
+  await sweepLots();
+  expect(lotRows(pk)).toEqual([]);
+  return { pk, dump, ...lot };
+}
+
+const shutAs = (projectKey: string) => lotRows(projectKey).map((lot) => [lot.id, lot.closed_at, lot.color]);
+
+test("a file naming a lot purged here is refused whole, open or closed in the file, and the same id elsewhere is not", async () => {
+  const { pk, dump, lotId } = await purgedLot(["shipped"]);
+
+  const said = await refusedWhole(pk, { items: dump.items, lots: dump.lots }, 409, "lot_purged", "closed in the file");
+  expect(said).toContain(lotId);
+  const beside = { items: [newCard("beside")], lots: [lotEntry(), lotEntry({ id: lotId })] };
+  await refusedWhole(pk, beside, 409, "lot_purged", "open in the file, behind a new lot");
+
+  const elsewhere = await importLots(freshProject(), { lots: [lotEntry({ id: lotId })] });
+  expect(elsewhere.status, elsewhere.body.error).toBe(200);
+});
+
+test("force brings a purged lot back closed, dated by the file or else by its closure, unranked, and the sweep keeps it", async () => {
+  const { pk, lotId, ids } = await purgedLot(["one", "two"]);
+  const [one, two] = ids as [string, string];
+  const stillOpen = lotEntry({ id: lotId, color: 3, members: [{ card: one, rank: 1 }, { card: two, rank: 2 }] });
+
+  const back = await importLots(pk, { lots: [stillOpen], force: true });
+
+  expect(back.body, back.body.error).toEqual({ imported: 0, skipped: [], lots_created: [lotId], cards_placed: [one, two] });
+  expect(placesOf(pk)).toEqual({ one: [lotId, null], two: [lotId, null] });
+  await sweepLots();
+  expect(shutAs(pk), "a lot brought back is kept from its return").toEqual([[lotId, LONG_CLOSED, null]]);
+  const again = await importLots(pk, { lots: [lotEntry({ id: lotId, closed_at: LONG_CLOSED, color: null })] });
+  expect([again.status, again.body.lots_created], again.body.error).toEqual([200, []]);
+
+  const dated = await purgedLot(["three"]);
+  const filed = "2021-05-05T00:00:00.000Z";
+  await importLots(dated.pk, { lots: [lotEntry({ id: dated.lotId, closed_at: filed, color: null })], force: true });
+  expect(shutAs(dated.pk)).toEqual([[dated.lotId, filed, null]]);
+});
+
+test("force brings no open card back into a purged lot", async () => {
+  const { pk, lotId } = await purgedLot(["done"]);
+  const card = newCard("still open");
+
+  await refusedWhole(pk, { items: [card], lots: [lotEntry({ id: lotId, members: [member(card, 1)] })], force: true }, 409, "lot_closed");
+});
+
 async function cliImport(brokerUrl: string, dump: unknown) {
   const file = join(broker.tmpDir, `dump-${crypto.randomUUID()}.json`);
   await Bun.write(file, JSON.stringify(dump));
