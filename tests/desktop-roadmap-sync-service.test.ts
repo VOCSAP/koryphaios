@@ -16,7 +16,6 @@ import {
   fetchLotConflictDetail,
   fetchLotConflicts,
   LOT_CONFLICT_LIST_MAX,
-  LOT_CONFLICT_PAGES_MAX,
   LOT_STATUS_LIST_MAX,
   configureRoadmapSigner,
   postAtomicDispatch,
@@ -275,38 +274,30 @@ test("an unreadable lot status field is traced once until it reads again, each f
   }
 });
 
-const summary = (conflict_id: string, over: Record<string, unknown> = {}) => ({
-  conflict_id,
-  project_key: LOT_PROJECT,
-  revision: 1,
-  lot_ids: ["lot-a"],
-  card_ids: ["card-a"],
-  reasons: ["waves"],
-  state: "open",
-  merged_into: null,
-  resolution_id: null,
-  ...over,
-});
+const head = (conflict_id: unknown, revision: unknown = 1) => ({ conflict_id, revision });
 
-const listPage = (lot_conflicts: unknown, complete: unknown, conflicts_next?: unknown) => ({
+const headList = (lot_conflict_heads: unknown, complete: unknown = true) => ({
   status: 200,
-  body: { items: [], lot_conflicts, complete, conflicts_next } as unknown,
+  body: { items: [], broker_id: "broker-b", lot_conflict_heads, complete } as unknown,
 });
 
-async function lotConflictsFrom(answers: (nth: number, since: number) => { status: number; body: unknown }) {
-  const asked: Record<string, unknown>[] = [];
+type BrokerMode = Parameters<typeof fetchLotConflicts>[2];
+
+async function lotConflictsFrom(answers: (nth: number) => { status: number; body: unknown }, ...given: [mode?: BrokerMode]) {
+  // A default parameter would replace a mode given as undefined.
+  const mode = (given.length === 0 ? "local" : given[0]) as BrokerMode;
+  const asked: unknown[] = [];
   const stub = Bun.serve({
     port: 0,
     fetch: async (req) => {
-      const body = (await req.json()) as Record<string, unknown>;
-      asked.push(body);
-      const answer = answers(asked.length, body.conflicts_since as number);
+      asked.push([new URL(req.url).pathname, await req.json()]);
+      const answer = answers(asked.length);
       return Response.json(answer.body, { status: answer.status });
     },
   });
   try {
     const outcome = await reachedWithin(
-      fetchLotConflicts({ url: `http://127.0.0.1:${stub.port}`, token: null }, LOT_PROJECT).catch((e: unknown) => e),
+      fetchLotConflicts({ url: `http://127.0.0.1:${stub.port}`, token: null }, LOT_PROJECT, mode).catch((e: unknown) => e),
       "the lot conflict list",
     );
     return { outcome, asked };
@@ -315,18 +306,61 @@ async function lotConflictsFrom(answers: (nth: number, since: number) => { statu
   }
 }
 
-test("the lot conflict list follows the cursor to the complete page, a conflict told again replacing itself", async () => {
-  const { outcome, asked } = await lotConflictsFrom((nth) =>
-    nth === 1 ? listPage([summary("c-1"), summary("c-2")], false, 5) : listPage([summary("c-1", { revision: 2, extra: 1 })], true),
-  );
-  expect(outcome).toEqual({ supported: true, conflicts: [summary("c-1", { revision: 2 }), summary("c-2")], complete: true });
-  expect(asked).toEqual([0, 5].map((conflicts_since) => ({ project_key: LOT_PROJECT, lot_offline_protocol: 1, conflicts_since })));
+const HEADS_ASKED = ["/roadmap/sync/conflicts", { project_key: LOT_PROJECT, lot_offline_protocol: 1, lot_conflict_heads: true }];
+
+test("the open lot conflicts are asked by their heads in one request, each head picked", async () => {
+  const served = [{ ...head("c-1"), lot_ids: ["lot-a"] }, head("fact:fact-1", 4)];
+  const { outcome, asked } = await lotConflictsFrom(() => headList(served));
+  expect(outcome).toStrictEqual({ supported: true, conflicts: [head("c-1"), head("fact:fact-1", 4)], complete: true });
+  expect(asked).toEqual([HEADS_ASKED]);
 });
 
-test("a conflict of a lot without a card is listed like any other", async () => {
-  const served = [summary("c-empty", { card_ids: [] }), summary("c-1")];
-  const { outcome } = await lotConflictsFrom(() => listPage(served, true));
-  expect(outcome).toEqual({ supported: true, conflicts: served, complete: true });
+test.each<[string, () => unknown]>([
+  ["no broker mode", () => undefined],
+  ["a signal in the place of the broker mode", () => AbortSignal.timeout(60_000)],
+])("a reading given %s is refused before any request", async (_name, given) => {
+  const { outcome, asked } = await lotConflictsFrom(() => headList([]), given() as never);
+  expect(outcome).toBeInstanceOf(Error);
+  expect(asked).toEqual([]);
+});
+
+test("a list the broker says it cut is read in one request and said not whole", async () => {
+  // A client asking again is answered a whole list, so that it fails here instead of looping.
+  const { outcome, asked } = await lotConflictsFrom((nth) => headList([head(`c-${nth}`)], nth > 1));
+  expect(outcome).toEqual({ supported: true, conflicts: [head("c-1")], complete: false });
+  expect(asked).toEqual([HEADS_ASKED]);
+});
+
+test("heads are listed by conflict id, in whatever order they are served", async () => {
+  const { outcome } = await lotConflictsFrom(() => headList([head("fact:fact-1"), head("c-2"), head("c-1")]));
+  expect(outcome).toEqual({ supported: true, conflicts: [head("c-1"), head("c-2"), head("fact:fact-1")], complete: true });
+});
+
+const ENVELOPE = { items: [], broker_id: "broker-b" };
+const noHeads = (envelope: Record<string, unknown>) => ({
+  status: 200,
+  body: { lot_conflict_heads: [], complete: true, ...envelope } as unknown,
+});
+
+test.each<[string, BrokerMode, Record<string, unknown>]>([
+  ["without items", "local", { broker_id: "broker-b" }],
+  ["with items that are no list", "local", { ...ENVELOPE, items: {} }],
+  ["holding an item", "local", { ...ENVELOPE, items: [{}] }],
+  ["without a broker id", "local", { items: [] }],
+  ["with an empty broker id", "local", { ...ENVELOPE, broker_id: "" }],
+  ["with a broker id that is no text", "local", { ...ENVELOPE, broker_id: 1 }],
+  ["naming no source, from a replica", "replica", ENVELOPE],
+  ["naming another source than its pulls, from a replica", "replica", { ...ENVELOPE, lot_conflicts_source: "upstream" }],
+])("an empty whole list %s is not read as one", async (_name, mode, envelope) => {
+  expect((await lotConflictsFrom(() => noHeads(envelope), mode)).outcome).toBeInstanceOf(Error);
+});
+
+test.each<[BrokerMode, Record<string, unknown>]>([
+  ["local", ENVELOPE],
+  ["upstream", ENVELOPE],
+  ["replica", { ...ENVELOPE, lot_conflicts_source: "pulled" }],
+])("the empty whole list of a %s broker in its full envelope is read", async (mode, envelope) => {
+  expect((await lotConflictsFrom(() => noHeads(envelope), mode)).outcome).toEqual({ supported: true, conflicts: [], complete: true });
 });
 
 async function lotDetailFrom(answer: { status: number; body?: unknown; raw?: string }) {
@@ -392,6 +426,8 @@ test("what a broker said of a refused detail is kept in main.log", async () => {
 test.each<[string, { status: number; body: unknown }]>([
   ["no such route", { status: 404, body: { error: "unknown route" } }],
   ["card conflicts alone", { status: 200, body: { items: [] } }],
+  ["an empty summary list and no heads", { status: 200, body: { items: [], lot_conflicts: [], complete: true } }],
+  ["summaries and no heads", { status: 200, body: { items: [], lot_conflicts: [head("c-1")], complete: true } }],
 ])("a broker answering %s is said not to support lot conflicts", async (_name, answer) => {
   expect((await lotConflictsFrom(() => answer)).outcome).toEqual({ supported: false });
 });
@@ -400,50 +436,32 @@ test.each<[string, { status: number; body: unknown }]>([
   ["a server failure", { status: 500, body: { error: "boom" } }],
   ["a refusal", { status: 409, body: { error: "exists on a replica broker only" } }],
   ["null", { status: 200, body: null }],
-  ["an object with neither list", { status: 200, body: {} }],
-  ["conflicts that are no list", listPage({}, true)],
-  ["no completeness", listPage([], undefined)],
-  ["a textual completeness", listPage([], "true")],
-  ["a conflict id outside the grammar", listPage([summary("c 1")], true)],
-  ["a card id outside the grammar", listPage([summary("c-1", { card_ids: ["<img>"] })], true)],
-  ["a conflict of another project", listPage([summary("c-1", { project_key: "github.com/vocsap/y" })], true)],
-  ["a settled conflict", listPage([summary("c-1", { state: "resolved", resolution_id: "resolution-1" })], true)],
-  ["an incomplete page with a still cursor", listPage([summary("c-1")], false, 0)],
-  ["an incomplete page with no cursor", listPage([summary("c-1")], false)],
+  ["heads that are no list", headList({})],
+  ["null heads", headList(null)],
+  ["no completeness", { status: 200, body: { items: [], broker_id: "broker-b", lot_conflict_heads: [] } }],
+  ["a textual completeness", headList([], "true")],
+  ["a head that is no object", headList(["c-1"])],
+  ["a head without a conflict id", headList([{ revision: 1 }])],
+  ["a conflict id outside the grammar", headList([head("c 1")])],
+  ["a fact conflict id outside the grammar", headList([head("fact:<img>")])],
+  ["a head without a revision", headList([{ conflict_id: "c-1" }])],
+  ["a null revision", headList([head("c-1", null)])],
+  ["a textual revision", headList([head("c-1", "2")])],
+  ["a revision of zero", headList([head("c-1", 0)])],
+  ["a negative revision", headList([head("c-1", -1)])],
+  ["a fractional revision", headList([head("c-1", 1.5)])],
+  ["a revision past the safe integers", headList([head("c-1", 2 ** 60)])],
+  ["one bad head among good ones", headList([head("c-1"), head("c-2", 0)])],
+  ["one conflict named twice", headList([head("c-1"), head("c-2"), head("c-1", 2)])],
 ])("a lot conflict list answered with %s fails, and is never an empty list", async (_name, answer) => {
   expect((await lotConflictsFrom(() => answer)).outcome).toBeInstanceOf(Error);
 });
 
-test.each<[string, { status: number; body: unknown }]>([
-  ["loses the list", { status: 200, body: { items: [] } }],
-  ["loses the route", { status: 404, body: { error: "unknown route" } }],
-])("a reading whose second page %s fails as a whole", async (_name, second) => {
-  const { outcome } = await lotConflictsFrom((nth) => (nth === 1 ? listPage([summary("c-1")], false, 1) : second));
-  expect(outcome).toBeInstanceOf(Error);
-});
-
-test.each([
-  ["the same revision", 2],
-  ["an older revision", 1],
-])("a conflict told again on a later page with %s makes the list unreadable", async (_name, revision) => {
-  const { outcome } = await lotConflictsFrom((nth) =>
-    nth === 1 ? listPage([summary("c-1", { revision: 2 })], false, 1) : listPage([summary("c-1", { revision })], true),
-  );
-  expect(outcome).toBeInstanceOf(Error);
-});
-
-test.each([LOT_CONFLICT_LIST_MAX, LOT_CONFLICT_LIST_MAX + 1])("a list of %i conflicts is held to the entry bound and says whether it is whole", async (count) => {
-  const all = Array.from({ length: count }, (_, i) => summary(`c-${i}`));
-  const { outcome } = await lotConflictsFrom(() => listPage(all, true));
-  expect(outcome).toMatchObject({ complete: count <= LOT_CONFLICT_LIST_MAX });
-  expect((outcome as { conflicts: unknown[] }).conflicts).toHaveLength(LOT_CONFLICT_LIST_MAX);
-});
-
-test("a list that never completes stops at the page bound and says it is not whole", async () => {
-  // Bounded on the stub side too, so that a client without its bound fails here instead of looping.
-  const { outcome, asked } = await lotConflictsFrom((nth, since) => listPage([], nth > LOT_CONFLICT_PAGES_MAX + 3, since + 1));
-  expect(asked).toHaveLength(LOT_CONFLICT_PAGES_MAX);
-  expect(outcome).toEqual({ supported: true, conflicts: [], complete: false });
+test.each([LOT_CONFLICT_LIST_MAX, LOT_CONFLICT_LIST_MAX + 1])("a list of %i heads is read whole up to the entry bound and refused past it", async (count) => {
+  const all = Array.from({ length: count }, (_, i) => head(`c-${String(i).padStart(3, "0")}`));
+  const { outcome } = await lotConflictsFrom(() => headList(all));
+  if (count > LOT_CONFLICT_LIST_MAX) expect(outcome).toBeInstanceOf(Error);
+  else expect(outcome).toEqual({ supported: true, conflicts: all, complete: true });
 });
 
 test("a status read given its own signal ends with it and journals nothing", async () => {

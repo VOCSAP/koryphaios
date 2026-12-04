@@ -11,7 +11,6 @@ import { INBOX_GATES } from '../../../shared/approval'
 import {
   BROKER_ID_REGEX,
   LOT_CONFLICT_LOTS_MAX,
-  pickLotConflictSummary,
   QUEUE_MUTATION_ID_REGEX
 } from '../../../shared/roadmap-lot-sync'
 import {
@@ -1799,61 +1798,52 @@ export async function fetchRoadmapConflicts(
 
 /** The conflicts a broker lets stand open in one project: 64 about the shape of lots, 256 about facts. */
 export const LOT_CONFLICT_LIST_MAX = 320
-/** A broker's page is cut on its bytes and holds one summary at least; this many carry the list at five a page. */
-export const LOT_CONFLICT_PAGES_MAX = 64
+
+export type LotConflictHead = Pick<RoadmapLotConflictSummary, 'conflict_id' | 'revision'>
 
 export type LotConflictList =
   | { supported: false }
-  /** `complete` is false when a bound stopped the reading. */
-  | { supported: true; conflicts: RoadmapLotConflictSummary[]; complete: boolean }
+  /** `complete` is false when the broker holds more conflicts than it served. */
+  | { supported: true; conflicts: LotConflictHead[]; complete: boolean }
+
+const conflictHead = (h: Record<string, unknown>): LotConflictHead | null =>
+  isConflictId(h.conflict_id) && isCount(h.revision, 1) ? { conflict_id: h.conflict_id, revision: h.revision } : null
 
 /**
- * The open lot conflicts of one project, in summary. Unsupported means the broker serves no such list;
- * anything served and not understood throws, so that no failure reads as an empty list.
+ * The open lot conflicts of one project, by their heads. Unsupported means the broker serves no such list;
+ * heads served and not understood throw, so that no failure reads as an empty list.
  */
 export async function fetchLotConflicts(
   endpoint: BrokerEndpoint,
   projectKey: string,
+  mode: RoadmapSyncStatus['mode'],
   signal?: AbortSignal
 ): Promise<LotConflictList> {
   const path = '/roadmap/sync/conflicts'
-  const unreadable = (why: string, cause?: unknown): Error =>
-    new Error(`${path}: the lot conflict list is not readable (${why})`, { cause })
-  const found = new Map<string, RoadmapLotConflictSummary>()
-  const read = (complete: boolean): LotConflictList => ({ supported: true, conflicts: [...found.values()], complete })
-  let since = 0
-  for (let page = 0; page < LOT_CONFLICT_PAGES_MAX; page++) {
-    const asked = { project_key: projectKey, lot_offline_protocol: 1, conflicts_since: since }
-    let answer: Record<string, unknown> | null
-    try {
-      answer = recordOf(await roadmapPost<unknown>(endpoint, path, asked, signal))
-    } catch (e) {
-      if (page === 0 && e instanceof RoadmapRequestError && e.status === 404) return { supported: false }
-      throw e
-    }
-    // A broker without offline lots answers its card conflicts alone.
-    if (page === 0 && answer && Array.isArray(answer.items) && answer.lot_conflicts === undefined) return { supported: false }
-    if (!answer || !Array.isArray(answer.lot_conflicts) || typeof answer.complete !== 'boolean') throw unreadable('its shape')
-    for (const raw of answer.lot_conflicts) {
-      let summary: RoadmapLotConflictSummary
-      try {
-        summary = pickLotConflictSummary(raw)
-      } catch (e) {
-        if (!(e instanceof TypeError)) throw e
-        throw unreadable('a summary', e)
-      }
-      if (summary.project_key !== projectKey || summary.state !== 'open') throw unreadable('a summary not asked for')
-      const known = found.get(summary.conflict_id)
-      // A conflict that moved during the reading comes again, at a later revision only.
-      if (known && summary.revision <= known.revision) throw unreadable('a conflict told again without moving')
-      if (!known && found.size === LOT_CONFLICT_LIST_MAX) return read(false)
-      found.set(summary.conflict_id, summary)
-    }
-    if (answer.complete) return read(true)
-    if (!isCount(answer.conflicts_next, since + 1)) throw unreadable('a cursor that does not move')
-    since = answer.conflicts_next
+  const unreadable = (why: string): Error => new Error(`${path}: the lot conflict list is not readable (${why})`)
+  if (!SYNC_MODES.includes(mode)) throw unreadable('its broker mode')
+  const asked = { project_key: projectKey, lot_offline_protocol: 1, lot_conflict_heads: true }
+  let answer: Record<string, unknown> | null
+  try {
+    answer = recordOf(await roadmapPost<unknown>(endpoint, path, asked, signal))
+  } catch (e) {
+    if (e instanceof RoadmapRequestError && e.status === 404) return { supported: false }
+    throw e
   }
-  return read(false)
+  if (!answer) throw unreadable('its shape')
+  const { lot_conflict_heads: served, complete, items, broker_id: brokerId, lot_conflicts_source: source } = answer
+  if (served === undefined) return { supported: false }
+  if (!Array.isArray(items) || items.length > 0 || !isText(brokerId)) throw unreadable('its envelope')
+  if (mode === 'replica' && source !== 'pulled') throw unreadable('its source')
+  if (!Array.isArray(served) || served.length > LOT_CONFLICT_LIST_MAX || typeof complete !== 'boolean') {
+    throw unreadable('its shape')
+  }
+  const conflicts = wholeList(served, conflictHead)
+  if (!conflicts) throw unreadable('a head')
+  if (new Set(conflicts.map((c) => c.conflict_id)).size !== conflicts.length) throw unreadable('a conflict named twice')
+  // The broadcast signature reads the list in order.
+  conflicts.sort((a, b) => a.conflict_id.localeCompare(b.conflict_id))
+  return { supported: true, conflicts, complete }
 }
 
 /** The detail of one lot conflict. A conflict that is gone or too wide to serve is an answer, not a failure. */

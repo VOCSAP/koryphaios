@@ -84,11 +84,9 @@ const offline = (over: Partial<RoadmapLotOfflineView> = {}): RoadmapLotOfflineVi
   ...over
 });
 const COUNTS = { open_shape: 1, open_fact: 0, refused: 0 };
-const listed = (revision: number, complete = true, conflict_id = "c-1", card_ids = ["card-a"]): LotConflictList => ({
+const listed = (revision: number, complete = true, conflict_id = "c-1"): LotConflictList => ({
   supported: true,
-  conflicts: [
-    { conflict_id, project_key: "own", revision, lot_ids: ["lot-a", "lot-b"], card_ids, reasons: [], state: "open", merged_into: null, resolution_id: null }
-  ],
+  conflicts: [{ conflict_id, revision }],
   complete
 });
 const card = (id: string): RoadmapSyncConflict => ({ local: { id, updated_at: "t" }, remote: { content_rev: 1 } }) as unknown as RoadmapSyncConflict;
@@ -176,13 +174,6 @@ test("a failed lot read keeps the status coming, with the last list of that proj
   await h.ticks(1);
   expect(h.events.at(-1)!.lot_list).toEqual({ conflicts: [], complete: false, stale: true });
   expect([h.lotFailures, h.cardFailures]).toEqual([[DOWN], []]);
-});
-
-test("a conflict of a lot without a card is broadcast like any other", async () => {
-  const h = harness({ mode: "local", lot_conflicts: COUNTS });
-  h.world.lots = async () => listed(1, true, "c-empty", []);
-  await h.ticks(1);
-  expect(h.events[0]!.lot_list).toEqual({ conflicts: [{ conflict_id: "c-empty", revision: 1 }], complete: true });
 });
 
 test("a broker that announces lot conflicts and serves no list is never read as having none", async () => {
@@ -513,7 +504,7 @@ describe("the poll as the Deck builds it", () => {
   let dir: string;
   let stub: ReturnType<typeof Bun.serve>;
   let status: () => Response | Promise<Response>;
-  let conflicts: () => Response | Promise<Response>;
+  let conflicts: (body: Record<string, unknown>) => Response | Promise<Response>;
   let asked: unknown[] = [];
 
   beforeAll(() => {
@@ -522,8 +513,9 @@ describe("the poll as the Deck builds it", () => {
       port: 0,
       fetch: async (req) => {
         if (new URL(req.url).pathname === "/roadmap/sync/status") return status();
-        asked.push(((await req.json()) as { project_key: unknown }).project_key);
-        return conflicts();
+        const body = (await req.json()) as Record<string, unknown>;
+        asked.push(body.project_key);
+        return conflicts(body);
       }
     });
     for (const name of ENV) delete process.env[name];
@@ -596,14 +588,40 @@ describe("the poll as the Deck builds it", () => {
   test("asks an announced lot list for the open project, and journals its failure as its own", async () => {
     status = () => Response.json({ mode: "local", lot_conflicts: { open_shape: 1, open_fact: 0, refused: 0 } });
     const h = deck();
-    conflicts = () => Response.json({ items: [], lot_conflicts: [], complete: true });
+    conflicts = () => Response.json({ items: [], broker_id: "broker-b", lot_conflict_heads: [{ conflict_id: "c-1", revision: 3 }], complete: true });
     await h.poll.poll();
     expect(asked).toEqual([computeDeckProjectKey(dir)]);
-    expect(h.sent).toMatchObject([["roadmap:sync", { lot_list: { conflicts: [], complete: true } }]]);
+    expect(h.sent).toMatchObject([["roadmap:sync", { lot_list: { conflicts: [{ conflict_id: "c-1", revision: 3 }], complete: true } }]]);
     conflicts = () => Response.json({ error: "boom" }, { status: 500 });
     await h.poll.poll();
     expect(h.journal).toEqual([expect.stringContaining("lot conflict read failed")]);
     expect(h.sent).toHaveLength(2);
+  });
+
+  test("a replica answer without the pulled source is stale, never empty and complete", async () => {
+    status = () => Response.json({ mode: "replica", lot_offline: { sharing: "supported", blocked: [], conflicts: [], resolutions: [] } });
+    const h = deck();
+    let source: string | undefined;
+    const heads = () => ({ items: [], broker_id: "broker-b", lot_conflict_heads: [], complete: true, lot_conflicts_source: source });
+    conflicts = (body) => Response.json(body.lot_conflict_heads ? heads() : { items: [] });
+    await h.poll.poll();
+    expect(h.sent).toMatchObject([["roadmap:sync", { lot_list: { conflicts: [], complete: false, stale: true } }]]);
+    expect(h.journal).toEqual([expect.stringContaining("lot conflict read failed")]);
+    source = "pulled";
+    await h.poll.poll();
+    expect((h.sent.at(-1)![1] as RoadmapSyncEvent).lot_list).toStrictEqual({ conflicts: [], complete: true });
+  });
+
+  test("a lot list served in another order is the same list, broadcast once", async () => {
+    status = () => Response.json({ mode: "local", lot_conflicts: { open_shape: 2, open_fact: 0, refused: 0 } });
+    const h = deck();
+    const served = [{ conflict_id: "c-1", revision: 1 }, { conflict_id: "c-2", revision: 4 }];
+    conflicts = () => Response.json({ items: [], broker_id: "broker-b", lot_conflict_heads: served, complete: true });
+    await h.poll.poll();
+    served.reverse();
+    await h.poll.poll();
+    expect(asked).toHaveLength(2);
+    expect(h.sent).toHaveLength(1);
   });
 
   test("asks a replica's conflicts for the project the host names at each read", async () => {

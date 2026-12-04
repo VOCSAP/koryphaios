@@ -6067,6 +6067,131 @@ test("a page of conflict summaries is cut at 4194304 bytes of stored lists, keep
   ]);
 }, 30_000);
 
+const askHeads = (project: string, extra: Record<string, unknown> = {}) =>
+  post<Record<string, unknown>>(`${offline.url}/roadmap/sync/conflicts`, {
+    project_key: project,
+    lot_offline_protocol: 1,
+    lot_conflict_heads: true,
+    ...extra,
+  });
+
+function seedHead(project: string, conflict_id: string, revision: number, cardIds: string, openedBy: string): void {
+  lotSql(
+    offline,
+    `INSERT INTO roadmap_sync_conflicts
+       (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons, created_by_replica)
+     VALUES (?, ?, ?, '["lot-a"]', ?, '[]', '[]', '[]', ?)`,
+    conflict_id,
+    project,
+    revision,
+    cardIds,
+    openedBy
+  );
+}
+
+const dropHeads = (project: string) => lotSql(offline, "DELETE FROM roadmap_sync_conflicts WHERE project_key = ?", project);
+
+test("an upstream serves the heads of the open conflicts of one project, sorted by id, whatever their card lists", async () => {
+  const project = queueProject("heads");
+  const elsewhere = queueProject("heads-elsewhere");
+  // Seeded against both the id order and the order the opening replica would give.
+  seedHead(project, "heads-z", 4, '["card-a"]', "replica-a");
+  seedHead(project, "fact:heads-held", 2, "[]", "replica-c");
+  seedHead(project, "heads-a", 1, '["card-a"]', "replica-b");
+  seedHead(project, "heads-merged", 1, "[]", "replica-a");
+  seedHead(project, "heads-resolved", 1, "[]", "replica-a");
+  seedHead(elsewhere, "heads-elsewhere", 1, "[]", "replica-a");
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET merged_into = 'heads-a' WHERE conflict_id = 'heads-merged'");
+  lotSql(offline, "UPDATE roadmap_sync_conflicts SET resolution_id = 'settled' WHERE conflict_id = 'heads-resolved'");
+  try {
+    const [first, again] = [await askHeads(project), await askHeads(project)];
+    const none = await askHeads(queueProject("heads-none"));
+    const [{ value: brokerId }] = offlineRows<{ value: string }>(
+      offline,
+      "SELECT value FROM roadmap_sync_meta WHERE key = 'broker_id'"
+    ) as [{ value: string }];
+
+    expect([first.status, first.body]).toEqual([
+      200,
+      {
+        items: [],
+        broker_id: brokerId,
+        lot_conflict_heads: [
+          { conflict_id: "fact:heads-held", revision: 2 },
+          { conflict_id: "heads-a", revision: 1 },
+          { conflict_id: "heads-z", revision: 4 },
+        ],
+        complete: true,
+      },
+    ]);
+    expect(again.body).toEqual(first.body);
+    expect(none.body).toEqual({ items: [], broker_id: brokerId, lot_conflict_heads: [], complete: true });
+  } finally {
+    dropHeads(project);
+    dropHeads(elsewhere);
+  }
+}, 30_000);
+
+test("an upstream serves 320 heads at most and says whether more conflicts stand open", async () => {
+  const project = queueProject("heads-bound");
+  const seed = (from: number, to: number) =>
+    lotSql(
+      offline,
+      `WITH RECURSIVE n(i) AS (SELECT ? UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+       INSERT INTO roadmap_sync_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, bases, branches, reasons)
+       SELECT printf('heads-bound-%03d', i), ?, 1, '[]', '[]', '[]', '[]', '[]' FROM n`,
+      from,
+      to,
+      project
+    );
+  const read = async () => {
+    const { body } = await askHeads(project);
+    const heads = body.lot_conflict_heads as { conflict_id: string }[];
+    return [heads.length, heads.at(-1)!.conflict_id, body.complete];
+  };
+  try {
+    seed(0, 319);
+    const full = await read();
+    seed(320, 320);
+    const over = await read();
+
+    expect([full, over]).toEqual([
+      [320, "heads-bound-319", true],
+      [320, "heads-bound-319", false],
+    ]);
+  } finally {
+    dropHeads(project);
+  }
+}, 30_000);
+
+test("a request for heads is a boolean true alone, and false asks for the pages", async () => {
+  const project = queueProject("heads-asked");
+  seedHead(project, "heads-asked", 1, "[]", "replica-a");
+  try {
+    const paged = await readConflicts(offline, { project_key: project, lot_offline_protocol: 1 });
+    const declined = await askHeads(project, { lot_conflict_heads: false });
+    const declinedFrom = await askHeads(project, { lot_conflict_heads: false, conflicts_since: 0 });
+
+    expect([paged.status, paged.body.lot_conflicts!.map((c) => c.conflict_id), "lot_conflict_heads" in paged.body]).toEqual([
+      200,
+      ["heads-asked"],
+      false,
+    ]);
+    expect([declined.body, declinedFrom.body]).toEqual([paged.body, paged.body] as never);
+    for (const value of ["true", 1, 0, null, {}]) {
+      const answer = await askHeads(project, { lot_conflict_heads: value });
+      expect([value, answer.status, Object.keys(answer.body)]).toEqual([value, 400, ["error"]]);
+    }
+    for (const extra of [{ conflict_id: "heads-asked" }, { conflicts_since: 0 }]) {
+      const answer = await askHeads(project, extra);
+      expect([extra, answer.status, Object.keys(answer.body)]).toEqual([extra, 400, ["error"]]);
+    }
+    expect((await askHeads("")).status).toBe(400);
+  } finally {
+    dropHeads(project);
+  }
+}, 30_000);
+
 const PAGED_LOTS = "github.com/vocsap/paged-lots";
 
 const seedPagedLots = (prefix: string, count: number) =>
@@ -6166,6 +6291,7 @@ test("an upstream with no configured token serves and receives nothing of offlin
   for (const [route, body] of [
     ["/roadmap/sync/conflicts", { project_key: project, lot_offline_protocol: 1 }],
     ["/roadmap/sync/conflicts", { project_key: project, lot_offline_protocol: 1, conflict_id: "tokenless-open" }],
+    ["/roadmap/sync/conflicts", { project_key: project, lot_offline_protocol: 1, lot_conflict_heads: true }],
     ["/roadmap/sync/pull", { replica_id: R1, since_rev: 0, lot_offline_protocol: 1 }],
     ["/roadmap/sync/push", { replica_id: R1, facts: [sendFact(project, "tokenless-fact")] }],
     ["/roadmap/sync/queue-delta", { replica_id: R1, project_key: project, mutation_id: "tokenless-mutation", version: 3 }],
@@ -6942,6 +7068,18 @@ test("a conflict stored past 1000 lots is refused in detail before any of its lo
 
   expect([wide.status, wide.body.code, "lot_conflicts" in wide.body]).toEqual([409, "lot_conflict_too_wide", false]);
   expect([absent.status, absent.queries > 0, wide.queries]).toEqual([404, true, absent.queries]);
+}, 30_000);
+
+test("the heads of conflicts holding facts are served in as many reads as those of no conflict", async () => {
+  const { project, lot } = await offlineProject("heads-reads", ["a"]);
+  for (const id of ["heads-reads-one", "heads-reads-two"]) await pushFacts(offline, twice(project, id, lot("a")));
+  const read = (of: string) =>
+    counted("/roadmap/sync/conflicts", { project_key: of, lot_offline_protocol: 1, lot_conflict_heads: true });
+
+  const [none, held] = [await read(queueProject("heads-reads-none")), await read(project)];
+
+  expect((held.body as { lot_conflict_heads?: unknown[] }).lot_conflict_heads).toHaveLength(2);
+  expect([none.queries > 0, held.queries]).toEqual([true, none.queries]);
 }, 30_000);
 
 test("a mutation is judged in as many reads for 1000 lots as for one", async () => {

@@ -42,8 +42,7 @@ export interface RoadmapSyncRead {
   status: (signal: AbortSignal) => Promise<RoadmapSyncStatus>
   /** Card conflicts of a project. */
   conflicts: (project: string, signal: AbortSignal) => Promise<RoadmapSyncConflict[]>
-  /** Open lot conflicts of a project, in summary. */
-  lotConflicts: (project: string, signal: AbortSignal) => Promise<LotConflictList>
+  lotConflicts: (project: string, mode: RoadmapSyncStatus['mode'], signal: AbortSignal) => Promise<LotConflictList>
 }
 
 export interface RoadmapSyncPollDeps {
@@ -191,13 +190,16 @@ export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPol
     return readCards(project, () => read.conflicts(project, signal))
   }
 
-  const lotConflicts = async (read: RoadmapSyncRead, signal: AbortSignal): Promise<RoadmapLotListState> => {
+  const lotConflicts = async (
+    read: RoadmapSyncRead,
+    mode: RoadmapSyncStatus['mode'],
+    signal: AbortSignal
+  ): Promise<RoadmapLotListState> => {
     const project = read.project()
     const { value, stale } = await readLots(project, async () => {
-      const list = await read.lotConflicts(project, signal)
+      const list = await read.lotConflicts(project, mode, signal)
       if (!list.supported) throw new Error('the broker announces lot conflicts and serves no list of them')
-      const conflicts = list.conflicts.map(({ conflict_id, revision }) => ({ conflict_id, revision }))
-      return { conflicts, complete: list.complete }
+      return { conflicts: list.conflicts, complete: list.complete }
     })
     const known = value ?? { conflicts: [], complete: false }
     return stale ? { ...known, stale } : known
@@ -229,7 +231,7 @@ export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPol
       // Side by side, so that a read that fails or hangs keeps nothing from the other.
       const [cards, lot_list] = await Promise.all([
         status.mode === 'replica' ? cardConflicts(read, signal) : null,
-        announced ? lotConflicts(read, signal) : null
+        announced ? lotConflicts(read, status.mode, signal) : null
       ])
       emit(
         {
@@ -308,7 +310,7 @@ export function createDeckRoadmapSyncPoll(host: DeckRoadmapSyncHost): RoadmapSyn
         project: () => (key ??= computeDeckProjectKey(host.projectDir())),
         status: (signal) => fetchRoadmapSyncStatus(endpoint, signal),
         conflicts: (project, signal) => fetchRoadmapConflicts(endpoint, project, signal),
-        lotConflicts: (project, signal) => fetchLotConflicts(endpoint, project, signal)
+        lotConflicts: (project, mode, signal) => fetchLotConflicts(endpoint, project, mode, signal)
       }
     },
     broadcast: host.broadcast,

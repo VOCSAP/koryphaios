@@ -35,7 +35,7 @@ import {
   type RunCredential,
   type TestBroker,
 } from "./_helper.ts";
-import { ROW_LOG_ENV } from "./_query-count.ts";
+import { PLAN_LOG_ENV, ROW_LOG_ENV } from "./_query-count.ts";
 
 const bearer = randomUUID();
 const PK = "github.com/vocsap/replica-offline";
@@ -96,6 +96,7 @@ const contentPushed: [string, string, number][] = [];
 /** Where the flagged replica logs the rows it reads from the upstream card places and the lot facts. */
 const rowLogDir = mkdtempSync(join(tmpdir(), "lot-rows-"));
 const rowLog = join(rowLogDir, "rows.log");
+const planLog = join(rowLogDir, "plans.log");
 
 type Param = string | number | null;
 
@@ -296,7 +297,7 @@ beforeAll(async () => {
     CLAUDE_PEERS_LOCK_SWEEP_SEC: "1",
   };
   replica = await startBroker(
-    { ...replicaEnv, CLAUDE_PEERS_LOT_OFFLINE: "1", [ROW_LOG_ENV]: rowLog },
+    { ...replicaEnv, CLAUDE_PEERS_LOT_OFFLINE: "1", [ROW_LOG_ENV]: rowLog, [PLAN_LOG_ENV]: planLog },
     { command: ["bun", "--preload", "./tests/_query-count.ts", "broker.ts"] }
   );
   replicaId = meta(replica, "replica_id")!;
@@ -5488,6 +5489,102 @@ test(
   },
   SLOW
 );
+
+function seedPulled(project: string, conflict_id: string, revision: number, state = "open"): void {
+  sql(
+    replica,
+    `INSERT INTO roadmap_lot_upstream_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, reasons, state)
+     VALUES (?, ?, ?, '["lot-a"]', '[]', '[]', ?)`,
+    conflict_id,
+    project,
+    revision,
+    state
+  );
+}
+
+async function askHeadsHere(project: string, extra: Answer = {}): Promise<[number, Answer]> {
+  const res = await fetch(`${replica.url}/roadmap/sync/conflicts`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+    body: JSON.stringify({ project_key: project, lot_offline_protocol: 1, lot_conflict_heads: true, ...extra }),
+  });
+  return [res.status, (await res.json()) as Answer];
+}
+
+test("a replica serves as pulled the heads of the open conflicts of one project, sorted by id, none of their lists read", async () => {
+  const project = "github.com/vocsap/heads-pulled";
+  seedPulled(project, "heads-z", 4);
+  seedPulled(project, "fact:heads-held", 2);
+  seedPulled(project, "heads-a", 5);
+  seedPulled(project, "heads-merged", 1, "merged");
+  seedPulled(project, "heads-resolved", 1, "resolved");
+  seedPulled(`${project}-elsewhere`, "heads-elsewhere", 1);
+
+  const first = await askHeadsHere(project);
+  const plan = JSON.parse(readFileSync(planLog, "utf8").trim().split("\n").at(-1)!) as string[];
+  const again = await askHeadsHere(project);
+
+  expect(first).toEqual([
+    200,
+    {
+      items: [],
+      broker_id: meta(replica, "broker_id"),
+      lot_conflicts_source: "pulled",
+      lot_conflict_heads: [
+        { conflict_id: "fact:heads-held", revision: 2 },
+        { conflict_id: "heads-a", revision: 5 },
+        { conflict_id: "heads-z", revision: 4 },
+      ],
+      complete: true,
+    },
+  ]);
+  expect(again).toEqual(first);
+  expect(plan.join(" | ")).toMatch(/\bCOVERING INDEX idx_roadmap_lot_upstream_conflicts_open\b/);
+});
+
+test("a replica serves 320 heads at most and says whether more pulled conflicts stand open", async () => {
+  const project = "github.com/vocsap/heads-pulled-bound";
+  const seed = (from: number, to: number) =>
+    sql(
+      replica,
+      `WITH RECURSIVE n(i) AS (SELECT ? UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+       INSERT INTO roadmap_lot_upstream_conflicts (conflict_id, project_key, revision, lot_ids, card_ids, reasons, state)
+       SELECT printf('heads-pulled-%03d', i), ?, 1, '[]', '[]', '[]', 'open' FROM n`,
+      from,
+      to,
+      project
+    );
+  const read = async () => {
+    const [, answer] = await askHeadsHere(project);
+    return [answer.lot_conflict_heads.length, answer.lot_conflict_heads.at(-1).conflict_id, answer.complete];
+  };
+
+  seed(0, 319);
+  const full = await read();
+  seed(320, 320);
+
+  expect([full, await read()]).toEqual([
+    [320, "heads-pulled-319", true],
+    [320, "heads-pulled-319", false],
+  ]);
+});
+
+test("a replica refuses heads asked by anything but true, or beside a conflict or a cursor, and pages on false", async () => {
+  const project = "github.com/vocsap/heads-pulled-asked";
+  seedPulled(project, "heads-asked-here", 1);
+
+  const [status, paged] = await askHeadsHere(project, { lot_conflict_heads: false });
+
+  expect([status, paged.lot_conflicts.map((c: Answer) => c.conflict_id), "lot_conflict_heads" in paged]).toEqual([
+    200,
+    ["heads-asked-here"],
+    false,
+  ]);
+  for (const extra of [{ lot_conflict_heads: "true" }, { conflict_id: "heads-asked-here" }, { conflicts_since: 0 }]) {
+    const [refused, answer] = await askHeadsHere(project, extra);
+    expect([extra, refused, Object.keys(answer)]).toEqual([extra, 400, ["error"]]);
+  }
+});
 
 test(
   "the detail of a conflict between two copies of one fact keeps its copies, none naming an operator",

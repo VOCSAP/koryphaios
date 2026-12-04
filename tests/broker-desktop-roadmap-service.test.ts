@@ -1541,7 +1541,7 @@ test("the Deck reads the lot conflicts and the offline lot status a flag-on prin
 
     const upstream = { url: principal.url, token: bearer };
     expect((await fetchRoadmapSyncStatus(upstream)).lot_conflicts).toEqual({ open_shape: 70, open_fact: 0, refused: 0 });
-    const listed = await fetchLotConflicts(upstream, project);
+    const listed = await fetchLotConflicts(upstream, project, "local");
     expect(listed).toMatchObject({ supported: true, complete: true });
     expect((listed as { conflicts: { conflict_id: string }[] }).conflicts.map((c) => c.conflict_id)).toEqual(ids);
 
@@ -1557,13 +1557,13 @@ test("the Deck reads the lot conflicts and the offline lot status a flag-on prin
       ],
       resolutions_total: 1
     });
-    const pulled = await fetchLotConflicts(local, project);
+    const pulled = await fetchLotConflicts(local, project, "replica");
     expect(pulled).toMatchObject({ supported: true, complete: true, conflicts: [{ conflict_id: "pulled-open", revision: 3 }] });
 
     const plain = { url: broker.url, token: null };
     const status = await fetchRoadmapSyncStatus(plain);
     expect([status.lot_conflicts, status.lot_offline]).toEqual([undefined, undefined]);
-    await expect(fetchLotConflicts(plain, project)).rejects.toBeInstanceOf(RoadmapRequestError);
+    await expect(fetchLotConflicts(plain, project, "local")).rejects.toBeInstanceOf(RoadmapRequestError);
   } finally {
     if (replica) await stopBroker(replica);
     await stopBroker(principal);

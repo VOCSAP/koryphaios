@@ -13,9 +13,12 @@ export const QUERY_COUNT_HEADER = "x-query-count";
  */
 export const ROW_LOG_ENV = "TEST_LOT_ROW_LOG";
 const ROW_LOGGED = /\b(roadmap_lot_upstream_places|roadmap_lot_facts)\b/;
-/** Names the file a broker appends the query plan of the relayed creator lookup to, one JSON line per lookup. */
+/**
+ * Names the file a broker appends one JSON line of query plan to, for each relayed creator lookup and each
+ * reading of the pulled conflict heads.
+ */
 export const PLAN_LOG_ENV = "TEST_LOT_PLAN_LOG";
-const PLAN_LOGGED = /\brelayed_created_by = json_extract\(/;
+const PLAN_LOGGED = /\brelayed_created_by = json_extract\(|\bSELECT conflict_id, revision FROM roadmap_lot_upstream_conflicts\b/;
 
 type Handler = (this: unknown, req: Request, server: unknown) => Response | undefined | Promise<Response | undefined>;
 

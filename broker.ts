@@ -1653,6 +1653,11 @@ db.run(`
     resolution_id TEXT
   )
 `);
+// A reading of open heads loads no row: `state` lies past the long lists, and closed rows are never deleted.
+db.run(
+  `CREATE INDEX IF NOT EXISTS idx_roadmap_lot_upstream_conflicts_open
+     ON roadmap_lot_upstream_conflicts(project_key, conflict_id, revision) WHERE state = 'open'`
+);
 
 // Where the upstream holds each card of a named lot, as a replica last read it:
 // its own rows differ from it for a held lot. `wave_rank` is null outside the waves.
@@ -11480,6 +11485,24 @@ function lotConflictDetail(row: LotConflictSummaryRow & { bases: string; branche
 
 type SyncConflictsRefusal = { error: string; status: number; code?: RoadmapLotMutationRefusalCode };
 
+function askedLotConflictHeads(body: RoadmapSyncConflictsRequest): boolean | SyncConflictsRefusal {
+  const asked: unknown = body.lot_conflict_heads;
+  if (asked === undefined || asked === false) return false;
+  if (asked !== true) return { error: "lot_conflict_heads must be a boolean", status: 400 };
+  if (body.conflict_id !== undefined || body.conflicts_since !== undefined) {
+    return { error: "lot_conflict_heads takes neither conflict_id nor conflicts_since", status: 400 };
+  }
+  return true;
+}
+
+/** `sql` selects `conflict_id` and `revision` of the open conflicts of the project `?1`, by id, `?2` at most. */
+function lotConflictHeads(sql: string, projectKey: string) {
+  const rows = db.query(sql).all(projectKey, LOT_CONFLICT_HEADS_MAX + 1) as NonNullable<
+    RoadmapSyncConflictsResponse["lot_conflict_heads"]
+  >;
+  return { lot_conflict_heads: rows.slice(0, LOT_CONFLICT_HEADS_MAX), complete: rows.length <= LOT_CONFLICT_HEADS_MAX };
+}
+
 /** The upstream reading of the lot conflicts of a project: the open ones, or one in detail whatever its state. */
 function handleRoadmapSyncLotConflicts(body: RoadmapSyncConflictsRequest): RoadmapSyncConflictsResponse | SyncConflictsRefusal {
   const route = "/roadmap/sync/conflicts";
@@ -11487,6 +11510,16 @@ function handleRoadmapSyncLotConflicts(body: RoadmapSyncConflictsRequest): Roadm
   if (refused) return refused;
   const projectKey = typeof body.project_key === "string" ? body.project_key : "";
   if (!projectKey) return { error: "project_key is required", status: 400 };
+  const heads = askedLotConflictHeads(body);
+  if (typeof heads !== "boolean") return heads;
+  if (heads) {
+    const open = lotConflictHeads(
+      `SELECT c.conflict_id, c.revision FROM roadmap_sync_conflicts c
+        WHERE c.project_key = ?1 AND ${OPEN_CONFLICT} ORDER BY c.conflict_id LIMIT ?2`,
+      projectKey
+    );
+    return { items: [], broker_id: BROKER_ID, ...open };
+  }
   if (body.conflict_id === undefined) {
     const since = syncInteger(body.conflicts_since ?? 0, "conflicts_since", 0);
     if (typeof since !== "number") return since;
@@ -11653,6 +11686,16 @@ async function replicaLotConflicts(
     lot_conflicts: conflicts,
     lot_conflicts_source: source,
   });
+  const heads = askedLotConflictHeads(body);
+  if (typeof heads !== "boolean") return heads;
+  if (heads) {
+    const open = lotConflictHeads(
+      `SELECT conflict_id, revision FROM roadmap_lot_upstream_conflicts
+        WHERE project_key = ?1 AND state = 'open' ORDER BY conflict_id LIMIT ?2`,
+      projectKey
+    );
+    return { items: [], broker_id: BROKER_ID, lot_conflicts_source: "pulled", ...open };
+  }
   const { conflict_id } = body;
   if (conflict_id === undefined) return { ...served("pulled", pulledLotConflicts(projectKey, null)), complete: true };
   if (typeof conflict_id !== "string") return { error: "conflict_id must be a string", status: 400 };
@@ -11675,6 +11718,8 @@ const LOT_SHAPE_OPEN_PER_PROJECT = 64;
 const LOT_SHAPE_OPEN_PER_REPLICA = 32;
 const LOT_FACT_OPEN_PER_LOT = 16;
 const LOT_FACT_OPEN_PER_PROJECT = 256;
+/** As many heads as the two bounds let conflicts of a project stand open at once. */
+const LOT_CONFLICT_HEADS_MAX = LOT_SHAPE_OPEN_PER_PROJECT + LOT_FACT_OPEN_PER_PROJECT;
 /** Refusals for a full conflict, a full bound or a conflict too wide since this broker started. */
 let lotConflictRefusals = 0;
 

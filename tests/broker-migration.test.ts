@@ -360,7 +360,7 @@ test("offline lots refuses legacy execution origin collisions: each is recorded 
   ]);
 }, 60_000);
 
-test("the open conflicts of an older database are indexed by lot, sized and given their creating replica, its facts left undated, twice over", async () => {
+test("the open conflicts of an older database are indexed by lot, sized and given their creating replica, its pulled ones indexed, its facts left undated, twice over", async () => {
   const dir = mkdtempSync(join(tmpdir(), "cp-legacy-conflict-index-"));
   seededDirs.push(dir);
   const dbPath = join(dir, "peers.db");
@@ -372,6 +372,7 @@ test("the open conflicts of an older database are indexed by lot, sized and give
   const downgrade = openBrokerDb(dbPath);
   downgrade.run("DROP TABLE roadmap_sync_conflict_lots");
   downgrade.run("DROP INDEX idx_roadmap_sync_conflicts_open");
+  downgrade.run("DROP INDEX idx_roadmap_lot_upstream_conflicts_open");
   for (const trigger of ["derived_ai", "derived_au", "change_ai", "change_au"]) {
     downgrade.run(`DROP TRIGGER roadmap_sync_conflict_${trigger}`);
   }
@@ -422,6 +423,19 @@ test("the open conflicts of an older database are indexed by lot, sized and give
 
   const db = openBrokerDb(dbPath);
   try {
+    expect(
+      db
+        .query(
+          `SELECT l.partial, i.name FROM pragma_index_list('roadmap_lot_upstream_conflicts') l, pragma_index_info(l.name) i
+            WHERE l.name = 'idx_roadmap_lot_upstream_conflicts_open' ORDER BY i.seqno`
+        )
+        .all(),
+      "the open pulled conflicts are indexed"
+    ).toEqual([
+      { partial: 1, name: "project_key" },
+      { partial: 1, name: "conflict_id" },
+      { partial: 1, name: "revision" },
+    ]);
     expect(db.query("SELECT lot_id, conflict_id FROM roadmap_sync_conflict_lots ORDER BY lot_id, conflict_id").all()).toEqual([
       { lot_id: "a", conflict_id: "fact:open" },
       { lot_id: "a", conflict_id: "open-shape" },

@@ -1295,6 +1295,8 @@ export interface RoadmapSyncConflictsRequest {
   conflict_id?: string;
   /** Exclusive lower bound on the change cursor of the open conflicts listed; 0 or absent for the first page. */
   conflicts_since?: number;
+  /** Asks for the heads of the open conflicts alone; takes neither `conflict_id` nor `conflicts_since`. */
+  lot_conflict_heads?: boolean;
 }
 
 export interface RoadmapSyncConflictsResponse {
@@ -1303,10 +1305,13 @@ export interface RoadmapSyncConflictsResponse {
   broker_id?: string;
   /** A page of open conflicts in summary, or the one `conflict_id` named, in detail. */
   lot_conflicts?: (RoadmapLotConflictSummary | RoadmapLotConflictDetail)[];
-  /** With a page of summaries: where the next one starts, and whether this one is the last. */
+  /** The open conflicts of the project by id, when heads were asked for. */
+  lot_conflict_heads?: Pick<RoadmapLotConflictSummary, "conflict_id" | "revision">[];
+  /** With a page of summaries: where the next one starts. */
   conflicts_next?: number;
+  /** With a page of summaries, whether it is the last; with heads, whether no open conflict is left out. */
   complete?: boolean;
-  /** A replica alone: `pulled` for summaries its pulls stored, `upstream` for a detail just read from it. */
+  /** A replica alone: `pulled` for what its pulls stored, `upstream` for a detail just read from it. */
   lot_conflicts_source?: "pulled" | "upstream";
 }
 
