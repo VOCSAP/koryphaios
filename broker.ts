@@ -9233,10 +9233,20 @@ function resolveLotWrite(
   return { by: author.by, groupId: author.group_id ?? null, projectKey, author };
 }
 
+/** The head of a create or a move, which the signed operator binds and any other author does not. */
+function resolveBoundLotWrite(
+  body: { by?: unknown; instance_token?: unknown; project_key?: unknown; route?: unknown; broker_id?: unknown },
+  route: string
+): ReturnType<typeof resolveLotWrite> {
+  const write = resolveLotWrite(body, route);
+  if ("error" in write || write.author.operator_id === undefined) return write;
+  return refuseUnboundLotWrite(route, body) ?? write;
+}
+
 function handleRoadmapLotCreate(
   body: RoadmapLotCreateRequest
 ): RoadmapLotCreateResponse | LotRouteRefusal {
-  const write = resolveLotWrite(body, "/roadmap/lot/create");
+  const write = resolveBoundLotWrite(body, "/roadmap/lot/create");
   if ("error" in write) return write;
   const named = readLotName(body.name);
   if ("error" in named) return named;
@@ -9359,22 +9369,37 @@ function resolveExecutionRequest(
 }
 
 /**
- * A signed proof carries no audience, so the gestures on an execution name the broker they are for and
- * every other broker refuses them, before anything of the execution changes.
+ * The operator proof covers a body, not a door: a write of a lot signs the route and the broker it is for,
+ * so that it is good on that route of that broker alone. Judged before anything of the lot changes.
  */
-function refuseUnlessThisBroker(route: string, named: unknown): LotRouteRefusal | null {
-  if (typeof named !== "string" || named === "") return invalidLotRequest("broker_id is required");
-  return refuseOtherBroker(route, named);
+function refuseUnboundLotWrite(route: string, body: { route?: unknown; broker_id?: unknown }): LotRouteRefusal | null {
+  if (typeof body.route !== "string" || body.route === "") return invalidLotRequest("route is required");
+  if (body.route !== route) {
+    log.warn(`${route}: refused (403 lot_unauthorized), the proof was made for another route`);
+    return { error: `${route}: this proof was made for another route`, status: 403, code: "lot_unauthorized" };
+  }
+  if (typeof body.broker_id !== "string" || body.broker_id === "") return invalidLotRequest("broker_id is required");
+  return refuseOtherBroker(route, body.broker_id);
 }
 
-/** The head of an operator write on a named lot itself. */
-function resolveNamedLotWrite(
-  body: { by?: unknown; instance_token?: unknown; project_key?: unknown; lot_id?: unknown },
+/** The head of every operator write on a lot or its execution: a replica that takes no lot write refuses first. */
+function resolveOperatorLotWrite(
+  body: { by?: unknown; instance_token?: unknown; project_key?: unknown; lot_id?: unknown; route?: unknown; broker_id?: unknown },
   route: string
 ): ReturnType<typeof resolveExecutionRequest> {
   const request = resolveExecutionRequest(body, route);
   if ("error" in request) return request;
   if (replicaRefusesLotWrite()) return refusedOnReplica(route);
+  return refuseUnboundLotWrite(route, body) ?? request;
+}
+
+/** The head of an operator write on a named lot itself. */
+function resolveNamedLotWrite(
+  body: Parameters<typeof resolveOperatorLotWrite>[0],
+  route: string
+): ReturnType<typeof resolveExecutionRequest> {
+  const request = resolveOperatorLotWrite(body, route);
+  if ("error" in request) return request;
   if (!isNamedRoadmapLot(request.lotId)) return invalidLotRequest("lot_id must name a lot other than the default one");
   return request;
 }
@@ -9659,10 +9684,8 @@ function handleRoadmapLotExecutionConfirmBranch(
   body: RoadmapLotConfirmBranchRequest
 ): RoadmapLotConfirmBranchResponse | LotRouteRefusal {
   const route = "/roadmap/lot/execution/confirm-branch";
-  const request = resolveExecutionRequest(body, route);
+  const request = resolveOperatorLotWrite(body, route);
   if ("error" in request) return request;
-  const elsewhere = refuseUnlessThisBroker(route, body.broker_id);
-  if (elsewhere !== null) return elsewhere;
   const { operatorId, projectKey, lotId } = request;
   if (!isNamedRoadmapLot(lotId)) return invalidLotRequest("lot_id must name a lot other than the default one");
   if (typeof body.digest !== "string" || !/^[0-9a-f]{64}$/.test(body.digest)) {
@@ -9698,10 +9721,8 @@ function handleRoadmapLotExecutionResume(
   body: RoadmapLotResumeRequest
 ): RoadmapLotResumeResponse | LotRouteRefusal {
   const route = "/roadmap/lot/execution/resume";
-  const request = resolveExecutionRequest(body, route);
+  const request = resolveOperatorLotWrite(body, route);
   if ("error" in request) return request;
-  const elsewhere = refuseUnlessThisBroker(route, body.broker_id);
-  if (elsewhere !== null) return elsewhere;
   const { author, projectKey, lotId } = request;
   if (!isNamedRoadmapLot(lotId)) return invalidLotRequest("lot_id must name a lot other than the default one");
   const { expected_epoch: epoch, to_peer_id: toPeerId, group_id: groupId } = body;
@@ -9754,10 +9775,8 @@ function handleRoadmapLotExecutionClose(
   body: RoadmapLotCloseRequest
 ): RoadmapLotCloseResponse | LotRouteRefusal {
   const route = "/roadmap/lot/execution/close";
-  const request = resolveExecutionRequest(body, route);
+  const request = resolveOperatorLotWrite(body, route);
   if ("error" in request) return request;
-  const elsewhere = refuseUnlessThisBroker(route, body.broker_id);
-  if (elsewhere !== null) return elsewhere;
   const { author, projectKey, lotId } = request;
   if (!isNamedRoadmapLot(lotId)) return invalidLotRequest("lot_id must name a lot other than the default one");
   const { expected_epoch: epoch, confirm_card_ids: confirmed } = body;
@@ -9811,10 +9830,8 @@ function handleRoadmapLotExecutionRemoveSend(
   body: RoadmapLotRemoveSendRequest
 ): RoadmapLotRemoveSendResponse | LotRouteRefusal {
   const route = "/roadmap/lot/execution/remove-send";
-  const request = resolveExecutionRequest(body, route);
+  const request = resolveOperatorLotWrite(body, route);
   if ("error" in request) return request;
-  const elsewhere = refuseUnlessThisBroker(route, body.broker_id);
-  if (elsewhere !== null) return elsewhere;
   const { operatorId, author, projectKey, lotId } = request;
   const named = isNamedRoadmapLot(lotId);
   const { expected_epoch: epoch, card_id: cardId } = body;
@@ -9857,7 +9874,7 @@ function handleRoadmapLotExecutionRemoveSend(
 function handleRoadmapLotMove(
   body: RoadmapLotMoveRequest
 ): RoadmapLotMoveResponse | LotRouteRefusal {
-  const write = resolveLotWrite(body, "/roadmap/lot/move");
+  const write = resolveBoundLotWrite(body, "/roadmap/lot/move");
   if ("error" in write) return write;
   const ids = cleanList(body.ids);
   if (ids === null || ids.length === 0) return invalidLotRequest("ids must be a non-empty array of item ids");

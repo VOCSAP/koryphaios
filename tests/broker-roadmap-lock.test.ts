@@ -18,6 +18,7 @@ import {
   discoverRoadmapRoutes,
   type TestBroker,
   deckAuthored,
+  lotAuthored,
   openBrokerDb,
   createNamedLot,
   grantLotParticipant,
@@ -1854,7 +1855,12 @@ test("a lock holder's instance_token value appears in no roadmap response, and e
   const rev = (await call("/roadmap/lot/execution/state", deckAuthored({ project_key: LEAK_PK, lot_id: ordered.lotId }), null)) as unknown as { queue_rev: number };
   await call(
     "/roadmap/lot/order",
-    deckAuthored({ project_key: LEAK_PK, lot_id: ordered.lotId, waves: [[orderedId]], expected_queue_rev: rev.queue_rev }),
+    await lotAuthored(broker, "/roadmap/lot/order", {
+      project_key: LEAK_PK,
+      lot_id: ordered.lotId,
+      waves: [[orderedId]],
+      expected_queue_rev: rev.queue_rev,
+    }),
     orderedId
   );
 
@@ -2155,7 +2161,8 @@ describe("a card of a named lot under execution", () => {
       ["destination from a lot", { ids: prepared.ids, from: prepared.lotId, to: held.lotId }],
       ["destination from no lot", { ids: [loose.id], from: null, to: held.lotId }],
     ] as const) {
-      for (const res of [await move({ ...asController, ...body }), await move(deckAuthored({ project_key: PK, ...body }))]) {
+      const asOperator = await lotAuthored(broker, "/roadmap/lot/move", { project_key: PK, ...body });
+      for (const res of [await move({ ...asController, ...body }), await move(asOperator)]) {
         expect([side, res.status, res.body.error?.split(":")[0]]).toEqual([side, 409, "lot_execution_held"]);
       }
     }

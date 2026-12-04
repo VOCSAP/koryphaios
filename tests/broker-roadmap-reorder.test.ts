@@ -3,7 +3,7 @@
 import { test, expect, beforeAll, beforeEach, afterAll } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { startBroker, stopBroker, post, get, livePid, type TestBroker , deckAuthored, openBrokerDb } from "./_helper.ts";
+import { startBroker, stopBroker, post, get, livePid, type TestBroker , deckAuthored, lotAuthored, openBrokerDb } from "./_helper.ts";
 import type { RoadmapItem } from "../shared/types.ts";
 import type { RoadmapLot } from "../shared/roadmap-lot.ts";
 import { queuedItems } from "../desktop/src/shared/workflow.ts";
@@ -624,8 +624,8 @@ test("archiving a ranked card drops its rank, so the active set reorders without
   expect(reordered.status, JSON.stringify(reordered.body)).toBe(200);
 });
 
-const lotPost = <T = { error: string }>(path: string, body: Record<string, unknown>) =>
-  post<T>(`${broker.url}${path}`, deckAuthored(body));
+const lotPost = async <T = { error: string }>(path: string, body: Record<string, unknown>) =>
+  post<T>(`${broker.url}${path}`, await lotAuthored(broker, path, body));
 
 async function createLot(project: string, name = "lot"): Promise<RoadmapLot> {
   const res = await lotPost<{ lot: RoadmapLot }>("/roadmap/lot/create", { project_key: project, name });
@@ -1169,6 +1169,66 @@ test("every lot route answers a refusal with a stable code", async () => {
   for (const [route, body, status, code] of refusals) {
     const res = await lotPost<LotReply>(`/roadmap/lot/${route}`, body);
     expect([route, res.status, res.body.code], res.body.error).toEqual([route, status, code]);
+  }
+});
+
+test("a signed write of a lot names its route and its broker, or writes nothing", async () => {
+  const { lot, ids } = await orderedLot(["bound a", "bound b"]);
+  const loose = await create("bound loose");
+  const stored = () => [
+    rowsOn("SELECT id, name, closed_at FROM roadmap_lots WHERE project_key = ? ORDER BY id", [KEY]),
+    [...ids, loose.id].map(storedPlace),
+  ];
+  const before = stored();
+  const writes: [string, Record<string, unknown>][] = [
+    ["create", { name: "bound made" }],
+    ["rename", { lot_id: lot.id, name: "bound renamed" }],
+    ["order", { lot_id: lot.id, waves: [], expected_queue_rev: await queueRevOf(KEY, lot.id) }],
+    ["move", { ids: [loose.id], from: null, to: lot.id }],
+    ["close", { lot_id: lot.id }],
+  ];
+  const elsewhere = "/roadmap/lot/list";
+  const refusals: [Record<string, unknown>, number, string, string][] = [
+    [{ route: undefined, broker_id: undefined }, 400, "lot_invalid_request", "route is required"],
+    [{ route: "" }, 400, "lot_invalid_request", "route is required"],
+    [{ route: 7 }, 400, "lot_invalid_request", "route is required"],
+    [{ route: elsewhere, broker_id: undefined }, 403, "lot_unauthorized", "made for another route"],
+    [{ broker_id: undefined }, 400, "lot_invalid_request", "broker_id is required"],
+    [{ broker_id: "" }, 400, "lot_invalid_request", "broker_id is required"],
+    [{ broker_id: 7 }, 400, "lot_invalid_request", "broker_id is required"],
+    [{ broker_id: "another-broker-01" }, 409, "lot_broker_mismatch", "meant for another broker"],
+  ];
+
+  for (const [route, fields] of writes) {
+    for (const [binding, status, code, error] of refusals) {
+      const res = await lotPost<LotReply>(`/roadmap/lot/${route}`, { project_key: KEY, ...fields, ...binding });
+      expect([route, binding, res.status, res.body.code, res.body.error?.includes(error)], res.body.error).toEqual([
+        route,
+        binding,
+        status,
+        code,
+        true,
+      ]);
+    }
+  }
+  expect(stored()).toEqual(before);
+
+  for (const [route, fields] of writes) {
+    const res = await lotPost<LotReply>(`/roadmap/lot/${route}`, { project_key: KEY, ...fields });
+    expect([route, res.status], res.body.error).toEqual([route, 200]);
+  }
+});
+
+test("a create and a move by an agent read neither the route nor the broker", async () => {
+  const card = await create("moved unbound");
+  const agent = { project_key: KEY, by: "unregistered-lot-agent" };
+  for (const binding of [{}, { route: "/roadmap/lot/list", broker_id: "another-broker-01" }]) {
+    const made = await post<LotReply>(`${broker.url}/roadmap/lot/create`, { ...agent, ...binding, name: "an agent's" });
+    expect(made.status, made.body.error).toBe(200);
+    const to = made.body.lot!.id;
+    const moved = await post<LotReply>(`${broker.url}/roadmap/lot/move`, { ...agent, ...binding, ids: [card.id], from: null, to });
+    expect(moved.status, moved.body.error).toBe(200);
+    expect((await moveLot(KEY, [card.id], to, null)).status).toBe(200);
   }
 });
 

@@ -1,6 +1,15 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { createLotGestures, registerLotChannels, type LotGestureContext, type LotGestures } from "../desktop/src/main/lot-gestures.ts";
-import { LOT_BRANCH_LIST_MAX, configureRoadmapSigner, resetRoadmapSigner } from "../desktop/src/main/roadmap-service.ts";
+import {
+  LOT_BRANCH_LIST_MAX,
+  configureRoadmapSigner,
+  confirmLotBranch,
+  createRoadmapLot,
+  isRedirectRefusal,
+  resetRoadmapSigner
+} from "../desktop/src/main/roadmap-service.ts";
+import type { BrokerEndpoint } from "../desktop/src/main/broker-client.ts";
+import { redirectingBroker } from "./_redirecting-broker.ts";
 import { initDeckLog, logWarn, onDeckError, reportError } from "../desktop/src/main/log.ts";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -55,11 +64,15 @@ const HEALTH = {
 
 let health: unknown = HEALTH;
 let requests: { path: string; body: Record<string, unknown> }[] = [];
+let signed: Record<string, unknown>[] = [];
 let respond: (path: string) => Response = (path) => Response.json(ANSWERS[path]);
 let stub: ReturnType<typeof Bun.serve>;
 
 beforeAll(() => {
-  configureRoadmapSigner(() => () => ({ public_key: "key", auth: {} }));
+  configureRoadmapSigner(() => (payload) => {
+    signed.push(payload);
+    return { public_key: "key", auth: {} };
+  });
   stub = Bun.serve({
     port: 0,
     fetch: async (req) => {
@@ -77,6 +90,7 @@ afterAll(() => {
 beforeEach(() => {
   health = HEALTH;
   requests = [];
+  signed = [];
   respond = (path) => Response.json(ANSWERS[path]);
 });
 
@@ -122,29 +136,24 @@ const CHANNELS: [string, unknown[], string, Record<string, unknown>][] = [
     "/roadmap/lot/order",
     { lot_id: "lot-1", waves: [["card-1", "card-2"]], expected_queue_rev: 2 }
   ],
-  [
-    "roadmapLot:resume",
-    ["lot-1", 4],
-    "/roadmap/lot/execution/resume",
-    { lot_id: "lot-1", expected_epoch: 4, broker_id: BROKER_ID }
-  ],
+  ["roadmapLot:resume", ["lot-1", 4], "/roadmap/lot/execution/resume", { lot_id: "lot-1", expected_epoch: 4 }],
   [
     "roadmapLot:close-execution",
     ["lot-1", 4, ["card-1"]],
     "/roadmap/lot/execution/close",
-    { lot_id: "lot-1", expected_epoch: 4, confirm_card_ids: ["card-1"], broker_id: BROKER_ID }
+    { lot_id: "lot-1", expected_epoch: 4, confirm_card_ids: ["card-1"] }
   ],
   [
     "roadmapLot:remove-send",
     ["default", 0, "card-1"],
     "/roadmap/lot/execution/remove-send",
-    { lot_id: "default", expected_epoch: 0, card_id: "card-1", broker_id: BROKER_ID }
+    { lot_id: "default", expected_epoch: 0, card_id: "card-1" }
   ],
   [
     "roadmapLot:confirm-branch",
     ["lot-1", DIGEST],
     "/roadmap/lot/execution/confirm-branch",
-    { lot_id: "lot-1", digest: DIGEST, project_key: "project", broker_id: BROKER_ID }
+    { lot_id: "lot-1", digest: DIGEST, project_key: "project" }
   ]
 ];
 
@@ -161,18 +170,45 @@ test.each(CHANNELS)("%s carries the renderer's own arguments to its route", asyn
   const result = await channels(harness().gestures).get(channel)!(null, ...args);
   expect(result).toMatchObject({ ok: true });
   expect(requests.map((r) => r.path)).toEqual(path === CONFIRM_ROUTE ? [STATE_ROUTE, path] : [path]);
-  expect(requests.at(-1)!.body).toMatchObject(fields);
+  const body = requests.at(-1)!.body;
+  expect(body).toMatchObject(fields);
+  const read = path === "/roadmap/lot/list" || path === STATE_ROUTE;
+  const binding = read ? [undefined, undefined] : [path, BROKER_ID];
+  expect([body.route, body.broker_id]).toEqual(binding);
+  if (!read) expect([signed.at(-1)!.route, signed.at(-1)!.broker_id]).toEqual(binding);
 });
 
-test.each<[string, (g: LotGestures) => Promise<unknown>, string[]]>([
+const WRITES: [string, (g: LotGestures) => Promise<unknown>, string[]][] = [
+  ["create", (g) => g.create("release"), []],
+  ["rename", (g) => g.rename("lot-1", "next"), []],
+  ["delete", (g) => g.remove("lot-1"), []],
+  ["move", (g) => g.move(["card-1"], null, "lot-1"), []],
+  ["order", (g) => g.order("lot-1", [], 2), []],
   ["resume", (g) => g.resume("lot-1", 4), []],
   ["close-execution", (g) => g.closeExecution("lot-1", 4, undefined), []],
   ["remove-send", (g) => g.removeSend("lot-1", 4, "card-1"), []],
   ["confirm-branch", (g) => g.confirmBranch("lot-1", DIGEST), [STATE_ROUTE]]
-])("a %s to a broker that names no id is not sent", async (_name, gesture, reads) => {
+];
+
+test.each(WRITES)("a %s to a broker that names no id is neither signed nor sent", async (_name, gesture, reads) => {
   health = {};
   expect(await gesture(harness().gestures)).toEqual({ ok: false, code: "failed" });
   expect(requests.map((r) => r.path)).toEqual(reads);
+  expect(signed).toHaveLength(reads.length);
+});
+
+test.each<[string, (endpoint: BrokerEndpoint) => Promise<unknown>]>([
+  ["write", (endpoint) => createRoadmapLot(endpoint, "project", "release")],
+  ["gesture", (endpoint) => confirmLotBranch(endpoint, { projectKey: "project", lotId: "lot-1", digest: DIGEST })]
+])("a lot %s whose broker id read is redirected is refused as a redirect, nothing signed", async (_name, run) => {
+  const broker = redirectingBroker();
+  try {
+    const refusal = await run({ url: broker.url, token: null }).then(() => null, (e: unknown) => e);
+    expect(isRedirectRefusal(refusal)).toBe(true);
+    expect([broker.reached, signed]).toEqual([[], []]);
+  } finally {
+    broker.stop();
+  }
 });
 
 test("roadmapLot:dispatch dispatches the lot named, and no other", async () => {

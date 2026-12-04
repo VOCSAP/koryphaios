@@ -1,6 +1,8 @@
 // Faults are real SQLite triggers on the broker's own database: the broker carries no fault hook.
 
 import { test, describe, expect, beforeAll, afterAll } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   buildAuthProof,
   deriveInstanceRef,
@@ -24,6 +26,7 @@ import {
   FIXTURE_OPERATOR_ID,
   createNamedLot,
   deckAuthored,
+  lotAuthored,
   mintRunCredential,
   registerAttestedInstance,
   runInboxProof,
@@ -830,7 +833,7 @@ describe("dispatching a named lot", () => {
   test("a lot composed and ordered through its routes alone takes a start", async () => {
     const s = await lotScenario();
     const operator = async <T>(path: string, body: Record<string, unknown>): Promise<T> => {
-      const res = await post<T>(`${broker.url}${path}`, deckAuthored({ project_key: s.project, ...body }));
+      const res = await post<T>(`${broker.url}${path}`, await lotAuthored(broker, path, { project_key: s.project, ...body }));
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       return res.body;
     };
@@ -948,11 +951,11 @@ describe("dispatching a named lot", () => {
   describe("the execution routes and the send registry", () => {
     type RouteReply = Record<string, unknown> & { error?: string };
 
-    const route = (name: string, body: Record<string, unknown>) =>
-      post<RouteReply>(
-        `${broker.url}/roadmap/lot/execution/${name}`,
-        deckAuthored(name === "state" || name === "grant" ? body : { broker_id: brokerId, ...body })
-      );
+    const route = async (name: string, body: Record<string, unknown>) => {
+      const path = `/roadmap/lot/execution/${name}`;
+      const signed = name === "state" || name === "grant" ? deckAuthored(body) : await lotAuthored(broker, path, body);
+      return post<RouteReply>(`${broker.url}${path}`, signed);
+    };
     const named = (s: LotScenario) => ({ project_key: s.project, lot_id: s.lot.lotId });
     const stateOf = async (s: LotScenario) => {
       const res = await route("state", named(s));
@@ -1125,7 +1128,7 @@ describe("dispatching a named lot", () => {
       expect(traces(s)).toEqual(before);
     });
 
-    test("a resume, a close and a remove-send name this broker, or leave the execution as it was", async () => {
+    test("a gesture on an execution signs its route and its broker, or leaves the execution as it was", async () => {
       const s = await started();
       const before = traces(s);
       const { broker_id: _own, ...resume } = resumeBody(s, s.lead, s.run, 1);
@@ -1133,20 +1136,68 @@ describe("dispatching a named lot", () => {
         ["resume", resume],
         ["close", { ...named(s), expected_epoch: 1, confirm_card_ids: [s.lot.ids[0]] }],
         ["remove-send", { ...named(s), expected_epoch: 1, card_id: s.lot.ids[0] }],
+        ["confirm-branch", { ...named(s), digest: "0".repeat(64) }],
       ];
       for (const [name, body] of bodies) {
-        const url = `${broker.url}/roadmap/lot/execution/${name}`;
-        const unnamed = await post<RouteReply>(url, deckAuthored(body));
-        const elsewhere = await post<RouteReply>(url, deckAuthored({ ...body, broker_id: "another-broker-01" }));
-        expect([name, unnamed.status, unnamed.body.code, elsewhere.status, elsewhere.body.code]).toEqual([
+        const path = `/roadmap/lot/execution/${name}`;
+        const refused: unknown[] = [];
+        for (const binding of [
+          { broker_id: brokerId },
+          { route: "/roadmap/lot/execution/state", broker_id: brokerId },
+          { route: path },
+          { route: path, broker_id: "another-broker-01" },
+        ]) {
+          const res = await post<RouteReply>(`${broker.url}${path}`, deckAuthored({ ...body, ...binding }));
+          refused.push([res.status, res.body.code]);
+        }
+        expect([name, ...refused]).toEqual([
           name,
-          400,
-          "lot_invalid_request",
-          409,
-          "lot_broker_mismatch",
+          [400, "lot_invalid_request"],
+          [403, "lot_unauthorized"],
+          [400, "lot_invalid_request"],
+          [409, "lot_broker_mismatch"],
         ]);
       }
       expect(traces(s)).toEqual(before);
+    });
+
+    test("a proof signed for one route creates and closes no lot at another", async () => {
+      const s = await lotScenario();
+      const stored = () => readDb("SELECT id, name, closed_at FROM roadmap_lots WHERE project_key = ? ORDER BY id", s.project);
+      const before = stored();
+      const lot = { project_key: s.project, lot_id: s.lot.lotId };
+      const traces = () =>
+        readFileSync(join(broker.tmpDir, "logs", "broker.log"), "utf8").split("/roadmap/lot/close: refused (403 lot_unauthorized)").length;
+      const traced = traces();
+
+      for (const [signed, posted, body] of [
+        ["rename", "close", { ...lot, name: "renamed" }],
+        ["rename", "create", { ...lot, name: "replayed" }],
+        ["order", "close", { ...lot, waves: [], expected_queue_rev: 0 }],
+        ["execution/state", "close", lot],
+      ] as const) {
+        const proof = await lotAuthored(broker, `/roadmap/lot/${signed}`, body);
+        const res = await post<RouteReply>(`${broker.url}/roadmap/lot/${posted}`, proof);
+        expect([signed, posted, res.status, res.body.code]).toEqual([signed, posted, 403, "lot_unauthorized"]);
+      }
+      // A read of the execution state signs no route at all.
+      const read = await post<RouteReply>(`${broker.url}/roadmap/lot/close`, deckAuthored(lot));
+
+      expect([read.status, read.body.code]).toEqual([400, "lot_invalid_request"]);
+      expect(stored()).toEqual(before);
+      expect(traces(), "each refusal of another route is traced").toBe(traced + 3);
+    });
+
+    test("a proof signed for a resume closes no execution", async () => {
+      const s = await started();
+      // No send left open: a close taken on this proof would go through.
+      await ok(asOperator(s.lot.ids[0]!, { status: "done" }));
+      const resume = await lotAuthored(broker, "/roadmap/lot/execution/resume", resumeBody(s, s.lead, s.run, 1));
+
+      const res = await post<RouteReply>(`${broker.url}/roadmap/lot/execution/close`, resume);
+
+      expect([res.status, res.body.code]).toEqual([403, "lot_unauthorized"]);
+      expect(executions(s)).toMatchObject([{ epoch: 1, state: "running" }]);
     });
 
     test("resume hands an interrupted lot to the next window's lead, and sends nothing", async () => {
@@ -1202,7 +1253,7 @@ describe("dispatching a named lot", () => {
         const res = await route("resume", body);
         expect([name, res.status, res.body.error?.includes(error)], res.body.error).toEqual([name, status, true]);
       }
-      const theirs = await post<RouteReply>(`${broker.url}/roadmap/lot/execution/resume`, signedBy(otherOperator, good));
+      const theirs = await post<RouteReply>(`${broker.url}/roadmap/lot/execution/resume`, signedBy(otherOperator, { route: "/roadmap/lot/execution/resume", ...good }));
       expect([theirs.status, theirs.body.error?.split(":")[0]]).toEqual([409, "lot_execution_interrupted"]);
       expect(traces(s)).toEqual(before);
     });
@@ -1248,7 +1299,7 @@ describe("dispatching a named lot", () => {
       }
       const theirs = await post<RouteReply>(
         `${broker.url}/roadmap/lot/execution/close`,
-        signedBy(otherOperator, { ...named(s), broker_id: brokerId, expected_epoch: 1, ...seen })
+        signedBy(otherOperator, { ...named(s), route: "/roadmap/lot/execution/close", broker_id: brokerId, expected_epoch: 1, ...seen })
       );
       expect([theirs.status, theirs.body.code]).toEqual([409, "lot_execution_held"]);
       expect([executions(s)[0], settlements(s)]).toMatchObject([{ state: "running" }, [null]]);
@@ -1295,10 +1346,10 @@ describe("dispatching a named lot", () => {
 
     test("a lot being processed, or still waiting on a send, is neither ordered nor closed", async () => {
       const s = await started();
-      const lotRoute = (name: "order" | "close") =>
+      const lotRoute = async (name: "order" | "close") =>
         post<RouteReply>(
           `${broker.url}/roadmap/lot/${name}`,
-          deckAuthored({ ...named(s), waves: [[s.lot.ids[1]]], expected_queue_rev: 0 })
+          await lotAuthored(broker, `/roadmap/lot/${name}`, { ...named(s), waves: [[s.lot.ids[1]]], expected_queue_rev: 0 })
         );
       const refusals = async () => {
         const out: [number, unknown][] = [];
@@ -1474,7 +1525,7 @@ describe("dispatching a named lot", () => {
       expect(settlements(s)).toEqual([null]);
       const theirs = await post<RouteReply>(
         `${broker.url}/roadmap/lot/execution/remove-send`,
-        signedBy(otherOperator, { ...named(s), broker_id: brokerId, expected_epoch: 1, card_id: s.lot.ids[0] })
+        signedBy(otherOperator, { ...named(s), route: "/roadmap/lot/execution/remove-send", broker_id: brokerId, expected_epoch: 1, card_id: s.lot.ids[0] })
       );
       expect([theirs.status, (await removeSend(s, 0, 2)).status, (await removeSend(s, 1, 1)).status]).toEqual([409, 409, 404]);
       expect(settlements(s)).toEqual([null]);
@@ -1538,10 +1589,13 @@ describe("dispatching a named lot", () => {
         expect((await dispatch(s, "execute", assignment)).body.delivery).toBe("sent");
         const lot = await post<{ lot: { id: string } }>(
           `${broker.url}/roadmap/lot/create`,
-          deckAuthored({ project_key: s.project, name: "elsewhere" })
+          await lotAuthored(broker, "/roadmap/lot/create", { project_key: s.project, name: "elsewhere" })
         );
-        const move = (id: string, from: string | null, to: string | null) =>
-          post<RouteReply>(`${broker.url}/roadmap/lot/move`, deckAuthored({ project_key: s.project, ids: [id], from, to }));
+        const move = async (id: string, from: string | null, to: string | null) =>
+          post<RouteReply>(
+            `${broker.url}/roadmap/lot/move`,
+            await lotAuthored(broker, "/roadmap/lot/move", { project_key: s.project, ids: [id], from, to })
+          );
         const places = () => readDb("SELECT id, lot_id FROM roadmap_items WHERE project_key = ? ORDER BY id", s.project);
         const before = places();
 
@@ -1559,7 +1613,7 @@ describe("dispatching a named lot", () => {
             await ok(
               post<RouteReply>(
                 `${broker.url}/roadmap/lot/execution/remove-send`,
-                deckAuthored({ project_key: s.project, lot_id: "default", expected_epoch: 0, card_id: id, broker_id: brokerId })
+                await lotAuthored(broker, "/roadmap/lot/execution/remove-send", { project_key: s.project, lot_id: "default", expected_epoch: 0, card_id: id })
               )
             );
           }
@@ -1572,8 +1626,9 @@ describe("dispatching a named lot", () => {
       const s = await scenario();
       const [item] = await queuedWave(s, 1);
       expect((await dispatch(s, "execute", intentFor(s, [item!]))).body.delivery).toBe("sent");
-      const body = { project_key: s.project, lot_id: "default", expected_epoch: 0, card_id: item!.id, broker_id: brokerId };
-      const url = `${broker.url}/roadmap/lot/execution/remove-send`;
+      const path = "/roadmap/lot/execution/remove-send";
+      const body = { project_key: s.project, lot_id: "default", expected_epoch: 0, card_id: item!.id, route: path, broker_id: brokerId };
+      const url = `${broker.url}${path}`;
 
       const theirs = await post<RouteReply>(url, signedBy(otherOperator, body));
       expect(theirs.status).toBe(404);
@@ -2260,10 +2315,11 @@ describe("dispatching a named lot", () => {
         expect(over.digest, "the entry past the cut is signed").not.toBe(full.digest);
       });
 
-      const lotRoute = async (s: LotScenario, path: string, body: Record<string, unknown>) => {
+      const lotRoute = async (s: LotScenario, name: string, body: Record<string, unknown>) => {
+        const path = `/roadmap/lot/${name}`;
         const res = await post<Record<string, unknown>>(
-          `${broker.url}/roadmap/lot/${path}`,
-          deckAuthored({ project_key: s.project, ...body })
+          `${broker.url}${path}`,
+          await lotAuthored(broker, path, { project_key: s.project, ...body })
         );
         expect(res.status, JSON.stringify(res.body)).toBe(200);
       };

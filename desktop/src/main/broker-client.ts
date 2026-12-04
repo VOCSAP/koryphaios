@@ -43,6 +43,47 @@ export interface BrokerEndpoint {
  */
 export type WindowSigner = (payload: Record<string, unknown>, gate: InboxGate) => ApprovalAuthProof | null
 
+/** A redirect the Deck did not follow. The message quotes nothing the broker sent. */
+export class BrokerRedirectRefusal extends BrokerAnswerError {
+  constructor(path: string, status: number) {
+    super(`${path}: the broker answered HTTP ${status}, a redirect the Deck does not follow`, status)
+    this.name = 'BrokerRedirectRefusal'
+  }
+}
+
+/**
+ * One broker request that follows no redirect: following one turns a POST into a
+ * GET, sends the signed body to another address, or reads another broker's
+ * /health as this one's. Any 3xx throws BrokerRedirectRefusal.
+ */
+export async function brokerFetch(
+  baseUrl: string,
+  path: string,
+  init: RequestInit,
+  fetchImpl: typeof fetch = fetch
+): Promise<Response> {
+  const res = await fetchImpl(`${baseUrl}${path}`, { ...init, redirect: 'manual' })
+  if (res.status >= 300 && res.status <= 399) {
+    // Not awaited: the refusal is thrown whatever becomes of the cancellation.
+    res.body
+      ?.cancel()
+      .catch((e: unknown) => logWarn('broker', `${path}: the refused answer body could not be cancelled`, e))
+    throw new BrokerRedirectRefusal(path, res.status)
+  }
+  return res
+}
+
+/** Whether the broker at `url` answers its /health with a 2xx within two seconds. */
+export async function brokerHealthOk(url: string, fetchImpl: typeof fetch = fetch): Promise<boolean> {
+  try {
+    return (await brokerFetch(url, '/health', { signal: AbortSignal.timeout(2000) }, fetchImpl)).ok
+  } catch (e) {
+    // No answer is the ordinary outcome while a broker starts or is down.
+    if (e instanceof BrokerRedirectRefusal) logWarn('broker', e.message)
+    return false
+  }
+}
+
 export const OPERATOR_TRUST_PROTOCOL_VERSION = 1
 
 export type BrokerOperatorTrustState = 'ready' | 'unconfigured' | 'invalid'
@@ -70,7 +111,7 @@ export async function fetchOperatorTrustHealth(
   endpoint: BrokerEndpoint,
   fetchImpl: typeof fetch = fetch
 ): Promise<BrokerOperatorTrustHealth | null> {
-  const res = await fetchImpl(`${endpoint.url}/health`, { signal: AbortSignal.timeout(2000) })
+  const res = await brokerFetch(endpoint.url, '/health', { signal: AbortSignal.timeout(2000) }, fetchImpl)
   if (!res.ok) return null
   return parseOperatorTrustHealth(await res.json())
 }
@@ -85,7 +126,8 @@ async function readBrokerHealth(
   signal?: AbortSignal
 ): Promise<object> {
   const limit = AbortSignal.timeout(2000)
-  const res = await fetchImpl(`${endpoint.url}/health`, { signal: signal ? AbortSignal.any([signal, limit]) : limit })
+  const bound = signal ? AbortSignal.any([signal, limit]) : limit
+  const res = await brokerFetch(endpoint.url, '/health', { signal: bound }, fetchImpl)
   if (!res.ok) throw new Error(`broker /health answered ${res.status}`)
   const health: unknown = await res.json()
   if (!health || typeof health !== 'object') throw new Error('broker /health is not an object')
@@ -147,7 +189,7 @@ export async function requireContextResumeSupport(
   fetchImpl: typeof fetch = fetch,
   timeoutSignal: (ms: number) => AbortSignal = AbortSignal.timeout
 ): Promise<void> {
-  const res = await fetchImpl(`${endpoint.url}/health`, { signal: timeoutSignal(2000) })
+  const res = await brokerFetch(endpoint.url, '/health', { signal: timeoutSignal(2000) }, fetchImpl)
   const body = res.ok ? ((await res.json()) as { context_resume_version?: unknown } | null) : null
   const version = body?.context_resume_version
   if (typeof version !== 'number' || !(version >= 1)) {
@@ -218,6 +260,28 @@ export async function readContextTransactionResponse(
     return { resumeDelivery: result.resume_delivery }
   }
   return {}
+}
+
+const CONTEXT_TRANSACTION_TIMEOUT_MS = 10_000
+
+/** POST /context/transaction with an already signed body, and its outcome. */
+export async function postContextTransaction(
+  request: ContextTransactionRequest,
+  body: Record<string, unknown>,
+  deps: AnnounceDeps
+): Promise<ContextTransactionResponse> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (deps.endpoint.token) headers['Authorization'] = `Bearer ${deps.endpoint.token}`
+  const init = {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(CONTEXT_TRANSACTION_TIMEOUT_MS)
+  }
+  return readContextTransactionResponse(
+    request,
+    await brokerFetch(deps.endpoint.url, '/context/transaction', init, deps.fetchFn)
+  )
 }
 
 /**
@@ -535,13 +599,9 @@ export async function postTileTelemetry(params: TileTelemetryParams, deps: Annou
     ...(params.action === 'publish' ? { snapshot: params.snapshot } : {})
   }
   const body = { ...base, auth: params.signer.sign(base) }
-  const f = deps.fetchFn ?? fetch
-  const res = await f(`${deps.endpoint.url}/tile-telemetry`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(TILE_PEERS_TIMEOUT_MS)
-  })
+  const signal = AbortSignal.timeout(TILE_PEERS_TIMEOUT_MS)
+  const init = { method: 'POST', headers, body: JSON.stringify(body), signal }
+  const res = await brokerFetch(deps.endpoint.url, '/tile-telemetry', init, deps.fetchFn)
   if (res.ok) return
   if (res.status === 409) {
     const outcome = await res.json().then((parsed: { outcome?: unknown } | null) => parsed?.outcome, () => undefined)
@@ -586,17 +646,14 @@ export async function fetchOperatorInbox(
 ): Promise<OperatorInboxRead> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (deps.endpoint.token) headers['Authorization'] = `Bearer ${deps.endpoint.token}`
-  const f = deps.fetchFn ?? fetch
   const base = {
     group_id: params.groupId,
     group_secret_hash: computeGroupSecretHash(params.secret),
     ...(params.sessionId ? { session_id: params.sessionId } : {})
   }
-  const res = await f(`${deps.endpoint.url}/operator-inbox`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(params.run ? signRunInboxBody(base, params.run, 'drain') : base)
-  })
+  const sent = params.run ? signRunInboxBody(base, params.run, 'drain') : base
+  const init = { method: 'POST', headers, body: JSON.stringify(sent) }
+  const res = await brokerFetch(deps.endpoint.url, '/operator-inbox', init, deps.fetchFn)
   if (!res.ok) throw new Error(`operator-inbox failed: ${res.status}`)
   const body = (await res.json()) as { messages: OperatorInboxMessage[]; entries?: unknown }
   return body.entries === undefined ? { messages: body.messages } : { messages: body.messages, entries: body.entries }
@@ -617,7 +674,6 @@ export async function purgeOperatorInbox(
 ): Promise<number> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (deps.endpoint.token) headers['Authorization'] = `Bearer ${deps.endpoint.token}`
-  const f = deps.fetchFn ?? fetch
   const base = {
     group_id: params.groupId,
     group_secret_hash: computeGroupSecretHash(params.secret),
@@ -625,11 +681,9 @@ export async function purgeOperatorInbox(
     scope: params.scope,
     ...(params.scope === 'ids' ? { ids: params.ids } : {})
   }
-  const res = await f(`${deps.endpoint.url}/operator-inbox/purge`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(params.run ? signRunInboxBody(base, params.run, 'purge') : base)
-  })
+  const sent = params.run ? signRunInboxBody(base, params.run, 'purge') : base
+  const init = { method: 'POST', headers, body: JSON.stringify(sent) }
+  const res = await brokerFetch(deps.endpoint.url, '/operator-inbox/purge', init, deps.fetchFn)
   if (!res.ok) throw new Error(`operator-inbox/purge failed: ${res.status}`)
   return ((await res.json()) as { deleted: number }).deleted
 }
@@ -668,7 +722,6 @@ export async function replyOperatorInbox(
 ): Promise<OperatorInboxReplyResult> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (deps.endpoint.token) headers['Authorization'] = `Bearer ${deps.endpoint.token}`
-  const f = deps.fetchFn ?? fetch
   const base = {
     group_id: params.groupId,
     group_secret_hash: computeGroupSecretHash(params.secret),
@@ -677,11 +730,8 @@ export async function replyOperatorInbox(
     reply_id: params.replyId,
     text: params.text
   }
-  const res = await f(`${deps.endpoint.url}/operator-inbox/reply`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(signRunInboxBody(base, params.run, 'reply'))
-  })
+  const init = { method: 'POST', headers, body: JSON.stringify(signRunInboxBody(base, params.run, 'reply')) }
+  const res = await brokerFetch(deps.endpoint.url, '/operator-inbox/reply', init, deps.fetchFn)
   if (res.status === 200) {
     const parsed = (await res.json()) as { message_id?: unknown }
     return { kind: 'sent', messageId: typeof parsed.message_id === 'number' ? parsed.message_id : null }
@@ -718,12 +768,8 @@ export async function fetchGraphDrafts(
 ): Promise<BrokerGraphDraft[]> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (deps.endpoint.token) headers['Authorization'] = `Bearer ${deps.endpoint.token}`
-  const f = deps.fetchFn ?? fetch
-  const res = await f(`${deps.endpoint.url}/graph-draft/list`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ project_key: projectKey })
-  })
+  const init = { method: 'POST', headers, body: JSON.stringify({ project_key: projectKey }) }
+  const res = await brokerFetch(deps.endpoint.url, '/graph-draft/list', init, deps.fetchFn)
   if (!res.ok) throw new Error(`graph-draft/list failed: ${res.status}`)
   return ((await res.json()) as { drafts: BrokerGraphDraft[] }).drafts
 }
@@ -735,12 +781,8 @@ export async function markGraphDraftOpened(
 ): Promise<BrokerGraphDraft> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (deps.endpoint.token) headers['Authorization'] = `Bearer ${deps.endpoint.token}`
-  const f = deps.fetchFn ?? fetch
-  const res = await f(`${deps.endpoint.url}/graph-draft/open`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ id })
-  })
+  const init = { method: 'POST', headers, body: JSON.stringify({ id }) }
+  const res = await brokerFetch(deps.endpoint.url, '/graph-draft/open', init, deps.fetchFn)
   if (!res.ok) throw new Error(`graph-draft/open failed: ${res.status}`)
   return ((await res.json()) as { draft: BrokerGraphDraft }).draft
 }
@@ -814,12 +856,17 @@ export async function fetchDispatchRequests(
   // The proof covers the body as sent. Without one no lot is asked for: the broker would refuse the whole list.
   const defaults: DispatchRequestListRequest = { project_key: projectKey }
   const list = (body: DispatchRequestListRequest): Promise<Response> =>
-    f(`${deps.endpoint.url}/dispatch-request/list`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(deps.timeoutMs ?? DISPATCH_REQUEST_TIMEOUT_MS)
-    })
+    brokerFetch(
+      deps.endpoint.url,
+      '/dispatch-request/list',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(deps.timeoutMs ?? DISPATCH_REQUEST_TIMEOUT_MS)
+      },
+      f
+    )
   let res = await list(auth ? { ...asked, auth } : defaults)
   if (auth) {
     const condition = `proof ${deps.endpoint.url} ${projectKey}`
@@ -859,14 +906,14 @@ export async function resolveDispatchRequest(
 ): Promise<void> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (deps.endpoint.token) headers['Authorization'] = `Bearer ${deps.endpoint.token}`
-  const f = deps.fetchFn ?? fetch
   const body: DispatchRequestResolveRequest = { id, outcome }
-  const res = await f(`${deps.endpoint.url}/dispatch-request/resolve`, {
+  const init = {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(deps.timeoutMs ?? DISPATCH_REQUEST_TIMEOUT_MS)
-  })
+  }
+  const res = await brokerFetch(deps.endpoint.url, '/dispatch-request/resolve', init, deps.fetchFn)
   if (!res.ok) throw new Error(`dispatch-request/resolve failed: ${res.status}`)
 }
 
@@ -908,18 +955,18 @@ export async function fetchTilePeers(
 ): Promise<(TilePeer | null)[]> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (deps.endpoint.token) headers['Authorization'] = `Bearer ${deps.endpoint.token}`
-  const f = deps.fetchFn ?? fetch
   const body: TilePeersRequest = {
     group_id: params.groupId,
     group_secret_hash: computeGroupSecretHash(params.secret),
     tiles: params.deskSessions.map((deskSession) => ({ desk_session: deskSession }))
   }
-  const res = await f(`${deps.endpoint.url}/tile-peers`, {
+  const init = {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(params.timeoutMs ?? TILE_PEERS_TIMEOUT_MS)
-  })
+  }
+  const res = await brokerFetch(deps.endpoint.url, '/tile-peers', init, deps.fetchFn)
   if (res.status === 404) {
     throw new Error(
       'tile-peers failed: 404, this broker has no /tile-peers route: it is older than the Deck. Quit the Deck (it owns and relaunches the broker), advance the broker checkout, then start the Deck again'
@@ -944,12 +991,8 @@ export async function sendAnnounce(
 ): Promise<{ sent: number }> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (deps.endpoint.token) headers['Authorization'] = `Bearer ${deps.endpoint.token}`
-  const f = deps.fetchFn ?? fetch
-  const res = await f(`${deps.endpoint.url}/announce`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(buildAnnouncePayload(params))
-  })
+  const init = { method: 'POST', headers, body: JSON.stringify(buildAnnouncePayload(params)) }
+  const res = await brokerFetch(deps.endpoint.url, '/announce', init, deps.fetchFn)
   if (!res.ok) throw new Error(`announce failed: ${res.status}`)
   return (await res.json()) as { sent: number }
 }

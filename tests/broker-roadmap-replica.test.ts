@@ -12,6 +12,8 @@ import {
   stopBroker,
   livePid,
   deckAuthored,
+  lotAuthored,
+  FIXTURE_OPERATOR_ID,
   scrubEnv,
   type TestBroker,
   openBrokerDb,
@@ -5119,7 +5121,7 @@ test("an import on a replica does not carry the rank of the file", async () => {
 async function upstreamLot(): Promise<string> {
   const res = await post<{ lot: { id: string } }>(
     `${upstream.url}/roadmap/lot/create`,
-    deckAuthored({ project_key: PK, name: "upstream lot" })
+    await lotAuthored(upstream, "/roadmap/lot/create", { project_key: PK, name: "upstream lot" })
   );
   expect(res.status).toBe(200);
   return res.body.lot.id;
@@ -5128,7 +5130,7 @@ async function upstreamLot(): Promise<string> {
 async function moveUpstream(ids: string[], to: string): Promise<void> {
   const res = await post(
     `${upstream.url}/roadmap/lot/move`,
-    deckAuthored({ project_key: PK, ids, from: "default", to })
+    await lotAuthored(upstream, "/roadmap/lot/move", { project_key: PK, ids, from: "default", to })
   );
   expect(res.status, JSON.stringify(res.body)).toBe(200);
 }
@@ -5416,6 +5418,56 @@ test("lot writes are refused on a replica", async () => {
   }
 }, 30_000);
 
+test("a replica without offline lots refuses every gesture on an execution, ahead of its binding", async () => {
+  const card = await createOn(replica, { by: "agent-local", title: "sent from this replica" });
+  sqlOn(
+    replica,
+    "INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at, closed_at, color) VALUES (?, 'lot-no-gesture', 'no gesture', 'deck', '2026-01-01T00:00:00.000Z', NULL, 0)",
+    PK
+  );
+  sqlOn(
+    replica,
+    `INSERT INTO roadmap_lot_dispatched (project_key, lot_id, epoch, card_id, operator_id, operation_id, mode, target_peer_id, sent_at)
+     VALUES (?, 'default', 0, ?, ?, 'operation-sent-here', 'wave', 'lead', '2026-01-01T00:00:00.000Z')`,
+    PK,
+    card.id,
+    FIXTURE_OPERATOR_ID
+  );
+  const send = () => {
+    const db = openBrokerDb(replica.dbPath);
+    try {
+      return db.query("SELECT settled_at, settled_as FROM roadmap_lot_dispatched WHERE operation_id = 'operation-sent-here'").get();
+    } finally {
+      db.close();
+    }
+  };
+  try {
+    const path = "/roadmap/lot/execution/remove-send";
+    const sent = { project_key: PK, lot_id: "default", expected_epoch: 0, card_id: card.id };
+    const removed = await post<{ code?: string }>(`${replica.url}${path}`, await lotAuthored(replica, path, sent));
+    expect([removed.status, removed.body.code]).toEqual([403, "lot_replica_read_only"]);
+    expect(send()).toEqual({ settled_at: null, settled_as: null });
+
+    for (const gesture of ["resume", "close", "confirm-branch", "remove-send"]) {
+      for (const route of [undefined, "/roadmap/lot/execution/state"]) {
+        const res = await post<{ code?: string }>(
+          `${replica.url}/roadmap/lot/execution/${gesture}`,
+          deckAuthored({ project_key: PK, lot_id: "lot-no-gesture", route })
+        );
+        expect([gesture, route, res.status, res.body.code]).toEqual([gesture, route, 403, "lot_replica_read_only"]);
+      }
+    }
+    const state = await post<{ open_sends: { card_id: string }[] }>(
+      `${replica.url}/roadmap/lot/execution/state`,
+      deckAuthored({ project_key: PK, lot_id: "default" })
+    );
+    expect([state.status, state.body.open_sends.map((open) => open.card_id)]).toEqual([200, [card.id]]);
+  } finally {
+    sqlOn(replica, "DELETE FROM roadmap_lot_dispatched WHERE operation_id = 'operation-sent-here'");
+    sqlOn(replica, "DELETE FROM roadmap_lots WHERE id = 'lot-no-gesture'");
+  }
+}, 30_000);
+
 test("a named lot's ranks stay out of the replica's queue journal and of its directive check", async () => {
   const { a, b } = await queuePair("lot-journal");
   const directive = await createOn(replica, { by: "agent-local", title: "directive of a named lot", kind: "directive", directive: "clear" });
@@ -5504,7 +5556,7 @@ test("while a default mutation is pending, a new card keeps its lot rank and a c
 
     const moved = await post(
       `${upstream.url}/roadmap/lot/move`,
-      deckAuthored({ project_key: PK, ids: [leaving.id], from: lot, to: "default" })
+      await lotAuthored(upstream, "/roadmap/lot/move", { project_key: PK, ids: [leaving.id], from: lot, to: "default" })
     );
     expect(moved.status).toBe(200);
     await waitPlace(leaving.id, "default", null, "the rank of the lot it left does not enter the default queue");

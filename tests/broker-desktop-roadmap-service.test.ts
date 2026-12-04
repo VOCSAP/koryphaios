@@ -2392,9 +2392,13 @@ const lotWrites: [string, (endpoint: { url: string; token: null }) => Promise<un
 
 test.each(lotWrites)("the lot %s write is operator-signed and rejects an answer it cannot vouch for", async (_name, run, good, bad) => {
   let sent: Record<string, unknown> = {};
+  let posted = "";
   const stub = Bun.serve({
     port: 0,
     fetch: async (req) => {
+      const path = new URL(req.url).pathname;
+      if (path === "/health") return Response.json(STUB_HEALTH);
+      posted = path;
       sent = (await req.json()) as Record<string, unknown>;
       return Response.json(good);
     }
@@ -2405,6 +2409,7 @@ test.each(lotWrites)("the lot %s write is operator-signed and rejects an answer 
     stub.stop(true);
   }
   expect([sent.by, typeof sent.auth, sent.project_key]).toEqual(["deck", "object", "p"]);
+  expect([sent.route, sent.broker_id]).toEqual([posted, STUB_HEALTH.atomic_dispatch.broker_id]);
   for (const body of bad) {
     const answer = await against(() => Response.json(body), run);
     expect([body, (answer as Error).message]).toEqual([body, expect.stringContaining("is not readable")]);

@@ -51,7 +51,7 @@ import { selectWindowShown, type AvatarGeometry } from './avatar-window-state'
 import { createAvatarQuitHandler } from './avatar-quit-handler'
 import { resolveAvatarBubbleTheme } from '../shared/avatar-protocol'
 import { AVATAR_TRAY_COPY } from './avatar-tray-copy'
-import { deckBrokerMode, peersConfigPath, resolveBrokerEndpoint } from './broker-client'
+import { brokerHealthOk, deckBrokerMode, peersConfigPath, resolveBrokerEndpoint } from './broker-client'
 import { ensureLoopbackBroker, locateUserBrokerScript, spawnDetachedBroker } from './broker-spawn'
 import { loadDict } from './i18n'
 import { initDeckLog, logInfo, logWarn, reportError } from './log'
@@ -78,14 +78,6 @@ let stopFollowers: (() => void) | null = null
 
 const brokerMarkerPath = (): string => brokerStopMarkerPath(peersConfigPath())
 const brokerStoppedManually = (): boolean => avatarManualStop(deckBrokerMode(), readBrokerStopMarker(brokerMarkerPath()))
-
-async function brokerAnswers(url: string): Promise<boolean> {
-  try {
-    return (await fetch(`${url}/health`, { signal: AbortSignal.timeout(2000) })).ok
-  } catch {
-    return false
-  }
-}
 
 function avatarGeometry(): AvatarGeometry {
   return {
@@ -229,10 +221,10 @@ async function startAvatar(): Promise<void> {
     kill: (pid) => process.kill(pid),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     now: () => new Date().toISOString(),
-    health: () => brokerAnswers(resolveBrokerEndpoint().url),
+    health: () => brokerHealthOk(resolveBrokerEndpoint().url),
     ensure: () =>
       ensureLoopbackBroker(deckBrokerMode(), resolveBrokerEndpoint().url, {
-        isAlive: brokerAnswers,
+        isAlive: brokerHealthOk,
         stopped: () => readBrokerStopMarker(brokerMarkerPath()).stopped,
         locate: () =>
           locateUserBrokerScript(app.getAppPath(), {

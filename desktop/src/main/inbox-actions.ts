@@ -7,7 +7,7 @@ import { buildInboxProof, INBOX_GATES } from './approval-auth'
 import { isInboxEntryId, validateCloseReason } from '../../../shared/approval'
 import type { InboxListItem, InboxListResponse } from '../../../shared/types'
 import { inboxEntryKey, type InboxAckStatus, type InboxMessage } from '../shared/types'
-import type { AnnounceDeps } from './broker-client'
+import { brokerFetch, BrokerRedirectRefusal, type AnnounceDeps } from './broker-client'
 import type { ReadyMandate } from './approval-runtime'
 import type { CallerAuthority } from './deck-control'
 import { logInfo, reportError } from './log'
@@ -173,14 +173,11 @@ export function createInboxActions(deps: InboxActionDeps): {
       if (endpoint.token) headers['Authorization'] = `Bearer ${endpoint.token}`
       let res: Response
       try {
-        res = await (deps.fetchFn ?? fetch)(`${endpoint.url}/inbox/${request.op}`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ ...body, auth }),
-          signal: controller.signal
-        })
+        const init = { method: 'POST', headers, body: JSON.stringify({ ...body, auth }), signal: controller.signal }
+        res = await brokerFetch(endpoint.url, `/inbox/${request.op}`, init, deps.fetchFn)
       } catch (e) {
-        return record({ outcome: 'unavailable', cause: 'broker unreachable' }, e)
+        const cause = e instanceof BrokerRedirectRefusal ? `broker status ${e.status}` : 'broker unreachable'
+        return record({ outcome: 'unavailable', cause }, e)
       }
       let parsed: unknown = null
       try {

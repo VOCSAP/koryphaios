@@ -22,6 +22,7 @@ import {
 } from './approval-auth'
 import type { OperatorIdentity } from './operator-identity'
 import {
+  brokerFetch,
   fetchOperatorTrustHealth,
   OPERATOR_TRUST_PROTOCOL_VERSION,
   type BrokerEndpoint
@@ -96,17 +97,12 @@ async function signedRequest(
   signal?: AbortSignal,
   gate?: InboxGate
 ): Promise<Response> {
-  const f = deps.fetchImpl ?? fetch
   const body = { ...payload, public_key: deps.identity.publicKey }
   const auth = signOperatorBody(deps.identity, body, gate)
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   if (deps.endpoint.token) headers.authorization = `Bearer ${deps.endpoint.token}`
-  return f(`${deps.endpoint.url}${path}`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ ...body, auth }),
-    signal
-  })
+  const init = { method: 'POST', headers, body: JSON.stringify({ ...body, auth }), signal }
+  return brokerFetch(deps.endpoint.url, path, init, deps.fetchImpl)
 }
 
 async function signedPost<T>(

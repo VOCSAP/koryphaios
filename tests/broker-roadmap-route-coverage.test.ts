@@ -17,6 +17,7 @@ import {
   livePid,
   discoverRoadmapRoutes,
   deckAuthored,
+  lotAuthored,
   openBrokerDb,
   type TestBroker,
 } from "./_helper.ts";
@@ -708,7 +709,7 @@ test("a lot move, order, close and import leave an inactive card unclaimed: stat
   const id = create.body.item.id;
   const lot = await post<{ lot: { id: string } }>(
     `${broker.url}/roadmap/lot/create`,
-    deckAuthored({ project_key: PK, name: "holds an inactive card" })
+    await lotAuthored(broker, "/roadmap/lot/create", { project_key: PK, name: "holds an inactive card" })
   );
   const claimColumns = () => {
     const db = openBrokerDb(broker.dbPath, { readonly: true });
@@ -724,17 +725,17 @@ test("a lot move, order, close and import leave an inactive card unclaimed: stat
 
   const moved = await post(
     `${broker.url}/roadmap/lot/move`,
-    deckAuthored({ project_key: PK, ids: [id], from: null, to: lot.body.lot.id })
+    await lotAuthored(broker, "/roadmap/lot/move", { project_key: PK, ids: [id], from: null, to: lot.body.lot.id })
   );
 
   expect(moved.status, JSON.stringify(moved.body)).toBe(200);
   expect(claimColumns()).toEqual(before);
   expect(before).toMatchObject({ status: "planned", locked: 0, inactive: 1 });
 
-  const lotRoute = (name: "order" | "close", fields: Record<string, unknown>) =>
+  const lotRoute = async (name: "order" | "close", fields: Record<string, unknown>) =>
     post<{ released?: string[] }>(
       `${broker.url}/roadmap/lot/${name}`,
-      deckAuthored({ project_key: PK, lot_id: lot.body.lot.id, ...fields })
+      await lotAuthored(broker, `/roadmap/lot/${name}`, { project_key: PK, lot_id: lot.body.lot.id, ...fields })
     );
   const state = await post<{ queue_rev: number }>(
     `${broker.url}/roadmap/lot/execution/state`,

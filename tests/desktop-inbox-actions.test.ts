@@ -3,6 +3,7 @@ import { createInboxActions, parseInboxRequest, type InboxActionOutcome, type In
 import type { ReadyMandate } from "../desktop/src/main/approval-runtime.ts";
 import { onDeckError } from "../desktop/src/main/log.ts";
 import { generateCredential, INBOX_GATES, verifyInboxProof } from "../shared/approval.ts";
+import { redirectingBroker } from "./_redirecting-broker.ts";
 
 const ENTRY = "m_" + "0123abcd-0123-4123-8123-0123456789ab";
 const QUESTION = "0123abcd-0123-4123-8123-0123456789ab";
@@ -168,6 +169,24 @@ describe("createInboxActions", () => {
       }
     } finally {
       onDeckError(() => {});
+    }
+  });
+
+  test("a redirected inbox call is not followed and is told by its status", async () => {
+    const broker = redirectingBroker();
+    const reported: string[] = [];
+    onDeckError((_scope, text) => reported.push(text));
+    try {
+      const m = mandate();
+      (m.ready.deps as { endpoint: { url: string } }).endpoint.url = broker.url;
+      const actions = createInboxActions({ mandate: async () => m.ready, localCourrier: () => ({ history: [], acks: {} }) });
+      const outcome = await actions.run("c", "t", "lead", parsed(closeBody()));
+      expect(broker.reached).toEqual([]);
+      expect(outcome).toEqual({ outcome: "unavailable", cause: "broker status 307" });
+      expect(reported).toHaveLength(1);
+    } finally {
+      onDeckError(() => {});
+      broker.stop();
     }
   });
 

@@ -89,6 +89,7 @@ import { credentialFailureReporter } from '../shared/workspace-restore-outcome'
 import { RESCOPE_WAIT_MS } from './scope-adoption'
 import {
   BrokerHealthTracker,
+  brokerHealthOk,
   fetchAtomicDispatchCapability,
   fetchDispatchRequests,
   fetchGraphDrafts,
@@ -97,7 +98,7 @@ import {
   purgeOperatorInbox,
   replyOperatorInbox,
   contextTransactionFields,
-  readContextTransactionResponse,
+  postContextTransaction,
   requireContextResumeSupport,
   resolveBrokerEndpoint,
   resolveDispatchRequest,
@@ -1759,15 +1760,6 @@ function readManualStop(): BrokerManualStop | null {
   return { stopped_at: null }
 }
 
-async function brokerAlive(url: string): Promise<boolean> {
-  try {
-    const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(2000) })
-    return res.ok
-  } catch {
-    return false
-  }
-}
-
 const brokerRespawn = new RespawnThrottle(60_000)
 
 /**
@@ -1779,7 +1771,7 @@ const brokerRespawn = new RespawnThrottle(60_000)
 async function startLoopbackBroker(reason: 'startup' | 'outage' | 'manual'): Promise<EnsureOutcome> {
   const endpoint = resolveBrokerEndpoint()
   const outcome = await ensureLoopbackBroker(deckBrokerMode(), endpoint.url, {
-    isAlive: brokerAlive,
+    isAlive: brokerHealthOk,
     stopped: () => readManualStop() !== null,
     locate: () =>
       locateUserBrokerScript(app.getAppPath(), {
@@ -1840,7 +1832,7 @@ async function startLoopbackBroker(reason: 'startup' | 'outage' | 'manual'): Pro
 
 const startBrokerFromBanner = createBrokerStart({
   clearMarker: () => clearBrokerStopMarker(brokerStopMarkerPath(peersConfigPath())),
-  isAlive: () => brokerAlive(resolveBrokerEndpoint().url),
+  isAlive: () => brokerHealthOk(resolveBrokerEndpoint().url),
   ensure: () => startLoopbackBroker('manual'),
   refresh: () => brokerHealth.setManualStop(readManualStop()),
   report: reportError
@@ -2152,8 +2144,6 @@ const announceClearReloadFailure = (peerId: string, outcome: Exclude<DirectiveOu
     .catch((e) => reportError('announce', `clear_reload failure announce failed for "${peerId}"`, e))
 }
 
-const CONTEXT_TRANSACTION_TIMEOUT_MS = 10_000
-
 /** One resolution per directive: the probe, the reservation and the release must reach the same broker. */
 function brokerEndpointOnce(): () => BrokerEndpoint {
   let endpoint: BrokerEndpoint | undefined
@@ -2179,15 +2169,7 @@ async function contextTransaction(
       operator_id: identity.operatorId
     })
   }
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-  if (endpoint.token) headers['Authorization'] = `Bearer ${endpoint.token}`
-  const response = await fetch(`${endpoint.url}/context/transaction`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(CONTEXT_TRANSACTION_TIMEOUT_MS)
-  })
-  return readContextTransactionResponse(request, response)
+  return postContextTransaction(request, body, { endpoint })
 }
 
 const runClearReload = (

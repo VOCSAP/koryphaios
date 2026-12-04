@@ -14,7 +14,12 @@ import {
   pickLotConflictSummary,
   QUEUE_MUTATION_ID_REGEX
 } from '../../../shared/roadmap-lot-sync'
-import { fetchAtomicDispatchCapability, type BrokerEndpoint, type WindowSigner } from './broker-client'
+import {
+  BrokerRedirectRefusal,
+  fetchAtomicDispatchCapability,
+  type BrokerEndpoint,
+  type WindowSigner
+} from './broker-client'
 import { readLotConflictDetailAnswer } from './roadmap-lot-detail'
 import type {
   AtomicDispatchDelivery,
@@ -210,6 +215,7 @@ class DeckWordedRefusal extends RoadmapRequestError {}
 
 /** A redirect the Deck did not follow: the same request would meet it again. */
 export function isRedirectRefusal(error: unknown): boolean {
+  if (error instanceof BrokerRedirectRefusal) return true
   return error instanceof RoadmapRequestError && error.status >= 300 && error.status <= 399
 }
 
@@ -1056,6 +1062,21 @@ function lotRecord(l: Record<string, unknown>): RoadmapLot | null {
   }
 }
 
+/**
+ * One operator-signed POST on a lot. The proof covers a body and no door, so the body names the path it is
+ * posted to and the broker read from /health; a broker naming no id is neither signed for nor sent anything.
+ */
+async function postSignedLotRequest(
+  endpoint: BrokerEndpoint,
+  path: string,
+  fields: Record<string, unknown>
+): Promise<Record<string, unknown> | null> {
+  const capability = await fetchAtomicDispatchCapability(endpoint)
+  if (capability === null) throw new Error(`${path}: the broker names no id, nothing is sent`)
+  const body = await signedAsOperator({ by: DECK_AUTHOR, ...fields, route: path, broker_id: capability.broker_id })
+  return recordOf(await roadmapPost<unknown>(endpoint, path, body))
+}
+
 /** One operator-signed write on the lots; an answer `read` cannot vouch for throws. */
 async function lotWrite<T>(
   endpoint: BrokerEndpoint,
@@ -1063,7 +1084,7 @@ async function lotWrite<T>(
   fields: Record<string, unknown>,
   read: (answer: Record<string, unknown>) => T | null
 ): Promise<T> {
-  const res = recordOf(await roadmapPost<unknown>(endpoint, path, await signedAsOperator({ by: DECK_AUTHOR, ...fields })))
+  const res = await postSignedLotRequest(endpoint, path, fields)
   const clean = res ? read(res) : null
   if (clean === null) throw new Error(`${path}: the answer is not readable`)
   return clean
@@ -1164,10 +1185,7 @@ export async function moveRoadmapLot(
   )
 }
 
-/**
- * One operator-signed gesture on a lot's execution; an answer about another lot throws. The proof names no
- * audience, so the body names the broker read from /health, as a dispatch does.
- */
+/** One operator-signed gesture on a lot's execution; an answer about another lot throws. */
 async function lotGesture<T>(
   endpoint: BrokerEndpoint,
   path: string,
@@ -1175,15 +1193,7 @@ async function lotGesture<T>(
   fields: Record<string, unknown>,
   read: (answer: Record<string, unknown>) => T | null
 ): Promise<T> {
-  const capability = await fetchAtomicDispatchCapability(endpoint)
-  if (capability === null) throw new Error(`${path}: the broker names no id, the gesture is not sent`)
-  const res = recordOf(
-    await roadmapPost<unknown>(
-      endpoint,
-      path,
-      await signedAsOperator({ by: DECK_AUTHOR, lot_id: lotId, broker_id: capability.broker_id, ...fields })
-    )
-  )
+  const res = await postSignedLotRequest(endpoint, path, { lot_id: lotId, ...fields })
   const clean = res && res.lot_id === lotId ? read(res) : null
   if (clean === null) throw new Error(`${path}: the answer for lot "${lotId}" is not readable`)
   return clean

@@ -22,6 +22,7 @@ import { ROADMAP_FILE_FORMAT, ROADMAP_LOT_NAME_MAX } from "../shared/roadmap-lot
 import { reachedWithin } from "./_bounded-await.ts";
 import {
   deckAuthored,
+  lotAuthored,
   groupId,
   mintRunCredential,
   openBrokerDb,
@@ -1695,14 +1696,20 @@ test(
 
 const lotRoute = (route: string) => (route === "import-lots" ? "/roadmap/import-lots" : `/roadmap/lot/${route}`);
 
-const gesture = (route: string, body: Record<string, unknown>): Promise<Answer> =>
-  post(replica, lotRoute(route), deckAuthored({ project_key: PK, ...body }));
+/** The signed body of a lot route; an import is signed for no door. */
+const signedGesture = async (broker: TestBroker, route: string, body: Record<string, unknown>) => {
+  const payload = { project_key: PK, ...body };
+  return route === "import-lots" ? deckAuthored(payload) : lotAuthored(broker, lotRoute(route), payload);
+};
+
+const gesture = async (route: string, body: Record<string, unknown>): Promise<Answer> =>
+  post(replica, lotRoute(route), await signedGesture(replica, route, body));
 
 async function refusedGesture(broker: TestBroker, route: string, body: Record<string, unknown>) {
   const res = await fetch(`${broker.url}${lotRoute(route)}`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
-    body: JSON.stringify(deckAuthored({ project_key: PK, ...body })),
+    body: JSON.stringify(await signedGesture(broker, route, body)),
   });
   return [res.status, ((await res.json()) as Answer).code];
 }
@@ -1985,6 +1992,9 @@ test(
 
     expect(await refusedGesture(replica, "move", { ids: [directive], from: null, to: lot })).toEqual([400, "lot_directive"]);
     expect([journal(), proposalOf(lot)]).toEqual([[], null]);
+    const forPrincipal = { lot_id: lot, name: "signed for the principal", broker_id: upstreamBrokerId };
+    expect(await refusedGesture(replica, "rename", forPrincipal)).toEqual([409, "lot_broker_mismatch"]);
+    expect([journal(), proposalOf(lot), lotRow(replica, lot)!.name]).toEqual([[], null, "lot"]);
 
     sql(
       replica,
@@ -2493,11 +2503,16 @@ async function pulledPastNow(): Promise<void> {
 }
 
 /** The operator's close of a lot's epoch 1 on the replica, confirming the cards whose sends are open. */
-const closeOnReplica = (lot: string, open: string[]) =>
+const closeOnReplica = async (lot: string, open: string[]) =>
   post(
     replica,
     "/roadmap/lot/execution/close",
-    deckAuthored({ project_key: PK, lot_id: lot, expected_epoch: 1, confirm_card_ids: open, broker_id: meta(replica, "broker_id") })
+    await lotAuthored(replica, "/roadmap/lot/execution/close", {
+      project_key: PK,
+      lot_id: lot,
+      expected_epoch: 1,
+      confirm_card_ids: open,
+    })
   );
 
 test(
@@ -2658,12 +2673,11 @@ test(
     const closed = await post(
       replica,
       "/roadmap/lot/execution/close",
-      deckAuthored({
+      await lotAuthored(replica, "/roadmap/lot/execution/close", {
         project_key: PK,
         lot_id: world.lot,
         expected_epoch: 1,
         confirm_card_ids: [first],
-        broker_id: meta(replica, "broker_id"),
       })
     );
     expect(closed.error).toBeUndefined();
@@ -2693,6 +2707,7 @@ test(
         lot_id: principal.lot,
         expected_epoch: 1,
         confirm_card_ids: [first],
+        route: "/roadmap/lot/execution/close",
         broker_id: upstreamBrokerId,
       })
     );

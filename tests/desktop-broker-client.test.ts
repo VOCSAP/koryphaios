@@ -16,8 +16,23 @@ import {
   replyOperatorInbox,
   fetchDispatchRequests,
   resolveDispatchRequest,
+  BrokerRedirectRefusal,
+  brokerFetch,
+  brokerHealthOk,
+  fetchAtomicDispatchCapability,
+  fetchGraphDrafts,
+  fetchOperatorTrustHealth,
+  fetchTilePeers,
+  markGraphDraftOpened,
+  postContextTransaction,
+  requireContextResumeSupport,
+  type BrokerEndpoint,
   type WindowSigner
 } from "../desktop/src/main/broker-client.ts";
+import { replyToInboxEntryCore } from "../desktop/src/main/inbox-session.ts";
+import { reachedWithin } from "./_bounded-await.ts";
+import { extractBracedBody, extractParenBody } from "./_braced-body.ts";
+import { redirectingBroker } from "./_redirecting-broker.ts";
 import { INBOX_GATES } from "../shared/approval.ts";
 import type { ApprovalAuthProof } from "../shared/types.ts";
 
@@ -818,4 +833,193 @@ test("an unusable request that cannot be answered is traced once, and the others
     expect(requests.map((r) => r.id)).toEqual(["r1"]);
   };
   expect(await tracedAfterEach("dispatch request stuck could not be answered", [read, read])).toEqual([1, 1]);
+});
+
+const RUN = { runRef: "run", sign: () => ({}) };
+const SCOPE = { groupId: "g", secret: "s" };
+
+test.each<[string, string, (endpoint: BrokerEndpoint) => Promise<unknown>]>([
+  ["fetchOperatorTrustHealth", "/health", (endpoint) => fetchOperatorTrustHealth(endpoint)],
+  ["fetchAtomicDispatchCapability", "/health", (endpoint) => fetchAtomicDispatchCapability(endpoint)],
+  ["requireContextResumeSupport", "/health", (endpoint) => requireContextResumeSupport(endpoint)],
+  [
+    "postContextTransaction",
+    "/context/transaction",
+    (endpoint) => postContextTransaction({ action: "reserve", depositId: "d", targetPeerId: "p" }, {}, { endpoint })
+  ],
+  [
+    "postTileTelemetry",
+    "/tile-telemetry",
+    (endpoint) =>
+      postTileTelemetry({ groupId: "g", deskSession: "t", launchHash: "h", signer: RUN, action: "stop" }, { endpoint })
+  ],
+  ["fetchOperatorInbox", "/operator-inbox", (endpoint) => fetchOperatorInbox(SCOPE, { endpoint })],
+  [
+    "purgeOperatorInbox",
+    "/operator-inbox/purge",
+    (endpoint) => purgeOperatorInbox({ ...SCOPE, sessionId: "i", scope: "session" }, { endpoint })
+  ],
+  [
+    "replyOperatorInbox",
+    "/operator-inbox/reply",
+    (endpoint) => replyOperatorInbox({ ...SCOPE, run: RUN, messageId: 1, sentAt: "a", replyId: "r", text: "x" }, { endpoint })
+  ],
+  ["fetchGraphDrafts", "/graph-draft/list", (endpoint) => fetchGraphDrafts("k", { endpoint })],
+  ["markGraphDraftOpened", "/graph-draft/open", (endpoint) => markGraphDraftOpened("d", { endpoint })],
+  ["fetchDispatchRequests", "/dispatch-request/list", (endpoint) => fetchDispatchRequests("k", { endpoint })],
+  [
+    "resolveDispatchRequest",
+    "/dispatch-request/resolve",
+    (endpoint) => resolveDispatchRequest("r", { cards: [], note: "" }, { endpoint })
+  ],
+  ["fetchTilePeers", "/tile-peers", (endpoint) => fetchTilePeers({ ...SCOPE, deskSessions: ["a"] }, { endpoint })],
+  ["sendAnnounce", "/announce", (endpoint) => sendAnnounce({ ...SCOPE, text: "t" }, { endpoint })]
+])("%s follows no redirect and names the one it met", async (_name, path, call) => {
+  const broker = redirectingBroker();
+  try {
+    const refusal = await call({ url: broker.url, token: "t" }).then(() => null, (e: unknown) => e);
+    expect(broker.reached).toEqual([]);
+    expect(refusal).toBeInstanceOf(BrokerRedirectRefusal);
+    expect((refusal as BrokerRedirectRefusal).status).toBe(307);
+    expect((refusal as Error).message).toBe(`${path}: the broker answered HTTP 307, a redirect the Deck does not follow`);
+  } finally {
+    broker.stop();
+  }
+});
+
+test.each<[number, boolean]>([
+  [299, false],
+  [300, true],
+  [399, true],
+  [400, false]
+])("a status %p is refused as a redirect: %p", async (status, refused) => {
+  const fetchImpl = (async () => new Response(null, { status })) as unknown as typeof fetch;
+  const outcome = await brokerFetch("http://x", "/p", {}, fetchImpl).then(
+    (res) => res.status,
+    (e: unknown) => (e instanceof BrokerRedirectRefusal ? "refused" : e)
+  );
+  expect(outcome).toBe(refused ? "refused" : status);
+});
+
+test("a redirect is refused without waiting for its body to be cancelled", async () => {
+  const body = new ReadableStream({ cancel: () => new Promise<void>(() => {}) });
+  const fetchImpl = (async () => new Response(body, { status: 302 })) as unknown as typeof fetch;
+  const outcome = brokerFetch("http://x", "/p", {}, fetchImpl).then(() => null, (e: unknown) => e);
+  expect(await reachedWithin(outcome, "the refusal", 2000)).toBeInstanceOf(BrokerRedirectRefusal);
+});
+
+test("a cancellation that fails is traced and the redirect stays the refusal", async () => {
+  const body = new ReadableStream({ cancel: () => Promise.reject(new Error("cancel broke")) });
+  const fetchImpl = (async () => new Response(body, { status: 302 })) as unknown as typeof fetch;
+  let refusal: unknown;
+  const counts = await tracedAfterEach("the refused answer body could not be cancelled", [
+    async () => {
+      refusal = await brokerFetch("http://x", "/p", {}, fetchImpl).then(() => null, (e: unknown) => e);
+      await Bun.sleep(0);
+    }
+  ]);
+  expect(refusal).toBeInstanceOf(BrokerRedirectRefusal);
+  expect(counts).toEqual([1]);
+});
+
+test("the health probe counts a redirecting address as down and traces it", async () => {
+  const broker = redirectingBroker();
+  try {
+    let alive: boolean | undefined;
+    const counts = await tracedAfterEach("/health: the broker answered HTTP 307", [
+      async () => {
+        alive = await brokerHealthOk(broker.url);
+      }
+    ]);
+    expect(alive).toBe(false);
+    expect(broker.reached).toEqual([]);
+    expect(counts).toEqual([1]);
+  } finally {
+    broker.stop();
+  }
+});
+
+test("the health probe answers on a 2xx alone, and traces nothing of a broker that does not answer", async () => {
+  const answering = (status: number) => (async () => new Response("{}", { status })) as unknown as typeof fetch;
+  const silent = (async () => {
+    throw new TypeError("connection refused");
+  }) as unknown as typeof fetch;
+  const seen: boolean[] = [];
+  const counts = await tracedAfterEach("[broker]", [
+    async () => {
+      for (const fetchImpl of [answering(200), answering(503), silent]) seen.push(await brokerHealthOk("http://x", fetchImpl));
+    }
+  ]);
+  expect(seen).toEqual([true, false, false]);
+  expect(counts).toEqual([0]);
+});
+
+test("a Courrier reply meeting a redirect is sent once", async () => {
+  const broker = redirectingBroker();
+  try {
+    const outcome = await replyToInboxEntryCore(
+      {
+        run: () => RUN,
+        send: (run, entry, replyId, text) =>
+          replyOperatorInbox(
+            { ...SCOPE, run, messageId: entry.id, sentAt: entry.sentAt, replyId, text },
+            { endpoint: { url: broker.url, token: null } }
+          ),
+        onError: () => {}
+      },
+      { id: 1, sentAt: "a" },
+      "x"
+    );
+    expect(outcome).toBe("unavailable");
+    expect(broker.received).toEqual(["POST /operator-inbox/reply"]);
+  } finally {
+    broker.stop();
+  }
+});
+
+test("postContextTransaction POSTs the signed body with the bearer and returns the reserved attempt", async () => {
+  const attemptId = "a".repeat(32);
+  const seen: unknown[] = [];
+  const fetchFn = (async (url: string, init: RequestInit) => {
+    seen.push(url, init.method, (init.headers as Record<string, string>).Authorization, JSON.parse(init.body as string));
+    return Response.json({ state: "reserved", attempt_id: attemptId });
+  }) as unknown as typeof fetch;
+  const outcome = await postContextTransaction(
+    { action: "reserve", depositId: "d", targetPeerId: "p" },
+    { signed: true },
+    { endpoint: { url: "http://x", token: "t" }, fetchFn }
+  );
+  expect(outcome).toEqual({ attemptId });
+  expect(seen).toEqual(["http://x/context/transaction", "POST", "Bearer t", { signed: true }]);
+});
+
+function indexFunctionBody(name: string): string {
+  const source = readFileSync(join(import.meta.dir, "..", "desktop", "src", "main", "index.ts"), "utf-8");
+  const start = source.indexOf(`async function ${name}(`);
+  const returnTypeEnd = start < 0 ? -1 : source.indexOf("> {", start);
+  if (returnTypeEnd < 0) throw new Error(`index.ts: the ${name} anchor is unavailable`);
+  return extractBracedBody(source, returnTypeEnd + 2, true);
+}
+
+// Electron entrypoints cannot be imported under Bun.
+test("the Deck's relaunch probes the loopback broker through brokerHealthOk", () => {
+  const body = indexFunctionBody("startLoopbackBroker");
+  expect(body.match(/isAlive:.*/g)).toEqual(["isAlive: brokerHealthOk,"]);
+  expect(body).not.toMatch(/\bfetch\b/);
+});
+
+test("the banner's Start probes the loopback broker through brokerHealthOk", () => {
+  const source = readFileSync(join(import.meta.dir, "..", "desktop", "src", "main", "index.ts"), "utf-8");
+  const anchor = "const startBrokerFromBanner = createBrokerStart(";
+  const start = source.indexOf(anchor);
+  if (start < 0) throw new Error("index.ts: the startBrokerFromBanner anchor is unavailable");
+  const body = extractParenBody(source, start + anchor.length - 1, true);
+  expect(body.match(/isAlive:.*/g)).toEqual(["isAlive: () => brokerHealthOk(resolveBrokerEndpoint().url),"]);
+  expect(body).not.toMatch(/\bfetch\b/);
+});
+
+test("the Deck's context transaction leaves through postContextTransaction, on the endpoint it was handed", () => {
+  const body = indexFunctionBody("contextTransaction");
+  expect(body.match(/\breturn\b.*/g)).toEqual(["return postContextTransaction(request, body, { endpoint })"]);
+  expect(body).not.toMatch(/\bfetch\b|resolveBrokerEndpoint/);
 });

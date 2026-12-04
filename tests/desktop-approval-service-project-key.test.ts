@@ -11,8 +11,11 @@ import {
   fetchUndeliveredVerdicts,
   markVerdictsDelivered,
   mintSessionToken,
+  checkOperatorTrust,
   type ApprovalDeps
 } from "../desktop/src/main/approval-service.ts";
+import { BrokerRedirectRefusal } from "../desktop/src/main/broker-client.ts";
+import { redirectingBroker } from "./_redirecting-broker.ts";
 import { generateCredential, deriveOperatorId, INBOX_GATES, verifyInboxProof } from "../shared/approval.ts";
 
 interface CapturedCall {
@@ -61,6 +64,22 @@ beforeEach(() => {
 
 afterEach(() => {
   calls = [];
+});
+
+test.each<[string, string, (deps: ApprovalDeps) => Promise<unknown>]>([
+  ["a signed approval route", "/approval/list", (deps) => fetchUndeliveredVerdicts(deps)],
+  ["the operator trust check", "/operator/check", (deps) => checkOperatorTrust(deps)]
+])("%s follows no redirect with its signed body", async (_name, path, call) => {
+  const broker = redirectingBroker({ "/health": { operator_trust_version: 1, operator_trust_state: "ready" } });
+  try {
+    const deps = { ...makeDeps("proj-A"), endpoint: { url: broker.url, token: null }, fetchImpl: undefined };
+    const refusal = await call(deps).then(() => null, (e: unknown) => e);
+    expect(broker.reached).toEqual([]);
+    expect(refusal).toBeInstanceOf(BrokerRedirectRefusal);
+    expect((refusal as Error).message).toStartWith(`${path}: the broker answered HTTP 307`);
+  } finally {
+    broker.stop();
+  }
 });
 
 test("fetchUndeliveredVerdicts sends project_key on its single /approval/list request", async () => {

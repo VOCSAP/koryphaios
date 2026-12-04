@@ -14,6 +14,7 @@ import {
   stopBroker,
   livePid,
   deckAuthored,
+  lotAuthored,
   FIXTURE_OPERATOR,
   FIXTURE_OPERATOR_ID,
   type TestBroker,
@@ -5758,10 +5759,10 @@ test("rename and close answer the relayed creator of a lot, and the export keeps
   const create = { op: "create", lot_id: lot("made"), name: "made", color: 2, created_by: "deck", created_at: "2026-01-05T00:00:00.000Z" };
   const made = await mutate(envelope(project, [lotEntry(project, lot("made"), { kind: "new" })], [create], []));
   const shown = made.body.lots![0]!.snapshot!.created_by;
-  const write = (route: string, extra: Record<string, unknown> = {}) =>
+  const write = async (route: string, extra: Record<string, unknown> = {}) =>
     post<{ lot: RoadmapLot }>(
       `${offline.url}/roadmap/lot/${route}`,
-      deckAuthored({ project_key: project, lot_id: lot("made"), ...extra })
+      await lotAuthored(offline, `/roadmap/lot/${route}`, { project_key: project, lot_id: lot("made"), ...extra })
     );
 
   const renamed = await write("rename", { name: "renamed" });

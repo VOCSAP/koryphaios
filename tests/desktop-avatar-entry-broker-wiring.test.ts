@@ -56,7 +56,13 @@ function callBody(js: string, call: string): string {
   return extractParenBody(js, start + call.length - 1);
 }
 
-const REFRESH_ON_CHANGE = /onNotificationAvailabilityChanged:\s*\(\)\s*=>\s*server\?\.refreshNotificationStatus\(\)/;
+test("the Avatar's broker control reads /health, and judges its relaunch, through brokerHealthOk", () => {
+  const control = callBody(code(), "createAvatarBrokerControl(");
+  expect(control).toMatch(/\bhealth:\s*\(\)\s*=>\s*brokerHealthOk\(resolveBrokerEndpoint\(\)\.url\),/);
+  expect(callBody(control, "ensureLoopbackBroker(").match(/isAlive:[^,\n]*/g)).toEqual(["isAlive: brokerHealthOk"]);
+});
+
+const REFRESH_ON_CHANGE =/onNotificationAvailabilityChanged:\s*\(\)\s*=>\s*server\?\.refreshNotificationStatus\(\)/;
 
 test("a change of the mask, its renderer or the Do-not-disturb window refreshes the notification status at once", () => {
   expect(callBody(code(), "assembleAvatar("), "assembleAvatar carries the availability callback").toMatch(REFRESH_ON_CHANGE);

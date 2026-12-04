@@ -52,7 +52,18 @@ export interface RoadmapLotAuthorFields {
   instance_token?: string;
 }
 
-export interface RoadmapLotCreateRequest extends RoadmapLotAuthorFields {
+/**
+ * What the operator signs on a write of a lot besides its fields, an operator proof covering a body and no
+ * door: a missing field is 400 `lot_invalid_request`. Judged on the signed operator alone for a create and a move.
+ */
+export interface RoadmapLotWriteBinding {
+  /** The path the body is posted to; another one is refused, 403 `lot_unauthorized`. */
+  route: string;
+  /** As /health gives it; another broker refuses the write, 409 `lot_broker_mismatch`. */
+  broker_id: string;
+}
+
+export interface RoadmapLotCreateRequest extends RoadmapLotAuthorFields, Partial<RoadmapLotWriteBinding> {
   project_key: string;
   name: string;
 }
@@ -95,7 +106,7 @@ export type RoadmapLotRefusalCode =
   | "lot_quarantined";
 
 /** Rename and close take an operator-signed body naming a lot other than the default one. */
-export interface RoadmapLotRenameRequest extends RoadmapLotAuthorFields {
+export interface RoadmapLotRenameRequest extends RoadmapLotAuthorFields, RoadmapLotWriteBinding {
   project_key: string;
   lot_id: string;
   name: string;
@@ -106,7 +117,7 @@ export interface RoadmapLotRenameResponse {
 }
 
 /** Ends the lot itself, for good; closing its execution is another route. */
-export interface RoadmapLotShutRequest extends RoadmapLotAuthorFields {
+export interface RoadmapLotShutRequest extends RoadmapLotAuthorFields, RoadmapLotWriteBinding {
   project_key: string;
   lot_id: string;
 }
@@ -118,7 +129,7 @@ export interface RoadmapLotShutResponse {
 }
 
 /** Operator-signed. The waves replace the whole queue of a named lot; empty clears it. */
-export interface RoadmapLotOrderRequest extends RoadmapLotAuthorFields {
+export interface RoadmapLotOrderRequest extends RoadmapLotAuthorFields, RoadmapLotWriteBinding {
   project_key: string;
   lot_id: string;
   waves: string[][];
@@ -244,13 +255,7 @@ export interface RoadmapLotExecutionStateResponse {
   done_elsewhere?: RoadmapLotDoneElsewhere[];
 }
 
-/**
- * A signed proof names no audience, so the three gestures on an execution name the broker they are for:
- * another broker refuses them, 409 `lot_broker_mismatch`.
- */
-export interface RoadmapLotExecutionGesture extends RoadmapLotAuthorFields {
-  broker_id: string;
-}
+export interface RoadmapLotExecutionGesture extends RoadmapLotAuthorFields, RoadmapLotWriteBinding {}
 
 export interface RoadmapLotResumeRequest extends RoadmapLotExecutionGesture {
   project_key: string;
@@ -311,7 +316,7 @@ export interface RoadmapLotConfirmBranchResponse {
   digest: string;
 }
 
-export interface RoadmapLotMoveRequest extends RoadmapLotAuthorFields, RoadmapLotMove {
+export interface RoadmapLotMoveRequest extends RoadmapLotAuthorFields, RoadmapLotMove, Partial<RoadmapLotWriteBinding> {
   project_key: string;
 }
 

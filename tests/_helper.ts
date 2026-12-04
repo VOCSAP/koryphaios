@@ -314,6 +314,16 @@ export function deckAuthored(payload: Record<string, unknown>): Record<string, u
   };
 }
 
+/** A signed write of a lot, bound to `path` of the broker `b`; a field of `payload` overrides the binding. */
+export async function lotAuthored(
+  b: Pick<TestBroker, "url">,
+  path: string,
+  payload: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const health = await get<{ atomic_dispatch: { broker_id: string } }>(`${b.url}/health`);
+  return deckAuthored({ route: path, broker_id: health.body.atomic_dispatch.broker_id, ...payload });
+}
+
 export const INBOX_TEST_PROJECT = "github.com/vocsap/koryphaios";
 
 export interface RunCredential {
@@ -471,18 +481,21 @@ export async function createNamedLot(
   name: string,
   cards: readonly Record<string, unknown>[]
 ): Promise<NamedLot & { ids: string[] }> {
-  const ok = async <T>(path: string, body: Record<string, unknown>): Promise<T> => {
-    const res = await post<T>(`${b.url}${path}`, deckAuthored({ project_key: projectKey, ...body }));
+  const ok = async <T>(path: string, signed: Record<string, unknown>): Promise<T> => {
+    const res = await post<T>(`${b.url}${path}`, signed);
     if (res.status !== 200) throw new Error(`${path} refused: ${res.status} ${JSON.stringify(res.body)}`);
     return res.body;
   };
-  const created = await ok<{ lot: { id: string } }>("/roadmap/lot/create", { name });
+  const write = async <T>(path: string, body: Record<string, unknown>): Promise<T> =>
+    ok<T>(path, await lotAuthored(b, path, { project_key: projectKey, ...body }));
+  const created = await write<{ lot: { id: string } }>("/roadmap/lot/create", { name });
   const ids: string[] = [];
   for (const card of cards) {
-    const { item } = await ok<{ item: { id: string } }>("/roadmap/upsert", { status: "planned", ...card });
+    const upsert = deckAuthored({ project_key: projectKey, status: "planned", ...card });
+    const { item } = await ok<{ item: { id: string } }>("/roadmap/upsert", upsert);
     ids.push(item.id);
   }
-  await ok("/roadmap/lot/move", { ids, from: null, to: created.lot.id });
+  await write("/roadmap/lot/move", { ids, from: null, to: created.lot.id });
   return { projectKey, lotId: created.lot.id, ids };
 }
 
