@@ -6,6 +6,7 @@ import {
   createDeckRoadmapSyncPoll,
   createRoadmapSyncPoll,
   DECK_POLL_CADENCE_MS,
+  REDIRECT_REPROBE_MS,
   registerRoadmapSyncChannel,
   ROADMAP_SYNC_POLL_BOUND_MS
 } from "../desktop/src/main/roadmap-sync-poll.ts";
@@ -32,10 +33,12 @@ function harness(first: Answer) {
   let answer = first;
   const world = {
     project: "own",
+    now: 0,
     cards: async (): Promise<RoadmapSyncConflict[]> => [],
     lots: async (): Promise<LotConflictList> => NO_LOTS
   };
   const poll = createRoadmapSyncPoll({
+    now: () => world.now,
     open: () => ({
       project: () => world.project,
       status: async (signal) => {
@@ -317,6 +320,102 @@ test("a legacy broker reprobed during an outage stays parked", async () => {
   expect([h.seen.reads, h.warned, h.reported]).toEqual([2, [DOWN], []]);
 });
 
+const REDIRECT = (status: number): RoadmapRequestError => new RoadmapRequestError("redirected", status, "/roadmap/sync/status");
+
+test.each([300, 302, 399])("a status read redirected with %d is told inert and asked again once per cooldown, journalled once", async (status) => {
+  const h = harness({ mode: "replica" });
+  await h.ticks(1);
+  const refusal = REDIRECT(status);
+  h.answers(refusal);
+  await h.ticks(3);
+  h.world.now = REDIRECT_REPROBE_MS - 1;
+  await h.ticks(2);
+  expect([h.seen.reads, h.reported, h.warned.length, h.info.length]).toEqual([2, [refusal], 0, 0]);
+  expect(h.events.at(-1)).toEqual({ status: { mode: "local" }, conflicts: [] });
+
+  for (const waits of [1, 2]) {
+    h.world.now = waits * REDIRECT_REPROBE_MS;
+    await h.ticks(3);
+    expect([h.seen.reads, h.reported.length]).toEqual([2 + waits, 1]);
+  }
+});
+
+test.each([
+  ["status", "reported"],
+  ["card", "cardFailures"],
+  ["lot", "lotFailures"]
+] as const)("a redirected %s read parks the poll, and one mended without any reprobe resumes the three reads after the cooldown", async (read, failures) => {
+  const served: RoadmapSyncStatus = { mode: "replica", lot_conflicts: { open_shape: 1, open_fact: 0, refused: 0 } };
+  const h = harness(served);
+  const { cards, lots } = h.world;
+  const redirect = async (): Promise<never> => {
+    throw REDIRECT(302);
+  };
+  if (read === "status") h.answers(REDIRECT(302));
+  if (read === "card") h.world.cards = redirect;
+  if (read === "lot") h.world.lots = redirect;
+  await h.ticks(3);
+  expect([h.seen.reads, h[failures].length]).toEqual([1, 1]);
+  h.world.now = REDIRECT_REPROBE_MS;
+  await h.ticks(3);
+  expect([h.seen.reads, h[failures].length]).toEqual([2, 1]);
+
+  h.answers(served);
+  Object.assign(h.world, { cards, lots });
+  const [cardReads, lotReads] = [h.seen.conflictReads, h.seen.lotReads];
+  h.world.now = 2 * REDIRECT_REPROBE_MS;
+  await h.ticks(2);
+  expect([h.seen.reads, h.seen.conflictReads - cardReads, h.seen.lotReads - lotReads]).toEqual([4, 2, 2]);
+});
+
+test.each(["local", "upstream", "replica"] as const)("a status redirected after a %s mode is established is journalled, exactly once", async (mode) => {
+  const h = harness({ mode });
+  await h.ticks(1);
+  h.answers(REDIRECT(302));
+  await h.ticks(3);
+  expect([h.reported.length, h.warned.length]).toEqual([1, 0]);
+});
+
+test.each<[string, Answer]>([
+  ["served", { mode: "local" }],
+  ["lost", DOWN]
+])("a cooldown probe found %s lifts the park: every tick reads again, and a new redirect is journalled again", async (_name, answer) => {
+  const h = harness(REDIRECT(302));
+  await h.ticks(1);
+  h.world.now = REDIRECT_REPROBE_MS;
+  h.answers(answer);
+  await h.ticks(3);
+  expect(h.seen.reads).toBe(4);
+  const said = h.reported.length;
+  h.answers(REDIRECT(302));
+  await h.ticks(1);
+  expect(h.reported.length).toBe(said + 1);
+});
+
+test("a reprobe asks a poll parked on a redirect at once", async () => {
+  const h = harness(REDIRECT(302));
+  await h.ticks(1);
+  h.poll.reprobe();
+  await h.ticks(2);
+  expect([h.seen.reads, h.reported.length]).toEqual([2, 1]);
+});
+
+test("a missing route is not asked again however long the poll waits, unless a reprobe finds a redirect there", async () => {
+  const h = harness(NO_ROUTE);
+  await h.ticks(1);
+  h.world.now = 10 * REDIRECT_REPROBE_MS;
+  await h.ticks(3);
+  expect(h.seen.reads).toBe(1);
+
+  h.poll.reprobe();
+  h.answers(REDIRECT(302));
+  await h.ticks(2);
+  h.world.now = 11 * REDIRECT_REPROBE_MS;
+  h.answers({ mode: "local" });
+  await h.ticks(2);
+  expect(h.seen.reads).toBe(4);
+});
+
 test.each(["local", "upstream"] as const)("a failure of a %s broker goes to the log file alone, once per outage", async (mode) => {
   const h = harness({ mode });
   await h.ticks(1);
@@ -444,6 +543,23 @@ describe("the poll as the Deck builds it", () => {
       setRoadmapRequestTimeout();
     }
     expect([h.sent.length, h.journal]).toEqual([1, []]);
+  });
+
+  test.each<[string, RoadmapSyncStatus | null]>([
+    ["status", null],
+    ["card conflict", { mode: "replica" }],
+    ["lot conflict", { mode: "local", lot_conflicts: { open_shape: 1, open_fact: 0, refused: 0 } }]
+  ])("a redirected %s route is asked once over three ticks and journalled once", async (_name, answer) => {
+    const redirect = (): Response => new Response(null, { status: 307, headers: { location: "/elsewhere" } });
+    let served = 0;
+    status = () => {
+      served++;
+      return answer ? Response.json(answer) : redirect();
+    };
+    const h = deck();
+    conflicts = redirect;
+    for (let tick = 0; tick < 3; tick++) await h.poll.poll();
+    expect([served, asked.length, h.journal.length]).toEqual([1, answer ? 1 : 0, 1]);
   });
 
   test("asks an announced lot list for the open project, and journals its failure as its own", async () => {

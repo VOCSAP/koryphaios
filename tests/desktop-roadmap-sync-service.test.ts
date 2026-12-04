@@ -18,6 +18,11 @@ import {
   LOT_CONFLICT_LIST_MAX,
   LOT_CONFLICT_PAGES_MAX,
   LOT_STATUS_LIST_MAX,
+  configureRoadmapSigner,
+  postAtomicDispatch,
+  resetRoadmapSigner,
+  setRoadmapAnswerBound,
+  setRoadmapRequestTimeout,
 } from "../desktop/src/main/roadmap-service.ts";
 import { initDeckLog, onDeckError } from "../desktop/src/main/log.ts";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -39,6 +44,7 @@ import {
   type RoadmapItem,
   type RoadmapSyncConflict,
 } from "../desktop/src/shared/types.ts";
+import type { AtomicDispatchIntent } from "../shared/types.ts";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -994,6 +1000,254 @@ test("a transport failure carries NO status: it is a different failure entirely"
   }
   expect(error).toBeInstanceOf(Error);
   expect(error).not.toBeInstanceOf(RoadmapRequestError);
+});
+
+// ---------------------------------------------------------------------------
+// Redirects and the answer bound, on both fetches of the module
+// ---------------------------------------------------------------------------
+
+const intent = { operation_id: "op-1", members: [] } as unknown as AtomicDispatchIntent;
+const readStatus = (url: string) => fetchRoadmapSyncStatus({ url, token: null });
+const dispatch = (url: string) =>
+  postAtomicDispatch({ url, token: null }, { action: "execute", intent, groupSecretHash: null });
+const detail = (url: string) => fetchLotConflictDetail({ url, token: null }, LOT_PROJECT, "c-1");
+const byteLength = (text: string): number => new TextEncoder().encode(text).byteLength;
+const redirectWords = (path: string, status: number) => `${path}: the broker answered HTTP ${status}, a redirect the Deck does not follow`;
+const boundWords = (path: string, bound: number) => `${path}: the answer is larger than ${bound} bytes`;
+
+async function outcomeOf(call: () => Promise<unknown>): Promise<unknown> {
+  configureRoadmapSigner(() => () => ({}));
+  try {
+    return await reachedWithin(call().catch((e: unknown) => e), "the broker call");
+  } finally {
+    resetRoadmapSigner();
+  }
+}
+
+test.each([
+  { name: "a roadmap call", status: 302, path: "/roadmap/sync/status", call: readStatus },
+  { name: "a roadmap call", status: 307, path: "/roadmap/sync/status", call: readStatus },
+  { name: "an atomic dispatch", status: 302, path: "/roadmap/dispatch-atomic", call: dispatch },
+  { name: "an atomic dispatch", status: 307, path: "/roadmap/dispatch-atomic", call: dispatch },
+])("$name answered $status is refused as a redirect, its target never asked", async ({ status, path, call }) => {
+  const asked: string[] = [];
+  const stub = Bun.serve({
+    port: 0,
+    fetch: (req) => {
+      const at = new URL(req.url).pathname;
+      asked.push(at);
+      return at === "/elsewhere"
+        ? Response.json({ mode: "local" })
+        : Response.json({ error: "SECRET-MARKER" }, { status, headers: { location: "/elsewhere" } });
+    },
+  });
+  try {
+    const outcome = (await outcomeOf(() => call(`http://127.0.0.1:${stub.port}`))) as RoadmapRequestError;
+    expect(asked).toEqual([path]);
+    expect(outcome).toBeInstanceOf(RoadmapRequestError);
+    expect(outcome.status).toBe(status);
+    expect(outcome.message).toBe(redirectWords(path, status));
+  } finally {
+    stub.stop(true);
+  }
+});
+
+async function traced(work: (journal: string[], log: () => string) => Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "roadmap-answer-log-"));
+  initDeckLog(dir);
+  const journal: string[] = [];
+  onDeckError((_scope, text) => journal.push(text));
+  try {
+    await work(journal, () => readFileSync(join(dir, "main.log"), "utf-8"));
+  } finally {
+    onDeckError(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test.each([300, 399])("a %i leaves nothing of its Location in what is thrown, logged or journalled", async (status) => {
+  const location = "http://user:LOCATION-SECRET@127.0.0.1:1/LOCATION-SECRET";
+  const stub = Bun.serve({ port: 0, fetch: () => new Response("LOCATION-SECRET", { status, headers: { location } }) });
+  try {
+    await traced(async (journal, log) => {
+      for (const call of [readStatus, detail, dispatch]) {
+        const error = (await outcomeOf(() => call(`http://127.0.0.1:${stub.port}`))) as RoadmapRequestError;
+        expect(error.status).toBe(status);
+        expect(JSON.stringify({ ...error, message: error.message, stack: error.stack })).not.toContain("LOCATION-SECRET");
+      }
+      expect(log()).toContain("a redirect the Deck does not follow");
+      expect(log() + journal.join("\n")).not.toContain("LOCATION-SECRET");
+    });
+  } finally {
+    stub.stop(true);
+  }
+});
+
+async function answeredInChunks(
+  status: number,
+  text: string,
+  bound: number,
+  call: (url: string) => Promise<unknown>,
+  cancellation?: (signal: AbortSignal) => Promise<void>,
+) {
+  const realFetch = globalThis.fetch;
+  const chunks = text.match(/[\s\S]{1,8}/g)!;
+  const read = { cancelled: false };
+  let signal: AbortSignal;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const chunk = chunks.shift();
+      if (chunk === undefined) controller.close();
+      else controller.enqueue(new TextEncoder().encode(chunk));
+    },
+    cancel() {
+      read.cancelled = true;
+      return cancellation?.(signal);
+    },
+  });
+  globalThis.fetch = (async (_url: string, init: RequestInit) => {
+    signal = init.signal!;
+    return new Response(body, { status });
+  }) as unknown as typeof fetch;
+  setRoadmapAnswerBound(bound);
+  try {
+    return { outcome: await outcomeOf(() => call("http://broker.invalid")), read };
+  } finally {
+    setRoadmapAnswerBound();
+    globalThis.fetch = realFetch;
+  }
+}
+
+const statusText = '{"mode":"local"}'.padEnd(40);
+const refusedText = '{"error":"SECRET-MARKER"}'.padEnd(40);
+const notSent = { delivery: "not-sent", operation_id: "op-1", reason: "no-target", card_ids: [] };
+const notSentText = JSON.stringify(notSent);
+
+const pastStatus = byteLength(statusText) - 15;
+const pastRefused = byteLength(refusedText) - 15;
+
+test("an answer exactly at the bound is read whole", async () => {
+  expect((await answeredInChunks(200, statusText, byteLength(statusText), readStatus)).outcome).toMatchObject({ mode: "local" });
+  expect((await answeredInChunks(200, notSentText, byteLength(notSentText), dispatch)).outcome).toEqual(notSent);
+});
+
+test("the bound counts bytes, not characters", async () => {
+  const text = JSON.stringify({ mode: "local", pad: "é".repeat(40) });
+  expect(byteLength(text)).toBe(text.length + 40);
+  expect((await answeredInChunks(200, text, byteLength(text), readStatus)).outcome).toMatchObject({ mode: "local" });
+  const { outcome } = await answeredInChunks(200, text, text.length, readStatus);
+  expect((outcome as Error).message).toBe(boundWords("/roadmap/sync/status", text.length));
+});
+
+test("a compressed answer is held to its decoded size", async () => {
+  const text = '{"mode":"local"}'.padEnd(4000);
+  const packed = Bun.gzipSync(new TextEncoder().encode(text));
+  const bound = packed.byteLength + 100;
+  expect(bound).toBeLessThan(byteLength(text));
+  const stub = Bun.serve({ port: 0, fetch: () => new Response(packed, { headers: { "content-encoding": "gzip" } }) });
+  setRoadmapAnswerBound(bound);
+  try {
+    const outcome = (await outcomeOf(() => readStatus(`http://127.0.0.1:${stub.port}`))) as Error;
+    expect(outcome.message).toBe(boundWords("/roadmap/sync/status", bound));
+  } finally {
+    setRoadmapAnswerBound();
+    stub.stop(true);
+  }
+});
+
+test("a success past the bound stops the reading and is no refusal of the broker", async () => {
+  const { outcome, read } = await answeredInChunks(200, statusText, pastStatus, readStatus);
+  expect(outcome).toBeInstanceOf(Error);
+  expect(outcome).not.toBeInstanceOf(RoadmapRequestError);
+  expect((outcome as Error).message).toBe(boundWords("/roadmap/sync/status", pastStatus));
+  expect(read.cancelled).toBe(true);
+});
+
+test.each([403, 500])("a %i past the bound keeps its status and nothing of its body", async (status) => {
+  const { outcome, read } = await answeredInChunks(status, refusedText, pastRefused, readStatus);
+  const error = outcome as RoadmapRequestError;
+  expect(error).toBeInstanceOf(RoadmapRequestError);
+  expect(error.status).toBe(status);
+  expect(error.body).toBeUndefined();
+  expect(error.message).toBe(boundWords("/roadmap/sync/status", pastRefused));
+  expect(read.cancelled).toBe(true);
+});
+
+test.each([
+  [307, redirectWords("/roadmap/sync/conflicts", 307)],
+  [404, boundWords("/roadmap/sync/conflicts", pastRefused)],
+  [409, boundWords("/roadmap/sync/conflicts", pastRefused)],
+  [500, boundWords("/roadmap/sync/conflicts", pastRefused)],
+])("the detail of a conflict answered %i keeps the words of the Deck and none of the broker", async (status, words) => {
+  const error = (await answeredInChunks(status, refusedText, pastRefused, detail)).outcome as RoadmapRequestError;
+  expect(error).toBeInstanceOf(RoadmapRequestError);
+  expect([error.status, error.body, error.message]).toEqual([status, undefined, words]);
+});
+
+const decided: [number, string][] = [
+  [307, redirectWords("/roadmap/sync/status", 307)],
+  [200, boundWords("/roadmap/sync/status", pastStatus)],
+  [500, boundWords("/roadmap/sync/status", pastStatus)],
+];
+
+test.each(decided)("a %i whose body cannot be cancelled still throws what was decided, and the failure is logged", async (status, words) => {
+  await traced(async (journal, log) => {
+    const { outcome } = await answeredInChunks(status, statusText, pastStatus, readStatus, () => Promise.reject(new Error("CANCEL-FAILED")));
+    expect((outcome as Error).message).toBe(words);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(log()).toContain("CANCEL-FAILED");
+    expect(journal).toEqual([]);
+  });
+});
+
+test.each(decided)("a deadline reached while a %i body is still being cancelled is not journalled as the cause", async (status, words) => {
+  setRoadmapRequestTimeout(20);
+  try {
+    await traced(async (journal) => {
+      let deadline: Promise<void> | undefined;
+      const untilDeadline = (signal: AbortSignal) =>
+        (deadline = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })));
+      const { outcome } = await answeredInChunks(status, statusText, pastStatus, readStatus, untilDeadline);
+      expect((outcome as Error).message).toBe(words);
+      await reachedWithin(deadline!, "the request deadline");
+      expect(journal).toEqual([]);
+    });
+  } finally {
+    setRoadmapRequestTimeout();
+  }
+});
+
+test.each([
+  [200, "invalid-response"],
+  [400, "invalid-response"],
+  [409, "invalid-response"],
+  [503, "transport"],
+])("an atomic dispatch answered %i past the bound is unknown: %s", async (status, reason) => {
+  const { outcome, read } = await answeredInChunks(status, notSentText, byteLength(notSentText) - 9, dispatch);
+  expect(outcome).toEqual({ delivery: "unknown", operation_id: "op-1", reason });
+  expect(read.cancelled).toBe(true);
+});
+
+test("a body that stalls after its headers ends at the deadline, and the deadline is journalled", async () => {
+  const stub = Bun.serve({
+    port: 0,
+    fetch: () => new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode("{")) })),
+  });
+  const journal: string[] = [];
+  onDeckError((_scope, text) => journal.push(text));
+  setRoadmapRequestTimeout(50);
+  try {
+    const read = readStatus(`http://127.0.0.1:${stub.port}`).then(
+      () => "answered",
+      () => "rejected"
+    );
+    expect(await reachedWithin(read, "the stalled read ending at its deadline", 2000)).toBe("rejected");
+    expect(journal).toEqual([expect.stringContaining("no complete answer within 50 ms")]);
+  } finally {
+    setRoadmapRequestTimeout();
+    onDeckError(() => {});
+    stub.stop(true);
+  }
 });
 
 // ---------------------------------------------------------------------------

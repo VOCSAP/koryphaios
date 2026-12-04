@@ -52,7 +52,7 @@ import {
   type BrokerEndpoint,
   type WindowSigner
 } from './broker-client'
-import { fetchLotExecutionState, listRoadmap, listRoadmapLots, postAtomicDispatch } from './roadmap-service'
+import { fetchLotExecutionState, isRedirectRefusal, listRoadmap, listRoadmapLots, postAtomicDispatch } from './roadmap-service'
 import { dispatchedTargetsTail } from './directive-journal'
 import { directiveKeys, isDirectiveCommand } from './directive'
 
@@ -309,7 +309,7 @@ async function attemptAtomic(
   toPeerId: string,
   items: RoadmapItem[],
   lot?: AtomicDispatchLot
-): Promise<{ delivery: AtomicDispatchDelivery; intent: AtomicDispatchIntent }> {
+): Promise<{ delivery: AtomicDispatchDelivery; intent: AtomicDispatchIntent; redirected?: true }> {
   if (items.length > port.capability.max_members) {
     throw new Error(`${items.length} cards exceed the ${port.capability.max_members} the broker accepts in one dispatch`)
   }
@@ -326,8 +326,17 @@ async function attemptAtomic(
   }
   const first = checkedAnswer(intent, await port.post('execute', intent))
   if (first.delivery !== 'unknown') return { delivery: first, intent }
-  return { delivery: checkedAnswer(intent, await port.post('resolve', intent)), intent }
+  try {
+    return { delivery: checkedAnswer(intent, await port.post('resolve', intent)), intent }
+  } catch (e) {
+    // Thrown on, the redirect would leave a delivery in doubt that nothing remembers.
+    if (!isRedirectRefusal(e)) throw e
+    return { delivery: first, intent, redirected: true }
+  }
 }
+
+const PARKED_DELIVERY =
+  'unconfirmed delivery parked: the broker answered a redirect, not asked again until a dispatch by hand'
 
 /** A delivery that stayed unknown: kept so a later tick settles it under the same id instead of resending. */
 export interface PendingDispatch {
@@ -335,6 +344,8 @@ export interface PendingDispatch {
   members: DispatchedWaveMember[]
   /** Heads the journal lines that settle it; set for a named lot. */
   label?: string
+  /** Its resolve was redirected: only a gesture of the operator asks it again. */
+  redirected?: true
 }
 
 export interface AtomicWaveDeps {
@@ -375,7 +386,7 @@ export async function dispatchWaveAtomic(normal: RoadmapItem[], deps: AtomicWave
   let members = normal
   let left: DispatchedWaveMember[] = []
   for (let attempt = 0; ; attempt++) {
-    const { delivery, intent } = await attemptAtomic(deps.port, 'wave', target.kind, target.peerId, members, deps.lot)
+    const { delivery, intent, redirected } = await attemptAtomic(deps.port, 'wave', target.kind, target.peerId, members, deps.lot)
     if (delivery.delivery === 'sent') {
       const dispatched = members
       deps.journal(
@@ -398,6 +409,7 @@ export async function dispatchWaveAtomic(normal: RoadmapItem[], deps: AtomicWave
     if (delivery.delivery === 'unknown') {
       const unconfirmed = members.map(toMember)
       deps.warn(`wave delivery to "${target.peerId}" is unconfirmed after resolve (${delivery.reason}): not resent`)
+      if (redirected) deps.journal(PARKED_DELIVERY)
       return {
         result: {
           sent: false,
@@ -408,7 +420,7 @@ export async function dispatchWaveAtomic(normal: RoadmapItem[], deps: AtomicWave
         },
         dispatched: [],
         failed: [],
-        pending: { intent, members: unconfirmed }
+        pending: { intent, members: unconfirmed, ...(redirected ? { redirected } : {}) }
       }
     }
     if (attempt === 0 && (delivery.reason === 'card-changed' || delivery.reason === 'queue-changed')) {
@@ -451,11 +463,7 @@ export type SettledDispatch =
   | { state: 'not-sent' | 'abandoned'; members: [] }
   | { state: 'unknown' }
 
-/**
- * Asks the broker again under the original operation id. Only the operator's own
- * dispatch may give up on a delivery whose answer can never come back (deadline
- * passed, or the broker is not the one that was asked).
- */
+/** Only a gesture of the operator gives up a delivery in doubt, since it may have reached its peer. */
 export async function settleUnconfirmed(
   pending: PendingDispatch,
   port: AtomicPort | null,
@@ -467,6 +475,29 @@ export async function settleUnconfirmed(
   if (answer.delivery === 'not-sent') return { state: 'not-sent', members: [] }
   const final = answer.reason === 'expired' || answer.reason === 'broker-mismatch'
   return manual && final ? { state: 'abandoned', members: [] } : { state: 'unknown' }
+}
+
+/** A first redirect parks the delivery; a gesture made on a delivery already parked gives it up. */
+async function settleOrPark(
+  pending: PendingDispatch,
+  port: AtomicPort | null,
+  manual: boolean,
+  parking: () => void
+): Promise<SettledDispatch> {
+  // As this call found it: of two gestures in flight, neither gives up what the other has just parked.
+  const parked = pending.redirected === true
+  if (parked && !manual) return { state: 'unknown' }
+  try {
+    return await settleUnconfirmed(pending, port, manual)
+  } catch (e) {
+    if (!isRedirectRefusal(e)) throw e
+    if (parked) return { state: 'abandoned', members: [] }
+    if (!pending.redirected) {
+      pending.redirected = true
+      parking()
+    }
+    return { state: 'unknown' }
+  }
 }
 
 export interface UnconfirmedGate {
@@ -493,7 +524,7 @@ export function createUnconfirmedGate(journal: DispatcherDeps['journal']): Uncon
     beforeDispatch: async (port, manual, track) => {
       if (!pending) return null
       const current = pending
-      const settled = await settleUnconfirmed(current, port, manual)
+      const settled = await settleOrPark(current, port, manual, () => journal(`${current.label ?? ''}${PARKED_DELIVERY}`))
       if (settled.state === 'unknown') {
         return { sent: false, delivery: 'unknown', reason: 'unconfirmed', unconfirmed: current.members }
       }
@@ -1209,6 +1240,9 @@ export const oneLine = (text: string): string => text.replace(/[\p{Cc}\p{Zl}\p{Z
 const settledLine = (pending: PendingDispatch, text: string): string =>
   pending.label ? oneLine(pending.label + text) : text
 
+const parkedAssignment = (title: string): string =>
+  `unconfirmed assignment of "${title}" parked: the broker answered a redirect, the next assignment of the card asks once more`
+
 // Per card: an unknown order about one card says nothing about another.
 export function createAssignGate(journal: AssignDeps['journal']): AssignGate {
   const pending = new Map<string, PendingDispatch>()
@@ -1226,7 +1260,7 @@ export function createAssignGate(journal: AssignDeps['journal']): AssignGate {
         return { sent: false, delivery: 'not-sent', reason: 'lot_remote' }
       }
       // A new assignment is the operator's own gesture, so it may give up like a manual dispatch.
-      const settled = await settleUnconfirmed(current, port, true)
+      const settled = await settleOrPark(current, port, true, () => journal(settledLine(current, parkedAssignment(title))))
       if (settled.state === 'unknown') return { sent: false, delivery: 'unknown', reason: 'unconfirmed' }
       pending.delete(cardId)
       if (settled.state === 'sent') {
@@ -1255,14 +1289,16 @@ async function assignAtomic(
 ): Promise<AssignResult> {
   let current = item
   for (let attempt = 0; ; attempt++) {
-    const { delivery, intent } = await attemptAtomic(port, 'assign', 'assignee', target, [current], lot)
+    const { delivery, intent, redirected } = await attemptAtomic(port, 'assign', 'assignee', target, [current], lot)
     if (delivery.delivery === 'sent') {
       deps.journal(`item "${current.title}" assigned to "${target}"`)
       return { sent: true, delivery: 'sent' }
     }
     if (delivery.delivery === 'unknown') {
       deps.warn(`assignment of "${current.title}" to "${target}" is unconfirmed after resolve (${delivery.reason}): not resent`)
-      deps.gate?.remember(current.id, { intent, members: [toMember(current)], ...(label ? { label } : {}) })
+      if (redirected) deps.journal(parkedAssignment(current.title))
+      const marks = { ...(label ? { label } : {}), ...(redirected ? { redirected } : {}) }
+      deps.gate?.remember(current.id, { intent, members: [toMember(current)], ...marks })
       return { sent: false, delivery: 'unknown', reason: 'unconfirmed' }
     }
     if (attempt === 0 && delivery.reason === 'card-changed') {

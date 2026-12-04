@@ -2306,6 +2306,149 @@ test("remembering nothing keeps the unconfirmed delivery already held", async ()
   expect(await gate.beforeDispatch(scriptedPort([(_a, i) => unknownOf(i)]).port, false, () => {})).toMatchObject({ delivery: "unknown" });
 });
 
+const refusedAnswer = (status: number) => (): never => {
+  throw new RoadmapRequestError(`refused ${status}`, status, "/roadmap/dispatch-atomic");
+};
+const redirected = refusedAnswer(307);
+const PARKED = "unconfirmed delivery parked: the broker answered a redirect, not asked again until a dispatch by hand";
+
+test.each([false, true])("a first redirected resolve (by hand: %p) parks the delivery, said once, and no later tick posts it", async (manual) => {
+  const { pending } = await unknownWave();
+  const journal: string[] = [];
+  const gate = createUnconfirmedGate((l) => journal.push(l));
+  gate.remember({ ...pending, label: "lot L: " });
+  const first = scriptedPort([redirected]);
+  const held = { sent: false, delivery: "unknown", reason: "unconfirmed", unconfirmed: [{ id: A.id }] };
+  expect(await gate.beforeDispatch(first.port, manual, () => {})).toMatchObject(held);
+  const idle = scriptedPort([]);
+  expect(await gate.beforeDispatch(idle.port, false, () => {})).toMatchObject(held);
+  expect(await gate.beforeDispatch(idle.port, false, () => {})).toMatchObject(held);
+  expect([first.posted.length, idle.posted.length]).toEqual([1, 0]);
+  expect(journal).toEqual([`lot L: ${PARKED}`]);
+});
+
+async function parkedGate() {
+  const { pending, operationId } = await unknownWave();
+  const journal: string[] = [];
+  const gate = createUnconfirmedGate((l) => journal.push(l));
+  gate.remember(pending);
+  await gate.beforeDispatch(scriptedPort([redirected]).port, false, () => {});
+  journal.length = 0;
+  return { gate, journal, operationId };
+}
+
+test("a dispatch by hand asks a parked delivery once more under its operation id, and a delivery found sent is tracked", async () => {
+  const { gate, operationId } = await parkedGate();
+  const next = scriptedPort([(_a, i) => sentOf(i)]);
+  const tracked: string[] = [];
+  expect(await gate.beforeDispatch(next.port, true, (m) => tracked.push(...m.map((x) => x.id)))).toMatchObject({ sent: true, delivery: "sent" });
+  expect(next.posted.map((p) => [p.action, p.intent.operation_id])).toEqual([["resolve", operationId]]);
+  expect(tracked).toEqual([A.id]);
+});
+
+test("a dispatch by hand gives a parked delivery up when it is redirected again, and says so", async () => {
+  const { gate, journal } = await parkedGate();
+  expect(await gate.beforeDispatch(scriptedPort([redirected]).port, true, () => {})).toBeNull();
+  expect(journal).toEqual(["unconfirmed wave delivery given up by the operator: it may have reached the lead"]);
+  expect(await gate.beforeDispatch(scriptedPort([]).port, false, () => {})).toBeNull();
+});
+
+test("a parked delivery whose answer is merely lost stays held, and stays parked", async () => {
+  const { gate } = await parkedGate();
+  expect(await gate.beforeDispatch(scriptedPort([(_a, i) => unknownOf(i)]).port, true, () => {})).toMatchObject({ delivery: "unknown" });
+  const idle = scriptedPort([]);
+  expect(await gate.beforeDispatch(idle.port, false, () => {})).toMatchObject({ delivery: "unknown" });
+  expect(idle.posted).toHaveLength(0);
+});
+
+test("a resolve refused with anything but a redirect is thrown on and asked again at the next tick", async () => {
+  const { pending } = await unknownWave();
+  const gate = createUnconfirmedGate(() => {});
+  gate.remember(pending);
+  const next = scriptedPort([refusedAnswer(400), refusedAnswer(400)]);
+  await expect(gate.beforeDispatch(next.port, false, () => {})).rejects.toThrow("refused 400");
+  await expect(gate.beforeDispatch(next.port, false, () => {})).rejects.toThrow("refused 400");
+  const lost = scriptedPort([(_a, i) => unknownOf(i), refusedAnswer(400)]);
+  await expect(dispatchWave([A], { atomic: waveDeps(lost.port), legacy: legacyMustNotRun, trace: () => {} })).rejects.toThrow("refused 400");
+});
+
+test("a resolve redirected right after an unknown execute keeps the delivery, parked, and the next tick posts nothing", async () => {
+  const port = scriptedPort([(_a, i) => unknownOf(i), redirected]);
+  const h = harness({ readPort: async () => port.port });
+  expect(await h.dispatcher.dispatch(false)).toMatchObject({ sent: false, delivery: "unknown", reason: "unconfirmed" });
+  expect(await h.dispatcher.dispatch(false)).toMatchObject({ sent: false, delivery: "unknown", reason: "unconfirmed" });
+  expect(port.posted.map((p) => p.action)).toEqual(["execute", "resolve"]);
+  expect(h.journal).toEqual([PARKED]);
+  expect(h.errors).toEqual([]);
+});
+
+const PARKED_ASSIGNMENT =
+  'unconfirmed assignment of "Card A" parked: the broker answered a redirect, the next assignment of the card asks once more';
+const GIVEN_UP_ASSIGNMENT = 'unconfirmed assignment of "Card A" given up by the operator: it may have reached the peer';
+const IN_DOUBT = { sent: false, delivery: "unknown", reason: "unconfirmed" } as const;
+const DELIVERED = { sent: true, delivery: "sent" } as const;
+const lost: Answer = (_a, i) => unknownOf(i);
+const found: Answer = (_a, i) => sentOf(i);
+
+function gatedAssign(answers: Answer[]) {
+  const { port, posted } = scriptedPort(answers);
+  const deps = assignDeps(port, [A]);
+  deps.gate = createAssignGate(deps.journal);
+  const gesture = () => runAssign(A.id, "worker-9", deps);
+  const said = () => deps.calls.splice(0).filter((l) => l.startsWith("journal: ")).map((l) => l.slice("journal: ".length));
+  const asked = () => posted.map((p) => p.action);
+  return { gesture, said, asked, posted };
+}
+
+test("an assignment redirected right after an unknown execute is parked, and given up when the next gesture is redirected too", async () => {
+  const h = gatedAssign([lost, redirected, redirected, found, found]);
+  expect(await h.gesture()).toEqual(IN_DOUBT);
+  expect(h.said()).toEqual([PARKED_ASSIGNMENT]);
+  expect(await h.gesture()).toEqual(DELIVERED);
+  expect(h.said()).toEqual([GIVEN_UP_ASSIGNMENT, 'item "Card A" assigned to "worker-9"']);
+  expect(await h.gesture()).toEqual(DELIVERED);
+  expect(h.asked()).toEqual(["execute", "resolve", "resolve", "execute", "execute"]);
+  const ids = h.posted.map((p) => p.intent.operation_id);
+  expect(ids[2]).toBe(ids[0]!);
+  expect(ids.slice(3)).not.toContain(ids[0]!);
+});
+
+test("an assignment lost in transport is only parked by the first redirected gesture, and given up by the one after", async () => {
+  const h = gatedAssign([lost, lost, redirected, redirected, found]);
+  expect(await h.gesture()).toEqual(IN_DOUBT);
+  h.said();
+  expect(await h.gesture()).toEqual(IN_DOUBT);
+  expect(h.said()).toEqual([PARKED_ASSIGNMENT]);
+  expect(h.asked()).toEqual(["execute", "resolve", "resolve"]);
+  expect(await h.gesture()).toEqual(DELIVERED);
+  expect(h.said()[0]).toBe(GIVEN_UP_ASSIGNMENT);
+});
+
+test("a parked assignment found sent by the next gesture is settled without a second execute", async () => {
+  const h = gatedAssign([lost, redirected, found]);
+  await h.gesture();
+  expect(await h.gesture()).toEqual(DELIVERED);
+  expect(h.asked()).toEqual(["execute", "resolve", "resolve"]);
+});
+
+test("of two gestures in flight on one assignment, neither gives up what the other has just parked", async () => {
+  const h = gatedAssign([lost, lost, redirected, redirected]);
+  await h.gesture();
+  h.said();
+  expect(await Promise.all([h.gesture(), h.gesture()])).toEqual([IN_DOUBT, IN_DOUBT]);
+  expect(h.said()).toEqual([PARKED_ASSIGNMENT]);
+  expect(h.asked()).toEqual(["execute", "resolve", "resolve", "resolve"]);
+});
+
+test("the line parking an assignment of a lot is headed by the lot", async () => {
+  const { pending } = await unknownWave();
+  const journal: string[] = [];
+  const gate = createAssignGate((l) => journal.push(l));
+  gate.remember(A.id, { ...pending, label: "lot L: " });
+  await gate.beforeAssign(A.id, scriptedPort([redirected]).port, "worker-9", true);
+  expect(journal).toEqual([`lot L: ${PARKED_ASSIGNMENT}`]);
+});
+
 function healthOf(body: unknown, status = 200): typeof fetch {
   return (async () => new Response(typeof body === "string" ? body : JSON.stringify(body), { status })) as unknown as typeof fetch;
 }

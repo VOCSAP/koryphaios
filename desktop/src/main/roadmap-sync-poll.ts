@@ -8,6 +8,7 @@ import {
   fetchLotConflicts,
   fetchRoadmapConflicts,
   fetchRoadmapSyncStatus,
+  isRedirectRefusal,
   RoadmapRequestError,
   type LotConflictList
 } from './roadmap-service'
@@ -31,6 +32,9 @@ export const DECK_POLL_CADENCE_MS = 10_000
  */
 export const ROADMAP_SYNC_POLL_BOUND_MS = DECK_POLL_CADENCE_MS - 1_000
 
+/** How long a poll parked on a redirect waits before it asks for the status again unprompted. */
+export const REDIRECT_REPROBE_MS = 5 * 60_000
+
 /** What one poll reads, over an endpoint resolved once. */
 export interface RoadmapSyncRead {
   /** Key of the open project, which the conflict reads and the lot status are scoped to. */
@@ -53,13 +57,15 @@ export interface RoadmapSyncPollDeps {
   /** The same for the card conflicts of a replica, then for the lot conflicts. */
   reportCardsFailure: (error: unknown) => void
   reportLotFailure: (error: unknown) => void
+  /** Monotonic milliseconds; the process clock when absent. */
+  now?: () => number
 }
 
 /**
  * One read of a poll that may fail alone: it then answers what it last read of the same project, and says so.
  * One report per outage, re-armed by the next success.
  */
-function isolatedRead<T>(report: (error: unknown) => void) {
+function isolatedRead<T>(report: (error: unknown) => void, redirected: () => void) {
   let last: { project: string; value: T } | null = null
   let failing = false
   return async (project: string, read: () => Promise<T>): Promise<{ value: T | null; stale: boolean }> => {
@@ -69,6 +75,7 @@ function isolatedRead<T>(report: (error: unknown) => void) {
       failing = false
       return { value, stale: false }
     } catch (error) {
+      if (isRedirectRefusal(error)) redirected()
       if (!failing) {
         failing = true
         report(error)
@@ -105,7 +112,7 @@ export interface RoadmapSyncCurrent {
 
 export interface RoadmapSyncPoll {
   poll: () => Promise<void>
-  /** Asks a broker parked as legacy once more: the one that came back may be another. */
+  /** Asks a parked broker once more: the one that came back may be another. */
   reprobe: () => void
   /** What the last poll that answered told, broadcast or not; null before one. */
   current: () => RoadmapSyncCurrent | null
@@ -161,8 +168,18 @@ export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPol
   let last: RoadmapSyncCurrent | null = null
   let errorReported = false
   let inFlight = false
-  const readCards = isolatedRead<RoadmapSyncConflict[]>(deps.reportCardsFailure)
-  const readLots = isolatedRead<RoadmapLotListState>(deps.reportLotFailure)
+  const now = deps.now ?? (() => performance.now())
+  let redirectedAt: number | null = null
+  let statusRedirected = false
+  const park = (): void => {
+    redirectedAt = now()
+  }
+  const unpark = (): void => {
+    redirectedAt = null
+    statusRedirected = false
+  }
+  const readCards = isolatedRead<RoadmapSyncConflict[]>(deps.reportCardsFailure, park)
+  const readLots = isolatedRead<RoadmapLotListState>(deps.reportLotFailure, park)
 
   const cardConflicts = async (read: RoadmapSyncRead, signal: AbortSignal) => {
     const project = read.project()
@@ -192,14 +209,15 @@ export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPol
   const poll = async (): Promise<void> => {
     // Two reads at once would share the state above, and the older answer could land last.
     if (inFlight) return
-    // A legacy broker answers 404 for as long as its process runs: it waits for a reprobe.
-    if (mode === 'legacy' && !probeDue) return
+    // A redirect can be mended while the broker stays up, which no reprobe tells; a missing route cannot.
+    if (!probeDue && (redirectedAt === null ? mode === 'legacy' : now() - redirectedAt < REDIRECT_REPROBE_MS)) return
     inFlight = true
     try {
       const read = deps.open()
       const signal = AbortSignal.timeout(ROADMAP_SYNC_POLL_BOUND_MS)
       const status = await read.status(signal)
       mode = status.mode
+      unpark()
       probeDue = false
       errorReported = false
       const announced = status.lot_conflicts !== undefined || status.lot_offline !== undefined
@@ -218,6 +236,16 @@ export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPol
         announced ? read.project() : null
       )
     } catch (e) {
+      if (isRedirectRefusal(e)) {
+        // Journalled whatever the mode: the broker answers, so no outage banner tells it.
+        if (!statusRedirected) deps.reportFailure(e)
+        statusRedirected = true
+        park()
+        probeDue = false
+        emit({ status: { mode: 'local' }, conflicts: [] }, null)
+        return
+      }
+      unpark()
       // A broker that does not serve the route is a VERSION gap, not an outage:
       // the mode is parked on the terminal 'legacy' and the poll stops until a
       // reprobe. One inert broadcast leaves the renderer with no badge, no

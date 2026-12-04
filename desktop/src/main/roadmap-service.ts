@@ -203,6 +203,14 @@ export class RoadmapRequestError extends BrokerAnswerError {
   }
 }
 
+/** Its message is the Deck's own and quotes nothing the broker sent. */
+class DeckWordedRefusal extends RoadmapRequestError {}
+
+/** A redirect the Deck did not follow: the same request would meet it again. */
+export function isRedirectRefusal(error: unknown): boolean {
+  return error instanceof RoadmapRequestError && error.status >= 300 && error.status <= 399
+}
+
 // Far above the broker's 3 s database wait and 10 s upstream bound: a write cut
 // off here may still have been committed, so only a broker that stopped answering
 // should reach it.
@@ -212,6 +220,57 @@ let roadmapRequestTimeoutMs = ROADMAP_REQUEST_TIMEOUT_MS
 /** Test seam; no argument restores the default. */
 export function setRoadmapRequestTimeout(ms = ROADMAP_REQUEST_TIMEOUT_MS): void {
   roadmapRequestTimeoutMs = ms
+}
+
+// Several times the largest legitimate answer: a project's whole card list, which the broker does not page.
+const ROADMAP_ANSWER_MAX_BYTES = 64 * 1024 * 1024
+let roadmapAnswerMaxBytes = ROADMAP_ANSWER_MAX_BYTES
+
+/** Test seam; no argument restores the default. */
+export function setRoadmapAnswerBound(bytes = ROADMAP_ANSWER_MAX_BYTES): void {
+  roadmapAnswerMaxBytes = bytes
+}
+
+class AnswerPastBound extends Error {
+  constructor(path: string, max: number) {
+    super(`${path}: the answer is larger than ${max} bytes`)
+    this.name = 'AnswerPastBound'
+  }
+}
+
+/** Not awaited: the error already decided is the one thrown, whatever becomes of the cancellation. */
+function discard(cancellation: Promise<void> | undefined, path: string): void {
+  cancellation?.catch((e: unknown) => logWarn('roadmap', `${path}: the refused answer body could not be cancelled`, e))
+}
+
+/** Following a redirect turns the POST into a GET, or sends the signed body to another address. */
+function refuseRedirect(res: Response, path: string): void {
+  if (res.status < 300 || res.status > 399) return
+  discard(res.body?.cancel(), path)
+  throw new DeckWordedRefusal(
+    `${path}: the broker answered HTTP ${res.status}, a redirect the Deck does not follow`,
+    res.status,
+    path
+  )
+}
+
+/** The decoded body, counted as it arrives: an announced length says nothing of the decoded size. */
+async function readAnswerText(res: Response, path: string): Promise<string> {
+  const max = roadmapAnswerMaxBytes
+  const reader = res.body?.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  while (reader) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    if (size > max) {
+      discard(reader.cancel(), path)
+      throw new AnswerPastBound(path, max)
+    }
+    chunks.push(value)
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks))
 }
 
 /** `signal` replaces the default deadline; its owner traces the abort. Both cover the body read. */
@@ -225,20 +284,23 @@ async function roadmapPost<T>(endpoint: BrokerEndpoint, path: string, body: unkn
       method: 'POST',
       headers,
       body: JSON.stringify(body),
+      redirect: 'manual',
       signal: bound
     })
+    refuseRedirect(res, path)
     if (!res.ok) {
       let detail = ''
       let refusal: unknown
       try {
-        refusal = await res.json()
+        refusal = JSON.parse(await readAnswerText(res, path))
         detail = (refusal as { error?: string }).error ?? ''
-      } catch {
-        /* non-json error body */
+      } catch (e) {
+        // A body that is no JSON leaves the status to speak.
+        if (e instanceof AnswerPastBound) throw new DeckWordedRefusal(e.message, res.status, path)
       }
       throw new RoadmapRequestError(detail || `roadmap request failed: ${res.status}`, res.status, path, refusal)
     }
-    return (await res.json()) as T
+    return JSON.parse(await readAnswerText(res, path)) as T
   } catch (e) {
     if (!signal && bound.aborted) reportError('roadmap', `${path}: no complete answer within ${timeoutMs} ms`, e)
     throw e
@@ -682,18 +744,20 @@ export async function postAtomicDispatch(
       method: 'POST',
       headers,
       body: JSON.stringify(body),
+      redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs)
     })
   } catch (e) {
     reportError('roadmap', `atomic dispatch ${request.action} lost its answer`, e)
     return unknown('transport')
   }
+  refuseRedirect(res, path)
   let parsed: Record<string, unknown> | null = null
   try {
-    const json: unknown = await res.json()
+    const json: unknown = JSON.parse(await readAnswerText(res, path))
     parsed = json && typeof json === 'object' && !Array.isArray(json) ? (json as Record<string, unknown>) : null
   } catch (e) {
-    if (res.status < 400 || res.status === 409 || res.status >= 500) {
+    if (e instanceof AnswerPastBound || res.status < 400 || res.status === 409 || res.status >= 500) {
       reportError('roadmap', `atomic dispatch ${request.action}: unreadable answer (${res.status})`, e)
       return unknown(res.status >= 500 ? 'transport' : 'invalid-response')
     }
@@ -1767,10 +1831,11 @@ export async function fetchLotConflictDetail(
   } catch (e) {
     if (!(e instanceof RoadmapRequestError) && !(e instanceof SyntaxError)) throw e
     const status = e instanceof RoadmapRequestError ? e.status : 200
-    if (status === 404) return { kind: 'unknown' }
+    if (status === 404 && !(e instanceof DeckWordedRefusal)) return { kind: 'unknown' }
     if (status === 409 && recordOf((e as RoadmapRequestError).body)?.code === 'lot_conflict_too_wide') return { kind: 'too_wide' }
-    // The error quotes the broker, and what this throws reaches a paired phone.
     logWarn('roadmap', `reading lot conflict ${conflictId} failed`, e)
+    if (e instanceof DeckWordedRefusal) throw e
+    // Any other error quotes the broker, and what this throws reaches a paired phone.
     throw new RoadmapRequestError(`reading lot conflict ${conflictId} failed (HTTP ${status})`, status, '/roadmap/sync/conflicts')
   }
   return readLotConflictDetailAnswer(answer, projectKey, conflictId)
