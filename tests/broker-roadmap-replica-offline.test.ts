@@ -210,6 +210,15 @@ const replicaHasLot = (id: string) => holds(replica, "roadmap_lots", "id", id);
 const replicaHasTombstone = (id: string) => holds(replica, "roadmap_lot_tombstones", "lot_id", id);
 const replicaHasConflict = (id: string) => holds(replica, "roadmap_lot_upstream_conflicts", "conflict_id", id);
 
+/** What every replica of this file is started with, behind the proxy. */
+const replicaEnv = (): Record<string, string> => ({
+  CLAUDE_PEERS_BROKER_URL: `http://127.0.0.1:${proxy.port}`,
+  CLAUDE_PEERS_BROKER_TOKEN: bearer,
+  CLAUDE_PEERS_OFFLINE_REPLICA: "1",
+  CLAUDE_PEERS_SYNC_TICK_MS: "200",
+  CLAUDE_PEERS_LOCK_SWEEP_SEC: "1",
+});
+
 beforeAll(async () => {
   upstream = await startBroker({
     CLAUDE_PEERS_BROKER_TOKEN: bearer,
@@ -289,19 +298,12 @@ beforeAll(async () => {
       return Response.json(answer, { status: response.status });
     },
   });
-  const replicaEnv = {
-    CLAUDE_PEERS_BROKER_URL: `http://127.0.0.1:${proxy.port}`,
-    CLAUDE_PEERS_BROKER_TOKEN: bearer,
-    CLAUDE_PEERS_OFFLINE_REPLICA: "1",
-    CLAUDE_PEERS_SYNC_TICK_MS: "200",
-    CLAUDE_PEERS_LOCK_SWEEP_SEC: "1",
-  };
   replica = await startBroker(
-    { ...replicaEnv, CLAUDE_PEERS_LOT_OFFLINE: "1", [ROW_LOG_ENV]: rowLog, [PLAN_LOG_ENV]: planLog },
+    { ...replicaEnv(), CLAUDE_PEERS_LOT_OFFLINE: "1", [ROW_LOG_ENV]: rowLog, [PLAN_LOG_ENV]: planLog },
     { command: ["bun", "--preload", "./tests/_query-count.ts", "broker.ts"] }
   );
   replicaId = meta(replica, "replica_id")!;
-  plain = await startBroker(replicaEnv);
+  plain = await startBroker(replicaEnv());
 }, SLOW);
 
 /** Every way the proxy departs from forwarding, undone so that a failed test does not reach the next. */
@@ -7479,5 +7481,222 @@ test(
     }
     await replicaPasses(2);
   },
+  SLOW
+);
+
+const weightOf = (push: Answer): number => (push.facts as Answer[]).reduce((total, fact) => total + factBytes(fact), 0);
+const tooLarge = (body = "") => new Response(body, { status: 413 });
+
+test.each<[string, string]>([
+  ["an HTML page", "<html><h1>413 Request Entity Too Large</h1></html>"],
+  ["an empty body", ""],
+  ["JSON naming no broker", JSON.stringify({ error: "too large" })],
+])(
+  "a 413 answered with %s on a fact alone marks nothing, lets the other lots leave and counts the fact while it waits",
+  async (_, body) => {
+    holdFacts();
+    const refused = await ownFact();
+    const blocked = (await syncStatus()).lot_blocked_facts ?? 0;
+    // Each pair is written while a push waits for its answer, so that it is there when the next batch is built.
+    let first: string[] = [];
+    let second: string[] = [];
+    try {
+      const from = factPushes.length;
+      const refusals = () => factPushes.slice(from).filter((push) => factIds(push).includes(refused.fact));
+      factsAnswer = (push) => {
+        const sent = factIds(push);
+        if (sent.includes(refused.fact)) {
+          if (first.length === 0) first = seedOwnFacts(2, "send");
+          return tooLarge(body);
+        }
+        if (second.length === 0 && sent.includes(first[0]!)) second = seedOwnFacts(2, "send");
+        return null;
+      };
+      await until("both pairs leave", () => second.length === 2 && [...first, ...second].every(upstreamHolds));
+      await until("the fact is refused again after them", () => refusals().length >= 3);
+
+      expect(refusals().map(factIds), "the fact goes alone").toEqual(refusals().map(() => [refused.fact]));
+      expect(pushesOf(second[0]!).map(factIds)).toContainEqual(second);
+      expect([upstreamHolds(refused.fact), ownFactsOf(refused.lot).map((fact) => fact.shared), sentSeq() < refused.seq]).toEqual([
+        false,
+        [0],
+        true,
+      ]);
+      expect((await syncStatus()).lot_blocked_facts).toBe(blocked + 1);
+
+      factsAnswer = null;
+      await until("the fact leaves once the bound is lifted", () => upstreamHolds(refused.fact));
+      await replicaPasses(2);
+      expect((await syncStatus()).lot_blocked_facts ?? 0).toBe(blocked);
+    } finally {
+      factsAnswer = null;
+      forgetSeededFacts();
+      forgetOwnFact(refused);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a fact refused 413 alone and then refused for good is counted once",
+  async () => {
+    holdFacts();
+    const refused = await ownFact();
+    const blocked = (await syncStatus()).lot_blocked_facts ?? 0;
+    try {
+      const from = factPushes.length;
+      factsAnswer = () => tooLarge();
+      await until("the fact is refused 413", () => factPushes.length >= from + 2);
+      factsAnswer = () =>
+        Response.json({ broker_id: upstreamBrokerId, error: "refused for a test", code: "lot_fact_invalid", fact_index: 0 }, { status: 400 });
+      const then = factPushes.length;
+      await until("the fact is sent again", () => factPushes.length > then);
+      await replicaPasses(2);
+
+      expect((await syncStatus()).lot_blocked_facts).toBe(blocked + 1);
+    } finally {
+      factsAnswer = null;
+      forgetOwnFact(refused);
+    }
+    await replicaPasses(2);
+  },
+  SLOW
+);
+
+/**
+ * Runs `body` with a replica started for it, which the proxy and the helpers take for the flagged one: the byte
+ * budget its process holds ends with it.
+ */
+async function onReplicaOfItsOwn(body: () => Promise<void>): Promise<void> {
+  const shared = { replica, replicaId, plainPulls: plainPulls.length };
+  const own = await startBroker({ ...replicaEnv(), CLAUDE_PEERS_LOT_OFFLINE: "1" });
+  try {
+    holdFacts();
+    replica = own;
+    replicaId = meta(own, "replica_id")!;
+    await until("it binds the upstream", () => meta(own, "lot_upstream_broker_id") === upstreamBrokerId);
+    await body();
+  } finally {
+    await stopBroker(own);
+    ({ replica, replicaId } = shared);
+    // The shared flagged replica was taken for an unflagged one meanwhile.
+    plainPulls.length = shared.plainPulls;
+    factsAnswer = null;
+    rewrite = null;
+  }
+}
+
+type FactsAnswer = (push: Answer) => Response;
+
+const PADDING = 60_000;
+const sizesFrom = (from: number): number[] => factPushes.slice(from).map((push) => push.facts.length);
+const tooLargeFrom =
+  (count: number): FactsAnswer =>
+  (push) =>
+    push.facts.length >= count ? tooLarge() : everyFactTaken(push);
+/** Waits for the cursor to pass the last of `ids`, seeded in that order. */
+function allLeave(ids: string[]): Promise<void> {
+  const last = lastSeq(ids.slice(-1));
+  return until("the cursor passes the last fact", () => sentSeq() >= last);
+}
+
+/** Facts seeded behind a held upstream, which answers with `answer` every push from `from` on. */
+function offer(count: number, answer: FactsAnswer, kind: "send" | "settle" = "settle", padding = PADDING) {
+  holdFacts();
+  const ids = seedOwnFacts(count, kind, padding);
+  const from = factPushes.length;
+  factsAnswer = answer;
+  return { ids, from };
+}
+
+/** Drops the seeded facts, and waits until no push built from them is still on its way. */
+async function dropSeededFacts(): Promise<void> {
+  holdFacts();
+  forgetSeededFacts();
+  await replicaPasses(2);
+}
+
+test(
+  "a byte budget lowered by a 413 on several facts doubles on every eighth receipt of the bound broker, which no other answer is",
+  () =>
+    onReplicaOfItsOwn(async () => {
+      const held = () => [
+        rows(replica, "SELECT fact_id, shared FROM roadmap_lot_facts ORDER BY seq"),
+        meta(replica, "lot_facts_sent_seq"),
+        rows(replica, "SELECT * FROM roadmap_queue_receipts"),
+      ];
+      const [lone] = seedOwnFacts(1, "send") as [string];
+      const before = held();
+      const first = factPushes.length;
+      factsAnswer = (push) => Response.json(named(push), { status: 413 });
+      await until("the fact is refused", () => factPushes.length > first);
+      await replicaPasses(3);
+      expect([held(), upstreamHolds(lone)], "a 413 that carries a full receipt of the bound broker").toEqual([before, false]);
+      await dropSeededFacts();
+      const blocked = (await syncStatus()).lot_blocked_facts;
+
+      const four = seedOwnFacts(4, "settle", PADDING);
+      await until("the batch goes twice under the outage", () => pushesOf(...four).length >= 2);
+      expect(pushesOf(...four).filter((push) => push.facts.length !== 4), "an outage lowers nothing").toEqual([]);
+      let from = factPushes.length;
+      factsAnswer = tooLargeFrom(4);
+      await allLeave(four);
+      expect(sizesFrom(from), "half the weight of the refused batch").toEqual([4, 2, 2]);
+      expect((await syncStatus()).lot_blocked_facts, "a batch is not a blocked fact").toBe(blocked);
+
+      ({ from } = offer(4, (push) => Response.json({ accepted: factIds(push), replayed: [], diverged: [] })));
+      await until("seven answers naming no broker", () => factPushes.length >= from + 7);
+      expect(sizesFrom(from).filter((size) => size !== 2), "an answer naming no broker raises nothing").toEqual([]);
+      await dropSeededFacts();
+
+      ({ from } = offer(1, () => tooLarge(), "settle", 4 * PADDING));
+      await until("seven refusals of a fact alone", () => factPushes.length >= from + 7);
+      expect(sizesFrom(from).filter((size) => size !== 1)).toEqual([]);
+      await dropSeededFacts();
+
+      let offered = offer(16, everyFactTaken);
+      await allLeave(offered.ids);
+      expect(sizesFrom(offered.from), "the eighth receipt doubles the budget").toEqual([2, 2, 2, 2, 2, 2, 4]);
+
+      offered = offer(6, everyFactTaken);
+      await allLeave(offered.ids);
+      expect(sizesFrom(offered.from), "doubled, and not lifted whole").toEqual([4, 2]);
+
+      offered = offer(4, tooLargeFrom(4));
+      await allLeave(offered.ids);
+      expect(sizesFrom(offered.from)).toEqual([4, 2, 2]);
+      offered = offer(16, everyFactTaken);
+      await allLeave(offered.ids);
+      expect(sizesFrom(offered.from), "the receipts are counted from the last 413 on").toEqual([2, 2, 2, 2, 2, 2, 4]);
+    }),
+  SLOW
+);
+
+test(
+  "a byte budget doubles back no further than it started, and a binding to another broker starts it whole",
+  () =>
+    onReplicaOfItsOwn(async () => {
+      const lower = async () => {
+        const { ids, from } = offer(40, tooLargeFrom(21));
+        await allLeave(ids);
+        expect(sizesFrom(from)).toEqual([34, 17, 17, 6]);
+      };
+      await lower();
+      // With the three receipts of the lighter batches, sixteen.
+      for (let receipt = 0; receipt < 13; receipt++) await allLeave(offer(1, everyFactTaken, "send").ids);
+      const whole = offer(40, everyFactTaken);
+      await allLeave(whole.ids);
+      expect(sizesFrom(whole.from), "two doublings stop at the most a batch weighs").toEqual([34, 6]);
+
+      await lower();
+      const other = "broker-second-upstream";
+      holdFacts();
+      rewrite = (answer) => void (answer.broker_id = other);
+      sql(replica, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
+      await until("another broker is bound", () => meta(replica, "lot_upstream_broker_id") === other);
+      const rebound = offer(40, (push) => Response.json(named(push, { broker_id: other })));
+      await allLeave(rebound.ids);
+      expect(sizesFrom(rebound.from), "what was lowered for the broker bound before does not follow").toEqual([34, 6]);
+    }),
   SLOW
 );

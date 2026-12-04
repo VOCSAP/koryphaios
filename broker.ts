@@ -3529,6 +3529,9 @@ const unreadableLotFacts = new Set<string>();
 /** The facts of this broker that the upstream refused for good, with the code: held with the later facts of their lot, never skipped. */
 const refusedLotFacts = new Map<string, string>();
 
+/** The facts of this broker answered 413 alone: sent alone from then on, and counted as blocked while they wait. */
+const oversizeLotFacts = new Set<string>();
+
 /**
  * The facts held of one lot, in the order this broker got them: whoever wrote them, or those it wrote itself.
  * Its own are told by its mark alone, the origin a fact declares being whatever its sender put there.
@@ -11828,8 +11831,9 @@ function lotBlockedFactStatus(): Pick<RoadmapSyncStatus, "lot_blocked_facts" | "
   const { n } = db
     .query("SELECT COUNT(*) AS n FROM roadmap_lot_pending_facts WHERE blocked_code IS NOT NULL")
     .get() as { n: number };
+  const blocked = n + refusedLotFacts.size + oversizeLotFacts.size;
   return {
-    ...(n + refusedLotFacts.size > 0 ? { lot_blocked_facts: n + refusedLotFacts.size } : {}),
+    ...(blocked > 0 ? { lot_blocked_facts: blocked } : {}),
     ...(unreadableLotFacts.size > 0 ? { lot_unreadable_facts: unreadableLotFacts.size } : {}),
   };
 }
@@ -14945,6 +14949,13 @@ class RoadmapSyncOfflineError extends Error {
   }
 }
 
+/** An answer whose body is not JSON and whose status does not say why on its own. */
+class UpstreamBodyError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
 /** 404/403 classify the same way whether or not the upstream's body happens to be JSON. */
 function classifyUpstreamStatus(status: number): RoadmapSyncOfflineReason | null {
   if (status === 404) return "stale_upstream";
@@ -14975,7 +14986,7 @@ async function upstreamPost<T>(path: string, body: unknown): Promise<{ status: n
     const message = `${path} answered ${res.status} with a body that is not JSON: ${e instanceof Error ? e.message : String(e)}`;
     const reason = classifyUpstreamStatus(res.status);
     if (reason) throw new RoadmapSyncOfflineError(message, reason);
-    throw new Error(message);
+    throw new UpstreamBodyError(message, res.status);
   }
   hintIfNotAnUpstream(res.status, parsed);
   return { status: res.status, body: parsed };
@@ -17182,6 +17193,15 @@ async function sendLotResolution(row: PendingResolutionRow, target: { expected_b
 
 /** What a batch of own facts weighs at most; a fact past it still travels, alone. */
 const LOT_FACTS_SENT_BYTES = 2 * 1024 * 1024;
+/** The complete receipts of the bound broker after which a lowered byte budget doubles. */
+const LOT_FACT_RECEIPTS_PER_DOUBLING = 8;
+
+/**
+ * What a batch for the bound broker is held to: half the weight of a batch of several answered 413. Only receipts
+ * raise it again, so that an intermediary gone since does not leave it low. A batch takes its first fact whatever
+ * it weighs, so one fact is the floor.
+ */
+let lotFactBudget = { broker: "", bytes: LOT_FACTS_SENT_BYTES, receipts: 0 };
 
 /** The lots whose facts the upstream did not take, said once each until it takes a fact of theirs. */
 const stuckLotFacts = new Set<string>();
@@ -17192,7 +17212,7 @@ const LOT_FACT_PASSING_REFUSALS: ReadonlySet<unknown> = new Set<RoadmapSyncFacts
   "lot_frontier_too_wide",
 ]);
 
-/** The ranges of the lots such a refusal named since the last pass that met none, which the next pass leaves out. */
+/** The ranges of the lots such a refusal, or a 413, named since the last pass that met none, which the next pass leaves out. */
 let passedOverLotFacts: [string, string, number][] = [];
 
 function noteLotFactsStuck(lotId: string, why: string, error?: unknown): void {
@@ -17280,6 +17300,9 @@ async function syncLotFactPass(): Promise<void> {
   if (!LOT_OFFLINE_REPLICA || lotPlacesWithheld()) return;
   const target = expectedUpstream();
   if (target.expected_broker_id === undefined) return;
+  if (lotFactBudget.broker !== target.expected_broker_id) {
+    lotFactBudget = { broker: target.expected_broker_id, bytes: LOT_FACTS_SENT_BYTES, receipts: 0 };
+  }
   drainLotPendingFacts();
   const passedOver = passedOverLotFacts;
   passedOverLotFacts = [];
@@ -17305,9 +17328,12 @@ async function syncLotFactPass(): Promise<void> {
       continue;
     }
     const size = Buffer.byteLength(JSON.stringify(fact), "utf8");
-    if (batch.length > 0 && bytes + size > LOT_FACTS_SENT_BYTES) break;
+    // A fact once answered 413 alone joins no batch, whose weight it would have halved.
+    const alone = oversizeLotFacts.has(row.fact_id);
+    if (batch.length > 0 && (alone || bytes + size > lotFactBudget.bytes)) break;
     batch.push({ seq: row.seq, fact });
     bytes += size;
+    if (alone) break;
   }
   if (batch.length === 0) return;
   const request = { replica_id: REPLICA_ID, ...target, facts: batch.map((sent) => sent.fact) };
@@ -17315,8 +17341,11 @@ async function syncLotFactPass(): Promise<void> {
   try {
     res = await upstreamPost<unknown>("/roadmap/sync/push", request);
   } catch (error) {
+    if (error instanceof UpstreamBodyError && error.status === 413) return leaveOversizeBatch(batch, bytes, passedOver);
     return noteLotFactsStuck(batch[0]!.fact.lot_id, "no answer", error);
   }
+  // The upstream bounds no body of this route: a 413 comes from what stands before it, and names no broker.
+  if (res.status === 413) return leaveOversizeBatch(batch, bytes, passedOver);
   const answer = Object(res.body) as Record<"accepted" | "replayed" | "diverged" | "code" | "fact_index" | "held_origin", unknown>;
   if (res.status === 200 && answersFor(request, answer)) {
     const diverged = listed(answer.diverged).map((entry) => Object(entry).fact_id as unknown);
@@ -17326,7 +17355,14 @@ async function syncLotFactPass(): Promise<void> {
     }
     for (const id of diverged) log.warn(`roadmap sync: lot fact ${String(id)} is held upstream with another content, the upstream settles it`);
     markLotFactsShared(batch.map((sent) => sent.seq));
-    for (const { fact } of batch) stuckLotFacts.delete(fact.lot_id);
+    for (const { fact } of batch) {
+      stuckLotFacts.delete(fact.lot_id);
+      oversizeLotFacts.delete(fact.fact_id);
+    }
+    if (lotFactBudget.bytes < LOT_FACTS_SENT_BYTES && ++lotFactBudget.receipts === LOT_FACT_RECEIPTS_PER_DOUBLING) {
+      lotFactBudget.bytes = Math.min(lotFactBudget.bytes * 2, LOT_FACTS_SENT_BYTES);
+      lotFactBudget.receipts = 0;
+    }
     return;
   }
   const refused = typeof answer.fact_index === "number" ? batch[answer.fact_index] : undefined;
@@ -17336,6 +17372,7 @@ async function syncLotFactPass(): Promise<void> {
     (res.status === 409 && answer.code === "lot_executions_full");
   if (forGood && refused !== undefined && answersFor(request, answer)) {
     refusedLotFacts.set(refused.fact.fact_id, String(answer.code));
+    oversizeLotFacts.delete(refused.fact.fact_id);
     log.error(`roadmap sync: the upstream refused lot fact ${refused.fact.fact_id} (${answer.code}), it and the later facts of its lot stay here`);
     if (typeof answer.held_origin === "string" && BROKER_ID_REGEX.test(answer.held_origin)) {
       recordLotOriginQuarantine(refused.fact, answer.held_origin, "push-refused");
@@ -17346,6 +17383,25 @@ async function syncLotFactPass(): Promise<void> {
     passedOverLotFacts = [...passedOver, [refused.fact.project_key, refused.fact.lot_id, 0]];
   }
   noteLotFactsStuck((refused ?? batch[0]!).fact.lot_id, `answered ${res.status} ${String(answer.code ?? "")}`.trim());
+}
+
+/**
+ * A batch answered 413, which marks nothing. Several facts go again in lighter batches; a fact alone leaves its
+ * lot out of the next pass and counts as blocked until the upstream holds it.
+ */
+function leaveOversizeBatch(batch: readonly { fact: LotFact }[], bytes: number, passedOver: [string, string, number][]): void {
+  const { fact } = batch[0]!;
+  if (batch.length > 1) {
+    passedOverLotFacts = passedOver;
+    lotFactBudget.bytes = Math.floor(bytes / 2);
+    lotFactBudget.receipts = 0;
+    log.warn(`roadmap sync: ${batch.length} lot facts of ${bytes} bytes answered 413, a batch is held to ${lotFactBudget.bytes} bytes`);
+    return;
+  }
+  passedOverLotFacts = [...passedOver, [fact.project_key, fact.lot_id, 0]];
+  if (oversizeLotFacts.has(fact.fact_id)) return;
+  oversizeLotFacts.add(fact.fact_id);
+  log.error(`roadmap sync: lot fact ${fact.fact_id} of lot ${fact.lot_id} answered 413 alone, it is tried again after the other lots`);
 }
 
 // --- Bounds and answers of the entries of a replica with offline lots ---
