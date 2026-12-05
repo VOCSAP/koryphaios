@@ -119,6 +119,15 @@ test("fr.json key set is identical to en.json (no missing/extra keys)", async ()
   expect(Object.keys(fr).sort()).toEqual(Object.keys(en).sort());
 });
 
+test("every key takes the same placeholders in EN_DEFAULTS, en.json and fr.json", async () => {
+  const dir = join(import.meta.dir, "..", "desktop", "locales");
+  const en = (await Bun.file(join(dir, "en.json")).json()) as Record<string, string>;
+  const fr = (await Bun.file(join(dir, "fr.json")).json()) as Record<string, string>;
+  const taken = (value: string | undefined): string => [...new Set((value ?? "").match(/\{\w+\}/g))].sort().join();
+  const apart = Object.keys(EN_DEFAULTS).filter((key) => new Set([EN_DEFAULTS[key], en[key], fr[key]].map(taken)).size > 1);
+  expect(apart).toEqual([]);
+});
+
 test("the refusal of a lot at its execution limit sends the operator to a new lot", async () => {
   const key = "roadmap.lot.refused.lot_executions_full";
   const fr = (await Bun.file(join(import.meta.dir, "..", "desktop", "locales", "fr.json")).json()) as Record<string, string>;

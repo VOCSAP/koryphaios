@@ -28,6 +28,7 @@ interface FakeDeckState {
   remote: boolean;
   toasts: [string, string | undefined, unknown][];
   showToast(key: string, variant?: string, opts?: unknown): boolean;
+  roadmapSync: { status: { mode: string; lot_offline?: unknown }; host?: string };
 }
 
 const fakeUseDeck = create<FakeDeckState>((set) => ({
@@ -35,6 +36,7 @@ const fakeUseDeck = create<FakeDeckState>((set) => ({
   config: null,
   remote: false,
   toasts: [],
+  roadmapSync: { status: { mode: "local" } },
   showToast: (key, variant, opts) => {
     set((s) => ({ toasts: [...s.toasts, [key, variant, opts]] }));
     return true;
@@ -213,7 +215,7 @@ beforeEach(() => {
   };
   defaults.length = 0;
   onCommit = null;
-  fakeUseDeck.setState({ toasts: [], dict: {}, remote: false });
+  fakeUseDeck.setState({ toasts: [], dict: {}, remote: false, roadmapSync: { status: { mode: "local" } } });
   installApi();
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -228,6 +230,48 @@ afterEach(() => {
 });
 
 const toastKeys = (): string[] => fakeUseDeck.getState().toasts.map((t) => t[0]);
+
+const JOURNAL_WORDS = {
+  "roadmap.lot.unshared.waiting": "waiting {count}",
+  "roadmap.lot.unshared.waitingHint": "written on {host}",
+  "roadmap.lot.unshared.blocked": "blocked {count}",
+  "roadmap.lot.unshared.blockedHint": "held on {host}",
+  "roadmap.lot.unshared.unknown": "unknown",
+  "roadmap.lot.unshared.unknownHint": "cut by {host}",
+  "roadmap.lot.unshared.unreadable": "unreadable {count}",
+  "roadmap.lot.unshared.unreadableHint": "unread on {host}",
+};
+const line = (lot_id: string, waiting: number, blocked: number) => ({ project_key: "k", lot_id, waiting, blocked });
+const counted = (over: Record<string, unknown>): void =>
+  fakeUseDeck.setState({ dict: JOURNAL_WORDS, roadmapSync: { status: { mode: "replica", lot_offline: over }, host: "DESK-1" } });
+const journalBadges = (): [string, string, boolean][] =>
+  [...container.querySelectorAll(".h-actions .wf-lot-state")].map((el) => [
+    (el.textContent ?? "").trim(),
+    el.getAttribute("title") ?? "",
+    el.classList.contains("is-interrupted"),
+  ]);
+
+test("the lane header counts the journal entries of the shown lot, the default queue included", async () => {
+  counted({ unshared: [line("L1", 0, 1), line("default", 2, 0)] });
+  await mount();
+  expect(journalBadges()).toEqual([["waiting 2", "written on DESK-1", false]]);
+  await selectLot("L1 name");
+  expect(journalBadges()).toEqual([["blocked 1", "held on DESK-1", true]]);
+  await selectLot("L2 name");
+  expect(journalBadges()).toEqual([]);
+});
+
+test("a lot with both kinds says both, and what a cut list and unreadable entries leave untold is said", async () => {
+  counted({ unshared: [line("L1", 3, 2)], unshared_truncated: true, unshared_unreadable: 4 });
+  await mount();
+  await selectLot("L1 name");
+  expect(journalBadges().map(([text]) => text)).toEqual(["waiting 3", "blocked 2", "unreadable 4"]);
+  await selectLot("L2 name");
+  expect(journalBadges()).toEqual([
+    ["unknown", "cut by DESK-1", false],
+    ["unreadable 4", "unread on DESK-1", true],
+  ]);
+});
 
 // Mutation: `if (!named) return defaultReorder(...)` turned into an unconditional default path
 // sends a named lot's order to the default queue, which the broker refuses.

@@ -12,6 +12,7 @@ import { join } from "node:path";
 import {
   LOT_DELTA_EXECUTIONS_MAX,
   LOT_EFFECT_FACTS_MAX,
+  LOT_UNSHARED_MAX,
   LOT_FACT_PAGE,
   LOT_READING_ITEMS_MAX,
   LOT_STATE_PAGE,
@@ -1919,6 +1920,150 @@ test(
       expect(journal()[2]!.bases[0]!.base).toMatchObject({ kind: "known", snapshot: { name: "after the send" } });
     } finally {
       queueDeltaAnswer = null;
+      forgetGestures();
+    }
+  },
+  SLOW
+);
+
+const offlineAsked = async (body: Answer = { project_key: PK }): Promise<Answer> =>
+  (await post(replica, "/roadmap/sync/status", body)).lot_offline as Answer;
+const unsharedHere = async (project_key = PK): Promise<Answer[]> => (await offlineAsked({ project_key })).unshared as Answer[];
+const unsharedKeys = async (body: Answer): Promise<string[]> =>
+  Object.keys(await offlineAsked(body)).filter((key) => key.startsWith("unshared"));
+const toShare = (lot_id: string, waiting: number, blocked = 0, project_key = PK) => ({ project_key, lot_id, waiting, blocked });
+const byLot = (lines: ReturnType<typeof toShare>[]) => lines.sort((a, b) => (a.lot_id < b.lot_id ? -1 : 1));
+const journalRow = (project: string, version: number, lots: string | null) =>
+  sql(
+    replica,
+    `INSERT INTO roadmap_queue_outbox (project_key, mutation_id, version, lots, bases, meta, ops, withheld)
+     VALUES (?, ?, ?, ?, '[]', '[]', '[]', '{}')`,
+    project,
+    randomUUID(),
+    version,
+    lots
+  );
+
+test(
+  "the sync status counts for each lot the journal entries it has yet to share, those never sent again apart",
+  async () => {
+    forgetGestures();
+    const { lot: a } = await adoptedLot();
+    const { lot: b } = await adoptedLot();
+    const [card] = (await pulledCards("counted by lot")) as [string];
+    const twin = "github.com/vocsap/a-twin-project";
+    try {
+      expect(await unsharedHere()).toEqual([]);
+
+      await gesture("rename", { lot_id: a, name: "one" });
+      await gesture("rename", { lot_id: a, name: "two" });
+      await gesture("move", { ids: [card], from: null, to: a });
+      await gesture("rename", { lot_id: b, name: "one" });
+      expect(await unsharedHere(), "gestures merged into one entry per lot").toEqual(byLot([toShare(a, 1), toShare(b, 1)]));
+
+      queueDeltaAnswer = () => Response.json({ error: "later" }, { status: 503 });
+      sendLots();
+      await until("both entries are sent", () => journal().every((entry) => entry.sent_at !== null));
+      holdLots();
+      await gesture("move", { ids: [card], from: a, to: b });
+      expect(await unsharedHere(), "sent entries wait too, a move counting in both lots").toEqual(
+        byLot([toShare(a, 2), toShare(b, 2)])
+      );
+
+      sql(replica, "UPDATE roadmap_queue_outbox SET blocked = 'replay_failed' WHERE seq = (SELECT MIN(seq) FROM roadmap_queue_outbox)");
+      journalRow(PK, 1, null);
+      journalRow(twin, 3, JSON.stringify([a]));
+      const [first] = journal()[0]!.lots as string[];
+      const other = first === a ? b : a;
+      expect(await unsharedHere()).toEqual(byLot([toShare(first!, 1, 1), toShare(other, 2), toShare("default", 1)]));
+      expect(await unsharedHere(twin), "each project its own lots").toEqual([toShare(a, 1, 0, twin)]);
+    } finally {
+      queueDeltaAnswer = null;
+      forgetGestures();
+    }
+  },
+  SLOW
+);
+
+test(
+  "the sync status counts unshared lots for a valid requested project alone",
+  async () => {
+    forgetGestures();
+    try {
+      journalRow(PK, 3, '["lot-b","lot-a"]');
+      for (const body of [{}, { project_key: "" }, { project_key: 7 }, { project_key: PK.toUpperCase() }, { project_key: ` ${PK}` }]) {
+        expect([body, await unsharedKeys(body)]).toEqual([body, []]);
+      }
+      expect(await unsharedKeys({ project_key: PK })).toEqual(["unshared", "unshared_total"]);
+      expect(await unsharedHere()).toEqual([toShare("lot-a", 1), toShare("lot-b", 1)]);
+    } finally {
+      forgetGestures();
+    }
+  },
+  SLOW
+);
+
+test(
+  "past the bound the unshared lots of a project are cut, their total and the cut told",
+  async () => {
+    forgetGestures();
+    const cut = async () => {
+      const told = await offlineAsked();
+      return [(told.unshared as Answer[]).length, told.unshared_total, told.unshared_truncated ?? false];
+    };
+    try {
+      journalRow(PK, 3, JSON.stringify(Array.from({ length: LOT_UNSHARED_MAX }, (_, n) => `lot-${n}`)));
+      expect(await cut()).toEqual([LOT_UNSHARED_MAX, LOT_UNSHARED_MAX, false]);
+      journalRow(PK, 3, '["lot-one-more"]');
+      expect(await cut()).toEqual([LOT_UNSHARED_MAX, LOT_UNSHARED_MAX + 1, true]);
+    } finally {
+      forgetGestures();
+    }
+  },
+  SLOW
+);
+
+test(
+  "journal entries whose lots cannot be read leave the sync status standing, counted apart and told once",
+  async () => {
+    forgetGestures();
+    try {
+      journalRow(PK, 3, '["lot-readable"]');
+      for (const lots of ["not json", "{}", "[7]", "not json"]) journalRow(PK, 3, lots);
+      sql(replica, "UPDATE roadmap_queue_outbox SET blocked = 'replay_failed' WHERE seq = (SELECT MAX(seq) FROM roadmap_queue_outbox)");
+      const ids = rows<{ mutation_id: string }>(replica, "SELECT mutation_id FROM roadmap_queue_outbox ORDER BY seq")
+        .slice(1)
+        .map((row) => row.mutation_id);
+
+      const told = await offlineAsked();
+      await offlineAsked();
+
+      expect([told.unshared, told.unshared_total, told.unshared_unreadable]).toEqual([[toShare("lot-readable", 1)], 1, 4]);
+      expect((told.blocked as Answer[]).map((entry) => [entry.mutation_id, entry.lot_ids])).toEqual([[ids[3], []]]);
+      const traced = replicaLog().split("\n").filter((line) => line.includes("cannot be read"));
+      expect(ids.map((id) => traced.filter((line) => line.includes(id)).length)).toEqual([1, 1, 1, 1]);
+    } finally {
+      forgetGestures();
+    }
+  },
+  SLOW
+);
+
+test(
+  "an entry the upstream takes into a conflict leaves the count of its lot",
+  async () => {
+    forgetGestures();
+    const { lot } = await adoptedLot();
+    try {
+      await gesture("rename", { lot_id: lot, name: "ours" });
+      sql(upstream, "UPDATE roadmap_lots SET name = 'theirs' WHERE id = ?", lot);
+      expect((await unsharedHere()).filter((line) => line.lot_id === lot)).toEqual([toShare(lot, 1)]);
+
+      sendLots();
+      await until("the lot is held in a conflict", () => conflictOf(lot) !== null);
+
+      expect((await unsharedHere()).filter((line) => line.lot_id === lot)).toEqual([]);
+    } finally {
       forgetGestures();
     }
   },

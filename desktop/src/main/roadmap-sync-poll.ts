@@ -1,6 +1,8 @@
 // The Deck asks its OWN broker for its sync state and never addresses the upstream: pushing,
 // pulling and relaying locks are the local broker's job.
 
+import { hostname } from 'node:os'
+import { revealFormatChars } from '../../../shared/text'
 import { resolveBrokerEndpoint } from './broker-client'
 import { logInfo, logWarn, reportError } from './log'
 import {
@@ -35,11 +37,21 @@ export const ROADMAP_SYNC_POLL_BOUND_MS = DECK_POLL_CADENCE_MS - 1_000
 /** How long a poll parked on a redirect waits before it asks for the status again unprompted. */
 export const REDIRECT_REPROBE_MS = 5 * 60_000
 
+/** The machine name as the window and a paired phone show it, on one line; undefined when the system gives none. */
+export function hostLabel(raw: string): string | undefined {
+  const shown = revealFormatChars(raw.trim()).replace(
+    /[\n\t]/g,
+    (char) => `<U+${char.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}>`
+  )
+  return shown.slice(0, 64) || undefined
+}
+
 /** What one poll reads, over an endpoint resolved once. */
 export interface RoadmapSyncRead {
   /** Key of the open project, which the conflict reads and the lot status are scoped to. */
   project: () => string
-  status: (signal: AbortSignal) => Promise<RoadmapSyncStatus>
+  /** Without a project, the status tells no journal count. */
+  status: (signal: AbortSignal, project?: string) => Promise<RoadmapSyncStatus>
   /** Card conflicts of a project. */
   conflicts: (project: string, signal: AbortSignal) => Promise<RoadmapSyncConflict[]>
   lotConflicts: (project: string, mode: RoadmapSyncStatus['mode'], signal: AbortSignal) => Promise<LotConflictList>
@@ -48,6 +60,8 @@ export interface RoadmapSyncRead {
 export interface RoadmapSyncPollDeps {
   open: () => RoadmapSyncRead
   broadcast: (channel: 'roadmap:sync', event: RoadmapSyncEvent) => void
+  /** Names this machine in every event. */
+  host: string | undefined
   logInfo: (message: string) => void
   /** A failed read, for the log file alone. */
   traceFailure: (error: unknown) => void
@@ -99,7 +113,16 @@ function ownLotStatus(status: RoadmapSyncStatus, project: () => string): Roadmap
     const [blocked, blocked_total] = own(offline.blocked, offline.blocked_total)
     const [conflicts, conflicts_total] = own(offline.conflicts, offline.conflicts_total)
     const [resolutions, resolutions_total] = own(offline.resolutions, offline.resolutions_total)
-    told.lot_offline = { sharing: offline.sharing, blocked, blocked_total, conflicts, conflicts_total, resolutions, resolutions_total }
+    told.lot_offline = {
+      ...offline,
+      blocked,
+      blocked_total,
+      conflicts,
+      conflicts_total,
+      resolutions,
+      resolutions_total,
+      ...(offline.unshared ? { unshared: offline.unshared.filter((entry) => entry.project_key === key) } : {})
+    }
   }
   if (typeof quarantine === 'object') {
     const [lots, total] = own(quarantine.lots, quarantine.total)
@@ -205,7 +228,8 @@ export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPol
     return stale ? { ...known, stale } : known
   }
 
-  const emit = (event: RoadmapSyncEvent, projectKey: string | null): void => {
+  const emit = (read: RoadmapSyncEvent, projectKey: string | null): void => {
+    const event = deps.host === undefined ? read : { ...read, host: deps.host }
     last = { projectKey, event }
     const signature = roadmapSyncSignature(event)
     if (signature === lastSignature) return
@@ -222,7 +246,8 @@ export function createRoadmapSyncPoll(deps: RoadmapSyncPollDeps): RoadmapSyncPol
     try {
       const read = deps.open()
       const signal = AbortSignal.timeout(ROADMAP_SYNC_POLL_BOUND_MS)
-      const status = await read.status(signal)
+      // A replica alone holds a journal: naming the project to any other broker would only resolve it for nothing.
+      const status = await read.status(signal, mode === 'replica' ? read.project() : undefined)
       mode = status.mode
       unpark()
       probeDue = false
@@ -308,12 +333,13 @@ export function createDeckRoadmapSyncPoll(host: DeckRoadmapSyncHost): RoadmapSyn
       let key: string | null = null
       return {
         project: () => (key ??= computeDeckProjectKey(host.projectDir())),
-        status: (signal) => fetchRoadmapSyncStatus(endpoint, signal),
+        status: (signal, project) => fetchRoadmapSyncStatus(endpoint, signal, project),
         conflicts: (project, signal) => fetchRoadmapConflicts(endpoint, project, signal),
         lotConflicts: (project, mode, signal) => fetchLotConflicts(endpoint, project, mode, signal)
       }
     },
     broadcast: host.broadcast,
+    host: hostLabel(hostname()),
     logInfo: (message) => logInfo('roadmap', message),
     traceFailure: (error) => logWarn('roadmap', 'replication status poll failed; sync state and conflicts are stale', error),
     reportFailure: (error) => reportError('roadmap', 'replication status poll failed; sync state and conflicts are stale', error),

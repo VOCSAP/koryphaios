@@ -24,6 +24,7 @@ import {
   BROKER_ID_REGEX,
   LOT_CONFLICT_BRANCH_MAX,
   LOT_CONFLICT_LOTS_MAX,
+  LOT_UNSHARED_MAX,
   LOT_CONFLICT_PAGE,
   LOT_CONFLICT_PAGE_BYTES,
   LOT_DELTA_EXECUTIONS_MAX,
@@ -508,6 +509,7 @@ import type {
   RoadmapLotFactBranch,
   RoadmapLotMutationBranch,
   RoadmapLotTombstone,
+  RoadmapLotUnshared,
   RoadmapLotUpstreamRev,
   RoadmapSyncFactsRequest,
   RoadmapSyncFactsResponse,
@@ -525,6 +527,7 @@ import type {
   RoadmapSyncRow,
   RoadmapSyncState,
   RoadmapSyncStatus,
+  RoadmapSyncStatusRequest,
   FederatedMessage,
   FederatedPeer,
   WsFrame,
@@ -14539,7 +14542,7 @@ function handleRoadmapSyncLock(body: RoadmapSyncLockRequest): SyncLockResult {
  * configured to defer to a remote one: its clients talk to that remote broker
  * directly, so it holds no cursor and no conflicts of its own.
  */
-function handleRoadmapSyncStatus(): RoadmapSyncStatus {
+function handleRoadmapSyncStatus(body: RoadmapSyncStatusRequest): RoadmapSyncStatus {
   const lotStatus = { ...lotBlockedFactStatus(), ...lotQuarantineStatus() };
   if (BROKER_MODE === "local") return { mode: "local", ...lotConflictStatus(), ...lotStatus };
   if (BROKER_MODE === "remote") return { mode: "upstream", ...lotConflictStatus(), ...lotStatus };
@@ -14586,24 +14589,78 @@ function handleRoadmapSyncStatus(): RoadmapSyncStatus {
       refused: syncPublished.queue_refusals,
       last_failure: syncPublished.queue_last_failure,
     },
-    ...lotOfflineStatus(),
+    ...lotOfflineStatus(askedStatusProject(body)),
     ...lotStatus,
     locks,
     federation: syncPublished.federation,
   };
 }
 
-function lotOfflineStatus(): Pick<RoadmapSyncStatus, "lot_offline"> {
+/** The journal entries already told as unreadable: the status is polled for as long as a Deck runs. */
+const unreadableEntryLots = new Set<string>();
+
+/** The lots of a journal entry; null, and told once, when its stored list cannot be read. */
+function readableEntryLots(entry: Pick<QueueOutboxRow, "lots" | "mutation_id">): string[] | null {
+  try {
+    const lots: unknown = entryLots(entry);
+    if (Array.isArray(lots) && lots.every((lot) => typeof lot === "string")) return lots as string[];
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  if (!unreadableEntryLots.has(entry.mutation_id)) {
+    unreadableEntryLots.add(entry.mutation_id);
+    log.error(`roadmap sync: the lots of journal entry ${entry.mutation_id} cannot be read`);
+  }
+  return null;
+}
+
+/** The project a sync status is asked about; null without a valid key. */
+function askedStatusProject(body: RoadmapSyncStatusRequest): string | null {
+  const { project_key: key } = Object(body) as RoadmapSyncStatusRequest;
+  return typeof key === "string" && validateProjectKey(key).ok && projectKeyCaseRefusal(key) === null ? key : null;
+}
+
+function unsharedLots(
+  entries: readonly QueueOutboxRow[],
+  projectKey: string
+): Pick<RoadmapLotOfflineStatus, "unshared" | "unshared_total" | "unshared_truncated" | "unshared_unreadable"> {
+  const lots = new Map<string, RoadmapLotUnshared>();
+  let unreadable = 0;
+  for (const entry of entries) {
+    if (entry.project_key !== projectKey) continue;
+    const named = readableEntryLots(entry);
+    if (named === null) {
+      unreadable += 1;
+      continue;
+    }
+    for (const lot_id of named) {
+      let told = lots.get(lot_id);
+      if (!told) lots.set(lot_id, (told = { project_key: projectKey, lot_id, waiting: 0, blocked: 0 }));
+      if (entry.blocked === null) told.waiting += 1;
+      else told.blocked += 1;
+    }
+  }
+  const sorted = [...lots.values()].sort((a, b) => (a.lot_id < b.lot_id ? -1 : 1));
+  return {
+    unshared: sorted.slice(0, LOT_UNSHARED_MAX),
+    unshared_total: sorted.length,
+    ...(sorted.length > LOT_UNSHARED_MAX ? { unshared_truncated: true as const } : {}),
+    ...(unreadable > 0 ? { unshared_unreadable: unreadable } : {}),
+  };
+}
+
+function lotOfflineStatus(projectKey: string | null): Pick<RoadmapSyncStatus, "lot_offline"> {
   if (!LOT_OFFLINE_REPLICA) return {};
   const shared = syncMetaGet("lot_upstream_broker_id") !== null && !lotPlacesWithheld();
-  const blocked = allQueueEntries().flatMap((entry) =>
+  const journal = allQueueEntries();
+  const blocked = journal.flatMap((entry) =>
     entry.blocked === null
       ? []
       : [
           {
             project_key: entry.project_key,
             mutation_id: entry.mutation_id,
-            lot_ids: entryLots(entry),
+            lot_ids: readableEntryLots(entry) ?? [],
             code: entry.blocked,
           },
         ]
@@ -14622,7 +14679,9 @@ function lotOfflineStatus(): Pick<RoadmapSyncStatus, "lot_offline"> {
       )
       .all() as Omit<RoadmapLotPendingResolution, "state">[]
   ).map((row): RoadmapLotPendingResolution => ({ ...row, state: row.code === null ? "pending" : "refused" }));
-  return { lot_offline: { sharing: shared ? "supported" : "unsupported", blocked, conflicts, resolutions } };
+  const sharing = shared ? "supported" : "unsupported";
+  const counted = projectKey === null ? {} : unsharedLots(journal, projectKey);
+  return { lot_offline: { sharing, blocked, conflicts, resolutions, ...counted } };
 }
 
 /**
@@ -23212,7 +23271,7 @@ const server = Bun.serve<WsData>({
           return namedAnswer(body, "claim" in result ? result.claim : result.release);
         }
         case "/roadmap/sync/status":
-          return Response.json(handleRoadmapSyncStatus());
+          return Response.json(handleRoadmapSyncStatus(body as RoadmapSyncStatusRequest));
         case "/federation/sync": {
           const result = handleFederationSync(body as FederationSyncRequest);
           if ("error" in result) {

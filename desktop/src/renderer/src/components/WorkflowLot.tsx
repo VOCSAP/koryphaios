@@ -31,12 +31,14 @@ import {
   lotGates,
   lotLabels,
   lotRefusalKey,
+  lotUnshared,
   lotWavesWithout,
   namedLotOf,
   openLots,
   type LotBranchView,
   type LotExec
 } from '../lot-lane'
+import { useDeckHost } from './lot-conflict-parts'
 
 type Toast = ReturnType<typeof useDeck.getState>['showToast']
 
@@ -194,6 +196,8 @@ export function useLotLane({
   const showToast = useDeck((s) => s.showToast)
   const locale = useDeck((s) => s.config?.locale) || undefined
   const remote = useDeck((s) => s.remote)
+  const offline = useDeck((s) => s.roadmapSync.status.lot_offline)
+  const host = useDeckHost(t)
   const [lots, setLots] = useState<RoadmapLot[]>([])
   const [supported, setSupported] = useState(false)
   const [writable, setWritable] = useState(true)
@@ -483,7 +487,33 @@ export function useLotLane({
     </button>
   ) : null
 
-  const headActions = named ? (
+  const unshared = lotUnshared(offline, lotId)
+  const unsharedBadges = (
+    <>
+      {unshared.waiting > 0 && (
+        <span className="rm-badge wf-lot-state" title={t('roadmap.lot.unshared.waitingHint', { host })}>
+          {t('roadmap.lot.unshared.waiting', { count: unshared.waiting })}
+        </span>
+      )}
+      {unshared.blocked > 0 && (
+        <span className="rm-badge wf-lot-state is-interrupted" title={t('roadmap.lot.unshared.blockedHint', { host })}>
+          {GLYPH_BADGES.warning} {t('roadmap.lot.unshared.blocked', { count: unshared.blocked })}
+        </span>
+      )}
+      {unshared.unknown && (
+        <span className="rm-badge wf-lot-state" title={t('roadmap.lot.unshared.unknownHint', { host })}>
+          {t('roadmap.lot.unshared.unknown')}
+        </span>
+      )}
+      {unshared.unreadable > 0 && (
+        <span className="rm-badge wf-lot-state is-interrupted" title={t('roadmap.lot.unshared.unreadableHint', { host })}>
+          {GLYPH_BADGES.warning} {t('roadmap.lot.unshared.unreadable', { count: unshared.unreadable })}
+        </span>
+      )}
+    </>
+  )
+
+  const namedActions = named ? (
     <>
       {!writable && (
         <span className="rm-badge wf-lot-state" title={t('roadmap.lot.state.readOnlyHint')}>
@@ -544,6 +574,12 @@ export function useLotLane({
       </button>
     </>
   ) : null
+  const headActions = (
+    <>
+      {unsharedBadges}
+      {namedActions}
+    </>
+  )
 
   const elsewhereBadge = (cardId: string): React.ReactNode => {
     const status = state?.done_elsewhere?.find((c) => c.card_id === cardId)?.status

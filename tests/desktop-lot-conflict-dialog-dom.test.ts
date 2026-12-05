@@ -529,6 +529,34 @@ test.each<[string, LotEffectsReading, string[], string]>([
   expect(container.querySelector(".rm-lc-refused") === null).toBe(true);
 });
 
+async function openNaming(keys: string[], host: string | undefined, words: Record<string, string> = {}): Promise<void> {
+  fakeUseDeck.setState({
+    dict: { ...Object.fromEntries(keys.map((key) => [key, `${key} @{host};`])), ...words },
+    roadmapSync: { ...sync([[A, 1]]), ...(host === undefined ? {} : { host }) },
+  });
+  await openDialog();
+}
+
+test.each<[string, () => void]>([
+  ["roadmap.lotConflict.effects.principalOnly", () => undefined],
+  ["roadmap.lotConflict.effects.principalOnlyWithOwn", () => holding(effects([]))],
+  ["roadmap.lotConflict.own.note", () => holding(effects([]))],
+  ["roadmap.lotConflict.own.none", () => holding(effects([]))],
+  ["roadmap.lotConflict.own.omitted", () => holding({ kind: "omitted" })],
+  ["roadmap.lotConflict.own.unreadable", () => holding({ kind: "unreadable" })],
+  ["roadmap.lotConflict.detail.unavailable", () => void (answer = async () => ({ kind: "unavailable" }))],
+])("%s names the machine of this Deck", async (key, served) => {
+  served();
+  await openNaming([key], "DESK-1");
+  expect(body()).toContain(`${key} @DESK-1;`);
+});
+
+test("while no machine name is known the sentence says this machine", async () => {
+  holding(effects([]));
+  await openNaming(["roadmap.lotConflict.own.note"], undefined, { "roadmap.lot.thisMachine": "this very machine" });
+  expect(body()).toContain("roadmap.lotConflict.own.note @this very machine;");
+});
+
 test("a send tells its claim and settlement, and an observation without an instant says so", async () => {
   answer = async (id) =>
     read(

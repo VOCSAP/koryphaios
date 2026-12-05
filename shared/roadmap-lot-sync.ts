@@ -1698,6 +1698,8 @@ export const LOT_READING_ITEMS_MAX = 100_000;
 export const LOT_CONFLICT_PAGE_BYTES = 4_194_304;
 // A resolution lists every lot of its conflict and a detail shows each: as many as one envelope lists at most.
 export const LOT_CONFLICT_LOTS_MAX = 1000;
+/** The most lots a sync status counts unshared entries for, as many as the Deck shows of its other lists. */
+export const LOT_UNSHARED_MAX = 256;
 /** The most mutations one conflict about the shape of lots holds. */
 export const LOT_CONFLICT_BRANCH_MAX = 16;
 /** Each mutation of a conflict names the cards of its operations, and one anchor per operation at most. */

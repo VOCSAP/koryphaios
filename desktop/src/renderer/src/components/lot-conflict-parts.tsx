@@ -3,8 +3,14 @@ import type { LotChange, LotConflictSnapshot } from '../../../shared/roadmap-lot
 // Every string of a conflict comes from another broker or an agent: what it hides is shown.
 import { revealFormatChars as reveal } from '../../../../../shared/text'
 import type { TFn } from '../i18n'
+import { useDeck } from '../store'
 
 export type Cards = readonly RoadmapItem[]
+
+/** The name of the machine this Deck runs on, or the words that stand for it while none is known. */
+export function useDeckHost(t: TFn): string {
+  return useDeck((s) => s.roadmapSync.host) || t('roadmap.lot.thisMachine')
+}
 
 export function Wire({ value }: { value: string }): React.JSX.Element {
   return <code className="rm-lc-wire">{reveal(value)}</code>

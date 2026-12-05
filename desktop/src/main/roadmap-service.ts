@@ -12,6 +12,7 @@ import {
   BROKER_ID_REGEX,
   isIsoInstant,
   LOT_CONFLICT_LOTS_MAX,
+  LOT_UNSHARED_MAX,
   QUEUE_MUTATION_ID_REGEX
 } from '../../../shared/roadmap-lot-sync'
 import {
@@ -32,7 +33,8 @@ import type {
   RoadmapLotResolutionRefusalCode,
   RoadmapQueueBlockCode,
   RoadmapSyncLotResolveRequest,
-  RoadmapSyncStatus as CoreSyncStatus
+  RoadmapSyncStatus as CoreSyncStatus,
+  RoadmapSyncStatusRequest
 } from '../../../shared/types'
 import {
   LOT_BRANCH_LIST_MAX,
@@ -1617,13 +1619,38 @@ function pendingResolution(r: Record<string, unknown>): RoadmapLotPendingResolut
   return state === 'refused' && isListed(RESOLUTION_REFUSALS, code) ? { ...named, state, code } : null
 }
 
+const unsharedLot = (u: Record<string, unknown>): NonNullable<RoadmapLotOfflineStatus['unshared']>[number] | null =>
+  isProjectKey(u.project_key) && isId(u.lot_id) && isCount(u.waiting, 0) && isCount(u.blocked, 0)
+    ? { project_key: u.project_key, lot_id: u.lot_id, waiting: u.waiting, blocked: u.blocked }
+    : null
+
+type UnsharedCounts = Pick<RoadmapLotOfflineStatus, 'unshared' | 'unshared_total' | 'unshared_truncated' | 'unshared_unreadable'>
+
+/** The counts of the journal by lot, none of them without the list; null when one is not understood. */
+function unsharedCounts(o: Record<string, unknown>): UnsharedCounts | null {
+  if (o.unshared === undefined) return {}
+  const unshared = wholeList(o.unshared, unsharedLot)
+  const { unshared_total: total, unshared_truncated: truncated, unshared_unreadable: unreadable } = o
+  if (!unshared || unshared.length > LOT_UNSHARED_MAX || !isCount(total, unshared.length)) return null
+  if ((truncated !== undefined && truncated !== true) || (unreadable !== undefined && !isCount(unreadable, 1))) return null
+  // The flag alone tells a lot is unknown: one that disagrees with the total would hide entries or invent doubt.
+  if ((truncated === true) !== total > unshared.length) return null
+  return {
+    unshared,
+    unshared_total: total,
+    ...(truncated === true ? { unshared_truncated: truncated } : {}),
+    ...(unreadable === undefined ? {} : { unshared_unreadable: unreadable })
+  }
+}
+
 function lotOfflineView(o: Record<string, unknown>): RoadmapLotOfflineView | null {
   const { sharing } = o
   const blocked = wholeList(o.blocked, blockedMutation)
   const conflicts = wholeList(o.conflicts, heldLot)
   const resolutions = wholeList(o.resolutions, pendingResolution)
-  if ((sharing !== 'supported' && sharing !== 'unsupported') || !blocked || !conflicts || !resolutions) return null
-  const told: RoadmapLotOfflineStatus = { sharing, blocked, conflicts, resolutions }
+  const counts = unsharedCounts(o)
+  if ((sharing !== 'supported' && sharing !== 'unsupported') || !blocked || !conflicts || !resolutions || !counts) return null
+  const told: RoadmapLotOfflineStatus = { sharing, blocked, conflicts, resolutions, ...counts }
   return {
     ...told,
     blocked: told.blocked.slice(0, LOT_STATUS_LIST_MAX),
@@ -1799,9 +1826,14 @@ export function sanitizeSyncConflicts(raw: unknown, route = '/roadmap/sync/confl
   return out
 }
 
-/** Replication health of the broker this Deck talks to. */
-export async function fetchRoadmapSyncStatus(endpoint: BrokerEndpoint, signal?: AbortSignal): Promise<RoadmapSyncStatus> {
-  const res = await roadmapPost<unknown>(endpoint, '/roadmap/sync/status', {}, signal)
+/** Replication health of the broker this Deck talks to, with the journal counts of a project when one is named. */
+export async function fetchRoadmapSyncStatus(
+  endpoint: BrokerEndpoint,
+  signal?: AbortSignal,
+  projectKey?: string
+): Promise<RoadmapSyncStatus> {
+  const asked: RoadmapSyncStatusRequest = projectKey === undefined ? {} : { project_key: projectKey }
+  const res = await roadmapPost<unknown>(endpoint, '/roadmap/sync/status', asked, signal)
   return sanitizeSyncStatus(res)
 }
 

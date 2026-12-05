@@ -1170,6 +1170,33 @@ export interface RoadmapLotOfflineStatus {
   conflicts: { project_key: string; lot_id: string; conflict_id: string }[];
   /** The resolutions recorded here that the upstream has yet to settle, or refused for good. */
   resolutions: RoadmapLotPendingResolution[];
+  /**
+   * The lots of the requested project the journal writes to, by lot, cut past a bound. Absent when the request
+   * names no valid project, and from a broker that does not tell them.
+   */
+  unshared?: RoadmapLotUnshared[];
+  /** Beside `unshared`: the lots it counts, listed or not. */
+  unshared_total?: number;
+  /** Beside `unshared`, when it lists fewer lots than `unshared_total`. */
+  unshared_truncated?: true;
+  /** Beside `unshared`: journal entries of the project whose lots cannot be read, in no line; absent while none. */
+  unshared_unreadable?: number;
+}
+
+export interface RoadmapSyncStatusRequest {
+  /** The project whose unshared lots are asked for. */
+  project_key?: string;
+}
+
+/**
+ * The journal entries one lot has yet to share: those still to send and those never sent again. Gestures are
+ * merged into the entry not sent yet, and an entry writing to several lots counts in each.
+ */
+export interface RoadmapLotUnshared {
+  project_key: string;
+  lot_id: string;
+  waiting: number;
+  blocked: number;
 }
 
 export interface RoadmapLotPendingResolution {

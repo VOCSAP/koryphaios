@@ -8,7 +8,8 @@ import type {
   RoadmapLot,
   RoadmapLotBranches,
   RoadmapLotOpenSend,
-  RoadmapLotState
+  RoadmapLotState,
+  RoadmapSyncStatus
 } from '@shared/types'
 import { laneLotOf, queuedItems, WF_DEFAULT_LOT_ID, wavesOf } from '@shared/workflow'
 
@@ -20,6 +21,27 @@ export function namedLotOf(item: RoadmapItem): string | null {
 
 export function openLots(lots: readonly RoadmapLot[]): RoadmapLot[] {
   return lots.filter((l) => l.closed_at === null)
+}
+
+/** What is told of the journal entries a lot has yet to share; a zero or a false says nothing is shown. */
+export interface LotUnsharedTold {
+  waiting: number
+  blocked: number
+  /** The broker cut its list before naming this lot. */
+  unknown: boolean
+  /** Journal entries of the project that count in no lot. */
+  unreadable: number
+}
+
+export function lotUnshared(offline: RoadmapSyncStatus['lot_offline'], lotId: string): LotUnsharedTold {
+  const told = typeof offline === 'object' ? offline : undefined
+  const line = told?.unshared?.find((entry) => entry.lot_id === lotId)
+  return {
+    waiting: line?.waiting ?? 0,
+    blocked: line?.blocked ?? 0,
+    unknown: line === undefined && told?.unshared_truncated === true,
+    unreadable: told?.unshared_unreadable ?? 0
+  }
 }
 
 /** The selection, or the default queue once the selected lot is closed or gone. */

@@ -15,9 +15,27 @@ const {
   lotGates,
   lotLabels,
   lotRefusalKey,
+  lotUnshared,
   lotWavesWithout,
   namedLotOf,
 } = await import("../desktop/src/renderer/src/lot-lane");
+
+const NOTHING = { waiting: 0, blocked: 0, unknown: false, unreadable: 0 };
+const journal = (over: Record<string, unknown> = {}) =>
+  ({ unshared: [{ project_key: "k", lot_id: "L1", waiting: 2, blocked: 1 }], unshared_total: 1, ...over }) as never;
+
+test.each<[string, Parameters<typeof lotUnshared>[0], string, Partial<typeof NOTHING>]>([
+  ["a broker without offline lots", undefined, "L1", {}],
+  ["an unreadable offline status", "unreadable", "L1", {}],
+  ["a broker that tells no count", {} as never, "L1", {}],
+  ["a lot with entries", journal(), "L1", { waiting: 2, blocked: 1 }],
+  ["a lot with none", journal(), "L2", {}],
+  ["a lot a cut list does not name", journal({ unshared_truncated: true }), "L2", { unknown: true }],
+  ["a lot a cut list names", journal({ unshared_truncated: true }), "L1", { waiting: 2, blocked: 1 }],
+  ["entries no lot counts", journal({ unshared_unreadable: 3 }), "L2", { unreadable: 3 }]
+])("what is told of the journal for %s", (_what, offline, lotId, told) => {
+  expect(lotUnshared(offline, lotId)).toEqual({ ...NOTHING, ...told });
+});
 
 function lot(id: string, over: Partial<RoadmapLot> = {}): RoadmapLot {
   return {

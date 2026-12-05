@@ -1613,6 +1613,10 @@ test("the Deck reads the lot conflicts and the offline lot status a flag-on prin
       ],
       resolutions_total: 1
     });
+    expect((await fetchRoadmapSyncStatus(local, undefined, project)).lot_offline).toMatchObject({
+      unshared: [{ project_key: project, lot_id: "lot-a", waiting: 0, blocked: 1 }],
+      unshared_total: 1
+    });
     const pulled = await fetchLotConflicts(local, project, "replica");
     expect(pulled).toMatchObject({ supported: true, complete: true, conflicts: [{ conflict_id: "pulled-open", revision: 3 }] });
 

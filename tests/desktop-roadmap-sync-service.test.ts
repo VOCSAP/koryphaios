@@ -210,6 +210,67 @@ test.each(
   expect(view).toMatchObject({ [list]: entries.slice(0, LOT_STATUS_LIST_MAX), [`${list}_total`]: count });
 });
 
+const UNSHARED = { project_key: LOT_PROJECT, lot_id: "default", waiting: 2, blocked: 0 };
+const countedWith = (over: Record<string, unknown>, line: Record<string, unknown> = {}) => ({
+  ...LOT_OFFLINE,
+  unshared: [{ ...UNSHARED, ...line }],
+  unshared_total: 1,
+  ...over,
+});
+
+test("the journal counts by lot are read with what bounds them, and none of them stands without the list", () => {
+  const counts = {
+    unshared: [UNSHARED, { ...UNSHARED, lot_id: "lot-a", waiting: 0, blocked: 1 }],
+    unshared_total: 300,
+    unshared_truncated: true,
+    unshared_unreadable: 1,
+  };
+  const served = { ...counts, unshared: counts.unshared.map((line) => ({ ...line, extra: 1 })) };
+  expect(sanitizeSyncStatus({ mode: "replica", lot_offline: { ...LOT_OFFLINE, ...served } }).lot_offline).toMatchObject(counts as never);
+  const { unshared: _list, ...alone } = counts;
+  const bare = sanitizeSyncStatus({ mode: "replica", lot_offline: { ...LOT_OFFLINE, ...alone } }).lot_offline as object;
+  expect(Object.keys(bare).filter((key) => key.startsWith("unshared"))).toEqual([]);
+});
+
+test.each<[string, unknown]>([
+  ["a count list that is none", countedWith({ unshared: {} })],
+  ["a counted lot id outside the grammar", countedWith({}, { lot_id: "lot a" })],
+  ["a counted project in capitals", countedWith({}, { project_key: "github.com/VOCSAP/x" })],
+  ["a negative waiting count", countedWith({}, { waiting: -1 })],
+  ["a fractional blocked count", countedWith({}, { blocked: 1.5 })],
+  ["counted lots with no total", countedWith({ unshared_total: undefined })],
+  ["a total under the counted lots", countedWith({ unshared_total: 0 })],
+  ["a truncation that is not true", countedWith({ unshared_truncated: false })],
+  ["unreadable entries counted as zero", countedWith({ unshared_unreadable: 0 })],
+  ["a total over the counted lots with no truncation", countedWith({ unshared_total: 2 })],
+  ["a truncation of a whole list", countedWith({ unshared_truncated: true })],
+  [
+    "more counted lots than the bound",
+    countedWith({ unshared: Array.from({ length: LOT_STATUS_LIST_MAX + 1 }, () => UNSHARED), unshared_total: LOT_STATUS_LIST_MAX + 1 }),
+  ],
+])("journal counts holding %s make the offline lot status unreadable", (_name, lot_offline) => {
+  expect(sanitizeSyncStatus({ mode: "replica", lot_offline }).lot_offline).toBe("unreadable");
+});
+
+test("the status request names the project whose journal counts are asked, and no project otherwise", async () => {
+  const bodies: unknown[] = [];
+  const stub = Bun.serve({
+    port: 0,
+    fetch: async (req) => {
+      bodies.push(await req.json());
+      return Response.json({ mode: "local" });
+    },
+  });
+  try {
+    const endpoint = { url: `http://127.0.0.1:${stub.port}`, token: null };
+    await fetchRoadmapSyncStatus(endpoint);
+    await fetchRoadmapSyncStatus(endpoint, undefined, LOT_PROJECT);
+  } finally {
+    stub.stop(true);
+  }
+  expect(bodies).toEqual([{}, { project_key: LOT_PROJECT }]);
+});
+
 const heldWith = (over: Record<string, unknown>) => ({ ...LOT_OFFLINE, conflicts: [HELD, { ...HELD, ...over }] });
 const blockedWith = (over: Record<string, unknown>) => ({ ...LOT_OFFLINE, blocked: [{ ...BLOCKED, ...over }] });
 const resolutionWith = (over: Record<string, unknown>) => ({ ...LOT_OFFLINE, resolutions: [{ ...TURNED_DOWN, ...over }] });

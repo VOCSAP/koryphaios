@@ -1130,6 +1130,14 @@ export type RoadmapLotResolutionRefusalCode =
 
 /** Mirror of core RoadmapLotOfflineStatus, each list cut beside the length the broker told. */
 export interface RoadmapLotOfflineView {
+  /** The open project's lots the journal writes to; absent when none was asked about, or the broker tells none. */
+  unshared?: { project_key: string; lot_id: string; waiting: number; blocked: number }[]
+  /** Beside `unshared`: the lots the broker counts, listed or not. */
+  unshared_total?: number
+  /** Beside `unshared`, when the broker cut its list: a lot it does not list is unknown. */
+  unshared_truncated?: true
+  /** Beside `unshared`: journal entries whose lots cannot be read, counted in no lot; absent while none. */
+  unshared_unreadable?: number
   sharing: 'supported' | 'unsupported'
   blocked: { project_key: string; mutation_id: string; lot_ids: string[]; code: RoadmapQueueBlockCode }[]
   blocked_total: number
@@ -1269,6 +1277,8 @@ export interface RoadmapSyncEvent {
   conflicts_stale?: true
   /** Present while the broker announces lot conflicts or offline lots. */
   lot_list?: RoadmapLotListState
+  /** Name of the machine the Deck runs on; absent when the system gives none. */
+  host?: string
 }
 
 /**

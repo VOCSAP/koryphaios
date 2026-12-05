@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createDeckRoadmapSyncPoll,
   createRoadmapSyncPoll,
   DECK_POLL_CADENCE_MS,
+  hostLabel,
   REDIRECT_REPROBE_MS,
   registerRoadmapSyncChannel,
   ROADMAP_SYNC_POLL_BOUND_MS
@@ -22,8 +23,8 @@ type Answer = RoadmapSyncStatus | Error | Promise<RoadmapSyncStatus>;
 
 const NO_LOTS: LotConflictList = { supported: true, conflicts: [], complete: true };
 
-function harness(first: Answer) {
-  const seen = { reads: 0, conflictReads: 0, lotReads: 0, signals: [] as AbortSignal[] };
+function harness(first: Answer, host?: string) {
+  const seen = { reads: 0, conflictReads: 0, lotReads: 0, signals: [] as AbortSignal[], asked: [] as (string | undefined)[] };
   const events: RoadmapSyncEvent[] = [];
   const info: string[] = [];
   const warned: unknown[] = [];
@@ -38,10 +39,12 @@ function harness(first: Answer) {
     lots: async (): Promise<LotConflictList> => NO_LOTS
   };
   const poll = createRoadmapSyncPoll({
+    host,
     now: () => world.now,
     open: () => ({
       project: () => world.project,
-      status: async (signal) => {
+      status: async (signal, project) => {
+        seen.asked.push(project);
         seen.reads++;
         seen.signals.push(signal);
         if (answer instanceof Error) throw answer;
@@ -114,6 +117,48 @@ test.each<[string, Answer]>([
   h.poll.reprobe();
   await h.ticks(1);
   expect(h.poll.current()).toEqual(told);
+});
+
+test.each<[string, string, string | undefined]>([
+  ["an empty name", "", undefined],
+  ["a blank name", "  \t ", undefined],
+  ["a padded name", " DESK-1 ", "DESK-1"],
+  ["a long name", "d".repeat(200), "d".repeat(64)],
+  ["a name hiding a character", "DESK\u202e1", "DESK<U+202E>1"],
+  ["a name broken by a line feed", "DESK\n1", "DESK<U+000A>1"],
+  ["a name holding a tab", "DESK\t1", "DESK<U+0009>1"]
+])("the machine name shown for %s", (_what, raw, shown) => {
+  expect(hostLabel(raw)).toBe(shown);
+});
+
+test.each<[string, Answer]>([
+  ["a state read", { mode: "local" }],
+  ["a broker without the sync route", NO_ROUTE]
+])("the machine name goes with %s, broadcast and read back, and an unknown one adds nothing", async (_what, first) => {
+  const named = harness(first, "DESK-1");
+  await named.ticks(1);
+  expect([named.events[0]!.host, named.poll.current()?.event.host]).toEqual(["DESK-1", "DESK-1"]);
+  const unnamed = harness(first);
+  await unnamed.ticks(1);
+  expect(unnamed.events[0]).not.toHaveProperty("host");
+});
+
+test.each<[RoadmapSyncStatus["mode"], (string | undefined)[]]>([
+  ["replica", [undefined, "own", "own"]],
+  ["local", [undefined, undefined, undefined]],
+  ["upstream", [undefined, undefined, undefined]]
+])("the status of a broker seen as %s is asked about the open project once it is known to hold a journal", async (mode, asked) => {
+  const h = harness({ mode });
+  await h.ticks(3);
+  expect(h.seen.asked).toEqual(asked);
+});
+
+test("the journal counts leave with the open project's lines alone, beside what bounds them", async () => {
+  const own = { project_key: "own", lot_id: "lot-a", waiting: 1, blocked: 0 };
+  const bounds = { unshared_total: 300, unshared_truncated: true as const, unshared_unreadable: 2 };
+  const h = harness({ mode: "replica", lot_offline: offline({ unshared: [{ ...own, project_key: "theirs", waiting: 7 }, own], ...bounds }) });
+  await h.ticks(1);
+  expect(h.events[0]!.status.lot_offline).toMatchObject({ unshared: [own], ...bounds });
 });
 
 test("the current state channel serves the broadcast payload, null before a poll answered", async () => {
@@ -506,13 +551,17 @@ describe("the poll as the Deck builds it", () => {
   let status: () => Response | Promise<Response>;
   let conflicts: (body: Record<string, unknown>) => Response | Promise<Response>;
   let asked: unknown[] = [];
+  let statusBodies: unknown[] = [];
 
   beforeAll(() => {
     dir = mkdtempSync(join(tmpdir(), "sync-poll-"));
     stub = Bun.serve({
       port: 0,
       fetch: async (req) => {
-        if (new URL(req.url).pathname === "/roadmap/sync/status") return status();
+        if (new URL(req.url).pathname === "/roadmap/sync/status") {
+          statusBodies.push(await req.json());
+          return status();
+        }
         const body = (await req.json()) as Record<string, unknown>;
         asked.push(body.project_key);
         return conflicts(body);
@@ -551,6 +600,23 @@ describe("the poll as the Deck builds it", () => {
     await h.poll.poll();
     expect(h.sent).toMatchObject([["roadmap:sync", { status: { mode: "local", lot_blocked_facts: 1 }, conflicts: [] }]]);
     expect(h.sent).toHaveLength(1);
+  });
+
+  test("asks a replica for the journal counts of the open project", async () => {
+    status = () => Response.json({ mode: "replica" });
+    const h = deck();
+    statusBodies = [];
+    await h.poll.poll();
+    await h.poll.poll();
+    expect(statusBodies).toEqual([{}, { project_key: computeDeckProjectKey(dir) }]);
+  });
+
+  test("names the machine it runs on in what it sends", async () => {
+    status = () => Response.json({ mode: "local" });
+    const h = deck();
+    await h.poll.poll();
+    expect(hostLabel(hostname())).toBeString();
+    expect((h.sent[0]![1] as RoadmapSyncEvent).host).toBe(hostLabel(hostname())!);
   });
 
   test("bounds the status read by its own signal, so the default request deadline journals nothing", async () => {
@@ -695,6 +761,6 @@ describe("the poll as the Deck builds it", () => {
     await h.poll.poll();
     expect(h.log()).toContain("[roadmap] broker has no /roadmap/sync/status route");
     expect(h.journal).toEqual([]);
-    expect(h.sent).toEqual([["roadmap:sync", { status: { mode: "local" }, conflicts: [] }]]);
+    expect(h.sent).toEqual([["roadmap:sync", { status: { mode: "local" }, conflicts: [], host: hostLabel(hostname()) }]]);
   });
 });

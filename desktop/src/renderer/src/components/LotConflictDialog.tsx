@@ -21,7 +21,7 @@ import { useT, type TFn } from '../i18n'
 import { useLotDrafts } from '../lot-resolution-drafts'
 import { errorText, useDeck } from '../store'
 import { GLYPH_ACTIONS, GLYPH_BADGES } from './icons'
-import { CardRef, Change, LotTitle, Row, Snapshot, Waves, Wire, type Cards } from './lot-conflict-parts'
+import { CardRef, Change, LotTitle, Row, Snapshot, useDeckHost, Waves, Wire, type Cards } from './lot-conflict-parts'
 import { LotResolutionPanel, type LotDialogMoves } from './LotResolutionPanel'
 
 type Reading = { key: string } & ({ detail: LotConflictDetailRead } | { failure: string })
@@ -240,6 +240,7 @@ function ExecutionList({
   none: string
   unreadableEntries: string
 }): React.JSX.Element {
+  const host = useDeckHost(t)
   return (
     <>
       {view.truncated && (
@@ -253,7 +254,7 @@ function ExecutionList({
           {t(unreadableEntries)} <code>{view.unreadable}</code>
         </p>
       )}
-      {view.executions_total === 0 && view.unreadable === 0 && <p>{t(none)}</p>}
+      {view.executions_total === 0 && view.unreadable === 0 && <p>{t(none, { host })}</p>}
       {view.lots.map((own) => (
         <div key={own.lot_id}>
           <LotTitle t={t} name={lots.find((lot) => lot.lot_id === own.lot_id)?.name ?? null} lotId={own.lot_id} />
@@ -279,12 +280,13 @@ function Effects({
   lots: LotConflictLot[]
   cards: Cards
 }): React.JSX.Element {
+  const host = useDeckHost(t)
   return (
     <section className="rm-lc-effects">
       <h3>{t('roadmap.lotConflict.effects.title')}</h3>
       {view.kind === 'read' && (
         <p className="rm-lc-note">
-          {t(withOwn ? 'roadmap.lotConflict.effects.principalOnlyWithOwn' : 'roadmap.lotConflict.effects.principalOnly')}
+          {t(withOwn ? 'roadmap.lotConflict.effects.principalOnlyWithOwn' : 'roadmap.lotConflict.effects.principalOnly', { host })}
         </p>
       )}
       {view.kind !== 'read' ? (
@@ -316,14 +318,15 @@ function OwnEffects({
   cards: Cards
 }): React.JSX.Element {
   const view = effectsView(reading)
+  const host = useDeckHost(t)
   return (
     <section className="rm-lc-own">
       <h3>{t('roadmap.lotConflict.own.title')}</h3>
       {view.kind !== 'read' ? (
-        <p className="rm-lc-warn">{t(`roadmap.lotConflict.own.${view.kind}`)}</p>
+        <p className="rm-lc-warn">{t(`roadmap.lotConflict.own.${view.kind}`, { host })}</p>
       ) : (
         <>
-          <p className="rm-lc-note">{t('roadmap.lotConflict.own.note')}</p>
+          <p className="rm-lc-note">{t('roadmap.lotConflict.own.note', { host })}</p>
           <ExecutionList
             t={t}
             view={view}
@@ -410,10 +413,11 @@ function Detail({
   cards: Cards
   moves: LotDialogMoves
 }): React.JSX.Element {
+  const host = useDeckHost(t)
   if (detail.kind === 'read') {
     return <Conflict t={t} input={detail.input} effects={detail.effects} own={detail.own} cards={cards} moves={moves} />
   }
-  return <p className="rm-lc-state">{t(`roadmap.lotConflict.detail.${detail.kind}`)}</p>
+  return <p className="rm-lc-state">{t(`roadmap.lotConflict.detail.${detail.kind}`, { host })}</p>
 }
 
 function LotConflictDialog({
