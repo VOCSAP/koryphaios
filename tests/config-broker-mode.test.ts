@@ -86,6 +86,7 @@ const ENV_KEYS = [
   "APPDATA",
   "CLAUDE_PEERS_OFFLINE_REPLICA",
   "CLAUDE_PEERS_SERVE_REPLICAS",
+  "CLAUDE_PEERS_LOT_OFFLINE",
   "CLAUDE_PEERS_BROKER_URL",
   "CLAUDE_PEERS_BROKER_TOKEN",
   "CLAUDE_PEERS_DB",
@@ -225,6 +226,26 @@ test("loadConfig: a garbage env value falls back to the file value, not to a har
   process.env.CLAUDE_PEERS_OFFLINE_REPLICA = "banana";
   const cfg = await loadConfig(process.env);
   expect(cfg.offline_replica).toBe(true);
+});
+
+test("loadConfig: lot_offline is on only for a boolean true in the global file", async () => {
+  const read: boolean[] = [];
+  for (const content of [{}, { lot_offline: true }, { lot_offline: false }, { lot_offline: "true" }, { lot_offline: 1 }]) {
+    writeConfigFile(content);
+    read.push((await loadConfig(process.env)).lot_offline);
+  }
+  expect(read).toEqual([false, true, false, false, false]);
+});
+
+test("loadConfig: CLAUDE_PEERS_LOT_OFFLINE overrides the file both ways, and an unreadable value leaves the file's", async () => {
+  const cases = [[true, "0"], [false, "1"], [true, "banana"], [true, ""], [false, "banana"]] as const;
+  const read: boolean[] = [];
+  for (const [file, env] of cases) {
+    writeConfigFile({ lot_offline: file });
+    process.env.CLAUDE_PEERS_LOT_OFFLINE = env;
+    read.push((await loadConfig(process.env)).lot_offline);
+  }
+  expect(read).toEqual([false, true, true, true, false]);
 });
 
 // --- serve_replicas: the upstream ROLE, decided apart from holding a token ---

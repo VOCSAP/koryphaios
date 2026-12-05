@@ -77,6 +77,8 @@ export interface Config {
    * replicated from must not become one by having a token.
    */
   serve_replicas: boolean;
+  /** Offline lots opt-in: a principal serving replicas, or a replica, processes named lots offline. */
+  lot_offline: boolean;
   delegation_policy: DelegationPolicyState;
   warn_untracked_reply: WarnUntrackedReply;
 }
@@ -99,6 +101,7 @@ interface FileConfig extends BrokerConfigFile {
   default_group?: string;
   bind_host?: string;
   serve_replicas?: boolean;
+  lot_offline?: boolean;
   delegation_max_rearms?: unknown;
   delegation_lead_silence_sec?: unknown;
   delegation_max_deadline_sec?: unknown;
@@ -260,6 +263,7 @@ export async function loadConfig(env: NodeJS.ProcessEnv): Promise<Config> {
     env.CLAUDE_PEERS_SERVE_REPLICAS,
     fileCfg.serve_replicas === true
   );
+  const lot_offline = parseBooleanFlag(env.CLAUDE_PEERS_LOT_OFFLINE, fileCfg.lot_offline === true);
 
   return {
     port,
@@ -275,6 +279,7 @@ export async function loadConfig(env: NodeJS.ProcessEnv): Promise<Config> {
     bind_host,
     offline_replica,
     serve_replicas,
+    lot_offline,
     delegation_policy,
     warn_untracked_reply,
   };

@@ -5,7 +5,7 @@
 
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5399,6 +5399,46 @@ test(
 );
 
 test(
+  "a replica answers its lot list writable with offline lots on, and read only without them",
+  async () => {
+    const writable = async (broker: TestBroker) => (await post(broker, "/roadmap/lot/list", { project_key: PK })).writable;
+
+    expect([await writable(replica), await writable(plain)]).toEqual([true, false]);
+  },
+  SLOW
+);
+
+test(
+  "lot_offline in the global settings file alone turns offline lots on, on a principal serving replicas and on a replica",
+  async () => {
+    const dirs: string[] = [];
+    const brokers: TestBroker[] = [];
+    const startOn = async (content: Record<string, unknown>) => {
+      const dir = mkdtempSync(join(tmpdir(), "lot-settings-"));
+      dirs.push(dir);
+      mkdirSync(join(dir, "claude-peers"));
+      writeFileSync(join(dir, "claude-peers", "config.json"), JSON.stringify(content));
+      const broker = await startBroker({ APPDATA: dir, XDG_CONFIG_HOME: dir });
+      brokers.push(broker);
+      return broker;
+    };
+    try {
+      const principal = await startOn({ serve_replicas: true, lot_offline: true });
+      const filed = await startOn({ broker_url: "http://127.0.0.1:9", offline_replica: true, lot_offline: true });
+
+      const health = (await (await fetch(`${principal.url}/health`)).json()) as Answer;
+      const listed = await post(filed, "/roadmap/lot/list", { project_key: PK });
+
+      expect([health.lot_offline_protocol, listed.writable]).toEqual([1, true]);
+    } finally {
+      await Promise.all(brokers.map(stopBroker));
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+    }
+  },
+  SLOW
+);
+
+test(
   "with the flag off every lot gesture and the lot import stay refused, nothing written",
   async () => {
     forgetGestures();
@@ -6428,6 +6468,230 @@ test(
       sql(plain, "UPDATE roadmap_items SET sync_state = 'clean' WHERE id = ?", card);
     }
     expect(rows(plain, "SELECT COUNT(*) AS n FROM roadmap_lot_pending_resolutions")).toEqual([{ n: 0 }]);
+  },
+  SLOW
+);
+
+async function linkedReplica() {
+  const link = { cut: false, refused: 0, sent: [] as { path: string; body: string }[] };
+  const server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      const body = req.method === "POST" ? await req.text() : undefined;
+      if (link.cut) {
+        link.refused += 1;
+        return Response.json({ error: "cut off for a test" }, { status: 503 });
+      }
+      link.sent.push({ path: url.pathname, body: body ?? "" });
+      return fetch(`${upstream.url}${url.pathname}${url.search}`, {
+        method: req.method,
+        headers: { "content-type": "application/json", authorization: req.headers.get("authorization") ?? "" },
+        body,
+      });
+    },
+  });
+  const env = { ...replicaEnv(), CLAUDE_PEERS_BROKER_URL: `http://127.0.0.1:${server.port}`, CLAUDE_PEERS_LOT_OFFLINE: "1" };
+  const first = await startBroker(env).catch((error: unknown) => {
+    server.stop(true);
+    throw error;
+  });
+  let broker = first;
+  return {
+    link,
+    get broker() {
+      return broker;
+    },
+    /** Returns once two requests met the outage, so that no pass begun before it is still on its way. */
+    async cutOff() {
+      const seen = link.refused;
+      link.cut = true;
+      await until("two requests meet the outage", () => link.refused >= seen + 2);
+    },
+    reconnect() {
+      link.cut = false;
+    },
+    async restart() {
+      broker.proc.kill();
+      await reachedWithin(broker.proc.exited, "the killed replica exits before its restart");
+      broker = { ...(await startBroker({ ...env, CLAUDE_PEERS_DB: first.dbPath })), dbPath: first.dbPath };
+    },
+    async stop() {
+      try {
+        await reachedWithin(stopBroker(broker), "the replica of its own stops");
+        if (broker !== first) await reachedWithin(stopBroker(first), "the folder of its first process is removed");
+      } finally {
+        server.stop(true);
+      }
+    },
+  };
+}
+
+const gestureAt = async (at: TestBroker, route: string, body: Record<string, unknown>): Promise<Answer> =>
+  post(at, lotRoute(route), await signedGesture(at, route, body));
+
+const closeRunAt = async (at: TestBroker, lot: string, open: string[]) =>
+  post(
+    at,
+    "/roadmap/lot/execution/close",
+    await lotAuthored(at, "/roadmap/lot/execution/close", { project_key: PK, lot_id: lot, expected_epoch: 1, confirm_card_ids: open })
+  );
+
+const conflictAt = (at: TestBroker, lot: string): string | null =>
+  rows<{ conflict_id: string | null }>(at, "SELECT conflict_id FROM roadmap_lot_sync_state WHERE lot_id = ?", lot)[0]?.conflict_id ??
+  null;
+const lotNameAt = (at: TestBroker, lot: string) =>
+  rows<{ name: string }>(at, "SELECT name FROM roadmap_lots WHERE id = ?", lot)[0]?.name;
+const cardLotAt = (at: TestBroker, card: string) =>
+  rows<{ lot_id: string | null }>(at, "SELECT lot_id FROM roadmap_items WHERE id = ?", card)[0]?.lot_id;
+const openRunsAt = (at: TestBroker, lot: string) =>
+  rows(at, "SELECT execution_ref FROM roadmap_lot_executions WHERE lot_id = ? AND state <> 'closed'", lot);
+const unsharedAt = (at: TestBroker) => [
+  rows(at, "SELECT mutation_id FROM roadmap_queue_outbox ORDER BY seq"),
+  rows(at, "SELECT fact_id FROM roadmap_lot_facts WHERE written_here = 1 AND shared = 0 ORDER BY seq"),
+];
+const allShared = (at: TestBroker) => unsharedAt(at).every((list) => list.length === 0);
+
+test(
+  "a lot run on both sides of an outage keeps both runs, one decision settles it for good, and a replica back later gets a conflict of its own",
+  async () => {
+    const away = await linkedReplica();
+    const opened = [away];
+    try {
+      const late = await linkedReplica();
+      opened.push(late);
+      const lot = upstreamLot();
+      const a = await upstreamMember("run on both sides", lot, 1);
+      const b = await upstreamMember("run away alone", lot, 2);
+      const c = await upstreamMember("left waiting", lot, 3);
+      const [d, e] = [await upstreamCard("composed away"), await upstreamCard("composed at the office")];
+      for (const { broker } of [away, late]) {
+        await rankedOn(broker, lot, [a, b, c]);
+        await until("a replica adopts the base of the lot", () =>
+          rows<{ base: string | null }>(broker, "SELECT base FROM roadmap_lot_sync_state WHERE lot_id = ?", lot).some(
+            (row) => row.base !== null && (JSON.parse(row.base) as Answer).snapshot?.members.length === 3
+          )
+        );
+        await until("a replica holds the loose cards", () => [d, e].every((id) => holds(broker, "roadmap_items", "id", id)));
+      }
+      const awayWorld = { lot, cards: [a, b, c], ...(await leadOn(away.broker)) };
+      const officeWorld = { lot, cards: [a, b, c], ...(await leadOn(upstream)) };
+
+      await away.cutOff();
+      await late.cutOff();
+      const awayLot = (await gestureAt(away.broker, "create", { name: "made away" })).lot.id as string;
+      await gestureAt(away.broker, "move", { ids: [d], from: null, to: awayLot });
+      const officeLot = (await gestureAt(upstream, "create", { name: "made at the office" })).lot.id as string;
+      await gestureAt(upstream, "move", { ids: [e], from: null, to: officeLot });
+      await gestureAt(away.broker, "rename", { lot_id: lot, name: "named away" });
+      await gestureAt(upstream, "rename", { lot_id: lot, name: "named at the office" });
+      await gestureAt(late.broker, "rename", { lot_id: lot, name: "named late" });
+      for (const [at, world, ids, epoch] of [
+        [away.broker, awayWorld, [a], null],
+        [away.broker, awayWorld, [b], 1],
+        [upstream, officeWorld, [a], null],
+      ] as const) {
+        const sent = await sendCards(at, world, [...ids], epoch);
+        expect(sent.body.delivery, JSON.stringify(sent.body)).toBe("sent");
+      }
+      await closeRunAt(away.broker, lot, [a, b]);
+      await closeRunAt(upstream, lot, [a]);
+
+      // A status request turns the settlements still waiting into facts, so that the two readings compare.
+      await syncStatus(away.broker);
+      const kept = unsharedAt(away.broker);
+      expect(kept.map((list) => list.length > 0), "both journal entries and facts wait to be shared").toEqual([true, true]);
+      await away.restart();
+      await away.cutOff();
+      expect(unsharedAt(away.broker), "a restart keeps the journal and the facts not yet shared").toEqual(kept);
+
+      const workMessages = () =>
+        [
+          [upstream, officeWorld.lead.instance_token],
+          [away.broker, awayWorld.lead.instance_token],
+        ].map(([at, token]) => rows(at as TestBroker, "SELECT id FROM messages WHERE to_token = ? ORDER BY id", token as string));
+      const written = workMessages();
+      expect(written.map((list) => list.length), "each send wrote its lead one message").toEqual([1, 2]);
+
+      away.reconnect();
+      await until("the restarted replica shares its journal and its facts", () => allShared(away.broker));
+      await until("the lot is held in a conflict", () => conflictAt(away.broker, lot) !== null);
+      const held = conflictAt(away.broker, lot)!;
+      const detail = await principalDetail(held);
+      expect(detail.lot_ids, "the conflict is about this lot alone").toEqual([lot]);
+      expect(
+        (detail.effects.executions as Answer[])
+          .map((run) => [run.origin_broker_id as string, (run.sends as Answer[]).map((send) => send.card_id as string).sort()])
+          .sort(),
+        "the principal keeps both real sends of the card, one in each run"
+      ).toEqual([[upstreamBrokerId, [a]], [meta(away.broker, "broker_id")!, sortedIds(a, b)]].sort());
+      expect(
+        rows(
+          upstream,
+          "SELECT origin_broker_id FROM roadmap_lot_facts WHERE lot_id = ? AND kind = 'send' AND json_extract(payload, '$.card_id') = ?",
+          lot,
+          a
+        )
+          .map((row) => row.origin_broker_id as string)
+          .sort(),
+        "the principal stores a send of the card from each side"
+      ).toEqual(sortedIds(upstreamBrokerId, meta(away.broker, "broker_id")!));
+      await until(
+        "each side gets what the other composed",
+        () =>
+          cardLotAt(upstream, d) === awayLot &&
+          lotNameAt(upstream, awayLot) === "made away" &&
+          cardLotAt(away.broker, e) === officeLot &&
+          lotNameAt(away.broker, officeLot) === "made at the office"
+      );
+
+      await until("the summary of the conflict arrives", () => holds(away.broker, "roadmap_lot_upstream_conflicts", "conflict_id", held));
+      const decision = await decided(held, away.broker);
+      expect(await resolveAt(away.broker, decision)).toEqual(pendingAnswer(decision));
+      await until(
+        "the lot leaves its conflict as decided",
+        () => conflictAt(away.broker, lot) === null && lotNameAt(away.broker, lot) === "settled"
+      );
+      const decidedConflict = () =>
+        rows(upstream, "SELECT revision, resolution_id FROM roadmap_sync_conflicts WHERE conflict_id = ?", held);
+      const settled = decidedConflict();
+      expect(settled).toEqual([expect.objectContaining({ resolution_id: decision.resolution_id })]);
+
+      await until(
+        "nothing is left to share",
+        () => allShared(away.broker) && rows(away.broker, "SELECT 1 FROM roadmap_lot_pending_resolutions").length === 0
+      );
+      const facts = () => rows(upstream, "SELECT fact_id FROM roadmap_lot_facts WHERE lot_id = ? ORDER BY seq", lot);
+      const factsHeld = facts();
+      await away.cutOff();
+      const mark = away.link.sent.length;
+      away.reconnect();
+      await until(
+        "the replica passes again",
+        () => away.link.sent.slice(mark).filter((sent) => sent.path === "/roadmap/sync/pull").length >= 3
+      );
+      expect(
+        away.link.sent
+          .slice(mark)
+          .filter(({ path, body }) => path === QUEUE_DELTA || path === RELAY || (path === "/roadmap/sync/push" && body.includes('"facts"')))
+          .map((sent) => sent.path),
+        "back again, the replica sends nothing of its lot work a second time"
+      ).toEqual([]);
+
+      late.reconnect();
+      await until("the late replica sends its stale gesture", () => unsharedAt(late.broker)[0]!.length === 0);
+      expect(lotNameAt(upstream, lot), "the principal keeps the decided name over the stale one").toBe("settled");
+      await until("the late replica learns where its gesture went", () => conflictAt(late.broker, lot) !== null);
+      const own = conflictAt(late.broker, lot)!;
+      expect(own, "the stale gesture opens a conflict of its own").not.toBe(held);
+      expect(decidedConflict(), "the decided conflict stays decided").toEqual(settled);
+      expect((await principalDetail(own)).branches.length, "the new conflict holds the late gesture alone").toBe(1);
+      expect([upstream, away.broker, late.broker].flatMap((at) => openRunsAt(at, lot)), "no closed run comes back").toEqual([]);
+      expect(facts(), "no run and no send is added to the lot").toEqual(factsHeld);
+      expect(workMessages(), "no work message is written again").toEqual(written);
+    } finally {
+      await Promise.all(opened.map((replicaOfItsOwn) => replicaOfItsOwn.stop()));
+    }
   },
   SLOW
 );

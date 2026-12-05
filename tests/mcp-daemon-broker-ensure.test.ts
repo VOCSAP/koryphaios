@@ -344,6 +344,7 @@ describe("the environment of the spawned broker", () => {
           CLAUDE_PEERS_BROKER_URL: "http://upstream.example:7899",
           CLAUDE_PEERS_OFFLINE_REPLICA: "1",
           CLAUDE_PEERS_SERVE_REPLICAS: "1",
+          CLAUDE_PEERS_LOT_OFFLINE: "1",
           CLAUDE_PEERS_DELEGATION_MODE: "m",
           CLAUDE_PEERS_FORCE_GROUP: "elsewhere",
           CLAUDE_PEERS_DESK_SESSION: "tile",
@@ -366,6 +367,9 @@ describe("the environment of the spawned broker", () => {
     expect(Object.keys(env)).not.toContain("CLAUDE_PEERS_FORCE_GROUP");
     expect(Object.keys(env)).not.toContain("CLAUDE_PEERS_DESK_SESSION");
     expect(Object.keys(env)).not.toContain("UNRELATED");
+    expect(Object.keys(env), "offline lots are a setting of the shared broker, which no session hands over").not.toContain(
+      "CLAUDE_PEERS_LOT_OFFLINE"
+    );
     expect(r.spawns[0]).toMatchObject({ command: "/bin/bun", args: ["/code/broker.ts"] });
   });
 

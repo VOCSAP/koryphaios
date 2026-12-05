@@ -2391,6 +2391,61 @@ test("the Deck's gestures compose, order, rename and delete a named lot on a rea
   }
 });
 
+test("the Deck creates, fills and orders a named lot on a replica with offline lots", async () => {
+  const bearer = "lot-on-replica-bearer";
+  const replica = await startBroker(
+    {
+      CLAUDE_PEERS_BROKER_TOKEN: bearer,
+      CLAUDE_PEERS_BROKER_URL: "http://127.0.0.1:9",
+      CLAUDE_PEERS_OFFLINE_REPLICA: "1",
+      CLAUDE_PEERS_LOT_OFFLINE: "1",
+      CLAUDE_PEERS_SYNC_TICK_MS: "60000"
+    },
+    { trustedOperators: [deckOperator.publicKey] }
+  );
+  try {
+    const endpoint = { url: replica.url, token: bearer };
+    const project = "github.com/vocsap/lot-on-replica";
+    const group = { id: await groupId(bearer), hash: await sha256Hex(bearer) };
+    const journalled: string[] = [];
+    const gestures = createLotGestures({
+      open: () => ({ endpoint, projectKey: project, groupId: group.id, groupSecretHash: group.hash, run: null }),
+      lead: () => null,
+      dispatch: async () => ({ sent: false }),
+      resumed: () => {},
+      trace: () => {},
+      reportError: (message) => journalled.push(message)
+    });
+    const a = (await upsertRoadmap(endpoint, project, { title: "a" })).id;
+    const b = (await upsertRoadmap(endpoint, project, { title: "b" })).id;
+
+    const made = await gestures.create("offline release");
+    if (!made.ok) throw new Error(made.code);
+    expect(await gestures.move([a, b], null, made.lot.id)).toMatchObject({ ok: true });
+    const before = await gestures.state(made.lot.id);
+    if (!before.ok) throw new Error(before.code);
+    const ordered = await gestures.order(made.lot.id, [[b], [a]], before.state.queue_rev!);
+    if (!ordered.ok) throw new Error(ordered.code);
+    expect(ordered.items.map((i) => [i.id, i.queue]).sort()).toEqual(
+      [
+        [a, 2],
+        [b, 1]
+      ].sort()
+    );
+    expect(await gestures.list()).toMatchObject({ ok: true, writable: true, lots: [{ id: made.lot.id }] });
+
+    const db = openBrokerDb(replica.dbPath, { readonly: true });
+    try {
+      expect(db.query("SELECT version FROM roadmap_queue_outbox").all()).toEqual([{ version: 3 }]);
+    } finally {
+      db.close();
+    }
+    expect(journalled).toEqual([]);
+  } finally {
+    await stopBroker(replica);
+  }
+}, 30_000);
+
 const LOT_ROW = {
   id: "lot-1",
   project_key: "p",

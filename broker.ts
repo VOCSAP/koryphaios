@@ -18,7 +18,6 @@ import {
   operatorTrustFilePath,
   settingsFilePath,
   upstreamUrl,
-  parseBooleanFlag,
 } from "./shared/config.ts";
 import {
   BROKER_ID_REGEX,
@@ -670,11 +669,9 @@ const UPSTREAM_URL = upstreamUrl(config);
 // so a deployment never starts serving replicas by accident.
 const SERVE_REPLICAS = config.serve_replicas;
 /** Whether this upstream receives the facts of lots processed offline. Off unless asked for. */
-const LOT_OFFLINE_UPSTREAM =
-  BROKER_MODE !== "replica" && SERVE_REPLICAS && parseBooleanFlag(process.env.CLAUDE_PEERS_LOT_OFFLINE, false);
+const LOT_OFFLINE_UPSTREAM = BROKER_MODE !== "replica" && SERVE_REPLICAS && config.lot_offline;
 /** Whether this replica asks its upstream for what lots processed offline need. Off unless asked for. */
-const LOT_OFFLINE_REPLICA =
-  BROKER_MODE === "replica" && parseBooleanFlag(process.env.CLAUDE_PEERS_LOT_OFFLINE, false);
+const LOT_OFFLINE_REPLICA = BROKER_MODE === "replica" && config.lot_offline;
 // Cadence of the replication pass. Floored at 200 ms: a lower value would
 // spend the broker's time on round-trips rather than on serving its clients.
 const SYNC_TICK_MS = envDuration("CLAUDE_PEERS_SYNC_TICK_MS", {
@@ -9349,7 +9346,7 @@ function handleRoadmapLotList(
 ): RoadmapLotListResponse | LotRouteRefusal {
   const projectKey = typeof body.project_key === "string" ? body.project_key : "";
   if (!projectKey) return invalidLotRequest("project_key is required");
-  return { lots: shownRoadmapLots(projectKey), writable: BROKER_MODE !== "replica" };
+  return { lots: shownRoadmapLots(projectKey), writable: !replicaRefusesLotWrite() };
 }
 
 /**
