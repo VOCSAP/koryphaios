@@ -472,6 +472,30 @@ describe("RoadmapList", () => {
     expect(document.querySelector(".rm-detail-queue-hint")?.textContent).toBe("roadmap.lot.mobileHint");
   });
 
+  test("a mobile card row of a lot carries the status its upstream holds, as the Deck lane shows it", async () => {
+    cards = [card("lot-card", { lot_id: "L1" }), card("plain-card", {})];
+    Object.assign((window as unknown as { api: object }).api, {
+      roadmapLotList: () =>
+        Promise.resolve({
+          ok: true,
+          writable: true,
+          lots: [{ id: "L1", project_key: "p", name: "Release", created_by: "deck", created_at: "", closed_at: null, color: 2 }],
+        }),
+      roadmapLotState: (lotId: string) =>
+        Promise.resolve({
+          ok: true,
+          state: {
+            lot_id: lotId, closed_epoch: 0, execution: null, open_sends: [], queue: [], queue_rev: 1,
+            done_elsewhere: [{ card_id: "lot-card", status: "archived" }],
+          },
+        }),
+    });
+    await mount(RoadmapList);
+    const row = (id: string) => [...container.querySelectorAll<HTMLElement>(".mrm-card")].find((c) => c.textContent?.includes(id));
+    expect(row("lot-card")?.querySelector(".wf-elsewhere")?.textContent?.trim()).toBe("roadmap.lot.doneElsewhere.archived");
+    expect(row("plain-card")?.querySelector(".wf-elsewhere")).toBeNull();
+  });
+
   test("the mobile detail of a default card keeps Add live and shows no lot hint", async () => {
     cards = [card("plain-card", {})];
     await mount(RoadmapList);

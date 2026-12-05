@@ -9,8 +9,12 @@ mock.module("@shared/workflow", () => ({ ...workflow }));
 
 const {
   effectiveLotId,
+  lotBranchCount,
   lotBranchView,
   lotColorOf,
+  lotMobileNotices,
+  lotsToRead,
+  LOT_MOBILE_READ_CAP,
   lotExec,
   lotGates,
   lotLabels,
@@ -274,4 +278,47 @@ test.each<[string, string, string, RoadmapLotState["branches"]]>([
   ["an execution awaiting its facts beside confirmed ones", "awaiting", "awaiting", branches({ ...awaiting, confirmed: true })],
 ])("a lot with %s offers %s in the Deck and %s on a remote client", (_name, deck, remote, told) => {
   expect([lotBranchView(told, false), lotBranchView(told, true)] as string[]).toEqual([deck, remote]);
+});
+
+test("a branch chip counts the broker's totals, not the length of a list it cut", () => {
+  expect(lotBranchCount("truncated", branches({ foreign_total: 33 })), "a cut foreign list").toBe(33);
+  expect(lotBranchCount("remote", branches({ foreign_total: 4 })), "foreign executions").toBe(4);
+  expect(lotBranchCount("awaiting", branches({ ...awaiting, awaiting_total: 7, foreign_total: 2 })), "awaiting executions").toBe(7);
+});
+
+function listCard(id: string, lotId: string | null): RoadmapItem {
+  return { id, title: id, status: "planned", lot_id: lotId } as unknown as RoadmapItem;
+}
+
+test("the phone reads the open lots holding a card of the list and those a conflict names, in the lot list's order", () => {
+  const lots = [lot("A"), lot("B"), lot("C", { closed_at: "2026-12-01T00:00:00.000Z", color: null }), lot("D"), lot("E")];
+  const read = lotsToRead(lots, [listCard("c1", "B"), listCard("c2", "C"), listCard("c3", null)], ["E", "C"]);
+  expect(read, "a closed lot is never read, even with a card or a conflict").toEqual({ ids: ["B", "E"], more: 0 });
+});
+
+test("past the cap the phone reads the first lots and counts the rest for the Deck", () => {
+  const lots = Array.from({ length: LOT_MOBILE_READ_CAP + 3 }, (_, i) => lot(`L${i}`));
+  const read = lotsToRead(lots, lots.map((l) => listCard(`c-${l.id}`, l.id)), []);
+  expect(read.ids).toEqual(lots.slice(0, LOT_MOBILE_READ_CAP).map((l) => l.id));
+  expect(read.more).toBe(3);
+});
+
+function lotState(over: Partial<RoadmapLotState>): RoadmapLotState {
+  return { lot_id: "L", closed_epoch: 0, execution: null, open_sends: [], queue: [], queue_rev: 1, ...over };
+}
+
+test("a quiet lot and a lot still loading tell nothing; branches, cards done elsewhere and a failed read are told", () => {
+  const reads = new Map([
+    ["quiet", lotState({ branches: branches({ confirmed: true }), done_elsewhere: [] })],
+    ["branched", lotState({ branches: branches() })],
+    ["finished", lotState({ done_elsewhere: [{ card_id: "c9", status: "archived" }] })],
+    ["failed", "unreadable" as const],
+  ]);
+  const notices = lotMobileNotices(["quiet", "loading", "branched", "finished", "failed"], reads, true);
+  expect(notices.map((n) => [n.lotId, n.read, n.view])).toEqual([
+    ["branched", "ok", "remote"],
+    ["finished", "ok", "none"],
+    ["failed", "unreadable", "none"],
+  ]);
+  expect(notices[1]!.doneElsewhere).toEqual([{ card_id: "c9", status: "archived" }]);
 });

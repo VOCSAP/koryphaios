@@ -5,7 +5,6 @@ import type {
   LotGestureResult,
   RoadmapItem,
   RoadmapLot,
-  RoadmapLotDoneElsewhere,
   RoadmapLotForeignBranch,
   RoadmapLotOpenSend,
   RoadmapLotState
@@ -35,10 +34,10 @@ import {
   lotWavesWithout,
   namedLotOf,
   openLots,
-  type LotBranchView,
   type LotExec
 } from '../lot-lane'
 import { useDeckHost } from './lot-conflict-parts'
+import { branchEntryText, ElsewhereChip, LotBranchChip, LotDot } from './LotChips'
 
 type Toast = ReturnType<typeof useDeck.getState>['showToast']
 
@@ -84,45 +83,11 @@ async function removeFromNamedLot(queue: QueueSource, item: RoadmapItem, lotId: 
   return window.api.roadmapLotOrder(lotId, waves, state.queue_rev)
 }
 
-function LotDot({ color }: { color: number | null }): React.JSX.Element {
-  return color === null ? (
-    <span className="wf-lot-dot is-empty" />
-  ) : (
-    <span className="wf-lot-dot" style={{ '--lot-color': `var(--lot-${color})` } as React.CSSProperties} />
-  )
-}
-
 const EXEC_CHIP: Record<Exclude<LotExec, 'none'>, { label: string; hint: string }> = {
   here: { label: 'roadmap.lot.state.here', hint: 'roadmap.lot.state.hereHint' },
   elsewhere: { label: 'roadmap.lot.state.elsewhere', hint: 'roadmap.lot.state.elsewhereHint' },
   other: { label: 'roadmap.lot.state.other', hint: 'roadmap.lot.state.otherHint' },
   interrupted: { label: 'roadmap.lot.state.interrupted', hint: 'roadmap.lot.state.interruptedHint' }
-}
-
-const BRANCH_CHIP: Record<Exclude<LotBranchView, 'none'>, { label: string; hint: string }> = {
-  quarantined: { label: 'roadmap.lot.branches.quarantined', hint: 'roadmap.lot.refused.lot_quarantined' },
-  awaiting: { label: 'roadmap.lot.branches.awaiting', hint: 'roadmap.lot.branches.awaitingHint' },
-  confirm: { label: 'roadmap.lot.branches.unconfirmed', hint: 'roadmap.lot.branches.unconfirmedHint' },
-  truncated: { label: 'roadmap.lot.branches.truncated', hint: 'roadmap.lot.branches.truncatedHint' },
-  remote: { label: 'roadmap.lot.branches.inDeck', hint: 'roadmap.lot.branches.unconfirmedHint' }
-}
-
-const ELSEWHERE_CHIP: Record<
-  RoadmapLotDoneElsewhere['status'],
-  { className: string; glyph: React.JSX.Element; label: string; hint: string }
-> = {
-  done: {
-    className: 'rm-badge wf-elsewhere rm-badge-status-done',
-    glyph: GLYPH_BADGES.checkboxOn,
-    label: 'roadmap.lot.doneElsewhere.done',
-    hint: 'roadmap.lot.doneElsewhere.doneHint'
-  },
-  archived: {
-    className: 'rm-badge wf-elsewhere',
-    glyph: GLYPH_BADGES.archive,
-    label: 'roadmap.lot.doneElsewhere.archived',
-    hint: 'roadmap.lot.doneElsewhere.archivedHint'
-  }
 }
 
 type NameDialog = { mode: 'create' | 'rename'; name: string }
@@ -525,14 +490,7 @@ export function useLotLane({
           {exec === 'interrupted' && GLYPH_BADGES.warning} {t(EXEC_CHIP[exec].label)}
         </span>
       )}
-      {branches && branchView !== 'none' && (
-        <span className="rm-badge wf-lot-state is-interrupted" title={t(BRANCH_CHIP[branchView].hint)}>
-          {GLYPH_BADGES.warning}{' '}
-          {t(BRANCH_CHIP[branchView].label, {
-            count: branchView === 'awaiting' ? branches.awaiting_total : branches.foreign_total
-          })}
-        </span>
-      )}
+      {branches && branchView !== 'none' && <LotBranchChip view={branchView} branches={branches} t={t} />}
       {branches && branchView === 'confirm' && (
         <button
           className="btn btn-sm"
@@ -583,13 +541,7 @@ export function useLotLane({
 
   const elsewhereBadge = (cardId: string): React.ReactNode => {
     const status = state?.done_elsewhere?.find((c) => c.card_id === cardId)?.status
-    if (!status) return null
-    const chip = ELSEWHERE_CHIP[status]
-    return (
-      <span className={chip.className} title={t(chip.hint)}>
-        {chip.glyph} {t(chip.label)}
-      </span>
-    )
+    return status ? <ElsewhereChip status={status} t={t} /> : null
   }
 
   const sends = named ? (state?.open_sends ?? []) : []
@@ -746,12 +698,7 @@ export function useLotLane({
         <ConfirmDialog
           title={t('roadmap.lot.branches.title')}
           message={t('roadmap.lot.branches.message')}
-          details={branchDialog.foreign.map((f) => {
-            const named = { execution: f.execution_ref, origin: f.origin_broker_id.slice(0, 8) }
-            return f.started_at === undefined
-              ? t('roadmap.lot.branches.entry', named)
-              : t('roadmap.lot.branches.entryStarted', { ...named, date: f.started_at })
-          })}
+          details={branchDialog.foreign.map((f) => branchEntryText(t, f))}
           monoDetails
           confirmLabel={t('roadmap.lot.branches.confirm')}
           tone="neutral"

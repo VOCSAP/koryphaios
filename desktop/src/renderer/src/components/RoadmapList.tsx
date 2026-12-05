@@ -12,6 +12,9 @@ import { DEFAULT_HOLD_GESTURE, HoldGesture } from '@shared/hold-gesture'
 import { buildAppendToQueue, isRoadmapLocked } from '@shared/workflow'
 import { namedLotOf } from '../lot-lane'
 import { LotConflictEntry } from './LotConflictDialog'
+import { doneElsewhereByCard, LotMobileNotices, useLotMobileReads } from './LotMobileNotices'
+import { ElsewhereChip } from './LotChips'
+import type { RoadmapLotDoneElsewhere } from '@shared/types'
 
 // One column at a time, full-width cards, moves through an action sheet, plus a
 // floating basket: long-press seizes a card into a thumbnail tray docked above
@@ -39,6 +42,7 @@ function RoadmapCard({
   onSeize,
   onDetach,
   onOptions,
+  elsewhere,
   t
 }: {
   item: RoadmapItem
@@ -46,6 +50,8 @@ function RoadmapCard({
   onSeize: () => void
   onDetach: () => void
   onOptions: () => void
+  /** Done or archived upstream while still open here, as its lot's state tells. */
+  elsewhere: RoadmapLotDoneElsewhere['status'] | undefined
   t: (key: string) => string
 }): React.JSX.Element {
   const ref = useRef<HTMLDivElement>(null)
@@ -173,6 +179,7 @@ function RoadmapCard({
       </div>
       <div className="mrm-card-meta">
         <span className={`mrm-prio mrm-prio-${item.priority}`}>{t(`roadmap.priority.${item.priority}`)}</span>
+        {elsewhere && <ElsewhereChip status={elsewhere} t={t} />}
         {item.tags.slice(0, 3).map((tag) => (
           <span key={tag} className="mrm-tag">
             {tag}
@@ -196,6 +203,8 @@ export function RoadmapList(): React.JSX.Element {
   // mobile), so `queue.all` always mirrors the full unfiltered list -- kept
   // as `items` below to minimise the diff against every existing lookup.
   const items = queue.all
+  const lotReads = useLotMobileReads(items)
+  const elsewhere = doneElsewhereByCard(lotReads)
   const setShowArchived = setIncludeArchived
   const [tab, setTab] = useState<RoadmapStatus | 'archived'>('planned')
   // Mutation failures (upsert/stop/queue/assign/archive) are view-local: the
@@ -339,6 +348,7 @@ export function RoadmapList(): React.JSX.Element {
         </button>
       </div>
       <LotConflictEntry items={items} />
+      <LotMobileNotices data={lotReads} items={items} />
       {error && <div className="mrm-error">{error}</div>}
       <div className="mrm-list">
         {inTab.length === 0 && <div className="mrm-empty">{t('mobile.roadmapEmpty')}</div>}
@@ -351,6 +361,7 @@ export function RoadmapList(): React.JSX.Element {
             onSeize={() => undefined}
             onDetach={() => detach(item)}
             onOptions={() => setSheetItem(item)}
+            elsewhere={elsewhere.get(item.id)}
           />
         ))}
       </div>

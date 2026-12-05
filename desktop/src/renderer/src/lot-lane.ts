@@ -7,6 +7,7 @@ import type {
   RoadmapItem,
   RoadmapLot,
   RoadmapLotBranches,
+  RoadmapLotDoneElsewhere,
   RoadmapLotOpenSend,
   RoadmapLotState,
   RoadmapSyncStatus
@@ -106,6 +107,81 @@ export function lotBranchView(branches: RoadmapLotBranches | undefined, remote: 
   if (branches.confirmed || branches.foreign_total === 0) return 'none'
   if (branches.foreign_total > branches.foreign.length) return 'truncated'
   return remote ? 'remote' : 'confirm'
+}
+
+/** Locale keys of the branch chip, one table for the Deck lane and the phone. */
+export const BRANCH_CHIP: Record<Exclude<LotBranchView, 'none'>, { label: string; hint: string }> = {
+  quarantined: { label: 'roadmap.lot.branches.quarantined', hint: 'roadmap.lot.refused.lot_quarantined' },
+  awaiting: { label: 'roadmap.lot.branches.awaiting', hint: 'roadmap.lot.branches.awaitingHint' },
+  confirm: { label: 'roadmap.lot.branches.unconfirmed', hint: 'roadmap.lot.branches.unconfirmedHint' },
+  truncated: { label: 'roadmap.lot.branches.truncated', hint: 'roadmap.lot.branches.truncatedHint' },
+  remote: { label: 'roadmap.lot.branches.inDeck', hint: 'roadmap.lot.branches.unconfirmedHint' }
+}
+
+/** The count a branch chip tells: the broker's totals, never the length of a list it may have cut. */
+export function lotBranchCount(view: Exclude<LotBranchView, 'none'>, branches: RoadmapLotBranches): number {
+  return view === 'awaiting' ? branches.awaiting_total : branches.foreign_total
+}
+
+/** The phone reads at most this many lots; past it, the rest is left to the Deck. */
+export const LOT_MOBILE_READ_CAP = 8
+
+/**
+ * The open lots the phone reads, in the lot list's order: those holding a card
+ * of the shown list, and those an open conflict names. `more` counts the ones
+ * the cap leaves out.
+ */
+export function lotsToRead(
+  lots: readonly RoadmapLot[],
+  items: readonly RoadmapItem[],
+  conflictLotIds: readonly string[]
+): { ids: string[]; more: number } {
+  const withCard = new Set<string>()
+  for (const item of items) {
+    const lot = namedLotOf(item)
+    if (lot !== null) withCard.add(lot)
+  }
+  const named = new Set(conflictLotIds)
+  const relevant = openLots(lots)
+    .map((l) => l.id)
+    .filter((id) => withCard.has(id) || named.has(id))
+  return { ids: relevant.slice(0, LOT_MOBILE_READ_CAP), more: Math.max(0, relevant.length - LOT_MOBILE_READ_CAP) }
+}
+
+export type LotMobileRead = RoadmapLotState | 'unreadable'
+
+export interface LotMobileNotice {
+  lotId: string
+  read: 'ok' | 'unreadable'
+  view: LotBranchView
+  branches: RoadmapLotBranches | undefined
+  doneElsewhere: RoadmapLotDoneElsewhere[]
+}
+
+/**
+ * The lots the phone has something to tell of, in the order read: a lot whose
+ * read failed is told as unreadable, never as quiet; a lot still loading and a
+ * quiet one are left out.
+ */
+export function lotMobileNotices(
+  ids: readonly string[],
+  reads: ReadonlyMap<string, LotMobileRead>,
+  remote: boolean
+): LotMobileNotice[] {
+  const notices: LotMobileNotice[] = []
+  for (const lotId of ids) {
+    const read = reads.get(lotId)
+    if (read === undefined) continue
+    if (read === 'unreadable') {
+      notices.push({ lotId, read: 'unreadable', view: 'none', branches: undefined, doneElsewhere: [] })
+      continue
+    }
+    const view = lotBranchView(read.branches, remote)
+    const doneElsewhere = read.done_elsewhere ?? []
+    if (view === 'none' && doneElsewhere.length === 0) continue
+    notices.push({ lotId, read: 'ok', view, branches: read.branches, doneElsewhere })
+  }
+  return notices
 }
 
 /**
