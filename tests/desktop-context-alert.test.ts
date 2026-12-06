@@ -8,7 +8,7 @@ import {
   type ContextCriticalNotice,
 } from "../desktop/src/main/context-alert.ts";
 import type { SendAnnounceParams } from "../desktop/src/main/broker-client.ts";
-import { DEFAULT_CONTEXT_THRESHOLDS } from "../desktop/src/shared/context-thresholds.ts";
+import { DEFAULT_CONTEXT_THRESHOLDS, type ContextThresholds } from "../desktop/src/shared/context-thresholds.ts";
 import type { SessionRuntime } from "../desktop/src/shared/types.ts";
 import { reachedWithin } from "./_bounded-await.ts";
 
@@ -42,14 +42,14 @@ function runtime(tile: Tile): SessionRuntime {
 }
 
 function world(...tiles: Tile[]) {
-  const state = { tiles, tools: new Set(["lead", "lead2", "supervisor"]), answer: async (): Promise<{ sent: number }> => ({ sent: 1 }) };
+  const state = { tiles, thresholds: { ...DEFAULT_CONTEXT_THRESHOLDS } as ContextThresholds, tools: new Set(["lead", "lead2", "supervisor"]), answer: async (): Promise<{ sent: number }> => ({ sent: 1 }) };
   const sent: SendAnnounceParams[] = [];
   const notices: ContextCriticalNotice[] = [];
   const refusals: unknown[] = [];
   const journal: string[] = [];
   const host: ContextAlertHost = {
     sessions: { list: () => state.tiles.map(runtime), hasDeckLeadTools: (id) => state.tools.has(id) },
-    thresholds: () => ({ ...DEFAULT_CONTEXT_THRESHOLDS }),
+    thresholds: () => ({ ...state.thresholds }),
     scope: () => ({ groupId: "group-1", secret: "secret-1" }),
     endpoint: () => ({ url: "http://127.0.0.1:1", token: null }),
     sendAnnounce: async (params) => {
@@ -147,15 +147,84 @@ describe("when it is told", () => {
     expect(await w.measure(690_000)).toEqual([]);
   });
 
-  test("a measure under warn re-arms; an unknown count does not, nor a drop that stays above warn", async () => {
+  test("a measure under warn re-arms every band; an unknown count re-arms none", async () => {
     const w = world(lead(), dev(720_000));
     await w.watcher.tick();
     expect(await w.measure(null)).toEqual([]);
     expect(await w.measure(720_000), "unknown, then the same count").toEqual([]);
     expect(await w.measure(450_000)).toEqual([]);
-    expect(await w.measure(720_000), "dropped above warn, then back").toEqual([]);
+    expect(bandsOf(await w.measure(720_000)), "dropped to warn, then back").toEqual(["Context alert (high)"]);
     expect(await w.measure(30_000)).toEqual([]);
     expect(bandsOf(await w.measure(720_000))).toEqual(["Context alert (high)"]);
+  });
+
+  test("a band re-arms when the count falls under its own threshold, and the bands below stay told", async () => {
+    const w = world(lead(), dev(100_000));
+    w.state.thresholds = { warn: 50_000, high: 70_000, critical: 80_000 };
+    expect(bandsOf(await w.measure(100_000))).toEqual(["Critical context alert"]);
+    expect(await w.measure(55_000), "back to warn: high and critical are armed, nothing is told").toEqual([]);
+    expect(bandsOf(await w.measure(75_000))).toEqual(["Context alert (high)"]);
+    expect(await w.measure(71_000), "inside high").toEqual([]);
+    expect(await w.measure(79_999), "still inside high").toEqual([]);
+    expect(bandsOf(await w.measure(100_000))).toEqual(["Critical context alert"]);
+  });
+
+  test("a small window that caps warn under the count of a fresh tile still re-arms its bands", async () => {
+    const w = world(lead(), dev(90_000, { window: 100_000 }));
+    expect(bandsOf(await w.measure(90_000))).toEqual(["Critical context alert"]);
+    expect(await w.measure(45_000)).toEqual([]);
+    expect(bandsOf(await w.measure(90_000))).toEqual(["Critical context alert"]);
+  });
+
+  test("the bands of one subject re-arm without touching another subject's", async () => {
+    const w = world(lead(), dev(100_000), dev(100_000, { id: "dev2", peerId: "peer-dev2" }));
+    w.state.thresholds = { warn: 50_000, high: 70_000, critical: 80_000 };
+    await w.watcher.tick();
+    expect(w.sent).toHaveLength(2);
+    expect(await w.measure(55_000)).toEqual([]);
+    expect(bandsOf(await w.measure(100_000))).toEqual(["Critical context alert"]);
+    expect(w.sent).toHaveLength(3);
+  });
+
+  test("a return under high, then a climb, tells high again and restarts the reminder from there", async () => {
+    const w = world(lead(), dev(75_000));
+    w.state.thresholds = { warn: 50_000, high: 70_000, critical: 400_000 };
+    expect(bandsOf(await w.measure(75_000))).toEqual(["Context alert (high)"]);
+    expect(await w.measure(60_000)).toEqual([]);
+    expect(bandsOf(await w.measure(72_000))).toEqual(["Context alert (high)"]);
+    expect(await w.measure(121_999)).toEqual([]);
+    expect(bandsOf(await w.measure(122_000))).toEqual(["Context reminder (high)"]);
+  });
+
+  test("falling from critical to high restarts the reminder from the count it fell to", async () => {
+    const w = world(lead(), dev(450_000));
+    w.state.thresholds = { warn: 50_000, high: 70_000, critical: 400_000 };
+    expect(bandsOf(await w.measure(450_000))).toEqual(["Critical context alert"]);
+    expect(await w.measure(75_000)).toEqual([]);
+    expect(await w.measure(124_999)).toEqual([]);
+    expect(bandsOf(await w.measure(125_000))).toEqual(["Context reminder (high)"]);
+  });
+
+  test("a fall measured while the subject has no peer id re-arms its bands", async () => {
+    const w = world(lead(), dev(100_000));
+    w.state.thresholds = { warn: 50_000, high: 70_000, critical: 80_000 };
+    expect(bandsOf(await w.measure(100_000))).toEqual(["Critical context alert"]);
+    w.state.tiles = w.state.tiles.map((t) => (t.id === "dev" ? { ...t, peerId: null, tokens: 55_000 } : t));
+    await w.watcher.tick();
+    w.state.tiles = w.state.tiles.map((t) => (t.id === "dev" ? { ...t, peerId: "peer-dev" } : t));
+    expect(bandsOf(await w.measure(100_000))).toEqual(["Critical context alert"]);
+  });
+
+  test("a critical alert that was refused leaves the reminder to start from the count of the return to high", async () => {
+    const w = world(lead(), dev(75_000));
+    w.state.thresholds = { warn: 50_000, high: 70_000, critical: 400_000 };
+    expect(bandsOf(await w.measure(75_000))).toEqual(["Context alert (high)"]);
+    w.state.answer = async () => ({ sent: 0 });
+    await w.measure(450_000);
+    w.state.answer = async () => ({ sent: 1 });
+    expect(await w.measure(100_000)).toEqual([]);
+    expect(await w.measure(149_999)).toEqual([]);
+    expect(bandsOf(await w.measure(150_000))).toEqual(["Context reminder (high)"]);
   });
 
   test("a rotation of the subject's peer id tells nothing again", async () => {
@@ -285,6 +354,19 @@ describe("delivery", () => {
     expect(await w.measure(412_000)).toHaveLength(1);
   });
 
+  test("a delivery landing after the count fell to a lower band does not stand for the band it left", async () => {
+    const w = world(lead(), dev(100_000));
+    w.state.thresholds = { warn: 50_000, high: 70_000, critical: 80_000 };
+    let release!: (answer: { sent: number }) => void;
+    w.state.answer = () => new Promise((resolve) => (release = resolve));
+    const first = w.watcher.tick();
+    w.state.answer = async () => ({ sent: 1 });
+    expect(await w.measure(55_000)).toEqual([]);
+    release({ sent: 1 });
+    await first;
+    expect(bandsOf(await w.measure(75_000))).toEqual(["Context alert (high)"]);
+  });
+
   test("each lead is told once, and the one a send failed for is the only one told again", async () => {
     const w = world(lead(), lead("lead2"), dev(412_000));
     let calls = 0;
@@ -357,6 +439,32 @@ describe("at critical", () => {
     await w.measure(1_000);
     await w.measure(870_000);
     expect(w.notices).toHaveLength(2);
+  });
+
+  test("the operator is told again at critical once the count has fallen to a lower band", async () => {
+    const w = world(lead(), dev(100_000));
+    w.state.thresholds = { warn: 50_000, high: 70_000, critical: 80_000 };
+    await w.measure(100_000);
+    expect(w.notices).toHaveLength(1);
+    await w.measure(90_000);
+    expect(w.notices, "still at critical").toHaveLength(1);
+    await w.measure(55_000);
+    await w.measure(100_000);
+    expect(w.notices, "back to warn, then critical again").toHaveLength(2);
+    await w.measure(75_000);
+    await w.measure(100_000);
+    expect(w.notices, "back to high, then critical again").toHaveLength(3);
+  });
+
+  test("the fall of one subject leaves the operator told for another still at critical", async () => {
+    const w = world(lead(), dev(100_000), dev(100_000, { id: "dev2", peerId: "peer-dev2" }));
+    w.state.thresholds = { warn: 50_000, high: 70_000, critical: 80_000 };
+    await w.watcher.tick();
+    expect(w.notices).toHaveLength(2);
+    await w.measure(55_000);
+    expect(w.notices, "dev fell, dev2 stayed").toHaveLength(2);
+    await w.measure(100_000);
+    expect(w.notices.map((n) => n.tileId)).toEqual(["dev", "dev2", "dev"]);
   });
 
   test("below critical the lead judges and the operator is left alone", async () => {

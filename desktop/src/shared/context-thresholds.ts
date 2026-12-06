@@ -12,7 +12,6 @@ export const DEFAULT_CONTEXT_THRESHOLDS: Readonly<ContextThresholds> = Object.fr
   critical: 850_000
 })
 
-/** A fresh session, system prompt and tools included, stays well under it. */
 export const CONTEXT_THRESHOLD_MIN = 50_000
 export const CONTEXT_THRESHOLD_MAX = 1_000_000
 export const CONTEXT_THRESHOLD_STEP = 10_000

@@ -37,6 +37,16 @@ interface Told {
   tokens: number
 }
 
+interface Heard {
+  band: ContextBand
+  tokens: number
+  peers: Map<string, Told>
+}
+
+function capped(record: Told, now: Heard, fell = false): Told {
+  return RANK[record.band] > RANK[now.band] || (fell && record.band === now.band) ? { band: now.band, tokens: now.tokens } : record
+}
+
 /** The peer ids that can act on an alert: the live team leads among the tiles holding the lead tools, else their supervisors. */
 function recipientsOf(able: readonly SessionRuntime[]): string[] {
   const targets = joinAnnounceTargets('lead', able)
@@ -70,7 +80,7 @@ function alertText(alert: {
 
 export function createContextAlertWatcher(host: ContextAlertHost): { tick: () => Promise<void>; remembered: () => number } {
   // Subject tile, then recipient peer id, to what that peer was last told. A tile id outlives its peer ids.
-  const told = new Map<string, Map<string, Told>>()
+  const told = new Map<string, Heard>()
   const operatorTold = new Set<string>()
   const sending = new Set<string>()
   const failing = new Set<string>()
@@ -84,11 +94,11 @@ export function createContextAlertWatcher(host: ContextAlertHost): { tick: () =>
 
   /** What a peer heard follows its lead tile to the next peer id. */
   const follow = (able: readonly SessionRuntime[]): void => {
-    for (const heard of told.values()) {
-      const before = new Map(heard)
+    for (const { peers } of told.values()) {
+      const before = new Map(peers)
       for (const { id, peerId } of able) {
         const record = before.get(leadPeers.get(id) ?? '')
-        if (peerId && record && !heard.has(peerId)) heard.set(peerId, record)
+        if (peerId && record && !peers.has(peerId)) peers.set(peerId, record)
       }
     }
     for (const { id, peerId } of able) if (peerId) leadPeers.set(id, peerId)
@@ -98,14 +108,14 @@ export function createContextAlertWatcher(host: ContextAlertHost): { tick: () =>
     for (const id of [...told.keys(), ...operatorTold]) if (!open.has(id)) forget(id)
     for (const id of leadPeers.keys()) if (!open.has(id)) leadPeers.delete(id)
     const carried = new Set(leadPeers.values())
-    for (const heard of told.values()) for (const peer of heard.keys()) if (!carried.has(peer)) heard.delete(peer)
+    for (const { peers } of told.values()) for (const peer of peers.keys()) if (!carried.has(peer)) peers.delete(peer)
     for (const pair of failing) {
       const cut = pair.indexOf(' ')
       if (!open.has(pair.slice(0, cut)) || !carried.has(pair.slice(cut + 1))) failing.delete(pair)
     }
   }
 
-  const deliver = async (pair: string, heard: Map<string, Told>, record: Told, toPeerId: string, text: string): Promise<void> => {
+  const deliver = async (pair: string, heard: Heard, record: Told, toPeerId: string, text: string): Promise<void> => {
     sending.add(pair)
     try {
       const { groupId, secret } = host.scope()
@@ -113,7 +123,7 @@ export function createContextAlertWatcher(host: ContextAlertHost): { tick: () =>
       const { sent } = await host.sendAnnounce({ groupId, secret, text, toPeerId }, deps)
       if (sent < 1) throw new Error(`the announce to ${toPeerId} reached no peer`)
       // A map dropped meanwhile was re-armed: this delivery says nothing of the new climb.
-      heard.set(toPeerId, record)
+      heard.peers.set(toPeerId, capped(record, heard))
       failing.delete(pair)
       host.journal(`context ${record.band} alert (${record.tokens} tokens) told to ${toPeerId}`)
     } catch (error) {
@@ -143,16 +153,21 @@ export function createContextAlertWatcher(host: ContextAlertHost): { tick: () =>
         forget(subject.id)
         continue
       }
-      if (band === 'critical' && !operatorTold.has(subject.id)) {
+      if (band !== 'critical') operatorTold.delete(subject.id)
+      else if (!operatorTold.has(subject.id)) {
         operatorTold.add(subject.id)
         host.notifyOperator({ tileId: subject.id, tileName: subject.name, tokens })
       }
       const peerId = subject.peerId
-      if (!peerId) continue
-      const heard = told.get(subject.id) ?? new Map<string, Told>()
+      const heard = told.get(subject.id) ?? { band, tokens, peers: new Map<string, Told>() }
+      const fell = RANK[heard.band] > RANK[band]
+      heard.band = band
+      heard.tokens = tokens
       told.set(subject.id, heard)
+      for (const [to, prior] of heard.peers) heard.peers.set(to, capped(prior, heard, fell))
+      if (!peerId) continue
       for (const to of recipients) {
-        const prior = heard.get(to)
+        const prior = heard.peers.get(to)
         const crossed = !prior || RANK[band] > RANK[prior.band]
         const reminder =
           !crossed && band === 'high' && prior!.band === 'high' && tokens >= prior!.tokens + CONTEXT_ALERT_REMINDER_TOKENS
@@ -175,7 +190,7 @@ export function createContextAlertWatcher(host: ContextAlertHost): { tick: () =>
   }
 
   const remembered = (): number =>
-    [...told.values()].reduce((sum, heard) => sum + 1 + heard.size, operatorTold.size + failing.size + leadPeers.size)
+    [...told.values()].reduce((sum, heard) => sum + 1 + heard.peers.size, operatorTold.size + failing.size + leadPeers.size)
 
   return { tick, remembered }
 }
