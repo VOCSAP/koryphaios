@@ -1,5 +1,6 @@
 // Which lot gestures the Workflow lane offers in each execution state, and how
 // the picker tells two lots of the same name apart.
+import { lotWhen } from "../desktop/src/renderer/src/lot-when.ts";
 import { expect, mock, test } from "bun:test";
 import type { RoadmapItem, RoadmapLot, RoadmapLotState } from "../desktop/src/shared/types";
 import * as workflow from "../desktop/src/shared/workflow.ts";
@@ -204,9 +205,9 @@ test("two open lots of the same name get a date suffix, a unique name none, a cl
       lot("c", { name: "Solo" }),
       lot("d", { name: "Solo", closed_at: "2026-11-28T00:00:00Z", color: null }),
     ],
-    "en-GB",
+    "ja-JP",
   );
-  expect(labels.get("a")?.suffix).not.toBeNull();
+  expect(labels.get("a")?.suffix).toMatch(/^11月\d{1,2}日$/);
   expect(labels.get("a")?.suffix).not.toBe(labels.get("b")?.suffix);
   expect(labels.get("c")?.suffix).toBeNull();
   expect(labels.has("d")).toBe(false);
@@ -215,12 +216,13 @@ test("two open lots of the same name get a date suffix, a unique name none, a cl
 test("two homonyms created the same day are told apart by the time", () => {
   const labels = lotLabels(
     [
-      lot("a", { name: "X", created_at: "2026-11-27T08:00:00.000Z" }),
-      lot("b", { name: "X", created_at: "2026-11-27T15:30:00.000Z" }),
+      lot("a", { name: "X", created_at: "2026-11-27T12:00:00.000Z" }),
+      lot("b", { name: "X", created_at: "2026-11-27T12:30:00.000Z" }),
     ],
-    "en-GB",
+    "ja-JP",
   );
   expect(labels.get("a")?.suffix).not.toBe(labels.get("b")?.suffix);
+  expect(labels.get("a")?.suffix).toMatch(/^11月\d{1,2}日\D*\d{2}:\d{2}$/);
 });
 
 // Mutation: dropping the `closed_at === null` check paints a closed lot's cards.
@@ -321,4 +323,10 @@ test("a quiet lot and a lot still loading tell nothing; branches, cards done els
     ["failed", "unreadable", "none"],
   ]);
   expect(notices[1]!.doneElsewhere).toEqual([{ card_id: "c9", status: "archived" }]);
+});
+
+test("a lot instant reads as a day and a time, not as the ISO text", () => {
+  const said = lotWhen("2026-12-05T00:12:00.000Z", "en-GB");
+  expect([said.includes("T00:12"), said.includes("5 Dec"), said.includes("00:12")]).toEqual([false, true, true]);
+  expect(lotWhen("not a date", "en-GB")).toBe("not a date");
 });

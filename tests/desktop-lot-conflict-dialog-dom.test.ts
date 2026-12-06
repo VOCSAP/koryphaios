@@ -25,6 +25,7 @@ const { act, React, createRoot, create } = await import("../desktop/tests-suppor
 
 interface FakeDeckState {
   dict: Record<string, string>;
+  config: { locale: string } | null;
   roadmapSync: RoadmapSyncEvent;
 }
 
@@ -37,6 +38,7 @@ const MUTATION = "mutation-fedcba9876543210fedcba9876543210";
 const ORIGIN = "origin-broker-00112233445566778899aabbccddeeff";
 const KNOWN_CARD = "ca4d0001-aaaa-bbbb-cccc-dddddddddddd";
 const UNKNOWN_CARD = "ca4d0002-aaaa-bbbb-cccc-dddddddddddd";
+const FOREIGN_LOCALE = "ja-JP";
 
 function sync(
   list: [string, number][],
@@ -64,7 +66,7 @@ function sync(
   } as unknown as RoadmapSyncEvent;
 }
 
-const fakeUseDeck = create<FakeDeckState>(() => ({ dict: {}, roadmapSync: sync([]) }));
+const fakeUseDeck = create<FakeDeckState>(() => ({ dict: {}, config: null, roadmapSync: sync([]) }));
 
 mockStore({
   useDeck: fakeUseDeck,
@@ -167,7 +169,7 @@ beforeEach(() => {
   calls = [];
   reported = [];
   answer = async (id) => read(id);
-  fakeUseDeck.setState({ dict: {}, roadmapSync: sync([[A, 1]]) });
+  fakeUseDeck.setState({ dict: {}, config: null, roadmapSync: sync([[A, 1]]) });
   (window as unknown as { api: unknown }).api = {
     roadmapLotConflict: (id: string) => {
       calls.push(id);
@@ -575,13 +577,14 @@ test("a send tells its claim and settlement, and an observation without an insta
         }),
       ]),
     );
+  fakeUseDeck.setState({ config: { locale: FOREIGN_LOCALE } });
   await openDialog();
   const [first, second] = [...container.querySelectorAll(".rm-lc-execution")].map((el) => el.textContent ?? "");
   expect(first).toContain("roadmap.lotConflict.effects.claimed roadmap.lotConflict.effects.unsettled");
   expect(first).toContain("roadmap.lotConflict.effects.fact.send #7 roadmap.lotConflict.effects.noDate");
   expect(first).toContain(`roadmap.lotConflict.effects.originBroker${ORIGIN}`);
   expect(second).toContain("roadmap.lotConflict.effects.unclaimed roadmap.lotConflict.effects.settled");
-  expect(second).toContain("roadmap.lotConflict.effects.fact.interrupt #9 2026-09-02T10:00:00.000Z");
+  expect(second).toMatch(/roadmap\.lotConflict\.effects\.fact\.interrupt #9 9月\d{1,2}日\D*\d{2}:\d{2}/);
   expect(second).toContain("roadmap.lotConflict.effects.controllerpeer-controller");
   expect(second).toContain("roadmap.lotConflict.effects.relayedByrelay-broker");
   expect(second).toContain("roadmap.lotConflict.effects.state.interrupted (roadmap.lotConflict.effects.interrupt.controller-silent)");
@@ -599,6 +602,76 @@ test("each branch carries its own reasons against adoption", async () => {
   expect(first).not.toContain("roadmap.lotConflict.branch.notAdoptable");
   expect(second).toContain("roadmap.lotConflict.proposal.touches_default_queue");
   expect(second).toContain("roadmap.lotConflict.refusal.branch_not_replayable");
+});
+
+const choiceText = (value: string): string =>
+  container.querySelector(`input[value="${value}"]`)?.closest(".rm-lc-choice")?.textContent ?? "";
+
+const choiceList = (): string[] =>
+  [...container.querySelectorAll(".rm-lc-choices > li")].map((li) => {
+    const radio = li.querySelector("input");
+    return radio ? radio.value : [...li.querySelectorAll(".rm-lc-row")].map((row) => row.textContent ?? "").join(" | ");
+  });
+
+const FACT: LotConflictBranch = { kind: "fact", fingerprint: "f".repeat(64), origin_broker_id: ORIGIN };
+const NAME_LINE = "proposed train 10717171roadmap.lotConflict.kind.name";
+
+test("a branch is numbered where it is told and where it is adopted", async () => {
+  answer = async (id) => read(id, { branches: [mutationBranch(), FACT, mutationBranch({ mutation_id: "other" })] });
+  await openDialog();
+  const heads = [...container.querySelectorAll(".rm-lc-branch > h4")].map((el) => el.textContent ?? "");
+  expect(heads.map((head, i) => head.endsWith(`#${i + 1}`))).toEqual([true, true, true]);
+  expect([0, 1, 2].map((i) => choiceText(`adopt:${i}`).includes(`roadmap.lotConflict.resolve.adopt #${i + 1}`))).toEqual([
+    true,
+    true,
+    true,
+  ]);
+});
+
+test("the lines of a change stand once under the choices of a mutation branch, and none under a fact branch", async () => {
+  answer = async (id) => read(id, { branches: [mutationBranch(), FACT, mutationBranch({ mutation_id: "other" })] });
+  await openDialog();
+  expect(choiceList()).toEqual(["keep", "adopt:0", NAME_LINE, "adopt:1", "adopt:2", NAME_LINE]);
+});
+
+test("a branch that offers adopting and a new lot tells its lines once, after both", async () => {
+  const shut = snapshot({ closed_at: "2026-09-03T11:00:00.000Z", color: null, members: [] });
+  answer = async (id) =>
+    read(id, { branches: [mutationBranch()], current: [{ lot_id: LOT, upstream_rev: 5, queue_rev: 1, snapshot: shut, purged: null }] });
+  await openDialog();
+  expect(choiceList()).toEqual(["keep", "adopt:0", "new_lot:0", NAME_LINE]);
+});
+
+test("a line says, lot by lot, which kinds of change the branch holds, and does not tell the change itself", async () => {
+  const SECOND = "20717171-aaaa-bbbb-cccc-dddddddddddd";
+  const whole = mutationBranch({
+    lots: [
+      {
+        lot_id: LOT,
+        base: { kind: "known", upstream_rev: 4, snapshot: snapshot() },
+        proposed: snapshot({ name: "renamed\u202e", color: 5, closed_at: "2026-09-03T11:00:00.000Z", members: [KNOWN_CARD], waves: [] }),
+      },
+      { lot_id: SECOND, base: { kind: "new" }, proposed: snapshot({ name: "second lot" }) },
+    ],
+  });
+  answer = async (id) => read(id, { branches: [whole] });
+  await openDialog();
+  const kind = (name: string): string => `roadmap.lotConflict.kind.${name}`;
+  expect(choiceList()).toEqual([
+    "keep",
+    "adopt:0",
+    `renamed<U+202E> 10717171${["name", "color", "closure", "left", "waves"].map(kind).join(", ")} | second lot 20717171${kind("new")}`,
+  ]);
+  expect(container.querySelector(".rm-lc-kinds")?.textContent).not.toContain("roadmap.lotConflict.field.name");
+});
+
+test("a lot the change leaves as the base had it is told as no change", async () => {
+  const same = mutationBranch({
+    lots: [{ lot_id: LOT, base: { kind: "known", upstream_rev: 4, snapshot: snapshot() }, proposed: snapshot() }],
+  });
+  answer = async (id) => read(id, { branches: [same] });
+  await openDialog();
+  expect(choiceList()).toEqual(["keep", "adopt:0", "release train 10717171roadmap.lotConflict.kind.none"]);
 });
 
 const FAMILIES: Record<string, string[]> = {
@@ -638,6 +711,7 @@ const FAMILIES: Record<string, string[]> = {
   "effects.state": ["running", "interrupted", "closed"],
   "effects.interrupt": ["run-ended", "controller-gone", "controller-silent"],
   "effects.fact": ["start", "send", "settle", "claim", "interrupt", "close"],
+  kind: ["name", "color", "closure", "joined", "left", "waves", "new", "unknown", "none"],
 };
 
 test("every sentence the dialog picks from a value is worded", () => {
@@ -662,4 +736,25 @@ test("one Escape closes the dialog and reaches no other layer", async () => {
   } finally {
     window.removeEventListener("keydown", other);
   }
+});
+
+test("a purge, a closure and a waiting fact read as local dates, and a text that is no date is shown as it came", async () => {
+  const closed = "2026-09-03T11:00:00.000Z";
+  const waited = "2026-09-04T12:00:00.000Z";
+  answer = async (id) =>
+    ({
+      ...read(id, {
+        current: [
+          { lot_id: LOT, upstream_rev: 5, queue_rev: 1, snapshot: snapshot({ closed_at: closed }), purged: { closed_at: "never\u202e" } },
+        ],
+      }),
+      own: effects([execution({ last_fact: { kind: "send", seq: 3, received_at: waited } })]),
+    }) as LotConflictDetailRead;
+  fakeUseDeck.setState({ config: { locale: FOREIGN_LOCALE } });
+  await openDialog();
+  const shown = container.textContent ?? "";
+  expect(shown).toMatch(/roadmap\.lotConflict\.field\.closure9月\d{1,2}日\D*\d{2}:\d{2}/);
+  expect(shown).toMatch(/roadmap\.lotConflict\.own\.lastFactroadmap\.lotConflict\.effects\.fact\.send 9月\d{1,2}日\D*\d{2}:\d{2}/);
+  expect(shown).toContain("roadmap.lotConflict.principal.purged never<U+202E>");
+  expect([shown.includes(closed), shown.includes(waited)]).toEqual([false, false]);
 });

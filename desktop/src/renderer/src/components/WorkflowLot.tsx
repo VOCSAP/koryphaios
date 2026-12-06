@@ -698,7 +698,7 @@ export function useLotLane({
         <ConfirmDialog
           title={t('roadmap.lot.branches.title')}
           message={t('roadmap.lot.branches.message')}
-          details={branchDialog.foreign.map((f) => branchEntryText(t, f))}
+          details={branchDialog.foreign.map((f) => branchEntryText(t, f, locale))}
           monoDetails
           confirmLabel={t('roadmap.lot.branches.confirm')}
           tone="neutral"

@@ -2,6 +2,7 @@
 // may attempt in each execution state, how two lots of the same name are told
 // apart, and which locale key a refusal reads. No React, no window.api.
 
+import { lotWhen } from './lot-when'
 import type {
   LotGestureCode,
   RoadmapItem,
@@ -204,15 +205,7 @@ export function lotLabels(
       continue
     }
     const sameDay = open.some((o) => o.id !== l.id && o.name === l.name && day(o) === day(l))
-    const suffix = sameDay
-      ? new Date(l.created_at).toLocaleString(locale, {
-          day: 'numeric',
-          month: 'short',
-          hour: '2-digit',
-          minute: '2-digit'
-        })
-      : day(l)
-    out.set(l.id, { name: l.name, suffix })
+    out.set(l.id, { name: l.name, suffix: sameDay ? lotWhen(l.created_at, locale) : day(l) })
   }
   return out
 }

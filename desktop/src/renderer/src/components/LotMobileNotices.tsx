@@ -120,6 +120,7 @@ export function LotMobileNotices({
 }): React.JSX.Element | null {
   const t = useT()
   const remote = useDeck((s) => s.remote)
+  const locale = useDeck((s) => s.config?.locale) || undefined
   const [openLot, setOpenLot] = useState<string | null>(null)
   const notices = lotMobileNotices(data.ids, data.reads, remote)
   if (!data.listFailed && notices.length === 0 && data.more === 0) return null
@@ -166,7 +167,7 @@ export function LotMobileNotices({
               <ul className="mrm-lot-list">
                 {shown.branches.foreign.map((f) => (
                   <li key={f.execution_ref} className="mrm-lot-entry">
-                    {branchEntryText(t, f)}
+                    {branchEntryText(t, f, locale)}
                   </li>
                 ))}
               </ul>

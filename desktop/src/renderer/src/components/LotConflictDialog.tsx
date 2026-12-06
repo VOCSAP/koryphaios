@@ -21,7 +21,19 @@ import { useT, type TFn } from '../i18n'
 import { useLotDrafts } from '../lot-resolution-drafts'
 import { errorText, useDeck } from '../store'
 import { GLYPH_ACTIONS, GLYPH_BADGES } from './icons'
-import { CardRef, Change, LotTitle, Row, Snapshot, useDeckHost, Waves, Wire, type Cards } from './lot-conflict-parts'
+import {
+  BranchNumber,
+  CardRef,
+  Change,
+  LotTitle,
+  Row,
+  Snapshot,
+  useDeckHost,
+  Waves,
+  When,
+  Wire,
+  type Cards
+} from './lot-conflict-parts'
 import { LotResolutionPanel, type LotDialogMoves } from './LotResolutionPanel'
 
 type Reading = { key: string } & ({ detail: LotConflictDetailRead } | { failure: string })
@@ -37,7 +49,7 @@ function Lot({ t, lot, cards }: { t: TFn; lot: LotConflictLot; cards: Cards }): 
       <h5>{t('roadmap.lotConflict.principal.title')}</h5>
       {lot.purged && (
         <p className="rm-lc-warn">
-          {t('roadmap.lotConflict.principal.purged')} <Wire value={lot.purged.closed_at} />
+          {t('roadmap.lotConflict.principal.purged')} <When at={lot.purged.closed_at} />
         </p>
       )}
       {lot.principal ? (
@@ -57,12 +69,14 @@ const sameBase = (one: LotConflictBase | null, other: LotConflictBase | null): b
 function Branch({
   t,
   branch,
+  number,
   choice,
   lots,
   cards
 }: {
   t: TFn
   branch: LotConflictBranchView
+  number: number
   choice: LotAdoptChoice
   lots: LotConflictLot[]
   cards: Cards
@@ -71,7 +85,9 @@ function Branch({
     <section className="rm-lc-branch">
       {branch.kind === 'fact' ? (
         <>
-          <h4>{t('roadmap.lotConflict.branch.fact')}</h4>
+          <h4>
+            {t('roadmap.lotConflict.branch.fact')} <BranchNumber n={number} />
+          </h4>
           <Row label={t('roadmap.lotConflict.branch.fingerprint')}>
             <Wire value={branch.fingerprint} />
           </Row>
@@ -85,7 +101,9 @@ function Branch({
         </>
       ) : (
         <>
-          <h4>{t('roadmap.lotConflict.branch.mutation')}</h4>
+          <h4>
+            {t('roadmap.lotConflict.branch.mutation')} <BranchNumber n={number} />
+          </h4>
           <Row label={t('roadmap.lotConflict.branch.replica')}>
             <Wire value={branch.replica_id} />
           </Row>
@@ -183,7 +201,7 @@ function Execution({ t, execution, cards }: ExecutionProps): React.JSX.Element {
       </ul>
       <Row label={t('roadmap.lotConflict.effects.lastSeen')}>
         {t(`roadmap.lotConflict.effects.fact.${last_fact.kind}`)} <code>#{last_fact.seq}</code>{' '}
-        {last_fact.received_at === null ? t('roadmap.lotConflict.effects.noDate') : <Wire value={last_fact.received_at} />}
+        {last_fact.received_at === null ? t('roadmap.lotConflict.effects.noDate') : <When at={last_fact.received_at} />}
       </Row>
     </div>
   )
@@ -217,7 +235,7 @@ function WaitingExecution({ t, execution, cards }: ExecutionProps): React.JSX.El
       </ul>
       <Row label={t('roadmap.lotConflict.own.lastFact')}>
         {t(`roadmap.lotConflict.effects.fact.${last_fact.kind}`)}{' '}
-        {last_fact.received_at === null ? t('roadmap.lotConflict.effects.noDate') : <Wire value={last_fact.received_at} />}
+        {last_fact.received_at === null ? t('roadmap.lotConflict.effects.noDate') : <When at={last_fact.received_at} />}
       </Row>
     </div>
   )
@@ -393,7 +411,7 @@ function Conflict({
       ))}
       <h3>{t('roadmap.lotConflict.branches')}</h3>
       {model.branches.map((branch, index) => (
-        <Branch key={index} t={t} branch={branch} choice={adopt[index]!} lots={model.lots} cards={cards} />
+        <Branch key={index} t={t} branch={branch} number={index + 1} choice={adopt[index]!} lots={model.lots} cards={cards} />
       ))}
       <Effects t={t} view={model.effects} withOwn={own !== undefined} lots={model.lots} cards={cards} />
       {own && <OwnEffects t={t} reading={own} lots={model.lots} cards={cards} />}

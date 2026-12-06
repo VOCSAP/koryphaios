@@ -1,6 +1,7 @@
 import type { RoadmapLotBranches, RoadmapLotDoneElsewhere, RoadmapLotForeignBranch } from '@shared/types'
 import { GLYPH_BADGES } from './icons'
 import { BRANCH_CHIP, lotBranchCount, type LotBranchView } from '../lot-lane'
+import { lotWhen } from '../lot-when'
 
 type T = (key: string, params?: Record<string, string | number>) => string
 
@@ -62,9 +63,9 @@ export function ElsewhereChip({
 }
 
 /** One foreign execution as the operator reads it: the broker that declares it, never trusted, and its declared start when it has one. */
-export function branchEntryText(t: T, f: RoadmapLotForeignBranch): string {
+export function branchEntryText(t: T, f: RoadmapLotForeignBranch, locale: string | undefined): string {
   const named = { execution: f.execution_ref, origin: f.origin_broker_id.slice(0, 8) }
   return f.started_at === undefined
     ? t('roadmap.lot.branches.entry', named)
-    : t('roadmap.lot.branches.entryStarted', { ...named, date: f.started_at })
+    : t('roadmap.lot.branches.entryStarted', { ...named, date: lotWhen(f.started_at, locale) })
 }

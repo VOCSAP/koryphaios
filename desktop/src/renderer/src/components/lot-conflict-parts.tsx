@@ -3,6 +3,7 @@ import type { LotChange, LotConflictSnapshot } from '../../../shared/roadmap-lot
 // Every string of a conflict comes from another broker or an agent: what it hides is shown.
 import { revealFormatChars as reveal } from '../../../../../shared/text'
 import type { TFn } from '../i18n'
+import { lotWhen } from '../lot-when'
 import { useDeck } from '../store'
 
 export type Cards = readonly RoadmapItem[]
@@ -61,8 +62,13 @@ export function Waves({ t, waves, cards }: { t: TFn; waves: LotConflictSnapshot[
   )
 }
 
+export function When({ at }: { at: string }): React.JSX.Element {
+  const locale = useDeck((s) => s.config?.locale) || undefined
+  return <span>{reveal(lotWhen(at, locale))}</span>
+}
+
 export function Closure({ t, at }: { t: TFn; at: string | null }): React.JSX.Element {
-  return at === null ? <span>{t('roadmap.lotConflict.openLot')}</span> : <Wire value={at} />
+  return at === null ? <span>{t('roadmap.lotConflict.openLot')}</span> : <When at={at} />
 }
 
 export function Snapshot({ t, snapshot, cards }: { t: TFn; snapshot: LotConflictSnapshot; cards: Cards }): React.JSX.Element {
@@ -120,6 +126,24 @@ export function Change({ t, change, cards }: { t: TFn; change: LotChange; cards:
       {waves_changed && <p>{t('roadmap.lotConflict.change.waves')}</p>}
     </div>
   )
+}
+
+export type LotChangeKind = 'name' | 'color' | 'closure' | 'joined' | 'left' | 'waves' | 'new' | 'unknown' | 'none'
+
+export function changeKinds(change: LotChange): LotChangeKind[] {
+  if (change === 'new' || change === 'unknown') return [change]
+  const kinds: LotChangeKind[] = []
+  if (change.name) kinds.push('name')
+  if (change.color) kinds.push('color')
+  if (change.closed_at) kinds.push('closure')
+  if (change.joined.length > 0) kinds.push('joined')
+  if (change.left.length > 0) kinds.push('left')
+  if (change.waves_changed) kinds.push('waves')
+  return kinds.length === 0 ? ['none'] : kinds
+}
+
+export function BranchNumber({ n }: { n: number }): React.JSX.Element {
+  return <Wire value={`#${n}`} />
 }
 
 export function LotTitle({ t, name, lotId }: { t: TFn; name: string | null; lotId: string }): React.JSX.Element {

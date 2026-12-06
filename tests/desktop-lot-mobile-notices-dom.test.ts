@@ -18,6 +18,7 @@ const { act, React, createRoot, create } = await import("../desktop/tests-suppor
 
 interface FakeDeckState {
   dict: Record<string, string>;
+  config: { locale: string } | null;
   remote: boolean;
   roadmapSync: { status: { mode: string; lot_offline?: unknown }; conflicts: never[] };
 }
@@ -35,6 +36,7 @@ const WORDS: Record<string, string> = {
 
 const fakeUseDeck = create<FakeDeckState>(() => ({
   dict: WORDS,
+  config: null,
   remote: true,
   roadmapSync: { status: { mode: "replica" }, conflicts: [] },
 }));
@@ -80,7 +82,7 @@ beforeEach(() => {
   confirmCalls = [];
   listCalls = 0;
   stateImpl = (lotId) => Promise.resolve({ ok: true, state: lotState(lotId) });
-  fakeUseDeck.setState({ dict: WORDS, remote: true, roadmapSync: { status: { mode: "replica" }, conflicts: [] } });
+  fakeUseDeck.setState({ dict: WORDS, config: null, remote: true, roadmapSync: { status: { mode: "replica" }, conflicts: [] } });
   (window as unknown as { api: object }).api = {
     roadmapLotList: () => {
       listCalls++;
@@ -146,13 +148,13 @@ test("an unconfirmed branch reads 'confirm in the Deck' on the phone, and nothin
 });
 
 test("each branch names the broker that declares it, with its declared start only when it has one", async () => {
+  fakeUseDeck.setState({ config: { locale: "ja-JP" } });
   stateImpl = (lotId) => Promise.resolve({ ok: true, state: lotState(lotId, { branches: UNCONFIRMED }) });
   await mount();
   const sheet = await openRow();
-  expect([...sheet.querySelectorAll(".mrm-lot-entry")].map(text)).toEqual([
-    "run-a by brokerAA since 2026-12-04T08:00:00.000Z",
-    "run-b by brokerBB",
-  ]);
+  const entries = [...sheet.querySelectorAll(".mrm-lot-entry")].map(text);
+  expect(entries[0]).toMatch(/^run-a by brokerAA since 12月\d{1,2}日\D*\d{2}:\d{2}$/);
+  expect(entries.slice(1)).toEqual(["run-b by brokerBB"]);
 });
 
 test("a lot whose state read is refused is told as unreadable, never as quiet", async () => {

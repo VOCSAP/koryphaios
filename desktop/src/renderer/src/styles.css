@@ -4076,6 +4076,10 @@ svg.glyph {
   margin-left: 22px;
 }
 
+.rm-lc-kinds {
+  margin: 0 0 6px 22px;
+}
+
 .rm-lc-actions {
   display: flex;
   justify-content: flex-end;

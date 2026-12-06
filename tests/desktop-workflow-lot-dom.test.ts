@@ -24,7 +24,7 @@ const { act, React, createRoot, create } = await import("../desktop/tests-suppor
 
 interface FakeDeckState {
   dict: Record<string, string>;
-  config: null;
+  config: { locale: string } | null;
   remote: boolean;
   toasts: [string, string | undefined, unknown][];
   showToast(key: string, variant?: string, opts?: unknown): boolean;
@@ -215,7 +215,7 @@ beforeEach(() => {
   };
   defaults.length = 0;
   onCommit = null;
-  fakeUseDeck.setState({ toasts: [], dict: {}, remote: false, roadmapSync: { status: { mode: "local" } } });
+  fakeUseDeck.setState({ toasts: [], dict: {}, config: null, remote: false, roadmapSync: { status: { mode: "local" } } });
   installApi();
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -741,25 +741,33 @@ test.each<[string, Record<string, string>, string]>([
   expect(toastKeys()).toEqual(["roadmap.lot.branches.confirmed"]);
 });
 
-test.each<[string, Record<string, string>, string[]]>([
-  [
-    "English",
-    en,
-    ["run-dated, declared by broker foreign-, declared start 2026-12-04T21:30:00.000Z", "run-undated, declared by broker foreign-"],
-  ],
-  [
-    "French",
-    fr,
-    ["run-dated, origine déclarée : broker foreign-, début déclaré : 2026-12-04T21:30:00.000Z", "run-undated, origine déclarée : broker foreign-"],
-  ],
-])("in %s the dialog shows a declared start in the text the broker told, and an undated branch without one", async (_name, dict, lines) => {
+test.each<[string, Record<string, string>, RegExp, string]>([
+  ["English", en, /^run-dated, declared by broker foreign-, declared start 12月\d{1,2}日\D*\d{2}:\d{2}$/, "run-undated, declared by broker foreign-"],
+  ["French", fr, /^run-dated, origine déclarée : broker foreign-, début déclaré : 12月\d{1,2}日\D*\d{2}:\d{2}$/, "run-undated, origine déclarée : broker foreign-"],
+])("in %s the dialog shows a declared start as a date of the configured locale, and an undated branch without one", async (_name, dict, dated, undated) => {
   const foreign = [
-    { execution_ref: "run-dated", origin_broker_id: "foreign-broker-01", started_at: "2026-12-04T21:30:00.000Z" },
+    { execution_ref: "run-dated", origin_broker_id: "foreign-broker-01", started_at: "2026-12-04T12:00:00.000Z" },
     { execution_ref: "run-undated", origin_broker_id: "foreign-broker-01" },
   ];
+  fakeUseDeck.setState({ config: { locale: "ja-JP" } });
   await openBranchLot(dict, branches({ foreign, foreign_total: 2 }));
   await click(buttonWith(dict["roadmap.lot.branches.confirm"]!, headActions()));
-  expect([...dialog()!.querySelectorAll("li")].map((li) => li.textContent)).toEqual(lines);
+  const lines = [...dialog()!.querySelectorAll("li")].map((li) => li.textContent ?? "");
+  expect(lines[0]).toMatch(dated);
+  expect(lines.slice(1)).toEqual([undated]);
+});
+
+test("two lots of one name opened the same day are told apart by a time of the configured locale", async () => {
+  fakeUseDeck.setState({ config: { locale: "ja-JP" } });
+  fake.lots = [
+    lot("L1", { name: "Sprint", created_at: "2026-11-27T12:00:00.000Z" }),
+    lot("L2", { name: "Sprint", created_at: "2026-11-27T12:30:00.000Z" }),
+  ];
+  await mount();
+  await click(container.querySelector(".wf-lot-trigger"));
+  const suffixes = [...container.querySelectorAll(".wf-lot-suffix")].map((el) => el.textContent ?? "");
+  expect(suffixes.length).toBeGreaterThan(1);
+  expect(suffixes.map((said) => /^11月\d{1,2}日\D*\d{2}:\d{2}$/.test(said))).toEqual(suffixes.map(() => true));
 });
 
 test("the dialog writes each signed reference whole, so two sharing a long prefix read apart", async () => {

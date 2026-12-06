@@ -21,7 +21,7 @@ import {
   type LotDraftResult
 } from '../lot-resolution-drafts'
 import { errorText, useDeck } from '../store'
-import { CardList, Change, LotTitle, Row, Snapshot, Waves, Wire, type Cards } from './lot-conflict-parts'
+import { BranchNumber, CardList, Change, changeKinds, LotTitle, Row, Snapshot, Waves, Wire, type Cards } from './lot-conflict-parts'
 import { ProposeToDeck, ReceivedProposal, useLotProposals, type ShownProposal } from './lot-proposals'
 
 export interface LotDialogMoves {
@@ -110,6 +110,12 @@ function OptionName({ t, option, model }: { t: TFn; option: Option; model: LotCo
   return (
     <>
       {t(option.label)}
+      {option.branch !== null && (
+        <>
+          {' '}
+          <BranchNumber n={option.branch + 1} />
+        </>
+      )}
       {branch?.kind === 'mutation' && (
         <>
           {' '}
@@ -123,6 +129,33 @@ function OptionName({ t, option, model }: { t: TFn; option: Option; model: LotCo
         </>
       )}
     </>
+  )
+}
+
+function BranchKinds({
+  t,
+  branch,
+  model
+}: {
+  t: TFn
+  branch: LotConflictModel['branches'][number]
+  model: LotConflictModel
+}): React.JSX.Element | null {
+  if (branch.kind !== 'mutation') return null
+  return (
+    <li className="rm-lc-kinds">
+      {branch.lots.map((own) => {
+        const name = own.proposed?.name ?? model.lots.find((lot) => lot.lot_id === own.lot_id)?.name ?? null
+        const label = `${name === null ? t('roadmap.lotConflict.unnamed') : reveal(name)} ${own.lot_id.slice(0, 8)}`
+        return (
+          <Row key={own.lot_id} label={label}>
+            {changeKinds(own.change)
+              .map((kind) => t(`roadmap.lotConflict.kind.${kind}`))
+              .join(', ')}
+          </Row>
+        )
+      })}
+    </li>
   )
 }
 
@@ -413,16 +446,20 @@ export function LotResolutionPanel({
         />
       )}
       <ul className="rm-lc-choices">
-        {all.map((option) => (
-          <Choice
-            key={option.value}
-            t={t}
-            option={option}
-            model={model}
-            checked={option === picked}
-            locked={locked}
-            onPick={() => choose(model.conflict_id, option.choice)}
-          />
+        {all.map((option, index) => (
+          <Fragment key={option.value}>
+            <Choice
+              t={t}
+              option={option}
+              model={model}
+              checked={option === picked}
+              locked={locked}
+              onPick={() => choose(model.conflict_id, option.choice)}
+            />
+            {option.branch !== null && all[index + 1]?.branch !== option.branch && (
+              <BranchKinds t={t} branch={model.branches[option.branch]!} model={model} />
+            )}
+          </Fragment>
         ))}
       </ul>
       {remote ? (

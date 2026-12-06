@@ -281,6 +281,14 @@ test("a new lot is offered only when the principal closed what the change leaves
   expect(composes).toEqual([[A, { kind: "new_lot", branch: 0 }]]);
 });
 
+test("the choices of one change carry its number and keeping carries none", async () => {
+  shape = { principal: shut };
+  await open();
+  expect(choiceText("adopt:0")).toContain("roadmap.lotConflict.resolve.adopt #1 replica-0001");
+  expect(choiceText("new_lot:0")).toContain("roadmap.lotConflict.resolve.newLot #1 replica-0001");
+  expect(choiceText("keep")).not.toContain("#");
+});
+
 test.each<[string, Shape, string[]]>([
   ["an open lot", {}, ["adopt:0"]],
   ["a lot closed on the principal", { principal: shut }, ["adopt:0", "new_lot:0"]],
@@ -669,7 +677,7 @@ test("a paired client proposes the picked choice with the reading shown, and com
   expect(card()).toBeNull();
   await push([proposal()]);
   expect(card()).toContain("roadmap.lotConflict.deposit.awaiting");
-  expect(card()).toContain("roadmap.lotConflict.resolve.adopt replica-0001 mutation-0001");
+  expect(card()).toContain("roadmap.lotConflict.resolve.adopt #1 replica-0001 mutation-0001");
   expect([button(TAKE_UP), button(DISMISS), composes, signs, reports]).toEqual([undefined, undefined, [], [], []]);
 });
 
@@ -723,7 +731,7 @@ test("a proposal received fills no draft until the operator takes it up", async 
   listing = async () => [proposal()];
   await open();
   expect(card()).toContain("roadmap.lotConflict.deposit.received");
-  expect(card()).toContain("roadmap.lotConflict.resolve.adopt replica-0001 mutation-0001");
+  expect(card()).toContain("roadmap.lotConflict.resolve.adopt #1 replica-0001 mutation-0001");
   expect(card()).not.toContain("roadmap.lotConflict.deposit.moved");
   expect([radio("adopt:0")!.checked, useLotDrafts.getState().drafts[A]]).toEqual([false, undefined]);
   await click(button(TAKE_UP));
