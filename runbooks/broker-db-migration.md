@@ -394,7 +394,12 @@ Pour garder ces lots, les porter sur l'amont:
    sans reecrire le contenu plus recent des cartes.
 4. Lancer l'import contre l'amont:
    `CLAUDE_PEERS_BROKER_URL=<url de l'amont> bun cli.ts roadmap-import lots.json --by <nom>`.
-   Une replique refuse cet import (`lot_replica_read_only`).
+   Une replique sans lots hors ligne refuse cet import (`lot_replica_read_only`);
+   avec `CLAUDE_PEERS_LOT_OFFLINE` elle l'accepte et le journalise pour le
+   principal (`runbooks/lot-offline-activation.md`), ce que cette procedure
+   n'utilise pas. Un lot dont l'identifiant a ete purge refuse tout le fichier
+   (`lot_purged`) tant que l'import n'est pas force, et une replique allumee le
+   refuse meme force.
 5. Verifier la ligne `N lot(s) created, M card(s) placed`. La replique recoit
    ensuite les lots et leurs rangs.
 

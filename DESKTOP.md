@@ -399,6 +399,81 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
   (a loopback process would not serve that URL). Every outcome is journaled;
   a missing script or a broker that never answers is reported through
   `reportError`, not swallowed.
+- **Offline lots in the Deck** (`CLAUDE_PEERS_LOT_OFFLINE` on the brokers,
+  activation in `runbooks/lot-offline-activation.md`; the Deck has no switch of
+  its own and only reads what the broker answers):
+  - *Gestures on a replica.* The lane asks `/roadmap/lot/list` for `writable`
+    and gates on it the lot picker's create and rename, the card move, and the
+    gestures of `lotGates`: order, start and send, resume, close of the
+    execution, delete of the lot and removal of a send. A replica with offline
+    lots answers `writable: true`, so the Deck composes the gestures there and the broker
+    journals them for the principal; a replica without them answers `false`
+    and the lane says "Read only" with the hint that lots are managed on the
+    principal (a refused write reads the same, `lot_replica_read_only`).
+  - *Roadmap calls.* `roadmapPost` and the atomic dispatch follow no redirect
+    (a 3xx is a final error, `Location` never quoted) and read the answer as a
+    bounded stream; a redirected sync read parks the poll, asked again at a
+    slow cadence. A signed lot gesture carries the route and the `broker_id`
+    it is for.
+  - *Conflict dialog.* Each open lot conflict opens `LotConflictDialog`: the
+    principal's current state of its lots, the common base, every branch, what
+    the facts held of the executions tell (`effects`, or its omission said),
+    and, read from a replica, the facts it wrote that the principal has not yet
+    acknowledged ("Awaiting confirmation from the principal"), shown apart and
+    never part of what is signed. The branches listed under "Changes made
+    elsewhere" are numbered `#n` in their headings, and the Adopt and new-lot
+    options of a branch carry the same `#n` (Keep has none). In the resolution
+    panel, the lines naming the kind of change a mutation branch makes in each
+    of its lots (name, colour, closure, cards added, cards removed, waves, new
+    lot, cannot be compared with the base, no change from the base) appear once
+    per branch, after its last option; a fact branch has none. Dates are shown
+    in the configured locale (`lotWhen`; a text that is no date is shown as
+    received) and every string that came from a broker or an agent is shown
+    with its hidden characters revealed.
+  - *Composer.* `LotResolutionPanel` offers keep, adopt one branch, or a new
+    lot where a lot closed or purged on the principal calls for one; a choice
+    the broker would refuse is disabled and the reasons are listed under it.
+    "Show the result" composes in the main process from the principal's
+    reading (including `card_places`: a card the principal holds in a lot that
+    resolution may not take it from is refused at composition as
+    `card_elsewhere`, a cited card whose placement is unknown as `card_unknown`)
+    and keeps the preview under a handle; "Sign this resolution" sends the
+    handle alone and main reads and composes again, refusing if the reading
+    moved. In a window reached from a paired phone the panel offers "Propose to
+    the Deck" instead of composing. A send with no
+    answer locks the choice and is resent unchanged with a fresh proof. The
+    two channels are tier 3 and remote-blocked. A replica answers `pending`:
+    the decision is relayed, nothing is applied there.
+  - *Phone proposals.* A paired phone lists the lot conflicts and may deposit a
+    proposal (keep, adopt, new lot, with the branch named by its identity and
+    the reading it was made on) on a closed grammar with no free text. The Deck
+    keeps it in memory for the run and nothing in it is signable; the dialog
+    shows "Proposal received" and "Take up" fills in the choice only on an
+    explicit click. The operator composes and signs on the Deck.
+  - *Branch confirmation.* A lot started on two brokers holds every send until
+    the operator confirms the branch. The confirmation dialog lists each
+    foreign execution as declared by its origin broker (execution, origin and,
+    when the start fact carries it, the declared start date, in the configured
+    locale) and the Deck confirms with the digest of the list the operator
+    read; a list the broker cut (more foreign executions than it listed) shows
+    the chip but no confirm button. While a lot is suspended by unconfirmed
+    branches, the automatic wave advance and a send hold. A lot quarantined
+    for one execution under two origins takes no send, start, resume or
+    confirmation, shows a quarantine chip and a warning banner (dismissable
+    until the list moves); close of the execution and send removal stay.
+  - *Finished elsewhere.* Cards the upstream holds done or archived while the
+    lot runs here are badged on their lane node, or listed under the sends band
+    when neither the lane nor an open send shows them.
+  - *Not shared yet.* In the lane head of each named lot (and the default
+    queue), badges count the mutations awaiting the principal's confirmation,
+    those never sent again, those unreadable, "unknown" when the broker's list
+    was cut; nothing shows at zero, and never an "all shared". The Deck names
+    the project once a previous poll saw a replica. The local side of a
+    conflict is named by this machine's host name (fallback "this machine"),
+    cleaned of hidden characters and cut.
+  - *Phone.* The phone shows, read-only, a row per lot that has branches to
+    confirm in the Deck, cards finished elsewhere or an unreadable state
+    (`LotMobileNotices`); it never confirms, resumes, closes or moves.
 - **Replica mode in the Deck (offline replica)**: when the local broker
   replicates a distant one, the Deck reads the replication state off its OWN
   broker and never addresses the upstream — pushing, pulling and relaying
