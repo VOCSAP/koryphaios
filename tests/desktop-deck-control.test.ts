@@ -4725,7 +4725,6 @@ test("deck_run_directive is refused at POST /call to a caller whose allow-list o
 
 const CLEAR_RELOAD_DEPOSIT = "0123456789abcdef";
 const LEAD_OR_SUPERVISOR_REFUSAL = "refused: a team-lead cannot clear_reload a lead or supervisor tile";
-const MISSING_DEPOSIT_REFUSAL = "refused: a team-lead may clear_reload another peer only with that peer's context_deposit_id";
 
 async function clearReloadRig() {
   const state = {
@@ -4758,12 +4757,13 @@ test("a team-lead clear_reloads an ordinary peer with that peer's deposit", asyn
   ]);
 });
 
-test("a team-lead clear_reload of another peer without a deposit is refused and runs nothing", async () => {
-  const { deps, reload } = await clearReloadRig();
+test("a team-lead clear_reloads another peer without a deposit, and no deposit reaches the run", async () => {
+  const { deps, selfCallerId, reload } = await clearReloadRig();
   const res = await reload(["worker-peer"]);
-  expect(res.status).toBe(400);
-  expect(res.body.error).toBe(MISSING_DEPOSIT_REFUSAL);
-  expect(deps.directiveRuns).toEqual([]);
+  expect(res.status).toBe(200);
+  expect(deps.directiveRuns).toEqual([
+    { directive: "clear_reload", peerIds: ["worker-peer"], prompt: "night-shift", callerId: selfCallerId }
+  ]);
 });
 
 test("a team-lead clear_reload of a locked peer is refused like a close, journaled, and checked before anything else", async () => {
@@ -4772,6 +4772,7 @@ test("a team-lead clear_reload of a locked peer is refused like a close, journal
   expect(locked.status).toBe(400);
   expect(locked.body.error).toBe("refused: peer verrouillé");
   expect(deps.journalEntries).toContain("deck_run_directive refused: peer verrouillé (locked-worker)");
+  expect((await reload(["locked-worker-peer"])).body.error, "without a deposit").toBe("refused: peer verrouillé");
 
   const lockedLeadWithoutDeposit = await reload(["locked-lead-peer"]);
   expect(lockedLeadWithoutDeposit.body.error, "the lock is checked before the role and the deposit").toBe("refused: peer verrouillé");
@@ -4795,6 +4796,7 @@ test("a team-lead cannot clear_reload a tile piloted by another runtime team-lea
   const res = await reload(["runtime-other-peer"], { context_deposit_id: CLEAR_RELOAD_DEPOSIT });
   expect(res.status).toBe(400);
   expect(res.body.error).toBe(LEAD_OR_SUPERVISOR_REFUSAL);
+  expect((await reload(["runtime-other-peer"])).body.error, "without a deposit").toBe(LEAD_OR_SUPERVISOR_REFUSAL);
   expect(deps.directiveRuns).toEqual([]);
 });
 
@@ -4803,6 +4805,7 @@ test("a team-lead cannot clear_reload the supervisor tile", async () => {
   const res = await reload(["operator-peer"], { context_deposit_id: CLEAR_RELOAD_DEPOSIT });
   expect(res.status).toBe(400);
   expect(res.body.error).toBe(LEAD_OR_SUPERVISOR_REFUSAL);
+  expect((await reload(["operator-peer"])).body.error, "without a deposit").toBe(LEAD_OR_SUPERVISOR_REFUSAL);
   expect(deps.directiveRuns).toEqual([]);
 });
 

@@ -912,9 +912,6 @@ export function startDeckControl(
             if (targetSession.lead || targetSession.supervisor || callerForSession(target.id) !== null) {
               throw new Error('refused: a team-lead cannot clear_reload a lead or supervisor tile')
             }
-            if (!contextDepositId) {
-              throw new Error("refused: a team-lead may clear_reload another peer only with that peer's context_deposit_id")
-            }
           }
         }
         const run = await deps.runDirective(

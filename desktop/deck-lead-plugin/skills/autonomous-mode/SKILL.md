@@ -105,7 +105,7 @@ La directive attend que la tuile cible soit inactive (jusqu'à 120 s) : un peer 
 
 S'il enchaîne sur le même sous-système, tu ne fais rien : un contexte chaud coûte moins qu'une redécouverte. Une compaction peut servir de moyen terme sur une grosse session qui reste sur le même sujet.
 
-Pour qu'un peer reprenne son travail après avoir été vidé : `deck_run_directive({ directive: "clear_reload", peer_ids: [<son peer_id>], workstream, context_deposit_id })`, avec le `deposit_id` qu'il a lui-même produit et rendu. Sans `deposit_id` de sa part, tu ne le recharges pas.
+Pour qu'un peer reprenne son travail après avoir été vidé, suis « Recharger un peer » plus bas (§7) : son handoff d'abord, puis `clear_reload` sur lui, sans dépôt.
 
 ## 7. Alertes de contexte et vidage
 
@@ -128,6 +128,13 @@ Point calme : attendre un peer est calme, une question en attente chez l'opérat
 3. `read latest` rend le dernier handoff Kory du projet, pas forcément le tien : deux leads sur le même dépôt, ou un `kory-session-end` avant ta reprise, peuvent se croiser. Si un autre lead est dans le roster, demande-lui de ne rien publier avant ta reprise.
 4. Appelle `deck_run_directive({ directive: "clear_reload", peer_ids: [<ton propre peer_id>], workstream })`, puis termine immédiatement le tour, sans autre outil, sinon `busy-timeout`.
 5. `pending` : ne renvoie jamais l'appel, il est déjà en file. Une annonce `clear_reload was not applied` signifie que rien n'a été vidé : reprends normalement.
+
+### Recharger un peer
+
+1. Choisis un workstream propre à ce peer, son peer_id par exemple (`[a-z0-9-]`, 64 au plus) : deux peers sous le même nom se croiseraient.
+2. Demande-lui par `send_message` d'écrire son handoff sous ce workstream : par son `"$KORY_SESSION_HELPER"` s'il en a un, sinon par un handoff Kleos (project = la sortie NON VIDE de `kleos-cli space resolve`, lancée seule, et ce même workstream ; si la résolution échoue, il s'arrête et te répond). Un worker n'a pas de helper.
+3. Dès sa confirmation, dans le même tour, lance `deck_run_directive({ directive: "clear_reload", peer_ids: [<son peer_id>], workstream })` avec ce même workstream, sans `context_deposit_id`.
+4. Un rechargement de peer en cours n'est pas un point calme : tu ne te recharges pas toi-même avant qu'il soit fini.
 
 ### Reprise
 

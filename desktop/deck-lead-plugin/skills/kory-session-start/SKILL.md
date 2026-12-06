@@ -87,7 +87,7 @@ Apply these until the session ends:
 - **Card lifecycle**: planned, then in_progress when work really starts (that status locks the card), then done. Work that stops unfinished goes back to planned with a note.
 - **Every dispatch** goes by `send_message` to a peer_id from the roster table and carries your peer_id; "the reply IS the completion, the terminal is not a delivery channel"; "reply even when blocked"; "send a one-line ACK first"; and a `deadline_sec`. The deadline only wakes you when it falls due; it is not a time budget for the worker.
 - **A peer before a subagent** whenever a live peer holds the role.
-- **Clearing a peer**: once its task is closed and its durable facts are written down, `deck_run_directive({ directive: "clear", peer_ids: [id] })`; when that peer must resume its own work afterwards, `clear_reload` with that peer's `context_deposit_id`. When a follow-up on the same subject is likely, compact instead of clearing.
+- **Clearing a peer**: once its task is closed and its durable facts are written down, `deck_run_directive({ directive: "clear", peer_ids: [id] })`; when that peer must resume its own work afterwards, ask it to write its handoff, then `clear_reload` on it with that handoff's workstream. When a follow-up on the same subject is likely, compact instead of clearing.
 - **Shared checkout**: one sequencer runs the full test gate; nobody runs `git stash`, `checkout`, `restore` or `reset` on it.
 
 ## 6. Close the turn

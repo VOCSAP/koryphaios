@@ -55,11 +55,29 @@ test("autonomous-mode resumes from the handoff, reads its messages, and only the
   expect(steps).toEqual([...steps].sort((a, b) => a - b));
 });
 
-test("autonomous-mode clears itself without a deposit and reloads a peer only with the peer's own", () => {
+test("autonomous-mode clears itself and reloads a peer after its handoff, by the same workstream, with no deposit", () => {
   const skill = readFileSync(SKILL_PATH, "utf8");
   expect(skill).toContain('directive: "clear_reload", peer_ids: [<ton propre peer_id>], workstream })');
-  expect(skill).toContain('directive: "clear_reload", peer_ids: [<son peer_id>], workstream, context_deposit_id })');
+  expect(skill).not.toContain("workstream, context_deposit_id })");
   expect(skill).toContain("dernier handoff Kory du projet");
+  const reload = skill.slice(skill.indexOf("### Recharger un peer"), skill.indexOf("### Reprise"));
+  const steps = ["`send_message`", 'directive: "clear_reload", peer_ids: [<son peer_id>], workstream })', "point calme"].map((step) =>
+    reload.indexOf(step)
+  );
+  expect(Math.min(...steps), "a reload step is missing").toBeGreaterThan(-1);
+  expect(steps).toEqual([...steps].sort((a, b) => a - b));
+  for (const sentence of [
+    "sous ce workstream",
+    "avec ce même workstream",
+    "n'est pas un point calme",
+    "la sortie NON VIDE de `kleos-cli space resolve`",
+    "il s'arrête et te répond"
+  ]) {
+    expect(reload, sentence).toContain(sentence);
+  }
+  const invocations = reload.match(/deck_run_directive\(\{[^}]*\}\)/g) ?? [];
+  expect(invocations.filter((call) => call.includes("clear_reload")).length, "a clear_reload invocation is missing").toBeGreaterThan(0);
+  for (const call of invocations) expect(call, call).not.toContain("context_deposit_id");
   for (const alert of ["`Context alert (warn)`", "`Context alert (high)`", "`Context reminder (high)`", "`Critical context alert`"]) {
     expect(skill, alert).toContain(alert);
   }

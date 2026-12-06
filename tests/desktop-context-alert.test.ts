@@ -467,6 +467,23 @@ describe("at critical", () => {
     expect(w.notices.map((n) => n.tileId)).toEqual(["dev", "dev2", "dev"]);
   });
 
+  test("the critical text carries the procedure: its own context by the helper, a peer's by its handoff then clear_reload in the same turn", async () => {
+    const own = world(lead("lead", { tokens: 860_000 }));
+    await own.watcher.tick();
+    const ownText = own.sent[0]!.text;
+    for (const part of ['"$KORY_SESSION_HELPER" context', "deck_run_directive clear_reload on your own peer_id", "Never clear without a handoff"]) {
+      expect(ownText).toContain(part);
+    }
+    expect(ownText).not.toContain("ask that peer");
+    const peer = world(lead(), dev(860_000));
+    await peer.watcher.tick();
+    const peerText = peer.sent[0]!.text;
+    for (const part of ["ask that peer for its handoff", "named after its peer_id", "non-empty output of kleos-cli space resolve", "it stops and answers you", "in the same turn", "Never clear without a handoff"]) {
+      expect(peerText).toContain(part);
+    }
+    expect(peerText).not.toContain("on your own peer_id");
+  });
+
   test("below critical the lead judges and the operator is left alone", async () => {
     const w = world(lead(), dev(712_000));
     await w.watcher.tick();
