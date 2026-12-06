@@ -326,7 +326,7 @@
   "settings.joinAnnounceLevelAll": "Tout le monde",
   "settings.joinAnnounceLevelAllHelp": "Chaque peer actif du groupe est prévenu qu'un nouveau peer a rejoint.",
   "settings.contextThresholds": "Seuils d'alerte de contexte",
-  "settings.contextThresholdsHelp": "Le team-lead est alerté une fois quand le contexte d'une tuile franchit un seuil. Le seuil appliqué est plafonné à 40, 70 et 85 % de la fenêtre de cette tuile.",
+  "settings.contextThresholdsHelp": "Le team-lead (le superviseur si aucun team-lead n'est actif) est alerté quand le contexte d'une tuile franchit un seuil, de nouveau chaque fois qu'il repasse sous un seuil puis le franchit, et tous les 50 k tokens tant que la tuile reste au niveau Haut. Le seuil appliqué est plafonné à 40, 70 et 85 % de la fenêtre de cette tuile.",
   "settings.contextThresholdWarn": "Avertissement",
   "settings.contextThresholdHigh": "Haut",
   "settings.contextThresholdCritical": "Critique",

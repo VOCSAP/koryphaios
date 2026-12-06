@@ -452,7 +452,7 @@ export const EN_DEFAULTS: Record<string, string> = {
   'settings.joinAnnounceLevelAllHelp': 'Every active peer in the group is told a new peer joined.',
   'settings.contextThresholds': 'Context alert thresholds',
   'settings.contextThresholdsHelp':
-    "The team-lead is alerted once when a tile's context crosses a threshold. The threshold applied is capped at 40, 70 and 85% of that tile's window.",
+    "The team-lead (the supervisor if no team-lead is live) is alerted when a tile's context crosses a threshold, again each time it falls back under one and crosses it anew, and every 50k tokens while the tile stays at High. The threshold applied is capped at 40, 70 and 85% of that tile's window.",
   'settings.contextThresholdWarn': 'Warning',
   'settings.contextThresholdHigh': 'High',
   'settings.contextThresholdCritical': 'Critical',

@@ -71,7 +71,8 @@ test("autonomous-mode clears itself and reloads a peer after its handoff, by the
     "avec ce même workstream",
     "n'est pas un point calme",
     "la sortie NON VIDE de `kleos-cli space resolve`",
-    "il s'arrête et te répond"
+    "il s'arrête et te répond",
+    "dans le même tour"
   ]) {
     expect(reload, sentence).toContain(sentence);
   }
