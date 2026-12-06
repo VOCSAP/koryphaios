@@ -6633,6 +6633,87 @@ test("a conflict detail tells where each card it cites is when no snapshot of it
   ]);
 }, 30_000);
 
+const setDefaultQueueRev = (project: string, rev: number) =>
+  lotSql(
+    offline,
+    "INSERT INTO roadmap_queue_state (project_key, lot_id, rev) VALUES (?, 'default', ?) ON CONFLICT(project_key, lot_id) DO UPDATE SET rev = excluded.rev",
+    project,
+    rev
+  );
+
+/** The id of a conflict over lot `a` whose mutation also takes the card `x` out of the default queue. */
+async function conflictTouchingDefaultQueue(project: string, lot: (key: string) => string, card: (key: string) => string) {
+  const stale = [lotEntry(project, lot("a")), { lot_id: "default" }];
+  renameUpstream(project, lot("a"), "theirs");
+  const body = envelope(project, stale, [renameLot(lot("a"), "mine")], [moveCards([card("x")], "default", lot("a"))]);
+  return (await mutate(body)).body.conflict_id!;
+}
+
+const seedDefaultQueue = (project: string, prefix: string, count: number) =>
+  lotSql(
+    offline,
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+     INSERT INTO roadmap_items (id, project_key, kind, title, created_at, updated_at, lot_id, queue)
+     SELECT ?2 || i, ?3, 'feature', 'queued', datetime('now'), datetime('now'), 'default', i FROM n`,
+    count,
+    prefix,
+    project
+  );
+
+test("a conflict detail serves the default queue of its project when a mutation touches it, and neither key when none does", async () => {
+  const { project, lot, card } = await offlineProject(
+    "dq",
+    ["a", "b"],
+    [
+      ["x", "default", null],
+      ["q1", "default", 1],
+      ["q2", "default", 1],
+      ["q3", "default", 2],
+      ["done", "default", 3],
+      ["archived", "default", 4],
+      ["inlot", "a", 1],
+    ]
+  );
+  const other = await offlineProject("dq-other", ["a"], [["o", "default", 1]]);
+  lotSql(offline, "UPDATE roadmap_items SET status = 'done' WHERE id = ?", card("done"));
+  lotSql(offline, "UPDATE roadmap_items SET status = 'archived' WHERE id = ?", card("archived"));
+  setDefaultQueueRev(project, 5);
+  setDefaultQueueRev(other.project, 9);
+  const touching = await conflictTouchingDefaultQueue(project, lot, card);
+  const bystander = (await unseen(project, [lot("b")])).body.conflict_id!;
+
+  const served = await detailOnOffline(project, touching);
+  const untouched = await detailOnOffline(project, bystander);
+
+  expect([served.default_queue_rev, served.default_queue, "default_queue_omitted" in served]).toEqual([
+    5,
+    { rev: 5, waves: [[card("q1"), card("q2")], [card("q3")]] },
+    false,
+  ]);
+  expect([untouched.default_queue_rev, "default_queue" in untouched, "default_queue_omitted" in untouched]).toEqual([5, false, false]);
+}, 30_000);
+
+test("a default queue of more cards than a queue delta may name is omitted, and closed cards are not counted", async () => {
+  const { project, lot, card } = await offlineProject("dq-over", ["a"], [["x", "default", null]]);
+  const conflict = await conflictTouchingDefaultQueue(project, lot, card);
+  await offlineProject("dq-over-other", ["a"], [["o", "default", 1]]);
+  seedDefaultQueue(project, "dq-over-held-", QUEUE_DELTA_MAX_IDS);
+
+  const held = await detailOnOffline(project, conflict);
+
+  expect([held.default_queue?.waves.length, "default_queue_omitted" in held]).toEqual([QUEUE_DELTA_MAX_IDS, false]);
+
+  seedDefaultQueue(project, "dq-over-extra-", 1);
+  const cut = await detailOnOffline(project, conflict);
+
+  expect([cut.default_queue_omitted, "default_queue" in cut]).toEqual(["queue_over_limit", false]);
+
+  lotSql(offline, "UPDATE roadmap_items SET status = 'done' WHERE id = ?", "dq-over-extra-1");
+  const closed = await detailOnOffline(project, conflict);
+
+  expect([closed.default_queue?.waves.length, "default_queue_omitted" in closed]).toEqual([QUEUE_DELTA_MAX_IDS, false]);
+}, 30_000);
+
 test("past 10 000 fact rows held of the lots of a conflict its detail tells no execution and says so, none of them read", async () => {
   const { project, lot } = await offlineProject("omit-count", ["a", "b", "c"]);
   const shape = (await unseen(project, [lot("a"), lot("b")])).body.conflict_id!;

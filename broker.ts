@@ -62,6 +62,7 @@ import {
   planApply,
   proposeLots,
   readLotCardPlacesPart,
+  readLotDefaultQueuePart,
   readLotEffectsPart,
   readLotMutationReceipt,
   readLotPullPage,
@@ -11563,6 +11564,27 @@ function lotConflictCardPlaces(
   }));
 }
 
+/** The default queue when a mutation of the conflict touches it, or why it is not served; neither otherwise. */
+function lotConflictDefaultQueue(
+  projectKey: string,
+  branches: RoadmapLotConflictDetail["branches"]
+): Pick<RoadmapLotConflictDetail, "default_queue" | "default_queue_omitted"> {
+  const touched = branches.some(
+    (branch) => "mutation" in branch && Boolean((branch.mutation as Pick<AutonomousDelta, "default_queue">).default_queue)
+  );
+  if (!touched) return {};
+  // The count stops one past the bound: nothing bounds the cards a project queues.
+  const { held } = db
+    .query(
+      `SELECT COUNT(*) AS held FROM
+         (SELECT 1 FROM roadmap_items WHERE project_key = ?1 AND lot_id = ?2 AND queue IS NOT NULL
+             AND status NOT IN ('done', 'archived') LIMIT ?3)`
+    )
+    .get(projectKey, DEFAULT_ROADMAP_LOT_ID, QUEUE_DELTA_MAX_IDS + 1) as { held: number };
+  if (held > QUEUE_DELTA_MAX_IDS) return { default_queue_omitted: "queue_over_limit" };
+  return { default_queue: { rev: queueRev(projectKey), waves: queueToWaves(rankedDefaultCards(projectKey)) } };
+}
+
 function lotConflictDetail(row: LotConflictSummaryRow & { bases: string; branches: string }): RoadmapLotConflictDetail {
   const id = row.conflict_id;
   const storedBases = JSON.parse(row.bases) as unknown[];
@@ -11589,6 +11611,7 @@ function lotConflictDetail(row: LotConflictSummaryRow & { bases: string; branche
     })),
     default_queue_rev: queueRev(row.project_key),
     card_places: lotConflictCardPlaces(row.project_key, summary.card_ids, { bases, branches }, snapshots),
+    ...lotConflictDefaultQueue(row.project_key, branches),
   };
 }
 
@@ -11749,6 +11772,7 @@ function readUpstreamConflictDetail(raw: unknown): RoadmapLotConflictDetail {
     ...summary,
     ...told,
     ...readLotCardPlacesPart(o),
+    ...readLotDefaultQueuePart(o),
     bases,
     branches,
     unreadable: count(o.unreadable, "unreadable") + dropped,

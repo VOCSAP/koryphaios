@@ -842,9 +842,22 @@ export interface RoadmapLotCardPlace {
   terminal: boolean;
 }
 
+/** Why the default queue is not served beside the mutation that touches it. */
+export type RoadmapLotDefaultQueueOmission = "queue_over_limit";
+
+/** The default queue of the serving broker at `rev`: one wave per rank, closed cards left out. */
+export interface RoadmapLotDefaultQueue {
+  rev: number;
+  waves: string[][];
+}
+
 export interface RoadmapLotConflictDetail extends RoadmapLotConflictSummary {
   /** Absent from a broker that does not serve it; a cited card it holds no row of is left out. */
   card_places?: RoadmapLotCardPlace[];
+  /** Served when a mutation of the conflict touches the default queue; `rev` is `default_queue_rev`. */
+  default_queue?: RoadmapLotDefaultQueue;
+  /** In place of `default_queue`, past the cards a queue delta may name. */
+  default_queue_omitted?: RoadmapLotDefaultQueueOmission;
   /** Absent beside `effects_omitted`, and from an answer relayed for a broker that does not serve it. */
   effects?: RoadmapLotConflictEffects;
   effects_omitted?: RoadmapLotEffectsOmission;

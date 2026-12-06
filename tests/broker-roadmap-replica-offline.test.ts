@@ -5853,6 +5853,10 @@ test(
       ["an omission of effects that is not a listed one", altered({ effects: undefined, effects_omitted: "facts_over_time" })],
       ["effects both served and omitted", altered({ effects_omitted: "facts_over_limit" })],
       ["card places out of grammar", altered({ card_places: [{ ...read!.card_places[0], queue: 0 }] })],
+      ["a default queue read at another revision", altered({ default_queue: { rev: read!.default_queue_rev + 1, waves: [] } })],
+      ["a default queue naming a card twice", altered({ default_queue: { rev: read!.default_queue_rev, waves: [["card-1"], ["card-1"]] } })],
+      ["a default queue both served and omitted", altered({ default_queue: { rev: read!.default_queue_rev, waves: [] }, default_queue_omitted: "queue_over_limit" })],
+      ["an omission of the default queue that is not a listed one", altered({ default_queue_omitted: "queue_over_time" })],
       ["no answer", later],
       ["another broker", () => Response.json({ ...genuine, broker_id: "broker-somebody-else" })],
       ["another conflict", altered({ conflict_id: randomUUID() })],
@@ -5878,6 +5882,15 @@ test(
     conflictAnswer = altered({ card_places: undefined });
     const unplaced = await conflictsHere({ conflict_id: conflict });
     expect([unplaced.lot_conflicts_source, "card_places" in unplaced.lot_conflicts[0]]).toEqual(["upstream", false]);
+    const queue = { rev: read!.default_queue_rev, waves: [["card-1", "card-2"], ["card-3"]] };
+    conflictAnswer = altered({ default_queue: queue });
+    expect((await conflictsHere({ conflict_id: conflict })).lot_conflicts[0].default_queue).toEqual(queue);
+    conflictAnswer = altered({ default_queue: undefined, default_queue_omitted: "queue_over_limit" });
+    const [capped] = (await conflictsHere({ conflict_id: conflict })).lot_conflicts;
+    expect([capped.default_queue_omitted, "default_queue" in capped]).toEqual(["queue_over_limit", false]);
+    conflictAnswer = altered({ default_queue: undefined, default_queue_omitted: undefined });
+    const unqueued = await conflictsHere({ conflict_id: conflict });
+    expect([unqueued.lot_conflicts_source, "default_queue" in unqueued.lot_conflicts[0], "default_queue_omitted" in unqueued.lot_conflicts[0]]).toEqual(["upstream", false, false]);
     conflictAnswer = altered({ effects: undefined });
     const older = await conflictsHere({ conflict_id: conflict });
     expect([older.lot_conflicts_source, "effects" in older.lot_conflicts[0]]).toEqual(["upstream", false]);

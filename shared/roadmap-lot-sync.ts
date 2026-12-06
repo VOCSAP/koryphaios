@@ -33,6 +33,8 @@ import type {
   RoadmapLotConflictDetail,
   RoadmapLotConflictEffects,
   RoadmapLotConflictSummary,
+  RoadmapLotDefaultQueue,
+  RoadmapLotDefaultQueueOmission,
   RoadmapLotEffectExecution,
   RoadmapLotEffectSend,
   RoadmapLotEffectsOmission,
@@ -2191,4 +2193,40 @@ export function readLotCardPlacesPart(raw: { card_places?: unknown }): Pick<Road
   if (raw.card_places === undefined) return {};
   const places = boundedList(raw.card_places, LOT_CONFLICT_CARD_PLACES_MAX, "card_places").map(readCardPlace);
   return { card_places: distinct(places, (place) => place.card_id, "card_places") };
+}
+
+const DEFAULT_QUEUE_KEYS = keysOf<RoadmapLotDefaultQueue>({ rev: true, waves: true });
+const DEFAULT_QUEUE_OMISSIONS: Record<RoadmapLotDefaultQueueOmission, true> = { queue_over_limit: true };
+
+/**
+ * What a conflict detail served by another broker says of the default queue: its waves, read at the revision
+ * the detail names, why they are omitted, or neither from a broker that serves neither. Throws TypeError.
+ */
+export function readLotDefaultQueuePart(raw: {
+  default_queue?: unknown;
+  default_queue_omitted?: unknown;
+  default_queue_rev?: unknown;
+}): Pick<RoadmapLotConflictDetail, "default_queue" | "default_queue_omitted"> {
+  const { default_queue, default_queue_omitted } = raw;
+  if (default_queue_omitted !== undefined) {
+    if (default_queue !== undefined) throw new TypeError("the default queue is either served or omitted");
+    return { default_queue_omitted: readListed(default_queue_omitted, DEFAULT_QUEUE_OMISSIONS, "default_queue_omitted") };
+  }
+  if (default_queue === undefined) return {};
+  const queue = exactly(default_queue, DEFAULT_QUEUE_KEYS, "default_queue");
+  const rev = readCursor(queue.rev, 0, "default_queue rev");
+  if (rev !== raw.default_queue_rev) throw new TypeError("default_queue is read at another revision than default_queue_rev");
+  const seen = new Set<string>();
+  const waves = boundedList(queue.waves, QUEUE_DELTA_MAX_IDS, "default_queue waves").map((wave) => {
+    const ids = boundedList(wave, QUEUE_DELTA_MAX_IDS - seen.size, "a wave of the default queue").map((id) =>
+      readId(id, "a card id of the default queue")
+    );
+    if (ids.length === 0) throw new TypeError("a wave of the default queue is empty");
+    for (const id of ids) {
+      if (seen.has(id)) throw new TypeError("the default queue names a card twice");
+      seen.add(id);
+    }
+    return ids;
+  });
+  return { default_queue: { rev, waves } };
 }

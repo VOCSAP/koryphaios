@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { RoadmapLot } from "../shared/roadmap-lot.ts";
 import type { RoadmapLotConflictSummary } from "../shared/types.ts";
-import { lotQueueDeltaLots, type QueueDeltaOp } from "../shared/roadmap-queue-delta.ts";
+import { QUEUE_DELTA_MAX_IDS, lotQueueDeltaLots, type QueueDeltaOp } from "../shared/roadmap-queue-delta.ts";
 import {
   adoptAck,
   adoptPull,
@@ -49,6 +49,7 @@ import {
   readLotEffects,
   LOT_CONFLICT_CARD_PLACES_MAX,
   readLotCardPlacesPart,
+  readLotDefaultQueuePart,
   readLotEffectsPart,
   type HeldLotFact,
   type AutonomousDelta,
@@ -2463,5 +2464,54 @@ describe("what the held facts tell of executions", () => {
     ]) {
       expect(() => readLotCardPlacesPart({ card_places: raw }), JSON.stringify(raw)).toThrow(TypeError);
     }
+  });
+
+  test("a conflict detail serves the default queue at the revision it names, why it is omitted, or neither, and never both", () => {
+    const default_queue = { rev: 4, waves: [["card-1", "card-2"], ["card-3"]] };
+    expect(readLotDefaultQueuePart({})).toEqual({});
+    expect(readLotDefaultQueuePart(structuredClone({ default_queue, default_queue_rev: 4, other: 1 }))).toEqual({ default_queue });
+    const empty = { rev: 0, waves: [] };
+    expect(readLotDefaultQueuePart({ default_queue: empty, default_queue_rev: 0 })).toEqual({ default_queue: empty });
+    expect(readLotDefaultQueuePart({ default_queue_omitted: "queue_over_limit" }) as unknown).toEqual({
+      default_queue_omitted: "queue_over_limit",
+    });
+
+    for (const raw of [
+      { default_queue, default_queue_rev: 5 },
+      { default_queue },
+      { default_queue, default_queue_rev: "4" },
+      { default_queue: { ...default_queue, extra: 1 }, default_queue_rev: 4 },
+      { default_queue: { rev: 4 }, default_queue_rev: 4 },
+      { default_queue: { rev: -1, waves: [] }, default_queue_rev: -1 },
+      { default_queue: { rev: 4, waves: [[]] }, default_queue_rev: 4 },
+      { default_queue: { rev: 4, waves: [["card-1"], ["card-1"]] }, default_queue_rev: 4 },
+      { default_queue: { rev: 4, waves: [["card-1", "card-1"]] }, default_queue_rev: 4 },
+      { default_queue: { rev: 4, waves: [["no id"]] }, default_queue_rev: 4 },
+      { default_queue: { rev: 4, waves: "card-1" }, default_queue_rev: 4 },
+      { default_queue: null, default_queue_rev: 4 },
+      { default_queue, default_queue_omitted: "queue_over_limit", default_queue_rev: 4 },
+      { default_queue_omitted: null },
+      { default_queue_omitted: "queue_over_time" },
+      { default_queue_omitted: "toString" },
+    ]) {
+      expect(() => readLotDefaultQueuePart(raw), JSON.stringify(raw)).toThrow(TypeError);
+    }
+  });
+
+  test("a default queue naming more cards than a queue delta may is refused before any entry is read", () => {
+    const read = (waves: unknown) => readLotDefaultQueuePart({ default_queue: { rev: 1, waves }, default_queue_rev: 1 });
+    const cards = (count: number, prefix: string) => Array.from({ length: count }, (_, n) => `${prefix}-${n}`);
+
+    expect(read([cards(QUEUE_DELTA_MAX_IDS, "card")]).default_queue?.waves[0]).toHaveLength(QUEUE_DELTA_MAX_IDS);
+    expect(() => read(new Array(QUEUE_DELTA_MAX_IDS + 1).fill(null))).toThrow(
+      `default_queue waves holds ${QUEUE_DELTA_MAX_IDS + 1} entries, ${QUEUE_DELTA_MAX_IDS} at most`
+    );
+    expect(() => read([new Array(QUEUE_DELTA_MAX_IDS + 1).fill(null)])).toThrow(
+      `a wave of the default queue holds ${QUEUE_DELTA_MAX_IDS + 1} entries, ${QUEUE_DELTA_MAX_IDS} at most`
+    );
+    expect(() => read([cards(3000, "first"), cards(2001, "second")])).toThrow(
+      `a wave of the default queue holds 2001 entries, 2000 at most`
+    );
+    expect(read([cards(3000, "first"), cards(2000, "second")]).default_queue?.waves).toHaveLength(2);
   });
 });
