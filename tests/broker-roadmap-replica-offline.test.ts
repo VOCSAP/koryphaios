@@ -22,6 +22,9 @@ import {
   wireDeltaLots,
 } from "../shared/roadmap-lot-sync.ts";
 import { ROADMAP_FILE_FORMAT, ROADMAP_LOT_NAME_MAX } from "../shared/roadmap-lot.ts";
+import { readLotConflictDetailAnswer } from "../desktop/src/main/roadmap-lot-detail.ts";
+import { composeLotResolution } from "../desktop/src/main/roadmap-lot-resolution.ts";
+import { lotConflictChoices, lotConflictModel } from "../desktop/src/shared/roadmap-lot-conflict.ts";
 import { reachedWithin } from "./_bounded-await.ts";
 import {
   deckAuthored,
@@ -6164,6 +6167,88 @@ test(
       { resolution_id },
     ]);
     expect(new Set(resolutionBodies(resolution_id)).size).toBe(1);
+  },
+  SLOW
+);
+
+test(
+  "a branch that took a card to the default queue is composed by the Deck from the real detail, adopted at the principal, and followed by the replica",
+  async () => {
+    forgetGestures();
+    const { lot, cards } = await adoptedLot("taken to the default queue", "kept in the lot");
+    const [moved, kept] = cards as [string, string];
+    await gesture("move", { ids: [moved], from: lot, to: "default" });
+    await gesture("rename", { lot_id: lot, name: "ours" });
+    sql(upstream, "UPDATE roadmap_lots SET name = 'theirs' WHERE id = ?", lot);
+    sendLots();
+    await drained();
+    const conflict = conflictOf(lot)!;
+    await until("the summary of the conflict arrives", () => replicaHasConflict(conflict));
+    const ranked = await upstreamCard("ranked by the principal meanwhile");
+    sql(upstream, "UPDATE roadmap_items SET lot_id = 'default', queue = 1 WHERE id = ?", ranked);
+    sql(upstream, "UPDATE roadmap_queue_state SET rev = rev + 1 WHERE project_key = ? AND lot_id = 'default'", PK);
+
+    const composeNow = async () => {
+      const read = readLotConflictDetailAnswer(await conflictsHere({ conflict_id: conflict }), PK, conflict);
+      if (read.kind !== "read") throw new Error(`the detail is ${read.kind}`);
+      const model = lotConflictModel(read.input, read.effects);
+      const choices = lotConflictChoices(model);
+      const held = rows<{ id: string; lot_id: string | null; status: string; inactive: number }>(
+        replica,
+        "SELECT id, lot_id, status, inactive FROM roadmap_items WHERE project_key = ?",
+        PK
+      );
+      const composed = composeLotResolution({
+        input: read.input,
+        model,
+        choices,
+        choice: { kind: "adopt", branch: 0 },
+        cards: new Map(
+          held.map((row) => [row.id, { lot_id: row.lot_id, terminal: row.status === "done" || row.status === "archived", inactive: row.inactive === 1 }])
+        ),
+        broker_id: read.broker_id,
+        seen: { revision: read.input.revision, facts_seq: read.effects.kind === "read" ? read.effects.effects.facts_seq : null },
+      });
+      if (!composed.ok) throw new Error(JSON.stringify(composed.refusal));
+      return { read, choices, composed };
+    };
+
+    const first = await composeNow();
+    expect(first.read.input.branches).toMatchObject([{ proposal: "replayed", queue: { entering: [moved], leaving: [] } }]);
+    const served = first.read.input.default_queue;
+    expect([served?.rev, served?.waves.flat().includes(ranked), served?.waves.flat().includes(moved)]).toEqual([
+      first.read.input.default_queue_rev,
+      true,
+      false,
+    ]);
+    expect(first.choices.adopt[0]!.refused).toEqual([]);
+    expect(first.composed.body.resolution.ops).toEqual([{ op: "move_members", ids: [moved], from: lot, to: "default" }]);
+
+    sql(upstream, "UPDATE roadmap_queue_state SET rev = rev + 1 WHERE project_key = ? AND lot_id = 'default'", PK);
+    const stale = first.composed.body as unknown as Answer;
+    expect((await resolveAt(replica, stale))[0]).toBe(200);
+    await until("the principal's refusal is shown", () => holds(replica, "roadmap_lot_pending_resolutions", "refused IS NOT NULL AND conflict_id", conflict));
+    expect([await waiting(), conflictOf(lot), lotRow(upstream, lot)?.name]).toEqual([[waitingEntry(stale, "refused", "lot_resolution_stale")], conflict, "theirs"]);
+
+    const { composed } = await composeNow();
+    expect(composed.body.resolution.lots).toContainEqual({ lot_id: "default", expected_upstream_rev: first.read.input.default_queue_rev + 1 });
+    const [status] = await resolveAt(replica, composed.body as unknown as Answer);
+    expect(status).toBe(200);
+    await until("the lot leaves its conflict", () => conflictOf(lot) === null);
+    const placeOf = (broker: TestBroker, id: string) =>
+      rows(broker, "SELECT lot_id, queue FROM roadmap_items WHERE id = ?", id);
+    await until("the replica follows the principal", () => lotRow(replica, lot)?.name === "ours" && placeOf(replica, moved)[0]?.lot_id === "default");
+    await caughtUp(lot);
+
+    expect([lotRow(upstream, lot)?.name, placeOf(upstream, moved), placeOf(replica, moved), upstreamMembers(lot).map((one) => one.id)]).toEqual([
+      "ours",
+      [{ lot_id: "default", queue: null }],
+      [{ lot_id: "default", queue: null }],
+      [kept],
+    ]);
+    expect(rows(upstream, "SELECT resolution_id FROM roadmap_sync_conflicts WHERE conflict_id = ?", conflict)).toEqual([
+      { resolution_id: composed.body.resolution_id },
+    ]);
   },
   SLOW
 );

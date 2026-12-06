@@ -26,6 +26,7 @@ import {
   CardRef,
   Change,
   LotTitle,
+  QueueChange,
   Row,
   Snapshot,
   useDeckHost,
@@ -133,6 +134,7 @@ function Branch({
               </div>
             )
           })}
+          {branch.queue && <QueueChange t={t} queue={branch.queue} cards={cards} />}
         </>
       )}
       {choice.refused.length > 0 && (

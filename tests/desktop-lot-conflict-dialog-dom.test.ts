@@ -604,6 +604,23 @@ test("each branch carries its own reasons against adoption", async () => {
   expect(second).toContain("roadmap.lotConflict.refusal.branch_not_replayable");
 });
 
+test("a branch tells the cards it puts in and takes out of the default queue, and a branch that does not tells none", async () => {
+  const through = mutationBranch({ queue: { entering: [KNOWN_CARD], leaving: [UNKNOWN_CARD] } });
+  const entering = mutationBranch({ mutation_id: "third", queue: { entering: [KNOWN_CARD], leaving: [] } });
+  const leaving = mutationBranch({ mutation_id: "fourth", queue: { entering: [], leaving: [KNOWN_CARD] } });
+  answer = async (id) => read(id, { branches: [through, mutationBranch({ mutation_id: "other" }), entering, leaving] });
+  await openDialog();
+  const [first, second, third, fourth] = [...container.querySelectorAll(".rm-lc-branch")].map((el) => el.textContent ?? "");
+  const told = (text: string | undefined, key: string) => text?.includes(`roadmap.lotConflict.branch.${key}`);
+  const keys = ["defaultQueue", "queueEntering", "queueLeaving"];
+  expect(keys.map((key) => [told(first, key), told(second, key), told(third, key), told(fourth, key)])).toEqual([
+    [true, false, true, true],
+    [true, false, true, false],
+    [true, false, false, true],
+  ]);
+  expect(first).toContain(UNKNOWN_CARD);
+});
+
 const choiceText = (value: string): string =>
   container.querySelector(`input[value="${value}"]`)?.closest(".rm-lc-choice")?.textContent ?? "";
 
@@ -694,7 +711,7 @@ const FAMILIES: Record<string, string[]> = {
     "default_queue",
   ],
   state: ["open", "merged", "resolved"],
-  proposal: ["unknown_base", "invalid", "touches_default_queue"],
+  proposal: ["unknown_base", "invalid", "touches_default_queue", "default_queue_moved", "default_queue_omitted", "default_queue_ranked"],
   refusal: [
     "conflict_not_open",
     "fact_conflict",

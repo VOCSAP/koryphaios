@@ -43,6 +43,16 @@ function movingTo(to: string): object {
   return JSON.parse(canonicalAutonomousDelta(PROJECT, parsed.delta)) as object;
 }
 
+function overQueue(ops: object[], rev?: number, defaultOnly = false): object {
+  const lots = [
+    ...(defaultOnly ? [] : [{ lot_id: L, base: BASE, execution_refs: [] }]),
+    { lot_id: "default", ...(rev === undefined ? {} : { expected_queue_rev: rev }) }
+  ];
+  const parsed = parseAutonomousDelta(lots, [], ops);
+  if (!parsed.ok) throw new Error(parsed.error);
+  return JSON.parse(canonicalAutonomousDelta(PROJECT, parsed.delta)) as object;
+}
+
 const branch = (over: Record<string, unknown> = {}) => ({ replica_id: "replica-0001", mutation_id: "mutation-0001", mutation: mutation(), ...over });
 const current = (lot_id = L) => ({ lot_id, upstream_rev: 7, queue_rev: 4, snapshot: SNAPSHOT, purged: null });
 const EFFECTS = { facts_seq: 4, unreadable: 0, executions_total: 0, executions: [] };
@@ -122,11 +132,52 @@ describe("a lot conflict detail", () => {
     expect(first).toMatchObject({ proposal, lots: [{ lot_id: L, proposed: null }] });
   });
 
-  test("a mutation that also moves into the default queue is read, never as replayed, and cannot be adopted", () => {
+  test("a mutation that also moves into the default queue, from a principal that serves none, is not replayed and cannot be adopted", () => {
     const { input, effects } = read(answer({}, detail({ branches: [branch({ mutation: movingTo("default") })] })));
     expect(input.branches).toMatchObject([{ proposal: "touches_default_queue", lots: [{ lot_id: L, base: BASE, proposed: null }] }]);
     const choices = lotConflictChoices(lotConflictModel(input, effects));
     expect([choices.keep_refused, choices.adopt[0]!.refused]).toEqual([null, ["branch_not_replayable"]]);
+  });
+
+  const QUEUE = { rev: 9, waves: [["queued-1"], ["queued-2"]] };
+  const over = (mutation: object, served: Record<string, unknown> = { default_queue: QUEUE }) =>
+    read(answer({}, detail({ branches: [branch({ mutation })], ...served })));
+  const refusedOf = (result: ReturnType<typeof read>) =>
+    lotConflictChoices(lotConflictModel(result.input, result.effects)).adopt[0]!.refused;
+
+  test("a mutation that quotes no revision and only moves a card to the default queue is replayed when the queue is served", () => {
+    const result = over(overQueue([{ op: "move_members", ids: ["card-a"], from: L, to: "default" }]));
+    expect(result.input.default_queue).toEqual(QUEUE);
+    expect(result.input.branches).toMatchObject([
+      { proposal: "replayed", lots: [{ lot_id: L, proposed: { members: ["card-b"] } }], queue: { entering: ["card-a"], leaving: [] } }
+    ]);
+    expect(refusedOf(result)).toEqual([]);
+  });
+
+  test("a mutation that takes cards out of the default queue at the revision served says which leave", () => {
+    const result = over(overQueue([{ op: "move_members", ids: ["queued-1"], from: "default", to: L }], 9));
+    expect(result.input.branches).toMatchObject([
+      {
+        proposal: "replayed",
+        lots: [{ lot_id: L, proposed: { members: ["card-a", "card-b", "queued-1"] } }],
+        queue: { entering: [], leaving: ["queued-1"] }
+      }
+    ]);
+    expect(refusedOf(result)).toEqual([]);
+  });
+
+  const MOVE = [{ op: "move_members", ids: ["card-a"], from: L, to: "default" }];
+  const RANK = [{ op: "place", lot_id: "default", ids: ["queued-2"], at: "start" }];
+  test.each([
+    ["a revision other than the one served", overQueue(MOVE, 8), { default_queue: QUEUE }, "default_queue_moved"],
+    ["a default queue the principal omits", overQueue(MOVE, 9), { default_queue_omitted: "queue_over_limit" }, "default_queue_omitted"],
+    ["a default queue the principal does not serve", overQueue(MOVE, 9), {}, "touches_default_queue"],
+    ["ranks of the default queue, which a resolution cannot write", overQueue(RANK, 9, true), { default_queue: QUEUE }, "default_queue_ranked"]
+  ])("a mutation over %s is not replayed, tells no queue and cannot be adopted", (_what, mutation, served, proposal) => {
+    const result = over(mutation, served);
+    expect(result.input.branches).toMatchObject([{ proposal }]);
+    expect(result.input.branches[0]).not.toHaveProperty("queue");
+    expect(refusedOf(result)).toEqual(["branch_not_replayable"]);
   });
 
   test("the copies of a diverged fact keep their origin, or none when unservable", () => {
@@ -167,7 +218,14 @@ describe("a lot conflict detail", () => {
     ["with a negative default queue revision", answer({}, detail({ default_queue_rev: -1 }))],
     ["with a fractional count of unreadable entries", answer({}, detail({ unreadable: 0.5 }))],
     ["with a card placed at rank zero", answer({}, detail({ card_places: [{ card_id: "card-a", lot_id: L, queue: 0, terminal: false }] }))],
-    ["with card places that are no list", answer({}, detail({ card_places: null }))]
+    ["with card places that are no list", answer({}, detail({ card_places: null }))],
+    [
+      "with a rank of the default queue that quotes no revision",
+      answer({}, detail({ branches: [branch({ mutation: { lots: [], default_queue: { expected_queue_rev: null }, meta: [], ops: [{ op: "place", lot_id: "default", ids: ["card-a"], at: "start" }] } })] }))
+    ],
+    ["with a default queue read at another revision", answer({}, detail({ default_queue: { rev: 8, waves: [] } }))],
+    ["with a card twice in the default queue", answer({}, detail({ default_queue: { rev: 9, waves: [["card-a"], ["card-a"]] } }))],
+    ["with a default queue both served and omitted", answer({}, detail({ default_queue: { rev: 9, waves: [] }, default_queue_omitted: "queue_over_limit" }))]
   ];
   test.each(refused.map(([what, raw, project = PROJECT, conflict = CONFLICT]) => [what, raw, project, conflict] as const))(
     "an answer %s throws",

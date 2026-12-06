@@ -30,13 +30,27 @@ export interface LotConflictBranchLot {
   proposed: LotConflictSnapshot | null
 }
 
+export interface LotConflictBranchQueue {
+  entering: string[]
+  leaving: string[]
+}
+
 export type LotConflictBranch =
   | {
       kind: 'mutation'
       replica_id: string
       mutation_id: string
-      proposal: 'replayed' | 'unknown_base' | 'invalid' | 'touches_default_queue'
+      proposal:
+        | 'replayed'
+        | 'unknown_base'
+        | 'invalid'
+        | 'touches_default_queue'
+        | 'default_queue_moved'
+        | 'default_queue_omitted'
+        | 'default_queue_ranked'
       lots: LotConflictBranchLot[]
+      /** On a replayed mutation that touches the default queue. */
+      queue?: LotConflictBranchQueue
     }
   /** One of the diverging copies of a fact; `origin_broker_id` is null for a copy the broker could not serve. */
   | { kind: 'fact'; fingerprint: string; origin_broker_id: string | null }
@@ -48,6 +62,12 @@ export interface LotConflictCardPlace {
   lot_id: string | null
   queue: number | null
   terminal: boolean
+}
+
+/** The default queue of the principal at `rev`: one wave per rank, closed cards left out. */
+export interface LotConflictDefaultQueue {
+  rev: number
+  waves: string[][]
 }
 
 export interface LotConflictInput {
@@ -69,6 +89,10 @@ export interface LotConflictInput {
   default_queue_rev: number
   /** Absent from a principal that does not serve it; a cited card it holds no row of is left out. */
   card_places?: LotConflictCardPlace[]
+  /** Served when a mutation of the conflict touches the default queue; `rev` is `default_queue_rev`. */
+  default_queue?: LotConflictDefaultQueue
+  /** In place of `default_queue`, past the cards a queue delta may name. */
+  default_queue_omitted?: 'queue_over_limit'
 }
 
 export interface LotConflictSend {

@@ -250,6 +250,11 @@ export function composeLotResolution(request: LotResolutionRequest): LotResoluti
       else if (from !== null) outside.set(id, { from, to: lot_id })
     }
   }
+  for (const id of branch.queue?.entering ?? []) {
+    const now = holder(id)
+    if (now !== null && now !== DEFAULT_ROADMAP_LOT_ID && !lots.some((lot) => lot.lot_id === now)) elsewhere.add(id)
+    else outside.set(id, { from: now, to: DEFAULT_ROADMAP_LOT_ID })
+  }
   if (unknown.size > 0) return refuse({ code: 'card_unknown', card_ids: [...unknown].sort() })
   if (elsewhere.size > 0) return refuse({ code: 'card_elsewhere', card_ids: [...elsewhere].sort() })
 

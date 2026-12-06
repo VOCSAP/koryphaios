@@ -9,14 +9,18 @@ import {
   pickLotConflictSummary,
   proposeLots,
   readLotCardPlacesPart,
+  readLotDefaultQueuePart,
   readLotEffectsPart,
+  type AutonomousDelta,
   type LotBase,
+  type LotProposal,
   type LotSnapshot
 } from '../../../shared/roadmap-lot-sync'
 import type { RoadmapLotConflictDetail, RoadmapLotConflictEffects, RoadmapLotConflictSummary } from '../../../shared/types'
 import type {
   LotConflictBase,
   LotConflictBranch,
+  LotConflictBranchQueue,
   LotConflictCurrent,
   LotConflictEffects,
   LotConflictInput,
@@ -36,7 +40,13 @@ export type LotConflictMirrorsCore = [
   Proven<SameShape<Flat<LotConflictBase>, Flat<LotBase>>>,
   Proven<SameShape<Flat<LotConflictCurrent>, Flat<RoadmapLotConflictDetail['current'][number]>>>,
   Proven<SameShape<Pick<LotConflictInput, keyof RoadmapLotConflictSummary>, RoadmapLotConflictSummary>>,
-  Proven<SameShape<Flat<Pick<LotConflictInput, 'card_places'>>, Flat<Pick<RoadmapLotConflictDetail, 'card_places'>>>>
+  Proven<SameShape<Flat<Pick<LotConflictInput, 'card_places'>>, Flat<Pick<RoadmapLotConflictDetail, 'card_places'>>>>,
+  Proven<
+    SameShape<
+      Flat<Pick<LotConflictInput, 'default_queue' | 'default_queue_omitted'>>,
+      Flat<Pick<RoadmapLotConflictDetail, 'default_queue' | 'default_queue_omitted'>>
+    >
+  >
 ]
 
 const FINGERPRINT = /^[0-9a-f]{64}$/
@@ -65,8 +75,40 @@ const count = (value: unknown, where: string): number => {
   return value
 }
 
+type ServedQueue = Pick<LotConflictInput, 'default_queue' | 'default_queue_omitted'>
+
+type Replay =
+  | LotProposal
+  | { ok: false; code: 'touches_default_queue' | 'default_queue_moved' | 'default_queue_omitted' | 'default_queue_ranked' }
+
+/** Default-queue rank edits stay refused because the resolution grammar can only move cards. */
+function replay(delta: AutonomousDelta, served: ServedQueue): Replay {
+  if (delta.default_queue === null) return proposeLots(delta, null)
+  if (served.default_queue_omitted !== undefined) return { ok: false, code: 'default_queue_omitted' }
+  if (served.default_queue === undefined) return { ok: false, code: 'touches_default_queue' }
+  if (delta.ops.some((op) => op.op !== 'move_members' && op.lot_id === DEFAULT_ROADMAP_LOT_ID)) {
+    return { ok: false, code: 'default_queue_ranked' }
+  }
+  const quoted = delta.default_queue.expected_queue_rev
+  return quoted === undefined || quoted === served.default_queue.rev
+    ? proposeLots(delta, null)
+    : { ok: false, code: 'default_queue_moved' }
+}
+
+function branchQueue(delta: AutonomousDelta, proposal: Extract<LotProposal, { ok: true }>): LotConflictBranchQueue | undefined {
+  if (delta.default_queue === null) return undefined
+  const entering: string[] = []
+  const leaving: string[] = []
+  for (const [id, origin] of proposal.origins) {
+    const now = proposal.membership.get(id)
+    if (now === DEFAULT_ROADMAP_LOT_ID && origin !== DEFAULT_ROADMAP_LOT_ID) entering.push(id)
+    if (origin === DEFAULT_ROADMAP_LOT_ID && now !== DEFAULT_ROADMAP_LOT_ID) leaving.push(id)
+  }
+  return { entering: entering.sort(), leaving: leaving.sort() }
+}
+
 /** A served mutation replayed over its own bases; throws on one its own grammar refuses. */
-function mutationBranch(raw: unknown): Extract<LotConflictBranch, { kind: 'mutation' }> {
+function mutationBranch(raw: unknown, served: ServedQueue): Extract<LotConflictBranch, { kind: 'mutation' }> {
   const branch = record(raw, 'a branch')
   const mutation = record(branch.mutation, 'a mutation')
   const lots = [...entries(mutation.lots, 'mutation.lots')]
@@ -76,14 +118,15 @@ function mutationBranch(raw: unknown): Extract<LotConflictBranch, { kind: 'mutat
   }
   const parsed = parseAutonomousDelta(lots, mutation.meta, mutation.ops)
   if (!parsed.ok) throw new TypeError(parsed.error)
-  // proposeLots replays the named lots alone: what the mutation makes of the default queue would be missing.
-  const proposal = parsed.delta.default_queue === null ? proposeLots(parsed.delta, null) : ({ ok: false, code: 'touches_default_queue' } as const)
+  const proposal = replay(parsed.delta, served)
+  const queue = proposal.ok ? branchQueue(parsed.delta, proposal) : undefined
   return {
     kind: 'mutation',
     replica_id: matching(branch.replica_id, ROADMAP_LOT_AUTHOR_REGEX, 'replica_id'),
     mutation_id: matching(branch.mutation_id, QUEUE_MUTATION_ID_REGEX, 'mutation_id'),
     proposal: proposal.ok ? 'replayed' : proposal.code,
-    lots: parsed.delta.lots.map(({ lot_id, base }) => ({ lot_id, base, proposed: proposal.ok ? proposal.lots.get(lot_id)! : null }))
+    lots: parsed.delta.lots.map(({ lot_id, base }) => ({ lot_id, base, proposed: proposal.ok ? proposal.lots.get(lot_id)! : null })),
+    ...(queue ? { queue } : {})
   }
 }
 
@@ -120,7 +163,10 @@ function detailInput(raw: unknown): LotConflictInput {
     const { lot_id, base } = record(entry, 'a base')
     return { lot_id: matching(lot_id, ROADMAP_ID_REGEX, 'lot_id'), base: canonicalLotBase(base) }
   })
-  const branches = entries(detail.branches, 'branches').map((entry): LotConflictBranch => (fact ? factBranch(entry) : mutationBranch(entry)))
+  const served = readLotDefaultQueuePart(detail)
+  const branches = entries(detail.branches, 'branches').map(
+    (entry): LotConflictBranch => (fact ? factBranch(entry) : mutationBranch(entry, served))
+  )
   const current = entries(detail.current, 'current').map(currentLot)
   const named = new Set(current.map((lot) => lot.lot_id))
   if (current.length !== summary.lot_ids.length || !summary.lot_ids.every((id) => named.has(id))) {
@@ -136,7 +182,8 @@ function detailInput(raw: unknown): LotConflictInput {
     unreadable: count(detail.unreadable, 'unreadable'),
     current,
     default_queue_rev: count(detail.default_queue_rev, 'default_queue_rev'),
-    ...readLotCardPlacesPart(detail)
+    ...readLotCardPlacesPart(detail),
+    ...served
   }
 }
 

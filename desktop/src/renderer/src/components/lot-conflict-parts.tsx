@@ -1,5 +1,5 @@
 import type { RoadmapItem } from '@shared/types'
-import type { LotChange, LotConflictSnapshot } from '../../../shared/roadmap-lot-conflict'
+import type { LotChange, LotConflictBranchQueue, LotConflictSnapshot } from '../../../shared/roadmap-lot-conflict'
 // Every string of a conflict comes from another broker or an agent: what it hides is shown.
 import { revealFormatChars as reveal } from '../../../../../shared/text'
 import type { TFn } from '../i18n'
@@ -124,6 +124,24 @@ export function Change({ t, change, cards }: { t: TFn; change: LotChange; cards:
         </Row>
       )}
       {waves_changed && <p>{t('roadmap.lotConflict.change.waves')}</p>}
+    </div>
+  )
+}
+
+export function QueueChange({ t, queue, cards }: { t: TFn; queue: LotConflictBranchQueue; cards: Cards }): React.JSX.Element {
+  return (
+    <div className="rm-lc-change">
+      <h5>{t('roadmap.lotConflict.branch.defaultQueue')}</h5>
+      {queue.entering.length > 0 && (
+        <Row label={t('roadmap.lotConflict.branch.queueEntering')}>
+          <CardList t={t} ids={queue.entering} cards={cards} />
+        </Row>
+      )}
+      {queue.leaving.length > 0 && (
+        <Row label={t('roadmap.lotConflict.branch.queueLeaving')}>
+          <CardList t={t} ids={queue.leaving} cards={cards} />
+        </Row>
+      )}
     </div>
   )
 }

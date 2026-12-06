@@ -13,6 +13,7 @@ import {
   releasedCards,
   type LotConflictBranch,
   type LotConflictBranchLot,
+  type LotConflictBranchQueue,
   type LotConflictCurrent,
   type LotConflictInput,
   type LotConflictSnapshot,
@@ -63,6 +64,7 @@ interface World {
   conflict_id?: string;
   revision?: number;
   effects?: LotEffectsReading;
+  queue?: LotConflictBranchQueue;
 }
 
 const READ: LotEffectsReading = { kind: "read", effects: { facts_seq: 12, unreadable: 0, executions_total: 0, executions: [] } };
@@ -70,7 +72,14 @@ const READ: LotEffectsReading = { kind: "read", effects: { facts_seq: 12, unread
 /** Cards default to the lot whose snapshot holds them, else to no lot, open and active. */
 function world(over: World): LotResolutionRequest {
   const branches: LotConflictBranch[] = [
-    { kind: "mutation", replica_id: "replica-0001", mutation_id: "mutation-0001", proposal: "replayed", lots: over.branch }
+    {
+      kind: "mutation",
+      replica_id: "replica-0001",
+      mutation_id: "mutation-0001",
+      proposal: "replayed",
+      lots: over.branch,
+      ...(over.queue ? { queue: over.queue } : {})
+    }
   ];
   const cards = new Map<string, LotResolutionCard>();
   const mentioned = [
@@ -202,6 +211,54 @@ describe("keeping the principal", () => {
   test("effects omitted since the read refuse a keep as moved", () => {
     const blind = world({ current: [held(L, snapshot())], branch: [offline(snapshot())], effects: { kind: "omitted" } });
     expect(refusal(compose(blind, { kind: "keep" }, { seen: { revision: 2, facts_seq: 12 } }))).toEqual({ code: "read_moved" });
+  });
+});
+
+describe("adopting a branch that touches the default queue", () => {
+  const adopt: LotResolutionChoice = { kind: "adopt", branch: 0 };
+  const queued = { "q-1": { lot_id: "default" }, "q-2": { lot_id: "default" } };
+  const lotWith = (members: string[], waves: string[][]) => snapshot({ members, waves });
+  const rev = { lot_id: "default", expected_upstream_rev: 9 };
+
+  test("a card taken to the default queue leaves its lot by a move, and the default queue is listed at the revision read", () => {
+    const request = world({
+      current: [held(L, snapshot())],
+      branch: [offline(lotWith(["b", "c"], [["b"]]))],
+      queue: { entering: ["a"], leaving: [] },
+      cards: queued
+    });
+    const done = accepted(request, compose(request, adopt));
+    expect(done.resolution.ops).toEqual([{ op: "move_members", ids: ["a"], from: L, to: "default" }]);
+    expect(done.resolution.lots).toContainEqual(rev);
+    expect(done.writes.get(L)).toEqual(plan(lotWith(["b", "c"], [["b"]])));
+  });
+
+  test("cards taken out of the default queue come into the lot by a move from it", () => {
+    const request = world({
+      current: [held(L, snapshot())],
+      branch: [offline(lotWith(["a", "b", "c", "q-1"], [["a"], ["b"], ["q-1"]]))],
+      queue: { entering: [], leaving: ["q-1"] },
+      cards: queued
+    });
+    const done = accepted(request, compose(request, adopt));
+    expect(done.resolution.ops).toContainEqual({ op: "move_members", ids: ["q-1"], from: "default", to: L });
+    expect(done.resolution.lots).toContainEqual(rev);
+    expect(done.writes.get(L)!.members).toEqual(["a", "b", "c", "q-1"]);
+  });
+
+  test("a card the principal holds in a lot outside the resolution is not taken to the default queue", () => {
+    const request = world({
+      current: [held(L, snapshot({ members: ["b", "c"], waves: [["b"]] }))],
+      branch: [offline(lotWith(["b", "c"], [["b"]]), snapshot())],
+      queue: { entering: ["a"], leaving: [] },
+      cards: { ...queued, a: { lot_id: OUTSIDE } }
+    });
+    expect(refusal(compose(request, adopt))).toEqual({ code: "card_elsewhere", card_ids: ["a"] });
+  });
+
+  test("a branch that touches no default queue writes none", () => {
+    const request = world({ current: [held(L, snapshot())], branch: [offline(snapshot({ name: "Offline" }))], cards: queued });
+    expect((accepted(request, compose(request, adopt)).resolution.lots as { lot_id: string }[]).map((lot) => lot.lot_id)).toEqual([L]);
   });
 });
 
