@@ -54,7 +54,7 @@ function recipientsOf(able: readonly SessionRuntime[]): string[] {
 }
 
 const CRITICAL_OWN =
-  'Act before starting anything else. 1) "$KORY_SESSION_HELPER" context, alone in its Bash call, names where the handoff goes. 2) Write the full handoff there, under a workstream ([a-z0-9-]). 3) deck_run_directive clear_reload on your own peer_id with that workstream, then end the turn. Never clear without a handoff.'
+  'Act before starting anything else. 1) "$KORY_SESSION_HELPER" context, alone in its Bash call, names where the handoff goes. 2) Write the full handoff there, under a workstream ([a-z0-9-]). 3) Store it as storage.mode says: kory, run "$KORY_SESSION_HELPER" publish, alone, and check it exits 0; custom, follow storage.instructions. If storing fails, stop and clear nothing. 4) deck_run_directive clear_reload on your own peer_id with that workstream, then end the turn. Never clear without a handoff.'
 const CRITICAL_PEER =
   'Act before starting anything else: ask that peer for its handoff (by its "$KORY_SESSION_HELPER" if it has one, else a Kleos handoff with project = the non-empty output of kleos-cli space resolve (run alone), under a workstream named after its peer_id; if that fails it stops and answers you), then, once it confirms, deck_run_directive clear_reload on it with that workstream, in the same turn. Never clear without a handoff, and never reload yourself with that reload half done.'
 

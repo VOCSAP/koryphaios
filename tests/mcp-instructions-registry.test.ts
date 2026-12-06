@@ -79,6 +79,7 @@ const TRIAGED_DOMAIN_FILES: ReadonlyArray<{ file: string; verdict: Verdict }> = 
   { file: "desktop/mcp/deck-control-mcp.ts", verdict: { carries: true, name: "deck-control" } },
   { file: "desktop/mcp/demo-browser-mcp.ts", verdict: { carries: true, name: "demo-browser" } },
   { file: "desktop/src/main/directive-run.ts", verdict: { carries: false } },
+  { file: "desktop/src/main/context-alert.ts", verdict: { carries: false } },
   { file: "desktop/src/main/graph-engine.ts", verdict: { carries: false } },
   { file: "desktop/src/main/i18n.ts", verdict: { carries: false } },
   { file: "desktop/src/main/model-adapters.ts", verdict: { carries: false } },

@@ -471,9 +471,20 @@ describe("at critical", () => {
     const own = world(lead("lead", { tokens: 860_000 }));
     await own.watcher.tick();
     const ownText = own.sent[0]!.text;
-    for (const part of ['"$KORY_SESSION_HELPER" context', "deck_run_directive clear_reload on your own peer_id", "Never clear without a handoff"]) {
+    for (const part of ['"$KORY_SESSION_HELPER" context', '"$KORY_SESSION_HELPER" publish, alone, and check it exits 0', "follow storage.instructions", "stop and clear nothing", "deck_run_directive clear_reload on your own peer_id", "Never clear without a handoff"]) {
       expect(ownText).toContain(part);
     }
+    const order = [
+      '"$KORY_SESSION_HELPER" context',
+      "Write the full handoff there",
+      "Store it as storage.mode says",
+      '"$KORY_SESSION_HELPER" publish',
+      "follow storage.instructions",
+      "stop and clear nothing",
+      "deck_run_directive clear_reload on your own peer_id"
+    ].map((part) => ownText.indexOf(part));
+    expect(Math.min(...order)).toBeGreaterThan(-1);
+    expect(order, "context, write, store (publish, custom), stop on failure, then clear_reload").toEqual([...order].sort((a, b) => a - b));
     expect(ownText).not.toContain("ask that peer");
     const peer = world(lead(), dev(860_000));
     await peer.watcher.tick();
