@@ -562,6 +562,19 @@ describe("registration", () => {
     expect(isError(result)).toBe(true);
     expect(textOf(result)).toContain("broker is down");
   });
+
+  test("the broker is ensured with the upstream URL and token of the session environment", async () => {
+    // Mutation: handing ensureBroker an environment other than the session's.
+    const upstream = { CLAUDE_PEERS_BROKER_URL: "http://192.0.2.1:7899", CLAUDE_PEERS_BROKER_TOKEN: "token-of-the-session" };
+    const requests: Array<Parameters<PeersSessionDeps["ensureBroker"]>[0]> = [];
+    await openSession({
+      env: upstream,
+      config: { offline_replica: true },
+      deps: { ensureBroker: async (request) => void requests.push(request) },
+    });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.env).toMatchObject(upstream);
+  });
 });
 
 describe("the global snapshot the roadmap companion reads", () => {

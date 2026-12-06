@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { HEALTH_TIMEOUT_MS } from "../shared/broker-ensure.ts";
+import { HEALTH_TIMEOUT_MS, createBrokerEnsurer } from "../shared/broker-ensure.ts";
 import { brokerStopMarkerPath, writeBrokerStopMarker } from "../shared/broker-stop-marker.ts";
 import { settingsFilePath } from "../shared/config.ts";
 import type { Logger } from "../shared/logger.ts";
@@ -33,6 +33,7 @@ import {
 } from "../shared/mcp-daemon-lifecycle.ts";
 import { FRAME_TYPE, type Hello } from "../shared/mcp-daemon-protocol.ts";
 import { startDaemon, type DaemonHandle, type FamilyContext } from "../shared/mcp-daemon-server.ts";
+import { ensureBrokerFor } from "../shared/peers-family.ts";
 import {
   filetimeToCreationUtc,
   measureWriterGeneration,
@@ -1427,6 +1428,7 @@ describe("the broker before the first listen", () => {
   for (const [mode, config] of [
     ["replica", { broker_url: "http://192.0.2.1:7899", offline_replica: true }],
     ["remote", { broker_url: "http://192.0.2.1:7899" }],
+    ["replica without broker_url", { offline_replica: true }],
   ] as const) {
     test(`a ${mode} configuration is not pre-ensured: no ensure before the listen, and the reason is logged`, async () => {
       const [p0] = await freePorts(1);
@@ -1453,6 +1455,30 @@ describe("the broker before the first listen", () => {
       expect(lines).toContain(`broker not pre-ensured: ${mode}`);
     });
   }
+
+  test("an offline replica whose upstream is only in the HELLO gets its broker spawned with that URL and token", async () => {
+    const [p0] = await freePorts(1);
+    const { log } = recordingLog();
+    const daemonEnv = configuredEnv({ offline_replica: true });
+    const spawned: Array<Record<string, string>> = [];
+    const brokers = createBrokerEnsurer({
+      isAlive: async () => spawned.length > 0,
+      stopped: () => null,
+      locate: () => ({ command: "/bin/bun", script: "/code/broker.ts" }),
+      spawn: (_command, _args, env) => void spawned.push(env),
+      sleep: async () => {},
+      baseEnv: daemonEnv,
+      home: "/home/u",
+      log,
+      attempts: 1,
+    });
+    const started = begin({ ports: [p0 as number], brokerBeforeListen: brokerBeforeListenRequest(daemonEnv, log), brokers });
+    await serving(started, p0 as number);
+    const upstream = { CLAUDE_PEERS_BROKER_URL: "http://192.0.2.1:7899", CLAUDE_PEERS_BROKER_TOKEN: "token-of-the-hello" };
+    await ensureBrokerFor(brokers, log)({ url: "http://127.0.0.1:7899", env: { ...daemonEnv, ...upstream } });
+    expect(spawned, "the broker is spawned once, by the hello and not before the listen").toHaveLength(1);
+    expect(spawned[0], "a broker spawned without the upstream of the hello runs local and stops replicating").toMatchObject(upstream);
+  });
 });
 
 describe("the entry point", () => {

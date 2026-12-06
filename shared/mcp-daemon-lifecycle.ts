@@ -345,12 +345,12 @@ export interface RunDaemonOptions {
   settings?: DaemonSessionSettings;
 }
 
-/** The pre-listen request, only when the file configuration is the local mode: the broker of a replica or of a remote is not the daemon's to start. */
+/** Defer an offline replica misclassified as local until the session HELLO can supply its upstream credentials. */
 export function brokerBeforeListenRequest(env: Env, log: Logger): BrokerEnsureRequest | undefined {
   const { config } = loadBrokerConfig((message) => log.warn(message), env);
   const mode = brokerMode(config);
-  if (mode !== "local") {
-    log.info(`broker not pre-ensured: ${mode}`);
+  if (mode !== "local" || config.offline_replica) {
+    log.info(`broker not pre-ensured: ${mode === "local" ? "replica without broker_url" : mode}`);
     return undefined;
   }
   return {
