@@ -27,6 +27,8 @@ import type { DemoTileMint } from './demo-driver'
 import { EMBEDDED_AGENTS, getEmbeddedAgent, type EmbeddedAgent } from './team-embedded'
 import { TEAM_PLAYBOOK } from './team-embedded'
 import { TEAM_LEAD_DECK_TOOLS } from './supervisor'
+import { effectiveAgent } from './team-lead-bridge'
+import { sanitizeFlagValue } from '../shared/flag-value'
 import { createSpawnCap, SPAWN_CAP } from './spawn-cap'
 import { parseInboxRequest, type InboxActionOutcome, type InboxActionRequest } from './inbox-actions'
 import { reportError } from './log'
@@ -375,6 +377,9 @@ function sessionView(s: SessionRuntime): Record<string, unknown> {
   return {
     id: s.id,
     name: s.name,
+    // The launched profile lives only in args; null when they cannot be read reliably or the flag allow-list refuses it.
+    agent: sanitizeFlagValue(effectiveAgent(undefined, s.args).agent ?? '') || null,
+    role: s.role || null,
     peer_id: s.peerId,
     status: s.status,
     thinking: s.activity,

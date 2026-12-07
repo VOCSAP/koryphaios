@@ -20,6 +20,7 @@ import { onDeckError } from "../desktop/src/main/log.ts";
 import { reachedWithin } from "./_bounded-await.ts";
 import { directiveCommands } from "../desktop/src/main/directive.ts";
 import { sanitizeRole } from "../desktop/src/shared/role.ts";
+import { sanitizeFlagValue } from "../desktop/src/shared/flag-value.ts";
 import {
   writeSupervisorMcpConfig,
   writeTeamLeadMcpConfig,
@@ -181,8 +182,14 @@ function makeDeps(state: { sessions: SessionRuntime[] }): DeckControlDeps & {
     spawnSession: async (input: CreateSessionInput, opts) => {
       spawnInputs.push(input);
       sessionSpawnOpts.push(opts);
+      const agent = sanitizeFlagValue(input.agent ?? "");
+      const model = sanitizeFlagValue(input.model ?? "");
       const s = fakeSession(`spawned-${++n}`, {
         name: input.name ?? "peer",
+        args: [agent ? `--agent "${agent}"` : "", model ? `--model "${model}"` : "", input.args?.trim() || ""]
+          .filter(Boolean)
+          .join(" "),
+        role: input.role,
         lead: input.lead,
         worktree: input.worktreeBranch
           ? { path: `/proj/.worktrees/${input.worktreeBranch}`, branch: input.worktreeBranch }
@@ -3394,6 +3401,7 @@ test("deck_list_sessions: model, context and observation age come from liveStatu
   expect(byId.waiting!.rate_limited, "needs_attention does not borrow rate_limited").toBe(false);
   expect(Object.keys(byId.rep!).sort(), "the view is an explicit pick: no modelId, path or token joins it").toEqual(
     [
+      "agent",
       "context_pct",
       "context_tokens",
       "context_window",
@@ -3404,12 +3412,97 @@ test("deck_list_sessions: model, context and observation age come from liveStatu
       "needs_attention",
       "peer_id",
       "rate_limited",
+      "role",
       "status",
       "status_age_s",
       "supervisor",
       "thinking",
       "worktree_branch"
     ]
+  );
+});
+
+test("deck_list_sessions: agent is the last --agent of the launch args and role the session role, each null when absent or unreadable", async () => {
+  const state = {
+    sessions: [
+      fakeSession("profile", { args: '--agent "doc-writer" --model "opus"' }),
+      fakeSession("embedded", { role: "reviewer" }),
+      fakeSession("override", { args: '--agent "dev" --agent "reviewer"' }),
+      fakeSession("ambiguous", { args: '--agent "dev" --agents x' }),
+      fakeSession("emptyrole", { role: "" }),
+      fakeSession("both", { args: '--agent "doc-writer"', role: "reviewer" }),
+      fakeSession("longest", { args: `--agent ${"a".repeat(128)}` }),
+      fakeSession("toolong", { args: `--agent ${"a".repeat(129)}` })
+    ]
+  };
+  const srv = await startDeckControl(makeDeps(state));
+  servers.push(srv);
+
+  const listed = await call(srv, "deck_list_sessions");
+  const rows = (listed.body.result as { sessions: Record<string, unknown>[] }).sessions;
+  const byId = Object.fromEntries(rows.map((r) => [r.id as string, { agent: r.agent, role: r.role }]));
+  expect(byId).toEqual({
+    profile: { agent: "doc-writer", role: null },
+    embedded: { agent: null, role: "reviewer" },
+    override: { agent: "reviewer", role: null },
+    ambiguous: { agent: null, role: null },
+    emptyrole: { agent: null, role: null },
+    both: { agent: "doc-writer", role: "reviewer" },
+    longest: { agent: "a".repeat(128), role: null },
+    toolong: { agent: null, role: null }
+  });
+});
+
+test("a spawn result, single or team, shows agent from the final launch args and a role only from an embedded profile", async () => {
+  const state = { sessions: [] as SessionRuntime[] };
+  const srv = await startDeckControl(makeDeps(state));
+  servers.push(srv);
+
+  const viewOf = async (args: Record<string, unknown>) =>
+    ((await call(srv, "deck_spawn_session", args)).body.result as { session: Record<string, unknown> }).session;
+  expect(await viewOf({ agent: "dev" })).toMatchObject({ agent: "dev", role: null });
+  expect(await viewOf({ embedded_agent: "reviewer" })).toMatchObject({ agent: null, role: "reviewer" });
+  expect(await viewOf({ agent: "dev", args: "--agent reviewer" }), "the last --agent wins, as in the CLI").toMatchObject({
+    agent: "reviewer",
+    role: null
+  });
+  expect(await viewOf({ agent: "dev", args: "--agent dev --agents x" }), "ambiguous args never yield a guessed agent").toMatchObject({
+    agent: null,
+    role: null
+  });
+
+  const team = (await call(srv, "deck_spawn_team", { team: [{ agent: "dev" }, { embedded_agent: "reviewer" }] })).body.result as {
+    spawned: Record<string, unknown>[];
+  };
+  expect(team.spawned.map((s) => ({ agent: s.agent, role: s.role }))).toEqual([
+    { agent: "dev", role: null },
+    { agent: null, role: "reviewer" }
+  ]);
+  expect(
+    Object.keys(team.spawned[0]!).sort(),
+    "a team member is reported through the same view as a single spawn"
+  ).toEqual(Object.keys(await viewOf({ agent: "dev" })).sort());
+});
+
+test("the served spawn schema says agent: poses no role and deck_list_sessions names agent and role", async () => {
+  const srv = await startDeckControl(makeDeps({ sessions: [] }));
+  servers.push(srv);
+  const { send, recv } = await speakMcp({
+    DECK_CONTROL_URL: srv.url,
+    DECK_CONTROL_TOKEN: srv.token,
+    DECK_CONTROL_TOOLS: SUPERVISOR_MOUNT,
+    DECK_CONTROL_ROLE: "supervisor"
+  });
+  send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  const listed = (await recv()) as {
+    result: { tools: { name: string; description: string; inputSchema: { properties: { agent?: { description?: string } } } }[] };
+  };
+  const tool = (name: string) => listed.result.tools.find((t) => t.name === name);
+  const agentHelp = tool("deck_spawn_session")?.inputSchema.properties.agent?.description ?? "";
+  expect(agentHelp, "agent help must say embedded_agent, not agent, poses the role").toMatch(/ Sets no role; embedded_agent does\.$/);
+  const listHelp = tool("deck_list_sessions")?.description ?? "";
+  expect(listHelp, "deck_list_sessions help must list agent and role among the returned fields").toMatch(
+    /\(id, name, agent, role, peer_id, /
   );
 });
 
