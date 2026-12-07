@@ -69,6 +69,9 @@ export const APPROVAL_FREE_TEXT_MAX = 1000;
 /** Replay window for an auth proof, either side of the broker's clock. */
 export const APPROVAL_AUTH_SKEW_SEC = 120;
 
+/** The nonce of a proof is 12 random bytes in base64url; the broker keeps every one it accepts for the skew window. */
+export const APPROVAL_PROOF_NONCE_RE = /^[A-Za-z0-9_-]{16}$/;
+
 /** Hard ceiling of a single /approval/wait long poll. */
 export const APPROVAL_WAIT_MAX_SEC = 300;
 
@@ -260,7 +263,7 @@ export function verifyInboxProof(
 ): AuthVerdict {
   if (!proof || typeof proof !== "object") return { ok: false, reason: "missing-proof" };
   if (proof.v !== INBOX_PROOF_VERSION) return { ok: false, reason: "not-v1" };
-  if (typeof proof.sig !== "string" || typeof proof.nonce !== "string") {
+  if (typeof proof.sig !== "string" || typeof proof.nonce !== "string" || !APPROVAL_PROOF_NONCE_RE.test(proof.nonce)) {
     return { ok: false, reason: "malformed-proof" };
   }
   if (!Number.isFinite(proof.ts)) return { ok: false, reason: "malformed-proof" };
@@ -308,7 +311,7 @@ export function verifyAuthProof(
   opts: { now?: number } = {}
 ): AuthVerdict {
   if (!proof || typeof proof !== "object") return { ok: false, reason: "missing-proof" };
-  if (typeof proof.sig !== "string" || typeof proof.nonce !== "string") {
+  if (typeof proof.sig !== "string" || typeof proof.nonce !== "string" || !APPROVAL_PROOF_NONCE_RE.test(proof.nonce)) {
     return { ok: false, reason: "malformed-proof" };
   }
   if (!Number.isFinite(proof.ts)) return { ok: false, reason: "malformed-proof" };

@@ -18,6 +18,7 @@ import {
   approvalTileWhere as sliceApprovalTileWhere,
   stampInsert as sliceStampInsert,
   isAuthError as sliceIsAuthError,
+  type NonceVerdict,
 } from "../shared/approval-scope.ts";
 
 /**
@@ -39,7 +40,7 @@ function sliceAuth(): ReturnType<typeof createApprovalAuth> {
     run: (): void => {},
     instanceOnTile: (): boolean => false,
     resolveTrustedOperator: (): string => op.publicKey,
-    rememberNonce: (): boolean => true,
+    rememberNonce: (): NonceVerdict => "fresh",
   });
   // The slice calls `authorizeCreate(body)` with the test's own draft body,
   // which carries no credential. Wrap it so the signature and the mandatory

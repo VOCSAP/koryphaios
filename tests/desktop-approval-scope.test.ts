@@ -19,6 +19,7 @@ import {
   type InboxActor,
   type InboxEntryProvenance,
   type InboxInstanceBinding,
+  type NonceVerdict,
 } from "../shared/approval-scope.ts";
 import {
   buildAuthProof,
@@ -59,6 +60,7 @@ function fakeDb(seed: {
   trustedOperators?: Record<string, string>;
   bindings?: Record<string, InboxInstanceBinding>;
   tiles?: Record<string, { group_id: string; tile_hash: string }>;
+  nonceVerdict?: NonceVerdict;
 } = {}): {
   deps: ApprovalAuthDeps;
   nonces: string[];
@@ -90,10 +92,11 @@ function fakeDb(seed: {
       const publicKey = trustedOperators[operatorId];
       return publicKey ?? { error: "operator-not-trusted", status: 403 };
     },
-    rememberNonce(nonce: string): boolean {
-      if (nonces.includes(nonce)) return false;
+    rememberNonce(nonce: string): NonceVerdict {
+      if (seed.nonceVerdict) return seed.nonceVerdict;
+      if (nonces.includes(nonce)) return "replayed";
       nonces.push(nonce);
-      return true;
+      return "fresh";
     },
     resolveInstanceBinding(instanceRef: string): InboxInstanceBinding | null {
       return seed.bindings?.[instanceRef] ?? null;
@@ -203,7 +206,7 @@ describe("approvalWhere is the single clause producer", () => {
       queryAll: <T,>(): T[] => [],
       run: (): void => {},
       resolveTrustedOperator: (): string => "trusted",
-      rememberNonce: (): boolean => true,
+      rememberNonce: (): NonceVerdict => "fresh",
     });
     const got = auth.scopeForAnsweredRow("ap-old");
     if (!got) throw new Error("the seeded row should have resolved");
@@ -445,6 +448,26 @@ describe("authentication still refuses what it always refused", () => {
     if (isAuthError(replay)) expect(replay.error).toBe("replayed-proof");
   });
 
+  test.each<[NonceVerdict, { error: string; status: number }]>([
+    ["unavailable", { error: "nonce-store-unavailable", status: 503 }],
+    ["replayed", { error: "replayed-proof", status: 401 }],
+  ])("a nonce verdict of %s refuses a validly signed proof with its own status", (nonceVerdict, refusal) => {
+    const op = newOperator();
+    const { deps } = fakeDb({ operators: { [op.id]: op.cred.publicKey }, nonceVerdict });
+    const auth = createApprovalAuth(deps);
+    expect(auth.authorizeQuery(signed({ project_key: "repo-a" }, op), "list")).toEqual(refusal);
+  });
+
+  test("a verdict other than fresh is refused, so a store still answering a boolean cannot accept a proof", () => {
+    const op = newOperator();
+    const { deps } = fakeDb({ operators: { [op.id]: op.cred.publicKey }, nonceVerdict: true as never });
+    const auth = createApprovalAuth(deps);
+    expect(auth.authorizeQuery(signed({ project_key: "repo-a" }, op), "list")).toEqual({
+      error: "replayed-proof",
+      status: 401,
+    });
+  });
+
   test("a session credential may not claim, whatever its project", () => {
     // The sandbox guard, and the reason it is asserted HERE rather than trusted:
     // `claim` authorises a tool call, so a session token reaching it would turn
@@ -503,7 +526,7 @@ describe("the gateway path, the one scope with no credential", () => {
       run: (): void => {},
       resolveTrustedOperator: (): string | { error: string; status: number } =>
         trusted ? "trusted" : { error: "operator-not-trusted", status: 403 },
-      rememberNonce: (): boolean => true,
+      rememberNonce: (): NonceVerdict => "fresh",
     };
     return createApprovalAuth(deps);
   }

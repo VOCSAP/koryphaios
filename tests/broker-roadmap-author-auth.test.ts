@@ -29,7 +29,15 @@ import {
 } from "./_helper.ts";
 import * as sharedTypes from "../shared/types.ts";
 import type { RegisterResponse, RoadmapItem } from "../shared/types.ts";
-import { buildAuthProof, deriveInstanceRef, deriveOperatorId, deriveTokenId, generateCredential } from "../shared/approval.ts";
+import { createPrivateKey, sign } from "node:crypto";
+import {
+  buildAuthProof,
+  canonicalize,
+  deriveInstanceRef,
+  deriveOperatorId,
+  deriveTokenId,
+  generateCredential,
+} from "../shared/approval.ts";
 
 let broker: TestBroker;
 
@@ -817,6 +825,146 @@ test("layer 2: a REPLAYED operator proof is refused, inherited from the nonce gu
   const replay = await post<{ error?: string }>(`${broker.url}/roadmap/upsert`, body);
   expect(replay.status).toBe(401);
   expect(replay.body.error ?? "").toContain("replayed-proof");
+});
+
+describe("operator proof nonces across a restart", () => {
+  let before: TestBroker;
+  let after: TestBroker;
+  let spent: Record<string, unknown>;
+  let cardId: string;
+  const AGED = "aged-nonce-seeded-past-the-retention";
+  const LIVE = "live-nonce-seeded-inside-the-retention";
+
+  beforeAll(async () => {
+    before = await startBroker({}, { trustedOperators: [FIXTURE_OPERATOR.publicKey] });
+    const seeded = await post<UpsertRes>(`${before.url}/roadmap/upsert`, {
+      project_key: PK,
+      by: "unregistered-fixture",
+      title: "restart target",
+    });
+    cardId = seeded.body.item.id;
+    spent = signedBody({ project_key: PK, id: cardId, description: "spent before the restart" }, FIXTURE_OPERATOR);
+    expect((await post(`${before.url}/roadmap/upsert`, spent)).status).toBe(200);
+
+    before.proc.kill();
+    await before.proc.exited;
+    const db = openBrokerDb(before.dbPath);
+    try {
+      const now = Math.floor(Date.now() / 1000);
+      db.run("INSERT INTO operator_proof_nonces (nonce, seen_at) VALUES (?, ?), (?, ?)", [AGED, now - 241, LIVE, now]);
+    } finally {
+      db.close();
+    }
+    after = await startBroker({ CLAUDE_PEERS_DB: before.dbPath }, { trustedOperators: [FIXTURE_OPERATOR.publicKey] });
+  });
+
+  afterAll(async () => {
+    await stopBroker(after);
+    await stopBroker(before);
+  });
+
+  test("a proof spent before a restart is refused after it, on the route it was spent on", async () => {
+    const replay = await post<{ error?: string }>(`${after.url}/roadmap/upsert`, spent);
+    expect(replay.status).toBe(401);
+    expect(replay.body.error ?? "").toContain("replayed-proof");
+  });
+
+  test("a proof never spent is accepted by the restarted broker", async () => {
+    const fresh = await post(
+      `${after.url}/roadmap/upsert`,
+      signedBody({ project_key: PK, id: cardId, description: "fresh after the restart" }, FIXTURE_OPERATOR)
+    );
+    expect(fresh.status).toBe(200);
+  });
+
+  test("a nonce past the retention is purged at boot, one inside it and the spent one are kept", () => {
+    const db = openBrokerDb(before.dbPath, { readonly: true });
+    try {
+      const held = (db.query("SELECT nonce FROM operator_proof_nonces").all() as { nonce: string }[]).map((r) => r.nonce);
+      const spentNonce = (spent.auth as { nonce: string }).nonce;
+      expect(held).toContain(spentNonce);
+      expect(held).toContain(LIVE);
+      expect(held).not.toContain(AGED);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("one proof sent at the same time to two brokers on one database is accepted by exactly one", async () => {
+    const twin = await startBroker({ CLAUDE_PEERS_DB: before.dbPath }, { trustedOperators: [FIXTURE_OPERATOR.publicKey] });
+    try {
+      const proof = signedBody({ project_key: PK, id: cardId, description: "sent to both brokers" }, FIXTURE_OPERATOR);
+      const answers = await Promise.all([
+        post(`${after.url}/roadmap/upsert`, proof),
+        post(`${twin.url}/roadmap/upsert`, proof),
+      ]);
+      expect(answers.map((answer) => answer.status).sort()).toEqual([200, 401]);
+    } finally {
+      await stopBroker(twin);
+    }
+  });
+
+  test("a proof whose nonce cannot be recorded is refused 503 and the failure reaches the broker log", async () => {
+    const db = openBrokerDb(before.dbPath);
+    try {
+      db.run("DROP TABLE operator_proof_nonces");
+    } finally {
+      db.close();
+    }
+    const refused = await post<{ error?: string }>(
+      `${after.url}/roadmap/upsert`,
+      signedBody({ project_key: PK, id: cardId, description: "nowhere to record the nonce" }, FIXTURE_OPERATOR)
+    );
+    expect(refused.status).toBe(503);
+    expect(refused.body.error ?? "").toContain("nonce-store-unavailable");
+
+    const logPath = join(after.tmpDir, "logs", "broker.log");
+    const deadline = Date.now() + 5000;
+    const logged = () => readFileSync(logPath, "utf8").includes("operator proof nonce store failed");
+    while (!logged() && Date.now() < deadline) await Bun.sleep(50);
+    expect(logged(), "the write failure is traced in the broker log").toBe(true);
+  });
+});
+
+/** A proof signed over `nonce` as given, which `buildAuthProof` never produces for a nonce of the wrong shape. */
+function signedWithNonce(
+  payload: Record<string, unknown>,
+  cred: { privateKey: string; publicKey: string },
+  nonce: string
+): Record<string, unknown> {
+  const body = { ...payload, by: "deck", public_key: cred.publicKey };
+  const ts = Math.floor(Date.now() / 1000);
+  const key = createPrivateKey({ key: Buffer.from(cred.privateKey, "base64"), format: "der", type: "pkcs8" });
+  const sig = sign(null, Buffer.from(`${canonicalize(body)}\n${nonce}\n${ts}`, "utf-8"), key).toString("base64");
+  return { ...body, auth: { kind: "operator", operator_id: deriveOperatorId(cred.publicKey), nonce, ts, sig } };
+}
+
+test("a proof whose nonce is outside the grammar is refused before it is kept, signature valid", async () => {
+  const nonceRows = (): number => {
+    const db = openBrokerDb(broker.dbPath, { readonly: true });
+    try {
+      return (db.query("SELECT COUNT(*) AS n FROM operator_proof_nonces").get() as { n: number }).n;
+    } finally {
+      db.close();
+    }
+  };
+  const item = await seed("nonce grammar target");
+  const rows = nonceRows();
+
+  const refused = await post<{ error?: string }>(
+    `${broker.url}/roadmap/upsert`,
+    signedWithNonce({ project_key: PK, id: item.id, description: "a nonce of 4096 characters" }, FIXTURE_OPERATOR, "x".repeat(4096))
+  );
+  expect(refused.status).toBe(401);
+  expect(refused.body.error ?? "").toContain("malformed-proof");
+  expect(nonceRows(), "the refused nonce is not kept").toBe(rows);
+
+  const accepted = await post(
+    `${broker.url}/roadmap/upsert`,
+    signedWithNonce({ project_key: PK, id: item.id, description: "a nonce of 16 characters" }, FIXTURE_OPERATOR, "AAAAAAAAAAAAAAAA")
+  );
+  expect(accepted.status, "the control: the same helper with a well-formed nonce is accepted").toBe(200);
+  expect(nonceRows(), "an accepted nonce is kept").toBe(rows + 1);
 });
 
 test("a peer writing with its own token and its own peer_id is accepted", async () => {

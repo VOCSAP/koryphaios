@@ -1,8 +1,10 @@
 import { test, expect, describe } from "bun:test";
+import { createPrivateKey, sign } from "node:crypto";
 import {
   APPROVAL_ANSWER_MAX,
   APPROVAL_AUTH_SKEW_SEC,
   APPROVAL_OPTIONS_MAX,
+  APPROVAL_PROOF_NONCE_RE,
   APPROVAL_TITLE_MAX,
   buildAuthProof,
   buildInboxProof,
@@ -390,6 +392,55 @@ describe("Inbox proof v1 (one gate per proof)", () => {
     for (const bad of [undefined, null, "x", { v: 1 }, { v: 1, sig: 1, nonce: "n", ts: 1 }] as never[]) {
       expect(verifyInboxProof(cred.publicKey, payload, bad, INBOX_GATES.mint).ok).toBe(false);
     }
+  });
+});
+
+describe("the nonce of a proof is bounded before the signature is checked", () => {
+  const cred = generateCredential();
+  const opts = { kind: "operator" as const, operator_id: deriveOperatorId(cred.publicKey) };
+  const payload = { project_key: "repo-a" };
+  const ts = Math.floor(Date.now() / 1000);
+  const key = createPrivateKey({ key: Buffer.from(cred.privateKey, "base64"), format: "der", type: "pkcs8" });
+  const legacyWith = (nonce: string) => ({
+    ...opts,
+    nonce,
+    ts,
+    sig: sign(null, Buffer.from(`${canonicalize(payload)}\n${nonce}\n${ts}`, "utf-8"), key).toString("base64"),
+  });
+  const v1With = (nonce: string) => ({
+    ...opts,
+    nonce,
+    ts,
+    v: 1,
+    sig: sign(null, inboxSignedMessage(payload, nonce, ts, INBOX_GATES.mint), key).toString("base64"),
+  });
+
+  test("a well-formed nonce with a valid signature verifies on both doors (the control of the refusals below)", () => {
+    for (const nonce of ["AAAAAAAAAAAAAAAA", "a-b_c-d_e-f_g-h_", "0123456789abcdef"]) {
+      expect(verifyAuthProof(cred.publicKey, payload, legacyWith(nonce)), nonce).toEqual({ ok: true });
+      expect(verifyInboxProof(cred.publicKey, payload, v1With(nonce), INBOX_GATES.mint), nonce).toEqual({ ok: true });
+    }
+  });
+
+  test("the nonce of a real proof fits the bound", () => {
+    expect(buildAuthProof(cred.privateKey, payload, opts).nonce).toMatch(APPROVAL_PROOF_NONCE_RE);
+    expect(buildInboxProof(cred.privateKey, payload, INBOX_GATES.mint, opts).nonce).toMatch(APPROVAL_PROOF_NONCE_RE);
+  });
+
+  test.each<[string, string]>([
+    ["one character too long", "A".repeat(17)],
+    ["one character too short", "A".repeat(15)],
+    ["empty", ""],
+    ["ten thousand characters", "A".repeat(10_000)],
+    ["padded base64", "AAAAAAAAAAAAAAA="],
+    ["a space inside", "AAAAAAAA AAAAAAA"],
+    ["a trailing newline", "AAAAAAAAAAAAAAA\n"],
+  ])("a nonce %s is refused as malformed even though its signature is valid", (_, nonce) => {
+    expect(verifyAuthProof(cred.publicKey, payload, legacyWith(nonce))).toEqual({ ok: false, reason: "malformed-proof" });
+    expect(verifyInboxProof(cred.publicKey, payload, v1With(nonce), INBOX_GATES.mint)).toEqual({
+      ok: false,
+      reason: "malformed-proof",
+    });
   });
 });
 

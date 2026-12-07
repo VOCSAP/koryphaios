@@ -319,6 +319,7 @@ import {
 import { settledOutcome } from "./shared/approval-outcome.ts";
 import { buildAnswerNotice, buildClosedNotice } from "./shared/approval-notice.ts";
 import { OPERATOR_TRUST_VERSION, parseOperatorTrust, type OperatorTrust } from "./shared/operator-trust.ts";
+import { createOperatorNonceStore } from "./shared/operator-nonce-store.ts";
 import {
   createApprovalAuth,
   approvalWhere,
@@ -19857,29 +19858,9 @@ function rowToApproval(row: ApprovalRow): Approval {
   };
 }
 
-// Bounded nonce cache: a signed proof is single-use, so replaying a captured
-// one inside the skew window is refused. Closes backlog B8 for this family.
-const approvalNonces = new Map<string, number>();
-const APPROVAL_NONCE_MAX = 10_000;
-
-function rememberNonce(nonce: string, nowSec: number): boolean {
-  if (approvalNonces.has(nonce)) return false;
-  if (approvalNonces.size >= APPROVAL_NONCE_MAX) {
-    // Drop everything older than twice the accepted skew; if that frees
-    // nothing (pathological burst), drop the oldest half.
-    const cutoff = nowSec - 2 * 120;
-    for (const [k, ts] of approvalNonces) if (ts < cutoff) approvalNonces.delete(k);
-    if (approvalNonces.size >= APPROVAL_NONCE_MAX) {
-      let drop = Math.floor(approvalNonces.size / 2);
-      for (const k of approvalNonces.keys()) {
-        approvalNonces.delete(k);
-        if (--drop <= 0) break;
-      }
-    }
-  }
-  approvalNonces.set(nonce, nowSec);
-  return true;
-}
+// A signed proof is single-use: its nonce is kept in the database for the whole
+// skew window, so replaying a captured one is refused across a restart too.
+const operatorNonces = createOperatorNonceStore(db, (error) => log.error("operator proof nonce store failed", error));
 
 /**
  * The database and nonce cache are injected here so the decision logic stays
@@ -19902,7 +19883,7 @@ const approvalAuth = createApprovalAuth({
       status: trust.status,
     });
   },
-  rememberNonce,
+  rememberNonce: (nonce, nowSec) => operatorNonces.remember(nonce, nowSec),
   resolveInstanceBinding: bindingByRef,
   instanceOnTile: (instanceToken, groupId, tileHash) =>
     db

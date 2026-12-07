@@ -188,6 +188,9 @@ export function stampInsert(stamp: OriginStamp): { columns: string[]; values: Ar
   return { columns, values };
 }
 
+/** `unavailable`: the record could not be written, so the proof cannot be told fresh and is refused. */
+export type NonceVerdict = "fresh" | "replayed" | "unavailable";
+
 /** Everything this module needs from the broker, so it imports no database. */
 export interface ApprovalAuthDeps {
   queryOne<T>(sql: string, params: unknown[]): T | null;
@@ -195,8 +198,8 @@ export interface ApprovalAuthDeps {
   run(sql: string, params: unknown[]): void;
   resolveTrustedOperator(operatorId: string): AuthResult<string>;
   onTrustRefused?: (refusal: AuthError) => void;
-  /** The broker owns the bounded replay cache; skew alone would not stop one. */
-  rememberNonce(nonce: string, nowSec: number): boolean;
+  /** The broker owns the replay record; skew alone would not stop a replay. */
+  rememberNonce(nonce: string, nowSec: number): NonceVerdict;
   /**
    * Resolves an author instance by the DIGEST of its token (never the token
    * itself) to the run it was bound to. Absent = no binding is knowable, so an
@@ -493,7 +496,9 @@ export function createApprovalAuth(deps: ApprovalAuthDeps): ApprovalAuth {
       ? verifyAuthProof(knownKey, payload, proof)
       : verifyInboxProof(knownKey, payload, proof, gate);
     if (!verdict.ok) return { error: verdict.reason, status: 401 };
-    if (!deps.rememberNonce(proof.nonce, nowSec)) return { error: "replayed-proof", status: 401 };
+    const nonce = deps.rememberNonce(proof.nonce, nowSec);
+    if (nonce === "unavailable") return { error: "nonce-store-unavailable", status: 503 };
+    if (nonce !== "fresh") return { error: "replayed-proof", status: 401 };
 
     // Second authority, behind the kind check above and after the signature so
     // an unauthenticated caller learns nothing about a token's purpose. It is
