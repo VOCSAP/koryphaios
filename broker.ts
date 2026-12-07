@@ -5093,9 +5093,9 @@ async function drainBounded(req: Request): Promise<void> {
 }
 
 /** The whole body, or null once it passes `maxBytes`: the rest is then neither read nor kept. */
-async function readBodyUpTo(req: Request, maxBytes: number): Promise<Uint8Array | null> {
-  if (Number(req.headers.get("content-length")) > maxBytes) return null;
-  const reader = req.body?.getReader();
+async function readBodyUpTo(source: Pick<Request, "headers" | "body">, maxBytes: number): Promise<Uint8Array | null> {
+  if (Number(source.headers.get("content-length")) > maxBytes) return null;
+  const reader = source.body?.getReader();
   if (!reader) return new Uint8Array(0);
   const chunks: Uint8Array[] = [];
   let read = 0;
@@ -11786,11 +11786,11 @@ async function upstreamConflictDetail(projectKey: string, conflictId: string): P
   const target = expectedUpstream();
   if (target.expected_broker_id === undefined || lotPlacesWithheld()) return null;
   try {
-    const res = await upstreamPost<RoadmapSyncConflictsResponse>("/roadmap/sync/conflicts", {
-      project_key: projectKey,
-      lot_offline_protocol: 1,
-      conflict_id: conflictId,
-    });
+    const res = await upstreamPost<RoadmapSyncConflictsResponse>(
+      "/roadmap/sync/conflicts",
+      { project_key: projectKey, lot_offline_protocol: 1, conflict_id: conflictId },
+      UPSTREAM_BODY_MAX_PAGE
+    );
     if (res.status !== 200 || !answersFor(target, res.body)) {
       log.warn(`roadmap sync: no detail of a lot conflict, answered ${res.status} or by another broker`);
       return null;
@@ -15134,7 +15134,20 @@ function classifyUpstreamStatus(status: number): RoadmapSyncOfflineReason | null
   return null;
 }
 
-async function upstreamPost<T>(path: string, body: unknown): Promise<{ status: number; body: T }> {
+/*
+ * Card text has no write cap upstream, so these sit above the largest page
+ * observed rather than at a proven maximum. A receipt names no card; a card
+ * route answers with one; a page route with a page of them.
+ */
+const UPSTREAM_BODY_MAX_RECEIPT = 1_048_576;
+const UPSTREAM_BODY_MAX_CARD = 16_777_216;
+const UPSTREAM_BODY_MAX_PAGE = 67_108_864;
+
+/**
+ * The answer is read up to `maxBytes`. Past it, a refusal status keeps its
+ * status and reads as an empty body; a success cannot be used and throws.
+ */
+async function upstreamPost<T>(path: string, body: unknown, maxBytes: number): Promise<{ status: number; body: T }> {
   const headers: Record<string, string> = { "content-type": "application/json" };
   // Same Bearer the other clients of this upstream present; absent when the
   // upstream runs unauthenticated.
@@ -15145,16 +15158,26 @@ async function upstreamPost<T>(path: string, body: unknown): Promise<{ status: n
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(SYNC_HTTP_TIMEOUT_MS),
   });
-  const text = await res.text();
+  const raw = await readBodyUpTo(res, maxBytes);
+  if (raw === null) {
+    // Left unread when only the declared length refused it.
+    if (res.body && !res.body.locked) await res.body.cancel();
+    const message = `${path} answered ${res.status} with a body over ${maxBytes} bytes`;
+    if (res.status < 400) throw new UpstreamBodyError(message, res.status);
+    log.warn(`roadmap sync: ${message}, read as empty`);
+    return { status: res.status, body: null as T };
+  }
+  const text = new TextDecoder().decode(raw);
   if (!text) return { status: res.status, body: null as T };
   let parsed: T;
   try {
     parsed = JSON.parse(text) as T;
-  } catch (e) {
+  } catch {
     // A reverse proxy mid-restart answers HTML on the very same statuses a
     // real upstream answers JSON on: classified the same way, or a stale
     // upstream / a refused replica would show as a plain network outage.
-    const message = `${path} answered ${res.status} with a body that is not JSON: ${e instanceof Error ? e.message : String(e)}`;
+    // The parser's own message quotes the first token of the body.
+    const message = `${path} answered ${res.status} with a body that is not JSON`;
     const reason = classifyUpstreamStatus(res.status);
     if (reason) throw new RoadmapSyncOfflineError(message, reason);
     throw new UpstreamBodyError(message, res.status);
@@ -16177,12 +16200,16 @@ async function syncPullPass(): Promise<void> {
     const cursor = syncMetaGet("upstream_cursor");
     const since = parseInt(cursor ?? "0", 10);
     const offline = reading ? { reading, asked: lotPullCursors(reading) } : null;
-    const res = await upstreamPost<RoadmapSyncPullResponse>("/roadmap/sync/pull", {
-      replica_id: REPLICA_ID,
-      since_rev: Number.isFinite(since) ? since : 0,
-      limit: SYNC_PULL_LIMIT_MAX,
-      ...(offline ? { lot_offline_protocol: 1, ...offline.asked } : {}),
-    });
+    const res = await upstreamPost<RoadmapSyncPullResponse>(
+      "/roadmap/sync/pull",
+      {
+        replica_id: REPLICA_ID,
+        since_rev: Number.isFinite(since) ? since : 0,
+        limit: SYNC_PULL_LIMIT_MAX,
+        ...(offline ? { lot_offline_protocol: 1, ...offline.asked } : {}),
+      },
+      UPSTREAM_BODY_MAX_PAGE
+    );
     if (res.status !== 200 || !res.body || !Array.isArray(res.body.items)) {
       const message = `pull refused (${res.status}): ${upstreamErrorText(res.body)}`;
       const reason = classifyUpstreamStatus(res.status);
@@ -16246,11 +16273,11 @@ async function syncContextDocumentPullPass(): Promise<void> {
   for (let page = 0; page < 100; page++) {
     const stored = parseInt(syncMetaGet("upstream_context_document_cursor") ?? "0", 10);
     const since = Number.isFinite(stored) ? stored : 0;
-    const res = await upstreamPost<RoadmapContextDocumentSyncPullResponse>("/roadmap/context-document/sync/pull", {
-      replica_id: REPLICA_ID,
-      since_rev: since,
-      limit: SYNC_PULL_LIMIT_MAX,
-    });
+    const res = await upstreamPost<RoadmapContextDocumentSyncPullResponse>(
+      "/roadmap/context-document/sync/pull",
+      { replica_id: REPLICA_ID, since_rev: since, limit: SYNC_PULL_LIMIT_MAX },
+      UPSTREAM_BODY_MAX_PAGE
+    );
     if (res.status !== 200 || !res.body || !Array.isArray(res.body.documents)) {
       const message = `context document pull refused (${res.status}): ${upstreamErrorText(res.body)}`;
       const reason = classifyUpstreamStatus(res.status);
@@ -17348,7 +17375,7 @@ async function syncLotResolutionPass(): Promise<void> {
 /** Throws when the decision stays pending. */
 async function sendLotResolution(row: PendingResolutionRow, target: { expected_broker_id?: string }): Promise<void> {
   const request = { replica_id: REPLICA_ID, ...target, lot_resolution: JSON.parse(row.decision) as object };
-  const res = await upstreamPost<unknown>("/roadmap/sync/resolve-relayed", request);
+  const res = await upstreamPost<unknown>("/roadmap/sync/resolve-relayed", request, UPSTREAM_BODY_MAX_PAGE);
   const answer = Object(res.body) as Partial<Record<"resolution_id" | "conflict_id" | "outcome" | "code", unknown>>;
   const refuse = (code: unknown): void => {
     db.run("UPDATE roadmap_lot_pending_resolutions SET refused = ? WHERE resolution_id = ?", [
@@ -17524,7 +17551,7 @@ async function syncLotFactPass(): Promise<void> {
   const request = { replica_id: REPLICA_ID, ...target, facts: batch.map((sent) => sent.fact) };
   let res: { status: number; body: unknown };
   try {
-    res = await upstreamPost<unknown>("/roadmap/sync/push", request);
+    res = await upstreamPost<unknown>("/roadmap/sync/push", request, UPSTREAM_BODY_MAX_RECEIPT);
   } catch (error) {
     if (error instanceof UpstreamBodyError && error.status === 413) return leaveOversizeBatch(batch, bytes, passedOver);
     return noteLotFactsStuck(batch[0]!.fact.lot_id, "no answer", error);
@@ -17874,7 +17901,7 @@ async function sendQueueMutation(head: QueueOutboxRow): Promise<void> {
   queueTurns.set(entry.mutation_id, ++lastQueueTurn);
   const res = await upstreamPost<
     RoadmapQueueDeltaResponse | (Partial<RoadmapLotQueueDeltaConflict> & { error?: string; op_index?: number }) | null
-  >("/roadmap/sync/queue-delta", body);
+  >("/roadmap/sync/queue-delta", body, UPSTREAM_BODY_MAX_PAGE);
   if (delta !== null) noteLotAnswer(entry.mutation_id, res.status, res.body, answersFor(target, res.body));
   // The upstream refuses an oversize body unread, so that answer names no broker.
   if (LOT_OFFLINE_REPLICA && res.status === 413) blockQueueEntry(entry, "lot_delta_too_large");
@@ -18048,7 +18075,11 @@ async function syncPushPass(): Promise<void> {
       expected_content_rev: row.sync_base_rev,
       ...(lotBase ? { lot_base: lotBase } : {}),
     };
-    const res = await upstreamPost<RoadmapSyncPushResponse | RoadmapSyncPushConflict>("/roadmap/sync/push", request);
+    const res = await upstreamPost<RoadmapSyncPushResponse | RoadmapSyncPushConflict>(
+      "/roadmap/sync/push",
+      request,
+      UPSTREAM_BODY_MAX_CARD
+    );
     const answered = answersFor(request, res.body);
     if (res.status === 200 && !answered) {
       noteRefusedPush(row.id, sentContentRev, `push of card ${row.id} answered 200 without naming the bound broker`);
@@ -18117,6 +18148,7 @@ async function syncContextDocumentPushPass(): Promise<void> {
     const res = await upstreamPost<RoadmapContextDocumentSyncPushResponse>(
       "/roadmap/context-document/sync/push",
       { replica_id: REPLICA_ID, document },
+      UPSTREAM_BODY_MAX_CARD,
     );
     if (res.status === 200) {
       db.run(
@@ -18347,13 +18379,17 @@ async function syncLockPass(): Promise<void> {
       log.warn(`roadmap sync: card ${claim.id} is locked with no owner, no upstream claim sent`);
       continue;
     }
-    const res = await upstreamPost<RoadmapSyncLockClaimResponse>("/roadmap/sync/lock", {
-      replica_id: REPLICA_ID,
-      id: claim.id,
-      action: "claim",
-      owner: { peer_id: claim.locked_by, group_id: claim.locked_group },
-      ...target,
-    });
+    const res = await upstreamPost<RoadmapSyncLockClaimResponse>(
+      "/roadmap/sync/lock",
+      {
+        replica_id: REPLICA_ID,
+        id: claim.id,
+        action: "claim",
+        owner: { peer_id: claim.locked_by, group_id: claim.locked_group },
+        ...target,
+      },
+      UPSTREAM_BODY_MAX_CARD
+    );
     if (heldAnswer(claim.id, "claim", res)) continue;
     if (res.status === 200) {
       syncRefusedLocks.delete(claim.id);
@@ -18401,13 +18437,17 @@ async function syncLockPass(): Promise<void> {
       setLockScope(pending.id, null);
       continue;
     }
-    const res = await upstreamPost<RoadmapSyncLockReleaseResponse>("/roadmap/sync/lock", {
-      replica_id: REPLICA_ID,
-      id: pending.id,
-      action: "release",
-      owner: { peer_id: pending.lock_release_owner, group_id: null },
-      ...target,
-    });
+    const res = await upstreamPost<RoadmapSyncLockReleaseResponse>(
+      "/roadmap/sync/lock",
+      {
+        replica_id: REPLICA_ID,
+        id: pending.id,
+        action: "release",
+        owner: { peer_id: pending.lock_release_owner, group_id: null },
+        ...target,
+      },
+      UPSTREAM_BODY_MAX_CARD
+    );
     if (heldAnswer(pending.id, "release", res)) continue;
     if (res.status === 200 || res.status === 404) {
       syncRefusedLocks.delete(pending.id);
@@ -18801,13 +18841,17 @@ async function federationFlushQueue(): Promise<void> {
     )
     .all() as QueuedRow[];
   for (const row of rows) {
-    const res = await upstreamPost<SendMessageResponse>("/federation/send", {
-      replica_id: REPLICA_ID,
-      from_ref: relayRef(row.from_token),
-      to_peer_id: row.upstream_peer_id ?? row.mirror_peer_id,
-      text: row.text,
-      ...persistedContextFields(row),
-    });
+    const res = await upstreamPost<SendMessageResponse>(
+      "/federation/send",
+      {
+        replica_id: REPLICA_ID,
+        from_ref: relayRef(row.from_token),
+        to_peer_id: row.upstream_peer_id ?? row.mirror_peer_id,
+        text: row.text,
+        ...persistedContextFields(row),
+      },
+      UPSTREAM_BODY_MAX_RECEIPT
+    );
     if (res.status === 200 && res.body && res.body.ok) {
       markDelivered.run(row.id);
       continue;
@@ -18868,12 +18912,11 @@ async function federationPass(): Promise<void> {
         (db.query("SELECT secret_hash FROM groups WHERE group_id = ?").get(gid) as { secret_hash: string | null } | null)
           ?.secret_hash ?? null,
     }));
-    const res = await upstreamPost<FederationSyncResponse>("/federation/sync", {
-      replica_id: REPLICA_ID,
-      groups,
-      peers,
-      ack: federationPendingAck,
-    });
+    const res = await upstreamPost<FederationSyncResponse>(
+      "/federation/sync",
+      { replica_id: REPLICA_ID, groups, peers, ack: federationPendingAck },
+      UPSTREAM_BODY_MAX_PAGE
+    );
     if (res.status === 404) {
       if (!federationUnsupportedLogged) {
         federationUnsupportedLogged = true;
@@ -19003,13 +19046,17 @@ async function relayOutboundMessage(
   if (federationUnsupported) return { ok: false, error: unfederatedPeerError(target.peer_id) };
   if (federationLinkUp()) {
     try {
-      const res = await upstreamPost<SendMessageResponse>("/federation/send", {
-        replica_id: REPLICA_ID,
-        from_ref: relayRef(sender.instance_token),
-        to_peer_id: target.upstream_peer_id,
-        text,
-        ...messageContextWireFields(context),
-      });
+      const res = await upstreamPost<SendMessageResponse>(
+        "/federation/send",
+        {
+          replica_id: REPLICA_ID,
+          from_ref: relayRef(sender.instance_token),
+          to_peer_id: target.upstream_peer_id,
+          text,
+          ...messageContextWireFields(context),
+        },
+        UPSTREAM_BODY_MAX_RECEIPT
+      );
       if (res.status === 200 && res.body && typeof res.body.ok === "boolean") {
         updateLastActivity.run(sentAt, sender.instance_token);
         ackPriorMessagesForSender.run(sender.instance_token, sender.group_id, Number.MAX_SAFE_INTEGER);

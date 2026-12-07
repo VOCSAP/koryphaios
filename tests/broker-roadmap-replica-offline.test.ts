@@ -8703,6 +8703,207 @@ test.each<[string, string]>([
   SLOW
 );
 
+const RECEIPT_BOUND = 1_048_576;
+const PAGE_BOUND = 67_108_864;
+/** A cancelled answer is let go of at once; one only dropped is closed on a later collection or at the request deadline. */
+const HUNG_UP_MS = 300;
+
+interface EndlessSeen {
+  sent: number;
+  cancelled: boolean;
+}
+
+/** An answer that never ends: `seen` counts the bytes the server handed out and whether the replica hung up. */
+function endlessAnswer(status: number, head: string): { response: Response; seen: EndlessSeen } {
+  const seen: EndlessSeen = { sent: head.length, cancelled: false };
+  const filler = new Uint8Array(65_536).fill(120);
+  const body = new ReadableStream<Uint8Array>({
+    start: (controller) => controller.enqueue(new TextEncoder().encode(head)),
+    pull: (controller) => {
+      seen.sent += filler.length;
+      controller.enqueue(filler);
+    },
+    cancel: () => {
+      seen.cancelled = true;
+    },
+  });
+  return { response: new Response(body, { status }), seen };
+}
+
+const declaredServers: { stop(closeActive?: boolean): void }[] = [];
+
+/**
+ * An answer that announces `declaredLength` bytes and sends none: Bun.serve rewrites the Content-Length of a Response,
+ * so the head is written on a raw socket the proxy sends the replica to. A replica that refuses on the declared length
+ * and lets go closes the socket at once; one that waits for the body is ended by its request deadline.
+ */
+function declaredAnswer(status: number, declaredLength: number): { response: Response; seen: EndlessSeen } {
+  const seen: EndlessSeen = { sent: 0, cancelled: false };
+  const server = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      data(socket) {
+        socket.write(`HTTP/1.1 ${status} Answer\r\ncontent-length: ${declaredLength}\r\nconnection: close\r\n\r\n`);
+      },
+      close() {
+        seen.cancelled = true;
+      },
+      error() {
+        seen.cancelled = true;
+      },
+    },
+  });
+  declaredServers.push(server);
+  return { response: Response.redirect(`http://127.0.0.1:${server.port}/answer`, 307), seen };
+}
+
+afterAll(() => {
+  for (const server of declaredServers) server.stop(true);
+});
+
+/** Whether the replica lets go of an answer within `HUNG_UP_MS` of the moment it was served. */
+async function hungUp(seen: EndlessSeen): Promise<boolean> {
+  const deadline = Date.now() + HUNG_UP_MS;
+  while (!seen.cancelled && Date.now() < deadline) await Bun.sleep(25);
+  return seen.cancelled;
+}
+
+test.each<[string, number | undefined, number]>([
+  ["with no length declared", undefined, RECEIPT_BOUND * 8],
+  ["with a declared length past the bound", RECEIPT_BOUND + 1, RECEIPT_BOUND],
+])(
+  "an answer past the bound of its route %s is cut and read as empty, so a 413 stays a 413 and none of its body is logged",
+  async (_, declaredLength, sentAtMost) => {
+    holdFacts();
+    const refused = await ownFact();
+    const sentinel = `SENTINEL${randomUUID().replaceAll("-", "")}`;
+    const answers: EndlessSeen[] = [];
+    try {
+      factsAnswer = (push) => {
+        if (!factIds(push).includes(refused.fact)) return null;
+        const answer = declaredLength === undefined ? endlessAnswer(413, sentinel) : declaredAnswer(413, declaredLength);
+        answers.push(answer.seen);
+        return answer.response;
+      };
+      await until("the endless answer is served", () => answers.length > 0);
+      expect(await hungUp(answers[0]!), "the replica lets go of the answer").toBe(true);
+
+      expect(answers[0]!.sent, "the answer is cut near its bound, not read to its end").toBeLessThan(sentAtMost);
+      await until("the 413 is acted on as a 413", () => replicaLog().includes(`lot fact ${refused.fact} of lot ${refused.lot} answered 413 alone`));
+      expect(replicaLog(), "the cut is traced with its status and bound").toContain(`answered 413 with a body over ${RECEIPT_BOUND} bytes, read as empty`);
+      expect(replicaLog(), "nothing of the body is logged").not.toContain(sentinel);
+    } finally {
+      factsAnswer = null;
+      forgetOwnFact(refused);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a success answer past the bound is cut and fails the push, traced with its status and none of its body",
+  async () => {
+    const sentinel = `SENTINEL${randomUUID().replaceAll("-", "")}`;
+    const answers: EndlessSeen[] = [];
+    factsAnswer = () => {
+      const answer = endlessAnswer(200, sentinel);
+      answers.push(answer.seen);
+      return answer.response;
+    };
+    const own = await ownFact();
+    try {
+      await until("the endless answer is served", () => answers.length > 0);
+      expect(await hungUp(answers[0]!), "the replica lets go of the answer").toBe(true);
+
+      expect(answers[0]!.sent, "the answer is cut near its bound, not read to its end").toBeLessThan(RECEIPT_BOUND * 8);
+      await until("the push is said to have failed", () => replicaLog().includes(`/roadmap/sync/push answered 200 with a body over ${RECEIPT_BOUND} bytes`));
+      expect(
+        replicaLog().split("\n").filter((line) => line.includes(own.lot) && line.includes("(no answer)")),
+        "the push counts as unanswered, not as an empty receipt"
+      ).toHaveLength(1);
+      expect(upstreamHolds(own.fact), "an unusable answer settles nothing").toBe(false);
+      expect(replicaLog(), "nothing of the body is logged").not.toContain(sentinel);
+    } finally {
+      factsAnswer = null;
+      forgetOwnFact(own);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a 413 declaring a length past the page bound still refuses the relayed decision as too large",
+  async () => {
+    const { conflict } = await conflicted();
+    const body = await decided(conflict);
+    const large = { ...body, resolution_id: randomUUID() };
+    const answers: EndlessSeen[] = [];
+    try {
+      relayAnswer = () => {
+        const answer = declaredAnswer(413, PAGE_BOUND + 1);
+        answers.push(answer.seen);
+        return answer.response;
+      };
+      expect(await resolveAt(replica, large)).toEqual(pendingAnswer(large));
+      await until("the refusal is shown", () => holds(replica, "roadmap_lot_pending_resolutions", "refused IS NOT NULL AND conflict_id", conflict));
+
+      expect(await waiting()).toEqual([waitingEntry(large, "refused", "lot_resolution_too_large")]);
+      expect(await hungUp(answers[0]!), "the replica lets go of the answer").toBe(true);
+    } finally {
+      relayAnswer = null;
+      forgetResolutions();
+    }
+  },
+  SLOW
+);
+
+test(
+  "a 413 to a lot mutation declaring a length past the page bound blocks the entry as too large",
+  async () => {
+    forgetGestures();
+    await createLot("too large lot");
+    const { mutation_id } = journal()[0]!;
+    const answers: EndlessSeen[] = [];
+    try {
+      queueDeltaAnswer = () => {
+        const answer = declaredAnswer(413, PAGE_BOUND + 1);
+        answers.push(answer.seen);
+        return answer.response;
+      };
+      sendLots();
+      await until("the entry is blocked", () => blockedEntries()[0]?.[1] != null);
+
+      expect(blockedEntries()).toEqual([[mutation_id, "lot_delta_too_large"]]);
+      expect(await hungUp(answers[0]!), "the replica lets go of the answer").toBe(true);
+    } finally {
+      queueDeltaAnswer = null;
+      forgetGestures();
+    }
+  },
+  SLOW
+);
+
+test(
+  "a non-JSON answer to a push of lot facts is traced with its route and status, and none of its body",
+  async () => {
+    const sentinel = `SENTINEL${randomUUID().replaceAll("-", "")}`;
+    // A lot is said once while it is stuck: the first answer it gets must be this one.
+    factsAnswer = () => new Response(`${sentinel} proxy restarting`, { status: 200 });
+    const own = await ownFact();
+    try {
+      await until("the batch is sent twice", () => pushesOf(own.fact).length >= 2);
+
+      expect(replicaLog(), "the failure names the route and the status").toContain("/roadmap/sync/push answered 200 with a body that is not JSON");
+      expect(replicaLog(), "nothing of the body is logged").not.toContain(sentinel);
+    } finally {
+      factsAnswer = null;
+      forgetOwnFact(own);
+    }
+  },
+  SLOW
+);
+
 test(
   "a fact refused 413 alone and then refused for good is counted once",
   async () => {
