@@ -88,6 +88,20 @@ check "substitution runs a verb" 2 Bash 'echo "$(echo x; bun test --coverage)"'
 check "backtick runs a verb"    2 Bash 'echo "`echo x; bun test --coverage`"'
 check_raw "payload that cannot be parsed" 2 'not json, bun test'
 HOOK_PATH=/usr/bin:/ucrt64/bin check "python3 absent from PATH" 2 Bash 'bun test --coverage'
+check "assignment before the verb" 2 Bash 'CI=true bun test'
+check "two assignments, a flag"  2 Bash 'TEMP=$T TMP=$T bun test --coverage'
+check "assignment, bun run test" 2 Bash 'X=1 bun run test'
+check "option with equals, no file" 2 Bash 'bun --cwd=/c/x test'
+check "option with a separate value, no file" 2 Bash 'bun --cwd /c/x test'
+check "flag then test, no file" 2 Bash 'bun --silent test'
+check "option before run test"  2 Bash 'bun --cwd /c/x run test'
+check "npm option before test"  2 Bash 'npm --prefix desktop test'
+check "assignment and option"   2 Bash 'CI=true bun --cwd=/c/x test --coverage'
+check_raw "unit separator inside a filter" 2 "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"bun test -t \\\"x${U}001ffoo.test.ts${U}001fy\\\"\"}}"
+check "dollar-quoted filter named like a file" 2 Bash "bun test -t \$'foo.test.ts'"
+check "dollar-quoted filter, unknown escape" 2 Bash "bun test -t \$'foo.test.t\\s'"
+check "known false refusal: assignment, quoted path with a space" 2 Bash 'CI=true bun test "tests/my file.test.ts"'
+check "known false refusal: option, quoted path with a space" 2 Bash 'bun --cwd /c/x test "tests/my file.test.ts"'
 check "quoted pipe run, then bare" 2 Bash 'bun test -t "a|b" ./tests/x.test.ts ; bun test'
 check "unclosed quote hides a verb" 2 Bash 'echo "x; bun test'
 check "unclosed quote, no file" 2 Bash 'bun test -t "a|b'
@@ -111,6 +125,12 @@ check "ampersand redirect"      0 Bash 'bun test &> /tmp/out tests/x.test.ts'
 check "two targeted lines"      0 Bash $'bun test tests/x.test.ts\nbun test tests/y.test.ts'
 check "escaped quote in a $'' filter" 0 Bash "bun test -t \$'a\\'b|c' ./tests/x.test.ts"
 check_raw "char outside cp1252, file named" 0 "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"bun test -t \\\"$STAR\\\" tests/x.test.ts\"}}"
+check "assignment, file named"  0 Bash 'TEMP=$T bun test ./tests/x.test.ts'
+check "option with equals, file named" 0 Bash 'bun --cwd=/c/x test ./tests/x.test.ts'
+check "option with a separate value, file named" 0 Bash 'bun --cwd /c/x test tests/x.test.ts'
+check "assignment, option, file named" 0 Bash 'CI=true bun --cwd /c/x run test tests/x.test.ts'
+check "option, then another word, then test" 0 Bash 'bun --cwd /c/x install test'
+check "assignment, then echo bun test" 0 Bash 'CI=true echo bun test'
 check "mention inside an arg"   0 Bash "grep 'bun test' TESTING.md"
 check "mention in a pipeline"   0 Bash "cat TESTING.md | grep 'npm test'"
 check "no mention at all"       0 Bash 'echo hello'

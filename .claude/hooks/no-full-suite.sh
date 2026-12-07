@@ -105,16 +105,6 @@ esac
 [ -n "$SEGMENTS" ] || exit 0
 
 is_test_file() {
-  # `for tok in $seg` below is plain IFS word-splitting on an already-
-  # extracted string, never a real shell re-parse -- a quoted path like
-  # "tests/x.test.ts" therefore arrives here with its quote characters still
-  # attached, and a trailing quote after the extension used to break the
-  # suffix match below (a caller who quoted its path got refused as a
-  # full-suite invocation; card 4602d79e). Strip one layer of a MATCHING
-  # pair of surrounding quotes first, so a quoted and an unquoted spelling
-  # of the same file behave identically. Only a token whose first AND last
-  # character are the same quote char is touched -- an unquoted directory
-  # token, or a bare `bun test` with no token at all, is unaffected.
   local t="$1"
   case "$t" in
     \"*\") t="${t#\"}"; t="${t%\"}" ;;
@@ -126,16 +116,35 @@ is_test_file() {
   esac
 }
 
+# Reads toks: NAME=value words, then bun|npm, then options, then test or run test.
+# An option written without `=` may take the next word as its value, so that
+# word is skipped; when it was really the verb the segment is judged as a test
+# run and needs a file, which errs toward refusing.
+is_test_verb() {
+  local i=0 after_opt=0 t
+  while [[ "${toks[i]:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do i=$((i + 1)); done
+  case "${toks[i]:-}" in
+    bun|npm) i=$((i + 1)) ;;
+    *) return 1 ;;
+  esac
+  for t in "${toks[@]:i}"; do
+    case "$t" in
+      -*=*) after_opt=0 ;;
+      -*) after_opt=1 ;;
+      test) return 0 ;;
+      run) after_opt=0 ;;
+      *) [ "$after_opt" -eq 1 ] || return 1; after_opt=0 ;;
+    esac
+  done
+  return 1
+}
+
 FULL_SUITE_FORM=""
 
 while IFS= read -r seg; do
   # Tokens, so that several spaces or a tab between the words still match.
   read -ra toks <<< "$seg"
-  case "${toks[0]:-} ${toks[1]:-}" in
-    "bun test"|"npm test") ;;
-    "bun run"|"npm run") [ "${toks[2]:-}" = test ] || continue ;;
-    *) continue ;;
-  esac
+  is_test_verb || continue
 
   # A recognised test invocation. Allow it ONLY if some argument names an
   # actual test file. A DIRECTORY (`bun test tests/`) contains a slash but is
