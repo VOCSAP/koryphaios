@@ -7718,9 +7718,80 @@ body:has(.rm-modal) .rm-conflict-modal {
 
 @media (prefers-reduced-motion: reduce) {
   .browser-btn-rec,
-  .nav-rail-rec-dot {
+  .nav-rail-rec-dot,
+  .browser-serve-badge.is-starting .dot {
     animation: none;
   }
+}
+
+/* Dev-server state beside its start/stop button. The dot is the session
+   status dot (.dot-*), so amber/green mean what they mean on a tile. */
+.browser-serve-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 0 2px;
+  font-size: 11px;
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
+
+.browser-serve-badge .dot {
+  width: 7px;
+  height: 7px;
+}
+
+.browser-serve-badge.is-starting .dot {
+  animation: rec-pulse 1.6s ease-in-out infinite;
+}
+
+/* Mix failed text toward --fg so 11px text keeps accessible contrast in both themes; the dot stays semantic --danger. */
+.browser-serve-badge.is-failed {
+  color: color-mix(in srgb, var(--danger) 75%, var(--fg));
+}
+
+.browser-serve-dot-failed {
+  background: var(--danger);
+}
+
+.browser-serve-badge-text {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.browser-serve-panel {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
+  background: var(--bg);
+  color: var(--fg);
+  z-index: 5;
+}
+
+.browser-serve-panel p {
+  max-width: 460px;
+  margin: 0 auto;
+}
+
+.browser-serve-panel-title {
+  font-weight: 600;
+}
+
+.browser-serve-panel-hint {
+  color: var(--fg-dim);
+  line-height: 1.5;
+}
+
+.browser-serve-panel-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
 }
 
 /* Elapsed-time readout next to the REC button. */

@@ -21,6 +21,7 @@ import type {
   PickAnnotationPriority,
   PickNote,
   PickRegion,
+  ServeChannelState,
   SessionRuntime,
   WindowSource
 } from '@shared/types'
@@ -41,9 +42,10 @@ import {
 import { PickContextDialog } from './PickContextDialog'
 import { ConfirmDialog } from './ConfirmDialog'
 import type { WebviewIpcMessageEvent, WebviewNavigateEvent, WebviewTag } from '../webview-types'
-import { GLYPHS, GLYPH_ACTIONS } from './icons'
+import { GLYPHS, GLYPH_ACTIONS, GLYPH_BADGES } from './icons'
 import { errorText, useDeck } from '../store'
 import { useT, type TFn } from '../i18n'
+import { serveControl, servedUrlToLoad, serveRefusalOutcome, type ServeBadgeKind } from '../serve-control'
 
 const THEMES: Record<'dark' | 'light', ITheme> = {
   dark: { background: '#1e1e1e', foreground: '#d4d4d4', cursor: '#d4d4d4', selectionBackground: '#264f78' },
@@ -258,6 +260,14 @@ function DockTerminal({ session, active }: { session: SessionRuntime; active: bo
   return <div className="browser-dock-term" ref={hostRef} />
 }
 
+/** The session status dots, read the same way: amber transient, green running. */
+const SERVE_BADGE_DOT: Record<ServeBadgeKind, string> = {
+  starting: 'dot-starting',
+  stopping: 'dot-starting',
+  ready: 'dot-running',
+  failed: 'browser-serve-dot-failed'
+}
+
 export function BrowserView({ active }: { active: boolean }): React.JSX.Element {
   const t = useT()
   const config = useDeck((s) => s.config!)
@@ -267,6 +277,7 @@ export function BrowserView({ active }: { active: boolean }): React.JSX.Element 
   const setView = useDeck((s) => s.setView)
   const setSelected = useDeck((s) => s.setSelected)
   const showToast = useDeck((s) => s.showToast)
+  const sandboxEnabled = useDeck((s) => s.sandboxStatus?.enabled === true)
 
   const paired = sessions.find((s) => s.id === pairedId) ?? null
   const dockable = sessions.filter((s) => !s.supervisor)
@@ -287,6 +298,17 @@ export function BrowserView({ active }: { active: boolean }): React.JSX.Element 
   const [loading, setLoading] = useState(false)
   /** Last page-level failure (did-fail-load / renderer gone), or null (O6). */
   const [loadError, setLoadError] = useState<string | null>(null)
+  // Dev server (serve.json). serveRef is the last state seen, read by the
+  // serve:changed listener to navigate only on the transition into ready.
+  const [serve, setServe] = useState<ServeChannelState | null>(null)
+  const serveRef = useRef<ServeChannelState | null>(null)
+  const [servePending, setServePending] = useState(false)
+  const [serveStopPending, setServeStopPending] = useState(false)
+  const [serveConfigError, setServeConfigError] = useState<string | null>(null)
+  // loadURL throws until the guest is attached and dom-ready, and ready can
+  // arrive before the webview exists (its preload path resolves async).
+  const webviewReadyRef = useRef(false)
+  const pendingServeUrlRef = useRef<string | null>(null)
   const [picking, setPicking] = useState(false)
   // pendingAnnotations deliberately outlives reviewArmed going false: Escape
   // only disarms picking, never destroys pinned drafts -- only Send or Discard
@@ -472,8 +494,82 @@ export function BrowserView({ active }: { active: boolean }): React.JSX.Element 
       window.api.ptyInput(target.id, bracketedPaste(prompt))
       showToast(sentKey)
     } else {
-      void navigator.clipboard.writeText(prompt)
-      showToast(copiedKey, 'info')
+      navigator.clipboard.writeText(prompt).then(
+        () => showToast(copiedKey, 'info'),
+        (e) => {
+          window.api.reportError('browser', `clipboard write failed: ${errorText(e)}`)
+          showToast('browser.clipboardFailed', 'error')
+        }
+      )
+    }
+  }
+
+  function loadServedUrl(url: string): void {
+    const wv = webviewRef.current
+    if (!wv || !webviewReadyRef.current) {
+      pendingServeUrlRef.current = url
+      return
+    }
+    pendingServeUrlRef.current = null
+    setUrlText(url)
+    void wv.loadURL(url).catch((e) => {
+      window.api.reportError('browser', `loadURL(${url}) rejected: ${String(e)}`)
+    })
+  }
+
+  function applyServeState(next: ServeChannelState): void {
+    const url = servedUrlToLoad(serveRef.current, next)
+    serveRef.current = next
+    setServe(next)
+    if (next.status !== 'ready' || !next.url) pendingServeUrlRef.current = null
+    if (url) loadServedUrl(url)
+  }
+
+  useEffect(() => {
+    const off = window.api.onServeChanged((next) => applyServeState(next))
+    // Hydration adopts the current run without navigating: a renderer reload
+    // must not pull the page away from where the operator left it.
+    window.api
+      .serveStatus()
+      .then((current) => {
+        if (serveRef.current !== null) return
+        serveRef.current = current
+        setServe(current)
+      })
+      .catch((e) => window.api.reportError('serve', `status hydration failed: ${errorText(e)}`))
+    return off
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  async function startServe(): Promise<void> {
+    setServePending(true)
+    setServeConfigError(null)
+    try {
+      const result = await window.api.serveStart(config.projectDir)
+      applyServeState(result.state)
+      if (result.ok) return
+      const outcome = serveRefusalOutcome(result.reason)
+      if (outcome.kind === 'panel') setServeConfigError(result.message)
+      else if (outcome.kind === 'toast') showToast(outcome.key, outcome.variant)
+    } catch (e) {
+      window.api.reportError('serve', `serveStart failed: ${errorText(e)}`)
+      showToast('serve.callFailed', 'error')
+    } finally {
+      setServePending(false)
+    }
+  }
+
+  const serveUi = serveControl(serve, { sandboxEnabled, pending: servePending, stopPending: serveStopPending })
+
+  async function stopServe(): Promise<void> {
+    setServeStopPending(true)
+    try {
+      applyServeState(await window.api.serveStop())
+    } catch (e) {
+      window.api.reportError('serve', `serveStop failed: ${errorText(e)}`)
+      showToast('serve.callFailed', 'error')
+    } finally {
+      setServeStopPending(false)
     }
   }
 
@@ -720,7 +816,13 @@ export function BrowserView({ active }: { active: boolean }): React.JSX.Element 
       setLoadError(`renderer gone: ${reason}`)
     }
     const clearError = (): void => setLoadError(null)
+    const onDomReady = (): void => {
+      webviewReadyRef.current = true
+      const pending = pendingServeUrlRef.current
+      if (pending) loadServedUrl(pending)
+    }
 
+    wv.addEventListener('dom-ready', onDomReady)
     wv.addEventListener('did-navigate', onNavigate)
     wv.addEventListener('did-navigate-in-page', onNavigate)
     wv.addEventListener('did-start-loading', onStart)
@@ -730,6 +832,8 @@ export function BrowserView({ active }: { active: boolean }): React.JSX.Element 
     wv.addEventListener('render-process-gone', onGone)
     wv.addEventListener('ipc-message', onIpc)
     return () => {
+      webviewReadyRef.current = false
+      wv.removeEventListener('dom-ready', onDomReady)
       wv.removeEventListener('did-navigate', onNavigate)
       wv.removeEventListener('did-navigate-in-page', onNavigate)
       wv.removeEventListener('did-start-loading', onStart)
@@ -1711,6 +1815,36 @@ export function BrowserView({ active }: { active: boolean }): React.JSX.Element 
           )}
           <button
             type="button"
+            className="browser-btn"
+            title={t(serveUi.titleKey)}
+            aria-label={t(serveUi.titleKey)}
+            disabled={serveUi.disabled}
+            onClick={() => {
+              if (serveUi.action === 'start') void startServe()
+              else if (serveUi.action === 'stop') void stopServe()
+            }}
+          >
+            {serveUi.action === 'stop' ? GLYPH_ACTIONS.stop : GLYPH_BADGES.torchLit}
+          </button>
+          {serveUi.badge && (
+            <span
+              className={`browser-serve-badge is-${serveUi.badge.kind}`}
+              title={
+                serveUi.badge.text
+                  ? `${t(serveUi.badge.labelKey)} (${serveUi.badge.text})`
+                  : t(serveUi.badge.labelKey)
+              }
+            >
+              <span className={`dot ${SERVE_BADGE_DOT[serveUi.badge.kind]}`} />
+              <span className="browser-serve-badge-text">
+                {serveUi.badge.kind === 'failed' && serveUi.badge.text
+                  ? serveUi.badge.text
+                  : t(serveUi.badge.labelKey)}
+              </span>
+            </span>
+          )}
+          <button
+            type="button"
             className={`browser-btn${recordingSince !== null ? ' browser-btn-rec' : ''}`}
             title={t(recordingSince !== null ? 'browser.recordStop' : 'browser.record')}
             disabled={recSaving}
@@ -1783,6 +1917,27 @@ export function BrowserView({ active }: { active: boolean }): React.JSX.Element 
                 >
                   {t('browser.reloadPage')}
                 </button>
+              </div>
+            )}
+            {serveConfigError !== null && mode === 'web' && (
+              <div className="browser-serve-panel" role="status">
+                <p className="browser-serve-panel-title">{t('serve.noConfigTitle')}</p>
+                <p className="error-boundary-detail">{serveConfigError}</p>
+                <p className="browser-serve-panel-hint">{t('serve.noConfigHint')}</p>
+                <div className="browser-serve-panel-actions">
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() =>
+                      deliverPrompt(t('serve.askAgentPrompt'), 'serve.askAgentSent', 'serve.askAgentCopied')
+                    }
+                  >
+                    {t('serve.askAgent')}
+                  </button>
+                  <button type="button" className="btn" onClick={() => setServeConfigError(null)}>
+                    {t('serve.dismiss')}
+                  </button>
+                </div>
               </div>
             )}
           </div>
