@@ -123,9 +123,11 @@ describe("operator nonce store", () => {
     const aged = Array.from({ length: NONCE_PURGE_MIN_ROWS }, () => randomUUID());
     const live = Array.from({ length: NONCE_PURGE_MIN_ROWS }, () => randomUUID());
     try {
+      db.run("BEGIN");
       for (const id of aged) store.remember(id, NOW);
       expect(rowCount(db), "the first purge finds nothing past the retention").toBe(aged.length);
       for (const id of live) store.remember(id, later);
+      db.run("COMMIT");
 
       expect(rowCount(db), "the aged rows went when the count doubled").toBe(live.length);
       expect(store.remember(live[0]!, later), "a live nonce is still spent").toBe("replayed");
@@ -152,12 +154,14 @@ describe("operator nonce store", () => {
     const store = createOperatorNonceStore(failing.db, (error) => errors.push(error), NOW);
     expect(errors, "the failed purge at creation is traced").toHaveLength(1);
     try {
+      db.run("BEGIN");
       for (let i = 0; i < NONCE_PURGE_MIN_ROWS - 1; i++) store.remember(randomUUID(), NOW);
       const last = randomUUID();
       expect(store.remember(last, NOW), "the nonce that triggers the failing purge is accepted").toBe("fresh");
       expect(errors, "the failed purge past the threshold is traced too").toHaveLength(2);
       expect(store.remember(last, NOW), "and it is held").toBe("replayed");
       for (let i = 0; i < 5; i++) store.remember(randomUUID(), NOW);
+      db.run("COMMIT");
       expect(errors, "a purge that keeps failing is not retried on every insert").toHaveLength(2);
     } finally {
       db.close();
