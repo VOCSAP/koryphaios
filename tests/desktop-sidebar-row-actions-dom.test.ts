@@ -16,6 +16,7 @@ import type { Root } from "../desktop/tests-support/react-test-harness"; // type
 import { mockStore, storeMockStubs } from "./_store-mock";
 import * as sharedReorder from "../desktop/src/shared/reorder.ts";
 import * as sharedModels from "../desktop/src/shared/models.ts";
+import * as sharedRole from "../desktop/src/shared/role.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -63,6 +64,7 @@ const fakeUseDeck = create<FakeDeckState>(() => initialFakeState());
 mockStore({ useDeck: fakeUseDeck, ...storeMockStubs });
 mock.module("@shared/reorder", () => sharedReorder);
 mock.module("@shared/models", () => sharedModels);
+mock.module("@shared/role", () => sharedRole);
 mock.module("../desktop/src/renderer/src/components/CreateMenu.tsx", () => ({
   CreateMenu: () => {
     throw new Error("CreateMenu stub rendered -- this file only mounts SessionRow");
@@ -468,7 +470,8 @@ test("a lead tile's menu ends with the sequence group, then Interrupt alone and 
   expect(menuShape().slice(-6)).toEqual(["sep", ...SEQUENCE_LABELS, "sep", "sidebar.interrupt"]);
   expect(menuItem("sidebar.interrupt")!.classList.contains("context-menu-item-danger")).toBe(true);
   for (const label of SEQUENCE_LABELS) expect(menuItem(label)!.disabled, label).toBe(false);
-  expect(hints(), "an eligible tile describes the gentle stop and the interrupt").toEqual([
+  expect(hints(), "an eligible lead tile describes its locked role, the gentle stop and the interrupt").toEqual([
+    "sidebar.editRoleLeadHint",
     "sidebar.skillStopSoftHint",
     "sidebar.interruptHint"
   ]);
@@ -647,7 +650,7 @@ test("a running or waiting sequence greys the three entries and names the step o
     renderRow(session(ELIGIBLE_LEAD));
     openMenu();
     for (const label of SEQUENCE_LABELS) expect(menuItem(label)?.disabled, `${phase}: ${label}`).toBe(true);
-    expect(hints()[0], phase).toBe("step 2 of 4");
+    expect(hints().slice(0, 2), phase).toEqual(["sidebar.editRoleLeadHint", "step 2 of 4"]);
     closeMenu();
   }
 });
@@ -866,4 +869,214 @@ test("the pill setting switches the look of the counts and nothing else", () => 
   act(() => fakeUseDeck.setState({ config: { autoResumeQuota: false, countBadgeStyle: "glyph" } }));
   renderRow(session({ backgroundCounts: { subagents: 2, shells: 1 } }));
   expect(row().querySelector(".row-counts")!.className).toBe("row-counts");
+});
+
+function roleDialog(): HTMLElement | null {
+  return container.querySelector<HTMLElement>(".modal-confirm");
+}
+
+function roleButton(label: string): HTMLButtonElement {
+  const button = [...(roleDialog()?.querySelectorAll<HTMLButtonElement>(".modal-actions button") ?? [])].find(
+    (b) => b.textContent === label
+  );
+  if (!button) throw new Error(`the role dialog has no "${label}" button`);
+  return button;
+}
+
+async function chooseRole(value: string): Promise<void> {
+  const select = roleDialog()?.querySelector<HTMLSelectElement>("select");
+  if (!select) throw new Error("the role dialog has no role select");
+  await act(async () => {
+    select.value = value;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+async function clickRole(label: string, times = 1): Promise<void> {
+  await act(async () => {
+    for (let i = 0; i < times; i++) roleButton(label).click();
+  });
+}
+
+test("Edit role opens a dialog that warns the tile restarts, and Relaunch sends the chosen role for THIS tile once", async () => {
+  const calls: Array<[string, string]> = [];
+  let settle: () => void = () => {};
+  await withApi(
+    {
+      setSessionRole: (id: string, role: string) => {
+        calls.push([id, role]);
+        return new Promise<void>((resolve) => {
+          settle = resolve;
+        });
+      },
+      reportError: () => {}
+    },
+    async () => {
+      renderRow(session({ id: "tile-b", role: "developer" }));
+      await pickFromMenu("sidebar.editRole");
+      expect(roleDialog() !== null, "the entry must open the role dialog").toBe(true);
+      expect(roleDialog()!.querySelector(".confirm-msg")?.textContent, "the restart is announced before confirming").toBe(
+        "role.restartWarning"
+      );
+      await chooseRole("reviewer");
+      await clickRole("role.confirm", 2);
+      expect(calls, "one relaunch, of this tile, with the role picked in the dialog").toEqual([["tile-b", "reviewer"]]);
+      expect(roleButton("common.cancel").disabled, "no cancel while main relaunches the tile").toBe(true);
+      await act(async () => {
+        settle();
+      });
+      expect(roleDialog() === null, "the dialog closes once main answered").toBe(true);
+    }
+  );
+});
+
+test("Relaunch stays disabled until the chosen role differs, and No role is a choice that clears it", async () => {
+  const calls: Array<[string, string]> = [];
+  await withApi(
+    {
+      setSessionRole: async (id: string, role: string) => void calls.push([id, role]),
+      reportError: () => {}
+    },
+    async () => {
+      renderRow(session({ role: "developer" }));
+      await pickFromMenu("sidebar.editRole");
+      expect(roleButton("role.confirm").disabled, "the current role relaunches nothing").toBe(true);
+      await clickRole("role.confirm");
+      expect(calls).toEqual([]);
+      await chooseRole("");
+      expect(roleButton("role.confirm").disabled, "clearing the role is a change").toBe(false);
+      await clickRole("role.confirm");
+      expect(calls).toEqual([["tile-a", ""]]);
+    }
+  );
+  renderRow(session());
+  await pickFromMenu("sidebar.editRole");
+  expect(roleButton("role.confirm").disabled, "a tile without a role offers no-role as unchanged").toBe(true);
+});
+
+test("a refused role change is traced and toasted with the error text, never swallowed", async () => {
+  const reported: string[] = [];
+  const toasts: unknown[][] = [];
+  const failure = new Error("relaunch refused");
+  fakeUseDeck.setState({ showToast: (...args: unknown[]) => void toasts.push(args) } as never);
+  await withApi(
+    {
+      setSessionRole: async () => {
+        throw failure;
+      },
+      reportError: (_scope: string, msg: string) => void reported.push(msg)
+    },
+    async () => {
+      renderRow(session());
+      await pickFromMenu("sidebar.editRole");
+      await chooseRole("reviewer");
+      await clickRole("role.confirm");
+    }
+  );
+  const reason = storeMockStubs.errorText(failure);
+  expect(reported.join("\n"), "the refusal must reach the Deck journal").toContain(reason);
+  expect(toasts, "and the operator").toEqual([["toast.roleChangeFailed", "error", { params: { reason } }]]);
+  expect(roleDialog() === null, "a refusal closes the dialog too").toBe(true);
+});
+
+test("Escape, Cancel and the backdrop close the role dialog without relaunching", async () => {
+  const calls: string[] = [];
+  await withApi(
+    {
+      setSessionRole: async (id: string) => void calls.push(id),
+      reportError: () => {}
+    },
+    async () => {
+      renderRow(session());
+      const closers: Array<[string, () => void]> = [
+        ["Escape", () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))],
+        ["Cancel", () => roleButton("common.cancel").click()],
+        [
+          "backdrop",
+          () => container.querySelector(".modal-backdrop")!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }))
+        ]
+      ];
+      for (const [how, close] of closers) {
+        await pickFromMenu("sidebar.editRole");
+        await chooseRole("reviewer");
+        await act(async () => close());
+        expect(roleDialog() === null, how).toBe(true);
+      }
+      expect(calls).toEqual([]);
+    }
+  );
+});
+
+test("the lead tile and a non-Claude tile grey Edit role with the line that says why", () => {
+  const cases: Array<[Record<string, unknown>, string]> = [
+    [{ lead: true }, "sidebar.editRoleLeadHint"],
+    [{ claudeLaunch: false, liveStatus: undefined }, "sidebar.editRoleNotClaudeHint"]
+  ];
+  for (const [overrides, hint] of cases) {
+    renderRow(session(overrides));
+    openMenu();
+    const item = menuItem("sidebar.editRole");
+    expect(item?.disabled, hint).toBe(true);
+    expect(item?.querySelector(".context-menu-hint")?.textContent, hint).toBe(hint);
+    closeMenu();
+  }
+  renderRow(session());
+  openMenu();
+  expect(menuItem("sidebar.editRole")?.disabled, "an ordinary Claude tile may change its role").toBe(false);
+});
+
+test("on an exited tile the dialog announces the role for the next launch and saves it, without promising a restart", async () => {
+  const calls: Array<[string, string]> = [];
+  await withApi(
+    {
+      setSessionRole: async (id: string, role: string) => void calls.push([id, role]),
+      reportError: () => {}
+    },
+    async () => {
+      renderRow(session({ status: "exited", role: "developer" }));
+      await pickFromMenu("sidebar.editRole");
+      expect(roleDialog()!.querySelector(".confirm-msg")?.textContent, "an exited tile does not restart").toBe(
+        "role.nextLaunchNote"
+      );
+      await chooseRole("reviewer");
+      await clickRole("role.save");
+      expect(calls).toEqual([["tile-a", "reviewer"]]);
+    }
+  );
+});
+
+test("on the phone the laurel and Edit role entries are greyed with the line that says why", () => {
+  act(() => fakeUseDeck.setState({ remote: true } as never));
+  renderRow(session());
+  openMenu();
+  for (const label of ["sidebar.setLead", "sidebar.editRole"]) {
+    const item = menuItem(label);
+    expect(item?.disabled, label).toBe(true);
+    expect(item?.querySelector(".context-menu-hint")?.textContent, label).toBe("sidebar.remoteBlockedHint");
+  }
+});
+
+test("a refused laurel is traced and toasted with the error text, never swallowed", async () => {
+  const calls: string[] = [];
+  const reported: string[] = [];
+  const toasts: unknown[][] = [];
+  const failure = new Error("remote-blocked");
+  fakeUseDeck.setState({ showToast: (...args: unknown[]) => void toasts.push(args) } as never);
+  await withApi(
+    {
+      setLead: async (id: string) => {
+        calls.push(id);
+        throw failure;
+      },
+      reportError: (_scope: string, msg: string) => void reported.push(msg)
+    },
+    async () => {
+      renderRow(session());
+      await pickFromMenu("sidebar.setLead");
+    }
+  );
+  const reason = storeMockStubs.errorText(failure);
+  expect(calls, "the laurel goes to THIS tile").toEqual(["tile-a"]);
+  expect(reported.join("\n"), "the refusal must reach the Deck journal").toContain(reason);
+  expect(toasts, "and the operator").toEqual([["toast.setLeadFailed", "error", { params: { reason } }]]);
 });

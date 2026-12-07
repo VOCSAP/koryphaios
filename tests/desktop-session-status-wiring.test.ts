@@ -2686,3 +2686,138 @@ test("after a replacement only the discovery loop of the current process adopts 
 
   expect([...registryOf(svc).snapshot()], "the placeholder minted for the replacement is not left reserved").toEqual([real]);
 });
+
+function roleTile(role = "developer") {
+  const created = setup();
+  const tile = created.svc.create({ role });
+  makeResumable(created.home, created.cwd, tile.sessionId);
+  return { ...created, tile, first: spawned.at(-1)! };
+}
+
+test("a role change on a live tile writes the role before the relaunch and the new process exports it", async () => {
+  const { svc, tile, first } = roleTile();
+  let roleSeenByRelaunch: string | undefined;
+
+  const out = await svc.setRole(tile.id, "Reviewer", () => {
+    roleSeenByRelaunch = svc.list()[0]!.role;
+    return svc.restart(tile.id, undefined, REPLACE);
+  });
+
+  expect(roleSeenByRelaunch, "def.role is already written when the relaunch starts").toBe("reviewer");
+  expect(first.kills, "the old process is replaced once").toBe(1);
+  expect(spawned).toHaveLength(2);
+  expect(spawned[1]!.env.CLAUDE_PEERS_ROLE, "the new process registers with the new role").toBe("reviewer");
+  expect(out.role).toBe("reviewer");
+});
+
+test("a rejected relaunch puts the previous role back, persisted and broadcast, and frees the tile for another change", async () => {
+  const { svc, tile } = roleTile();
+  const persisted: Array<string | undefined> = [];
+  const broadcast: Array<string | undefined> = [];
+  (svc as unknown as { persist: () => void }).persist = () => {
+    persisted.push(svc.list()[0]!.role);
+  };
+  svc.on("changed", (list: Array<{ role?: string }>) => broadcast.push(list[0]!.role));
+
+  await expect(svc.setRole(tile.id, "reviewer", () => Promise.reject(new Error("relaunch refused")))).rejects.toThrow("relaunch refused");
+
+  expect(svc.list()[0]!.role).toBe("developer");
+  expect(persisted, "the new role was persisted, then the old one").toEqual(["reviewer", "developer"]);
+  expect(broadcast, "the Deck was told of the new role, then of the restored one").toEqual(["reviewer", "developer"]);
+
+  const retried = await svc.setRole(tile.id, "architect", () => Promise.resolve(svc.list()[0]!));
+  expect(retried.role, "a failed change leaves no change in progress behind").toBe("architect");
+});
+
+test("a role equal to the current one resolves without relaunching", async () => {
+  const { svc, tile, first } = roleTile();
+  let relaunches = 0;
+
+  const out = await svc.setRole(tile.id, " Developer ", () => {
+    relaunches += 1;
+    return svc.restart(tile.id, undefined, REPLACE);
+  });
+
+  expect(relaunches).toBe(0);
+  expect(first.kills).toBe(0);
+  expect(out.id).toBe(tile.id);
+  expect(out.role).toBe("developer");
+});
+
+test("a role change is refused before any write for an unknown tile, the supervisor, a non-Claude tile and a non-string role", async () => {
+  const { svc, tile } = roleTile();
+  const supervisor = svc.create({ supervisor: true });
+  const shell = svc.create({ name: "shell", command: "bash", role: "developer" });
+  let relaunches = 0;
+  const relaunch = (): Promise<never> => {
+    relaunches += 1;
+    return Promise.reject(new Error("must not run"));
+  };
+
+  await expect(svc.setRole("no-such-tile", "reviewer", relaunch)).rejects.toThrow("unknown session");
+  await expect(svc.setRole(supervisor.id, "reviewer", relaunch)).rejects.toThrow("supervisor");
+  await expect(svc.setRole(shell.id, "reviewer", relaunch)).rejects.toThrow("does not run Claude Code");
+  await expect(svc.setRole(tile.id, undefined as unknown as string, relaunch)).rejects.toThrow("must be a string");
+
+  expect(relaunches).toBe(0);
+  expect(svc.list().find((s) => s.id === tile.id)!.role, "a non-string never clears the role").toBe("developer");
+  expect(svc.list().find((s) => s.id === shell.id)!.role).toBe("developer");
+  expect(svc.list().find((s) => s.id === supervisor.id)!.role).toBe("");
+});
+
+test("a role empty once sanitized clears the role and relaunches the tile with an empty CLAUDE_PEERS_ROLE", async () => {
+  const { svc, tile, first } = roleTile();
+
+  const out = await svc.setRole(tile.id, "  ---  ", () => svc.restart(tile.id, undefined, REPLACE));
+
+  expect(first.kills, "a clearing is a change: the old process is replaced").toBe(1);
+  expect(spawned).toHaveLength(2);
+  expect(spawned[1]!.env.CLAUDE_PEERS_ROLE, "the new process registers without a role").toBe("");
+  expect(out.role).toBeUndefined();
+  expect(JSON.stringify(svc.list()[0]), "the stored def carries no role field").not.toContain('"role"');
+});
+
+test("clearing the role of a tile that has none resolves without relaunching", async () => {
+  const { svc, tile, first } = roleTile("");
+
+  const out = await svc.setRole(tile.id, "", () => Promise.reject(new Error("must not run")));
+
+  expect(first.kills).toBe(0);
+  expect(out.id).toBe(tile.id);
+});
+
+test("a role change on an exited tile is written without relaunching and the next restart exports it", async () => {
+  const { svc, tile, first } = roleTile();
+  first.exit(1);
+  await settle();
+  let relaunches = 0;
+
+  const out = await svc.setRole(tile.id, "reviewer", () => {
+    relaunches += 1;
+    return svc.restart(tile.id, undefined, REPLACE);
+  });
+
+  expect(relaunches).toBe(0);
+  expect(spawned, "no process was started").toHaveLength(1);
+  expect(out.role).toBe("reviewer");
+
+  await svc.restart(tile.id);
+  expect(spawned.at(-1)!.env.CLAUDE_PEERS_ROLE).toBe("reviewer");
+});
+
+test("a second role change on a tile whose change is still relaunching is refused and cannot disturb the first", async () => {
+  const { svc, tile, first } = roleTile();
+  holdKills = true;
+
+  const changing = svc.setRole(tile.id, "reviewer", () => svc.restart(tile.id, undefined, REPLACE));
+  await settle();
+  await expect(svc.setRole(tile.id, "architect", () => Promise.reject(new Error("must not run")))).rejects.toThrow("already in progress");
+
+  first.exit(0);
+  const out = await reachedWithin(changing, "the first role change");
+  expect(out.role).toBe("reviewer");
+  expect(spawned.at(-1)!.env.CLAUDE_PEERS_ROLE).toBe("reviewer");
+
+  const next = await svc.setRole(tile.id, "architect", () => Promise.resolve(svc.list()[0]!));
+  expect(next.role, "a finished change leaves no change in progress behind").toBe("architect");
+});

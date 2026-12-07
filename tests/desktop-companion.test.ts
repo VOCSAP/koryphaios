@@ -280,6 +280,15 @@ test('Skills prompts stay local: get is explicit-blocked and set is blocked by t
   expect(REMOTE_BLOCKED_CHANNELS.has('skills:set')).toBe(true)
 })
 
+test('A paired phone can neither move the laurel nor change a role', () => {
+  expect(COMPANION_MANIFEST.setLead).toEqual({ kind: 'invoke', channel: 'sessions:set-lead' })
+  expect(COMPANION_MANIFEST.setSessionRole).toEqual({ kind: 'invoke', channel: 'sessions:set-role' })
+  for (const channel of ['sessions:set-lead', 'sessions:set-role']) {
+    expect(CHANNEL_TIERS[channel], `${channel} moves authority over the lead tools`).toBe(3)
+    expect(REMOTE_BLOCKED_CHANNELS.has(channel), `${channel} must be refused over the LAN socket`).toBe(true)
+  }
+})
+
 test('A paired phone may watch and cancel a Skills sequence, never start or hurry one', () => {
   expect(COMPANION_MANIFEST.runSessionSkill).toEqual({ kind: 'invoke', channel: 'skills:run' })
   expect(COMPANION_MANIFEST.cancelSessionSequence).toEqual({ kind: 'invoke', channel: 'sessions:sequence-cancel' })

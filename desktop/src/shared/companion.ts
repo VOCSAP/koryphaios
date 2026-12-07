@@ -26,6 +26,7 @@ export const COMPANION_MANIFEST = {
   renameSession: { kind: 'invoke', channel: 'sessions:rename' },
   setSessionColor: { kind: 'invoke', channel: 'sessions:set-color' },
   restartSession: { kind: 'invoke', channel: 'sessions:restart' },
+  setSessionRole: { kind: 'invoke', channel: 'sessions:set-role' },
   setSessionAutoResume: { kind: 'invoke', channel: 'sessions:set-auto-resume' },
   clearAttention: { kind: 'invoke', channel: 'sessions:clear-attention' },
   setLead: { kind: 'invoke', channel: 'sessions:set-lead' },
@@ -490,7 +491,9 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   'sessions:set-color': 1,
   'sessions:set-auto-resume': 1,
   'sessions:clear-attention': 1,
-  'sessions:set-lead': 1,
+  // Moving the laurel or a role moves authority over the Deck's lead tools: host only (ticket 303f8f91).
+  'sessions:set-lead': 3,
+  'sessions:set-role': 3,
   'sessions:sequence-cancel': 1,
   'sessions:reorder': 1,
   'broker:retry': 1,

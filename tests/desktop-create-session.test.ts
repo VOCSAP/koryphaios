@@ -8,6 +8,7 @@ import {
   gateSandboxForCwds,
   restartSessionGated,
   SESSION_FIELDS,
+  setSessionRoleGated,
   stripMainOnlySessionFields,
   type CreateSessionDeps
 } from "../desktop/src/main/create-session";
@@ -385,6 +386,62 @@ test("restartSessionGated restarts the supervisor without the sandbox gate", asy
   expect(log).toEqual(["restart:sup"]);
 });
 
+function optionsRecordingService(sessions: Partial<SessionRuntime>[], log: string[]) {
+  const restartOptions: unknown[] = [];
+  const service = {
+    list: () => sessions as SessionRuntime[],
+    restart(id: string, _plan?: LaunchModPlan, options?: unknown) {
+      log.push(`restart:${id}`);
+      restartOptions.push(options);
+      return Promise.resolve({} as SessionRuntime);
+    },
+    setRole(id: string, role: string, relaunch: () => Promise<SessionRuntime>) {
+      log.push(`setRole:${id}:${role}`);
+      return relaunch();
+    }
+  } as unknown as SessionService;
+  return { service, restartOptions };
+}
+
+test("restartSessionGated passes the replacement option on, and passes none when it is given none", async () => {
+  const log: string[] = [];
+  const { service, restartOptions } = optionsRecordingService([{ id: "t1", cwd: "/wt/t1" }], log);
+  const registry = new LaunchAttemptRegistry();
+  const withPlan = { ...NO_SANDBOX, modLaunch: { registry, prepare: async (attempt: { attemptId: string }) => plan(attempt.attemptId) } };
+
+  await restartSessionGated(service, "t1", NO_SANDBOX);
+  await restartSessionGated(service, "t1", NO_SANDBOX, { replaceLive: true });
+  await restartSessionGated(service, "t1", withPlan);
+  await restartSessionGated(service, "t1", withPlan, { replaceLive: true });
+
+  expect(restartOptions).toEqual([undefined, { replaceLive: true }, undefined, { replaceLive: true }]);
+});
+
+test("setSessionRoleGated relaunches through the sandbox gate with the replacement allowed", async () => {
+  const log: string[] = [];
+  const { service, restartOptions } = optionsRecordingService([{ id: "t1", cwd: "/wt/t1" }], log);
+
+  await setSessionRoleGated(service, "t1", "reviewer", copyModeDeps(log));
+
+  expect(log).toEqual(["setRole:t1:reviewer", "gate", "warm:/wt/t1", "restart:t1"]);
+  expect(restartOptions).toEqual([{ replaceLive: true }]);
+});
+
+test("setSessionRoleGated rejects with the gate's refusal and starts nothing", async () => {
+  const log: string[] = [];
+  const { service } = optionsRecordingService([{ id: "t1", cwd: "/wt/t1" }], log);
+
+  const run = setSessionRoleGated(service, "t1", "reviewer", {
+    sandboxGate: async () => {
+      throw new Error("sandbox: container not ready");
+    },
+    warmSandboxTranscripts: async () => {}
+  });
+
+  expect(await rejection(run)).toBe("sandbox: container not ready");
+  expect(log).toEqual(["setRole:t1:reviewer"]);
+});
+
 test("gateSandboxForCwds warms every cwd it is given, in order", async () => {
   const warmed: string[] = [];
   await gateSandboxForCwds(["/a", "/b"], {
@@ -457,6 +514,13 @@ test("sessions:restart respawns through restartSessionGated, never service.resta
   const body = ipcHandler("sessions:restart");
   expect(body.includes("restartSessionGated("), "sessions:restart must go through the sandbox gate").toBe(true);
   expect(body.includes("service.restart("), "sessions:restart bypasses the sandbox gate").toBe(false);
+});
+
+test("sessions:restart never allows replacing a live tile, and sessions:set-role goes through the gate", () => {
+  expect(ipcHandler("sessions:restart").includes("replaceLive"), "a live tile is refused on the plain restart channel").toBe(false);
+  const body = ipcHandler("sessions:set-role");
+  expect(body.includes("setSessionRoleGated("), "sessions:set-role must relaunch through the sandbox gate").toBe(true);
+  expect(body.includes("service.setRole("), "sessions:set-role bypasses the sandbox gate").toBe(false);
 });
 
 test("deck-control's restartSession respawns through restartSessionGated", () => {

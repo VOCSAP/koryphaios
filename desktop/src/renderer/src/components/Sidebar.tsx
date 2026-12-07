@@ -11,6 +11,7 @@ import { ContextMenu, type ContextMenuEntry } from './ContextMenu'
 import { ContextRing } from './ContextRing'
 import { CreateMenu } from './CreateMenu'
 import { MessageBar } from './MessageBar'
+import { RoleDialog } from './RoleDialog'
 
 /** Drag-and-drop wiring passed from the Sidebar down to each row. */
 export interface RowDnd {
@@ -68,6 +69,7 @@ export function SessionRow({
   const openDiff = useDeck((s) => s.openDiff)
   const runSkill = useDeck((s) => s.runSkill)
   const sequence = useDeck((s) => s.sessionSequences?.[session.id])
+  const remote = useDeck((s) => s.remote)
 
   // Effective auto-resume: per-session override wins, else the global setting.
   const autoResumeOn = session.autoResume ?? config.autoResumeQuota
@@ -82,6 +84,7 @@ export function SessionRow({
   } | null>(null)
   // Right-click menu anchor (viewport coords), or null when closed.
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null)
+  const [editingRole, setEditingRole] = useState(false)
 
   const copyPeerId = (): void => {
     if (!session.peerId) return
@@ -111,6 +114,42 @@ export function SessionRow({
         // Reporting must never mask the toast.
       }
       showToast(`set locked: ${msg}`, 'error', { raw: true })
+    })
+  }
+
+  const changeRole = async (role: string): Promise<void> => {
+    try {
+      await window.api.setSessionRole(session.id, role)
+    } catch (e) {
+      const msg = errorText(e)
+      try {
+        window.api.reportError('sidebar', `set role failed: ${msg}`)
+      } catch {
+        // Reporting must never mask the toast.
+      }
+      showToast('toast.roleChangeFailed', 'error', { params: { reason: msg } })
+    } finally {
+      setEditingRole(false)
+    }
+  }
+  const remoteHint = remote ? t('sidebar.remoteBlockedHint') : null
+  const roleBlockedHint =
+    remoteHint ??
+    (session.lead
+      ? t('sidebar.editRoleLeadHint')
+      : !session.claudeLaunch
+        ? t('sidebar.editRoleNotClaudeHint')
+        : null)
+
+  const setLead = (): void => {
+    window.api.setLead(session.id).catch((e: unknown) => {
+      const msg = errorText(e)
+      try {
+        window.api.reportError('sidebar', `set lead failed: ${msg}`)
+      } catch {
+        // Reporting must never mask the toast.
+      }
+      showToast('toast.setLeadFailed', 'error', { params: { reason: msg } })
     })
   }
 
@@ -526,6 +565,15 @@ export function SessionRow({
           }}
         />
       )}
+      {editingRole && (
+        <RoleDialog
+          name={session.name}
+          role={session.role ?? ''}
+          exited={session.status === 'exited'}
+          onConfirm={changeRole}
+          onCancel={() => setEditingRole(false)}
+        />
+      )}
       {menuPos && (
         <ContextMenu
           x={menuPos.x}
@@ -564,8 +612,15 @@ export function SessionRow({
                   {GLYPH_BADGES.laurel} {t('sidebar.setLead')}
                 </>
               ),
-              onSelect: () => void window.api.setLead(session.id),
-              disabled: !!session.lead
+              onSelect: setLead,
+              disabled: !!session.lead || remoteHint !== null,
+              hint: remoteHint ?? undefined
+            },
+            {
+              label: t('sidebar.editRole'),
+              onSelect: () => setEditingRole(true),
+              disabled: roleBlockedHint !== null,
+              hint: roleBlockedHint ?? undefined
             },
             {
               label: (

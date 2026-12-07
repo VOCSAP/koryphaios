@@ -90,6 +90,7 @@ import {
   createSessionWithWorktree,
   gateSandboxForCwds,
   restartSessionGated,
+  setSessionRoleGated,
   stripMainOnlySessionFields,
   type ModLaunchDeps
 } from './create-session'
@@ -393,6 +394,9 @@ export function registerIpc({
   )
   regHandle('sessions:restart', (_e, id: string) =>
     restartSessionGated(service, id, { sandboxGate, warmSandboxTranscripts: sandboxWarmTranscripts, modLaunch })
+  )
+  regHandle('sessions:set-role', (_e, id: string, role: string) =>
+    setSessionRoleGated(service, id, role, { sandboxGate, warmSandboxTranscripts: sandboxWarmTranscripts, modLaunch })
   )
   regHandle('sessions:set-auto-resume', (_e, id: string, enabled: boolean) =>
     service.setAutoResume(id, !!enabled)

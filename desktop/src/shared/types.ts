@@ -2840,6 +2840,14 @@ export interface DeckApi {
   renameSession(id: string, name: string): Promise<void>
   setSessionColor(id: string, color: string): Promise<void>
   restartSession(id: string): Promise<SessionRuntime>
+  /**
+   * Sets the role of a session and relaunches it when live, so the new process
+   * registers with it; a role empty once sanitized clears it. Rejects on an
+   * unknown id, the supervisor, a tile that does not run Claude Code, a role
+   * change already in progress on the tile, or a refused relaunch; resolves
+   * untouched when the role is already this one.
+   */
+  setSessionRole(id: string, role: string): Promise<SessionRuntime>
   /** Per-session quota auto-resume override (true/false); see SessionDef.autoResume. */
   setSessionAutoResume(id: string, enabled: boolean): Promise<void>
   /**

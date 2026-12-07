@@ -83,13 +83,14 @@ export async function gateSandboxForCwds(
 export async function restartSessionGated(
   service: SessionService,
   id: string,
-  deps: SandboxSpawnDeps
+  deps: SandboxSpawnDeps,
+  options?: { replaceLive?: boolean }
 ): Promise<SessionRuntime> {
   const session = service.list().find((s) => s.id === id)
   const modLaunch = deps.modLaunch
   if (!modLaunch) {
     if (session && !session.supervisor) await gateSandboxForCwds([session.cwd], deps)
-    return service.restart(id)
+    return service.restart(id, undefined, options)
   }
   return modLaunch.registry.join(id, async () => {
     const attempt = modLaunch.registry.begin(id)
@@ -100,11 +101,20 @@ export async function restartSessionGated(
       if (session && !session.supervisor) await gateSandboxForCwds([session.cwd], deps, assertCurrent)
       const modPlan = await modLaunch.prepare(attempt, { supervisor: session?.supervisor === true })
       assertCurrent()
-      return await service.restart(id, modPlan)
+      return await service.restart(id, modPlan, options)
     } finally {
       modLaunch.registry.complete(id, attempt.attemptId)
     }
   })
+}
+
+export function setSessionRoleGated(
+  service: SessionService,
+  id: string,
+  role: string,
+  deps: SandboxSpawnDeps
+): Promise<SessionRuntime> {
+  return service.setRole(id, role, () => restartSessionGated(service, id, deps, { replaceLive: true }))
 }
 
 /**

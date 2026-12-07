@@ -630,6 +630,7 @@ export class SessionService extends EventEmitter {
   private restartInFlight = new Map<string, Promise<SessionRuntime>>()
   /** Tile id -> session id kept reserved for a killed process that has not exited yet. */
   private retiredHolds = new Map<string, string>()
+  private roleChanges = new Set<string>()
 
   /** Container-side transcript lookup; default = "sandbox off, use the host". */
   private sandboxTranscripts: SandboxTranscriptLookup = () => null
@@ -1515,6 +1516,37 @@ export class SessionService extends EventEmitter {
     def.lead = true
     this.persist()
     this.broadcast()
+  }
+
+  async setRole(id: string, role: string, relaunch: () => Promise<SessionRuntime>): Promise<SessionRuntime> {
+    const def = this.defs.find((d) => d.id === id)
+    if (!def) throw new Error(`unknown session ${id}`)
+    if (def.supervisor) throw new Error(`session "${def.name}" is the supervisor: its role cannot be changed`)
+    if (this.runtime.get(id)?.claudeLaunch === false) {
+      throw new Error(`session "${def.name}" does not run Claude Code: --resume cannot relaunch it with another role`)
+    }
+    if (this.roleChanges.has(id)) throw new Error(`session "${def.name}": a role change is already in progress`)
+    if (typeof role !== 'string') throw new Error('role must be a string')
+    const next = sanitizeRole(role)
+    if (next === (def.role ?? '')) return this.toRuntime(def)
+
+    const previous = def.role
+    this.roleChanges.add(id)
+    def.role = next || undefined
+    this.persist()
+    this.broadcast()
+    try {
+      // An exited tile keeps the value for its next restart: relaunching it would start a process the operator closed.
+      if (!this.pty.isAlive(id)) return this.toRuntime(def)
+      return await relaunch()
+    } catch (error) {
+      def.role = previous
+      this.persist()
+      this.broadcast()
+      throw error
+    } finally {
+      this.roleChanges.delete(id)
+    }
   }
 
   /** The current team-lead runtime, if any. */

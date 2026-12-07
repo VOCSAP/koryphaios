@@ -128,6 +128,11 @@ mock.module("../desktop/src/renderer/src/components/CreateMenu.tsx", () => ({
     throw new Error("CreateMenu stub rendered -- this file only mounts SessionRow");
   }
 }));
+mock.module("../desktop/src/renderer/src/components/RoleDialog.tsx", () => ({
+  RoleDialog: () => {
+    throw new Error("RoleDialog stub rendered -- this file only mounts SessionRow");
+  }
+}));
 
 const { SessionRow } = await import("../desktop/src/renderer/src/components/Sidebar.tsx");
 
