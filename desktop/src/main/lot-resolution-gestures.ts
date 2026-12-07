@@ -3,9 +3,9 @@ import { randomUUID } from 'node:crypto'
 import type { RoadmapLotMutationReason, RoadmapLotResolutionRefusalCode, RoadmapSyncLotResolveRequest } from '../../../shared/types'
 import type { BrokerEndpoint } from './broker-client'
 import { isLotConflictId } from './roadmap-lot-detail'
-import { composeLotResolution, type LotResolutionCard, type LotResolutionChoice } from './roadmap-lot-resolution'
+import { composeLotResolution, type LotResolutionChoice } from './roadmap-lot-resolution'
 import { RoadmapRequestError, fetchLotConflictDetail, listRoadmap, sendLotResolution } from './roadmap-service'
-import { lotConflictChoices, lotConflictModel } from '../shared/roadmap-lot-conflict'
+import { lotConflictChoices, lotConflictModel, lotResolutionCards } from '../shared/roadmap-lot-conflict'
 import type {
   LotComposeResult,
   LotConflictDetailRead,
@@ -117,14 +117,6 @@ function choiceArg(raw: unknown): LotResolutionChoice | null {
   return { kind, branch }
 }
 
-const cardsOf = (items: readonly RoadmapItem[]): Map<string, LotResolutionCard> =>
-  new Map(
-    items.map((item) => [
-      item.id,
-      { lot_id: item.lot_id ?? null, terminal: item.status === 'done' || item.status === 'archived', inactive: item.inactive === true }
-    ])
-  )
-
 /** Throws on an answer that does not say what became of this decision. */
 function readAnswer(raw: unknown, decision: RoadmapSyncLotResolveRequest): { outcome: 'resolved' | 'pending'; replayed: boolean } {
   const answer = record(raw) ? raw : {}
@@ -222,7 +214,7 @@ export function createLotResolutionGestures(deps: LotResolutionGestureDeps): Lot
     const choices = lotConflictChoices(model)
     if (choice.kind !== 'keep' && !choices.adopt[choice.branch]) return invalid
     const seen = shown ?? { revision: model.revision, facts_seq: model.effects.kind === 'read' ? model.effects.facts_seq : null }
-    const cards = cardsOf(choice.kind === 'keep' ? [] : await deps.cards(endpoint, projectKey))
+    const cards = lotResolutionCards(choice.kind === 'keep' ? [] : await deps.cards(endpoint, projectKey))
     const composition = composeLotResolution({ input: detail.input, model, choices, choice, cards, broker_id: detail.broker_id, seen })
     if (!composition.ok) return { ok: false, code: 'composition', refusal: composition.refusal } as const
     return { ok: true, composition, seen } as const

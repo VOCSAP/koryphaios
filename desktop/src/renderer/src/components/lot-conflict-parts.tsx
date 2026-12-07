@@ -1,5 +1,15 @@
+import { Fragment } from 'react'
 import type { RoadmapItem } from '@shared/types'
-import type { LotChange, LotConflictBranchQueue, LotConflictSnapshot } from '../../../shared/roadmap-lot-conflict'
+import {
+  lotCardStands,
+  rankAnchor,
+  writtenRank,
+  type LotChange,
+  type LotConflictBranchQueue,
+  type LotConflictRankOp,
+  type LotConflictSnapshot,
+  type LotResolutionCard
+} from '../../../shared/roadmap-lot-conflict'
 // Every string of a conflict comes from another broker or an agent: what it hides is shown.
 import { revealFormatChars as reveal } from '../../../../../shared/text'
 import type { TFn } from '../i18n'
@@ -128,7 +138,61 @@ export function Change({ t, change, cards }: { t: TFn; change: LotChange; cards:
   )
 }
 
-export function QueueChange({ t, queue, cards }: { t: TFn; queue: LotConflictBranchQueue; cards: Cards }): React.JSX.Element {
+/** Reads a card where the resolution reads it, to strike what adopting leaves out. */
+export type CardReader = (id: string) => LotResolutionCard | undefined
+
+const rankPlace = (rank: LotConflictRankOp): 'before' | 'after' | 'with' | 'start' | 'end' =>
+  rank.op === 'join' ? 'with' : 'before' in rank ? 'before' : 'after' in rank ? 'after' : rank.at
+
+function Ranked({ id, left, cards }: { id: string; left: boolean; cards: Cards }): React.JSX.Element {
+  if (!left) return <CardRef id={id} cards={cards} />
+  return (
+    <s className="rm-lc-dropped">
+      <CardRef id={id} cards={cards} />
+    </s>
+  )
+}
+
+// A card the resolution cannot read gets adopting refused (`card_unknown`): nothing of that rank is struck, its id is shown.
+function RankOp({ t, rank, cards, read }: { t: TFn; rank: LotConflictRankOp; cards: Cards; read: CardReader }): React.JSX.Element {
+  const anchor = rankAnchor(rank)
+  const standing = rank.ids.filter((id) => lotCardStands(read(id)))
+  const refused =
+    rank.ids.some((id) => read(id) === undefined) || (anchor !== undefined && standing.length > 0 && read(anchor) === undefined)
+  const skipped = !refused && writtenRank(rank, read) === null
+  const left = (id: string): boolean => !refused && (skipped || !standing.includes(id))
+  return (
+    <li>
+      {rank.ids.map((id, index) => (
+        <Fragment key={id}>
+          {index > 0 && ', '}
+          <Ranked id={id} left={left(id)} cards={cards} />
+        </Fragment>
+      ))}
+      {' → '}
+      <span className="rm-lc-note">{t(`roadmap.lotConflict.branch.rank.${rankPlace(rank)}`)}</span>
+      {anchor !== undefined && (
+        <>
+          {' '}
+          <Ranked id={anchor} left={skipped && read(anchor) !== undefined} cards={cards} />
+        </>
+      )}
+      {rank.ids.some(left) && <span className="rm-lc-note"> {t('roadmap.lotConflict.branch.rank.dropped')}</span>}
+    </li>
+  )
+}
+
+export function QueueChange({
+  t,
+  queue,
+  cards,
+  read
+}: {
+  t: TFn
+  queue: LotConflictBranchQueue
+  cards: Cards
+  read: CardReader
+}): React.JSX.Element {
   return (
     <div className="rm-lc-change">
       <h5>{t('roadmap.lotConflict.branch.defaultQueue')}</h5>
@@ -140,6 +204,15 @@ export function QueueChange({ t, queue, cards }: { t: TFn; queue: LotConflictBra
       {queue.leaving.length > 0 && (
         <Row label={t('roadmap.lotConflict.branch.queueLeaving')}>
           <CardList t={t} ids={queue.leaving} cards={cards} />
+        </Row>
+      )}
+      {queue.ranks && queue.ranks.length > 0 && (
+        <Row label={t('roadmap.lotConflict.branch.queueRanks')}>
+          <ol className="rm-lc-ranks">
+            {queue.ranks.map((rank, index) => (
+              <RankOp key={index} t={t} rank={rank} cards={cards} read={read} />
+            ))}
+          </ol>
         </Row>
       )}
     </div>

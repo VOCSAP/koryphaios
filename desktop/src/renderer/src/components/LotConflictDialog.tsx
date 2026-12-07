@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
 import type { LotConflictDetailRead, RoadmapItem } from '@shared/types'
 import {
+  lotCardReader,
   lotConflictChoices,
   lotConflictModel,
+  lotResolutionCards,
   effectsView,
   type LotAdoptChoice,
   type LotConflictBase,
@@ -33,6 +35,7 @@ import {
   Waves,
   When,
   Wire,
+  type CardReader,
   type Cards
 } from './lot-conflict-parts'
 import { LotResolutionPanel, type LotDialogMoves } from './LotResolutionPanel'
@@ -73,7 +76,8 @@ function Branch({
   number,
   choice,
   lots,
-  cards
+  cards,
+  read
 }: {
   t: TFn
   branch: LotConflictBranchView
@@ -81,6 +85,7 @@ function Branch({
   choice: LotAdoptChoice
   lots: LotConflictLot[]
   cards: Cards
+  read: CardReader
 }): React.JSX.Element {
   return (
     <section className="rm-lc-branch">
@@ -134,7 +139,7 @@ function Branch({
               </div>
             )
           })}
-          {branch.queue && <QueueChange t={t} queue={branch.queue} cards={cards} />}
+          {branch.queue && <QueueChange t={t} queue={branch.queue} cards={cards} read={read} />}
         </>
       )}
       {choice.refused.length > 0 && (
@@ -380,6 +385,7 @@ function Conflict({
   const model = lotConflictModel(input, effects)
   const choices = lotConflictChoices(model)
   const { adopt } = choices
+  const read = lotCardReader(input, lotResolutionCards(cards))
   return (
     <>
       <Row label={t('roadmap.lotConflict.conflictId')}>
@@ -413,7 +419,7 @@ function Conflict({
       ))}
       <h3>{t('roadmap.lotConflict.branches')}</h3>
       {model.branches.map((branch, index) => (
-        <Branch key={index} t={t} branch={branch} number={index + 1} choice={adopt[index]!} lots={model.lots} cards={cards} />
+        <Branch key={index} t={t} branch={branch} number={index + 1} choice={adopt[index]!} lots={model.lots} cards={cards} read={read} />
       ))}
       <Effects t={t} view={model.effects} withOwn={own !== undefined} lots={model.lots} cards={cards} />
       {own && <OwnEffects t={t} reading={own} lots={model.lots} cards={cards} />}

@@ -12,22 +12,23 @@ import {
 import { lotQueueDeltaLots, parseLotQueueOps, type LotQueueDeltaOp } from '../../../shared/roadmap-queue-delta'
 import type { RoadmapSyncLotResolveRequest } from '../../../shared/types'
 import {
+  lotCardReader,
+  lotCardStands,
   lotClosedOnPrincipal,
+  rankAnchor,
+  writtenRank,
   type LotAdoptRefusal,
   type LotConflictBranch,
   type LotConflictChoices,
   type LotConflictInput,
-  type LotConflictModel
+  type LotConflictModel,
+  type LotResolutionCard
 } from '../shared/roadmap-lot-conflict'
 
 /** `new_lot` leaves a lot closed on the principal as it is and moves the branch's open work out of it. */
 export type LotResolutionChoice = { kind: 'keep' } | { kind: 'adopt'; branch: number } | { kind: 'new_lot'; branch: number }
 
-export interface LotResolutionCard {
-  lot_id: string | null
-  terminal: boolean
-  inactive: boolean
-}
+export type { LotResolutionCard }
 
 export interface LotResolutionRequest {
   input: LotConflictInput
@@ -137,34 +138,23 @@ export function composeLotResolution(request: LotResolutionRequest): LotResoluti
   if (choice.kind === 'new_lot' && transfers.length === 0) return refuse({ code: 'nothing_closed' })
 
   const holders = new Map(input.current.flatMap((lot) => (lot.snapshot?.members ?? []).map((id) => [id, lot] as const)))
-  const places = input.card_places && new Map(input.card_places.map((place) => [place.card_id, place]))
+  const served = Boolean(input.card_places)
+  const read = lotCardReader(input, cards)
   const unknown = new Set<string>()
-  // Served places speak for the cards no snapshot of this conflict holds; they carry no `inactive`, read here alone.
   const known = (id: string): LotResolutionCard | undefined => {
-    const card = cards.get(id)
-    const place = places && !holders.has(id) ? places.get(id) : card
-    if (!card || !place) {
-      unknown.add(id)
-      return undefined
-    }
-    return { lot_id: place.lot_id, terminal: place.terminal, inactive: card.inactive }
+    const card = read(id)
+    if (!card) unknown.add(id)
+    return card
   }
   const waved = (waves: LotSnapshot['waves']): string[][] =>
-    waves
-      .map((wave) =>
-        wave.filter((id) => {
-          const card = known(id)
-          return card !== undefined && !card.terminal && !card.inactive
-        })
-      )
-      .filter((wave) => wave.length > 0)
+    waves.map((wave) => wave.filter((id) => lotCardStands(known(id)))).filter((wave) => wave.length > 0)
   // A replica keeps its own places for a lot a conflict holds, so without served places the principal's snapshots alone say who is in one.
   const beyondConflict = (lot: string | null): string | null => (lot !== null && standing.has(lot) ? null : lot)
   const holder = (id: string): string | null => {
     const snapshotted = holders.get(id)?.lot_id
     if (snapshotted !== undefined) return snapshotted
     const lot = known(id)?.lot_id ?? null
-    return places ? lot : beyondConflict(lot)
+    return served ? lot : beyondConflict(lot)
   }
 
   const targets = new Map<string, Target>()
@@ -255,17 +245,12 @@ export function composeLotResolution(request: LotResolutionRequest): LotResoluti
     if (now !== null && now !== DEFAULT_ROADMAP_LOT_ID && !lots.some((lot) => lot.lot_id === now)) elsewhere.add(id)
     else outside.set(id, { from: now, to: DEFAULT_ROADMAP_LOT_ID })
   }
-  // A rank naming a finished or inactive card is dropped, as `waved` drops them; the principal would refuse the whole resolution for it.
   const entering = new Set(branch.queue?.entering ?? [])
-  const rankable = (id: string): boolean => {
-    const card = known(id)
-    return card !== undefined && !card.terminal && !card.inactive
-  }
   const ranks: LotQueueDeltaOp[] = []
   for (const rank of choice.kind === 'adopt' ? branch.queue?.ranks ?? [] : []) {
-    const anchor = rank.op === 'join' ? rank.anchor : 'before' in rank ? rank.before : 'after' in rank ? rank.after : undefined
-    const ids = rank.ids.filter(rankable)
-    if (ids.length === 0 || (anchor !== undefined && !rankable(anchor))) continue
+    const ids = writtenRank(rank, known)
+    if (ids === null) continue
+    const anchor = rankAnchor(rank)
     for (const id of anchor === undefined ? ids : [...ids, anchor]) {
       if (!entering.has(id) && holder(id) !== DEFAULT_ROADMAP_LOT_ID) elsewhere.add(id)
     }

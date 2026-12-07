@@ -621,6 +621,48 @@ test("a branch tells the cards it puts in and takes out of the default queue, an
   expect(first).toContain(UNKNOWN_CARD);
 });
 
+test("a branch that only ranks tells each rank in order, and strikes the cards adopting leaves out", async () => {
+  const [DONE, ASIDE, OTHER] = ["ca4d0003-aaaa-bbbb-cccc-dddddddddddd", "ca4d0004-aaaa-bbbb-cccc-dddddddddddd", "ca4d0005-aaaa-bbbb-cccc-dddddddddddd"];
+  const items = [
+    { id: KNOWN_CARD, title: "Known card", status: "planned" },
+    { id: DONE, title: "Done card", status: "archived" },
+    { id: ASIDE, title: "Aside card", status: "planned", inactive: true },
+    { id: OTHER, title: "Other card", status: "planned" },
+  ] as unknown as RoadmapItem[];
+  const ranking = mutationBranch({
+    queue: {
+      entering: [],
+      leaving: [],
+      ranks: [
+        { op: "place", ids: [KNOWN_CARD, DONE], before: OTHER },
+        { op: "join", ids: [KNOWN_CARD], anchor: ASIDE },
+        { op: "place", ids: [UNKNOWN_CARD], at: "end" },
+        { op: "place", ids: [OTHER], after: KNOWN_CARD },
+        { op: "join", ids: [DONE], anchor: UNKNOWN_CARD },
+      ],
+    },
+  });
+  answer = async (id) => read(id, { branches: [ranking, mutationBranch({ mutation_id: "other", queue: { entering: [], leaving: [] } })] });
+  await openDialog(items);
+  const [first, second] = [...container.querySelectorAll(".rm-lc-branch")];
+  const ranks = [...(first?.querySelectorAll(".rm-lc-ranks > li") ?? [])].map((li) => ({
+    place: ["before", "after", "with", "start", "end"].filter((key) => li.textContent?.includes(`roadmap.lotConflict.branch.rank.${key}`)),
+    struck: [...li.querySelectorAll(".rm-lc-dropped")].map((el) => el.textContent?.replace(/ \S+$/, "")),
+    told: li.textContent?.includes("roadmap.lotConflict.branch.rank.dropped"),
+  }));
+  expect(ranks).toEqual([
+    { place: ["before"], struck: ["Done card"], told: true },
+    { place: ["with"], struck: ["Known card", "Aside card"], told: true },
+    { place: ["end"], struck: [], told: false },
+    { place: ["after"], struck: [], told: false },
+    { place: ["with"], struck: ["Done card"], told: true },
+  ]);
+  expect(first?.querySelectorAll(".rm-lc-ranks > li")[2]?.textContent).toContain(UNKNOWN_CARD);
+  expect(first?.querySelectorAll(".rm-lc-ranks > li")[4]?.textContent).toContain(UNKNOWN_CARD);
+  expect(first?.textContent).toContain("roadmap.lotConflict.branch.queueRanks");
+  expect([second?.textContent?.includes("roadmap.lotConflict.branch.queueRanks"), second?.querySelector(".rm-lc-ranks")]).toEqual([false, null]);
+});
+
 const choiceText = (value: string): string =>
   container.querySelector(`input[value="${value}"]`)?.closest(".rm-lc-choice")?.textContent ?? "";
 
@@ -729,6 +771,7 @@ const FAMILIES: Record<string, string[]> = {
   "effects.interrupt": ["run-ended", "controller-gone", "controller-silent"],
   "effects.fact": ["start", "send", "settle", "claim", "interrupt", "close"],
   kind: ["name", "color", "closure", "joined", "left", "waves", "new", "unknown", "none"],
+  "branch.rank": ["before", "after", "with", "start", "end", "dropped"],
 };
 
 test("every sentence the dialog picks from a value is worded", () => {

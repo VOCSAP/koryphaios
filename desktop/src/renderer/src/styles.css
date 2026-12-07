@@ -4032,9 +4032,15 @@ svg.glyph {
 
 .rm-lc-cards,
 .rm-lc-waves,
+.rm-lc-ranks,
 .rm-lc-sends,
 .rm-lc-refused ul {
   padding-left: 18px;
+}
+
+.rm-lc-dropped {
+  color: var(--fg-dim);
+  text-decoration: line-through;
 }
 
 .rm-lc-sends li {

@@ -10,6 +10,7 @@ import {
 import {
   lotConflictChoices,
   lotConflictModel,
+  lotResolutionCards,
   releasedCards,
   type LotConflictBranch,
   type LotConflictBranchLot,
@@ -22,6 +23,7 @@ import {
 } from "../desktop/src/shared/roadmap-lot-conflict.ts";
 import { canonicalLotResolution, normalizeWaves, validateResolution, type LotPlanCard } from "../shared/roadmap-lot-sync.ts";
 import { QUEUE_MUTATION_ID_REGEX } from "../shared/roadmap-lot-sync.ts";
+import type { RoadmapItem } from "../desktop/src/shared/types.ts";
 
 const PROJECT = "github.com/vocsap/demo";
 const L = "11111111-aaaa-4bbb-8ccc-222222222222";
@@ -305,6 +307,14 @@ describe("adopting a branch that touches the default queue", () => {
         { "q-2": { terminal: true }, "q-3": { lot_id: "default", inactive: true } }
       );
       const done = accepted(request, compose(request, adopt));
+      expect(done.resolution.ops).toEqual([{ op: "place", ids: ["q-1"], at: "end", lot_id: "default" }]);
+    });
+
+    test("reads an archived card of the board as finished, as the dialog strikes it", () => {
+      const request = ranked({ entering: [], leaving: [], ranks: [{ op: "place", ids: ["q-1", "q-2"], at: "end" }] });
+      const board = [{ id: "q-2", lot_id: "default", status: "archived" }] as Pick<RoadmapItem, "id" | "lot_id" | "status" | "inactive">[];
+      const cards = new Map([...request.cards, ...lotResolutionCards(board)]);
+      const done = accepted(request, compose(request, adopt, { cards }));
       expect(done.resolution.ops).toEqual([{ op: "place", ids: ["q-1"], at: "end", lot_id: "default" }]);
     });
 

@@ -1,4 +1,5 @@
 // Inputs are already validated and mutation branches already replayed.
+import type { RoadmapItem } from './types'
 
 export interface LotConflictSnapshot {
   name: string
@@ -238,6 +239,54 @@ export function releasedCards(
   const held = new Set([...writes.flatMap((write) => write.after.members), ...restored.flatMap((lot) => lot.members)])
   const left = writes.flatMap((write) => write.before?.members ?? []).filter((id) => !held.has(id))
   return [...new Set(left)].sort()
+}
+
+export interface LotResolutionCard {
+  lot_id: string | null
+  terminal: boolean
+  inactive: boolean
+}
+
+export const lotResolutionCards = (
+  items: readonly Pick<RoadmapItem, 'id' | 'lot_id' | 'status' | 'inactive'>[]
+): Map<string, LotResolutionCard> =>
+  new Map(
+    items.map((item) => [
+      item.id,
+      { lot_id: item.lot_id ?? null, terminal: item.status === 'done' || item.status === 'archived', inactive: item.inactive === true }
+    ])
+  )
+
+/**
+ * Reads a card where the resolution reads it; undefined for a card it cannot read.
+ * Served places speak for the cards no snapshot of this conflict holds; they carry no `inactive`, read on the board alone.
+ */
+export function lotCardReader(
+  input: Pick<LotConflictInput, 'current' | 'card_places'>,
+  cards: ReadonlyMap<string, LotResolutionCard>
+): (id: string) => LotResolutionCard | undefined {
+  const holders = new Set(input.current.flatMap((lot) => lot.snapshot?.members ?? []))
+  const places = input.card_places && new Map(input.card_places.map((place) => [place.card_id, place]))
+  return (id) => {
+    const card = cards.get(id)
+    const place = places && !holders.has(id) ? places.get(id) : card
+    if (!card || !place) return undefined
+    return { lot_id: place.lot_id, terminal: place.terminal, inactive: card.inactive }
+  }
+}
+
+/** A finished or inactive card is left out of what a resolution writes: the principal would refuse the whole resolution for it. */
+export const lotCardStands = (card: LotResolutionCard | undefined): card is LotResolutionCard =>
+  card !== undefined && !card.terminal && !card.inactive
+
+export const rankAnchor = (rank: LotConflictRankOp): string | undefined =>
+  rank.op === 'join' ? rank.anchor : 'before' in rank ? rank.before : 'after' in rank ? rank.after : undefined
+
+/** The cards of a rank the resolution writes, or null when it leaves the whole rank out; reads the anchor only when a card stands. */
+export function writtenRank(rank: LotConflictRankOp, read: (id: string) => LotResolutionCard | undefined): string[] | null {
+  const ids = rank.ids.filter((id) => lotCardStands(read(id)))
+  const anchor = rankAnchor(rank)
+  return ids.length === 0 || (anchor !== undefined && !lotCardStands(read(anchor))) ? null : ids
 }
 
 export function effectsView(reading: LotEffectsReading): LotEffectsView {
