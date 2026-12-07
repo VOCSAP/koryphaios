@@ -16902,18 +16902,20 @@ function upstreamPlacesOf(
 /** A pending entry of either version as a mutation across lots. */
 function pendingLotDelta(entry: QueueOutboxRow, all: readonly QueueOutboxRow[] = []): AutonomousDelta {
   if (entry.version === 1) {
-    // A card an earlier entry moves into the default queue is in it by the time this one is sent.
-    const entered = new Set(
-      all.flatMap((earlier) =>
-        earlier.seq < entry.seq
-          ? (JSON.parse(earlier.ops) as LotQueueDeltaOp[]).flatMap((op) =>
-              op.op === "move_members" && op.to === DEFAULT_ROADMAP_LOT_ID ? op.ids : []
-            )
-          : []
-      )
-    );
+    // The last move of a card by the earlier entries says whether it is outside the default queue when this one is sent.
+    const outside = new Map<string, boolean>();
+    for (const earlier of all) {
+      if (earlier.seq >= entry.seq) continue;
+      for (const op of JSON.parse(earlier.ops) as LotQueueDeltaOp[]) {
+        if (op.op !== "move_members") continue;
+        for (const id of op.ids) {
+          if (op.to === DEFAULT_ROADMAP_LOT_ID) outside.set(id, false);
+          else if (op.from === DEFAULT_ROADMAP_LOT_ID) outside.set(id, true);
+        }
+      }
+    }
     const unqueued = Object.entries(parseWithheld(entry.withheld)).filter(
-      ([id, rank]) => rank === null && !entered.has(id)
+      ([id, rank]) => outside.get(id) ?? rank === null
     );
     return defaultQueueDelta(
       JSON.parse(entry.ops) as QueueDeltaOp[],

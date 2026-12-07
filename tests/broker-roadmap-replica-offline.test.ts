@@ -2371,6 +2371,169 @@ test(
   SLOW
 );
 
+// Ranked past every card ranked here, so no card another test left ranked becomes the anchor; put back unranked after.
+const rankLast = (id: string) => {
+  const [{ top }] = rows<{ top: number | null }>(
+    replica,
+    "SELECT MAX(queue) AS top FROM roadmap_items WHERE project_key = ? AND lot_id = 'default'",
+    PK
+  ) as [{ top: number | null }];
+  return post(replica, "/roadmap/upsert", { project_key: PK, id, queue: (top ?? 0) + 1, by: "offline-seeder" });
+};
+const unranked = (...ids: string[]) =>
+  ids.forEach((id) => sql(replica, "UPDATE roadmap_items SET queue = NULL WHERE id = ?", id));
+
+const expectRankedAfterEntering = (entry: ReturnType<typeof journal>[number], card: string) => {
+  const names = (op: Answer) => (op.ids as string[]).includes(card);
+  const entered = entry.ops.findLastIndex((op) => op.op === "move_members" && op.to === "default" && names(op));
+  const ranked = entry.ops.findLastIndex(
+    (op) => (op.op === "place" || op.op === "join") && op.lot_id === "default" && names(op)
+  );
+  expect([entered >= 0, ranked > entered], "the card is ranked after it enters the default queue again").toEqual([
+    true,
+    true,
+  ]);
+};
+
+test(
+  "a card taken out of the default queue and then ranked is moved back into it by the entry the next gesture joins",
+  async () => {
+    forgetGestures();
+    const [later] = (await pulledCards("no lot, moved after")) as [string];
+    const queue = [await queuedUpstream(1001), await queuedUpstream(1002)];
+    const taken = queue[1]!;
+
+    try {
+      await whileCutOff(async () => {
+        await gesture("move", { ids: [taken], from: "default", to: null });
+        await rankLast(taken);
+        await gesture("move", { ids: [later], from: null, to: "default" });
+      });
+
+      const [entry, ...others] = journal();
+      expect(others).toEqual([]);
+      expect(
+        movesOf(entry!, taken).map((op) => [op.from, op.to]),
+        "the card leaves the default queue and enters it again before it is ranked"
+      ).toEqual([
+        ["default", null],
+        [null, "default"],
+      ]);
+      expectRankedAfterEntering(entry!, taken);
+      expect((await sendToPrincipal(entry!)).outcome).toBe("applied");
+    } finally {
+      unranked(taken);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a card taken out of the default queue is moved back into it when it is ranked after another card",
+  async () => {
+    forgetGestures();
+    const [later] = (await pulledCards("no lot, moved after")) as [string];
+    const queue = [await queuedUpstream(1001), await queuedUpstream(1002), await queuedUpstream(1003)];
+    const [, taken, other] = queue as [string, string, string];
+
+    try {
+      await whileCutOff(async () => {
+        await gesture("move", { ids: [taken], from: "default", to: null });
+        await rankLast(other);
+        await rankLast(taken);
+        await gesture("move", { ids: [later], from: null, to: "default" });
+      });
+
+      const [entry, ...others] = journal();
+      expect(others).toEqual([]);
+      expect(
+        movesOf(entry!, taken).map((op) => [op.from, op.to]),
+        "the card enters the default queue again once, whichever ranking came first"
+      ).toEqual([
+        ["default", null],
+        [null, "default"],
+      ]);
+      expectRankedAfterEntering(entry!, taken);
+      expect((await sendToPrincipal(entry!)).outcome).toBe("applied");
+    } finally {
+      unranked(taken, other);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a card that went through a lot and came back to the default queue is not moved into it again when ranked",
+  async () => {
+    forgetGestures();
+    const { lot } = await adoptedLot("lot for a round trip");
+    const [later] = (await pulledCards("no lot, moved after")) as [string];
+    const queue = [await queuedUpstream(1001), await queuedUpstream(1002)];
+    const back = queue[1]!;
+
+    try {
+      await whileCutOff(async () => {
+        await gesture("move", { ids: [back], from: "default", to: lot });
+        await gesture("move", { ids: [back], from: lot, to: "default" });
+        await rankLast(back);
+        await gesture("move", { ids: [later], from: null, to: "default" });
+      });
+
+      const [entry, ...others] = journal();
+      expect(others).toEqual([]);
+      expect(
+        movesOf(entry!, back).map((op) => [op.from, op.to]),
+        "a card back in the default queue by an earlier move enters it once"
+      ).toEqual([
+        ["default", lot],
+        [lot, "default"],
+      ]);
+      expectRankedAfterEntering(entry!, back);
+      expect((await sendToPrincipal(entry!)).outcome).toBe("applied");
+    } finally {
+      unranked(back);
+    }
+  },
+  SLOW
+);
+
+test(
+  "a card taken out of the default queue again after it came back is moved into it once more when ranked",
+  async () => {
+    forgetGestures();
+    const [later] = (await pulledCards("no lot, moved after")) as [string];
+    const queue = [await queuedUpstream(1001), await queuedUpstream(1002)];
+    const wandering = queue[1]!;
+
+    try {
+      await whileCutOff(async () => {
+        await gesture("move", { ids: [wandering], from: "default", to: null });
+        await gesture("move", { ids: [wandering], from: null, to: "default" });
+        await gesture("move", { ids: [wandering], from: "default", to: null });
+        await rankLast(wandering);
+        await gesture("move", { ids: [later], from: null, to: "default" });
+      });
+
+      const [entry, ...others] = journal();
+      expect(others).toEqual([]);
+      expect(
+        movesOf(entry!, wandering).map((op) => [op.from, op.to]),
+        "the last move out of the default queue decides: the card enters it once more before it is ranked"
+      ).toEqual([
+        ["default", null],
+        [null, "default"],
+        ["default", null],
+        [null, "default"],
+      ]);
+      expectRankedAfterEntering(entry!, wandering);
+      expect((await sendToPrincipal(entry!)).outcome).toBe("applied");
+    } finally {
+      unranked(wandering);
+    }
+  },
+  SLOW
+);
+
 // --- Requests bound to the upstream the lots were read from ---
 
 const OTHER_BROKER = "broker-somebody-else";
