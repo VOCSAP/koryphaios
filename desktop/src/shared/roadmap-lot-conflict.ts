@@ -30,9 +30,16 @@ export interface LotConflictBranchLot {
   proposed: LotConflictSnapshot | null
 }
 
+/** A place or join the branch made on the default queue, as the core writes it without its lot. */
+export type LotConflictRankOp =
+  | ({ op: 'place'; ids: string[] } & ({ before: string } | { after: string } | { at: 'start' | 'end' }))
+  | { op: 'join'; ids: string[]; anchor: string }
+
 export interface LotConflictBranchQueue {
   entering: string[]
   leaving: string[]
+  /** In the order the branch made them; absent when it ranks nothing. */
+  ranks?: LotConflictRankOp[]
 }
 
 export type LotConflictBranch =

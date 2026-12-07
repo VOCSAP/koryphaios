@@ -255,10 +255,28 @@ export function composeLotResolution(request: LotResolutionRequest): LotResoluti
     if (now !== null && now !== DEFAULT_ROADMAP_LOT_ID && !lots.some((lot) => lot.lot_id === now)) elsewhere.add(id)
     else outside.set(id, { from: now, to: DEFAULT_ROADMAP_LOT_ID })
   }
+  // A rank naming a finished or inactive card is dropped, as `waved` drops them; the principal would refuse the whole resolution for it.
+  const entering = new Set(branch.queue?.entering ?? [])
+  const rankable = (id: string): boolean => {
+    const card = known(id)
+    return card !== undefined && !card.terminal && !card.inactive
+  }
+  const ranks: LotQueueDeltaOp[] = []
+  for (const rank of choice.kind === 'adopt' ? branch.queue?.ranks ?? [] : []) {
+    const anchor = rank.op === 'join' ? rank.anchor : 'before' in rank ? rank.before : 'after' in rank ? rank.after : undefined
+    const ids = rank.ids.filter(rankable)
+    if (ids.length === 0 || (anchor !== undefined && !rankable(anchor))) continue
+    for (const id of anchor === undefined ? ids : [...ids, anchor]) {
+      if (!entering.has(id) && holder(id) !== DEFAULT_ROADMAP_LOT_ID) elsewhere.add(id)
+    }
+    ranks.push({ ...rank, ids, lot_id: DEFAULT_ROADMAP_LOT_ID })
+  }
   if (unknown.size > 0) return refuse({ code: 'card_unknown', card_ids: [...unknown].sort() })
   if (elsewhere.size > 0) return refuse({ code: 'card_elsewhere', card_ids: [...elsewhere].sort() })
 
-  const { meta, ops } = lotGestureDelta(lots, outside)
+  const { meta, ops: moves } = lotGestureDelta(lots, outside)
+  // A rank on a card entering the queue comes after the move that brings it in.
+  const ops = [...moves, ...ranks]
   const changed = new Set([...lotQueueDeltaLots(ops), ...meta.map((change) => change.lot_id)])
   return signed(
     request,

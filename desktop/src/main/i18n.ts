@@ -1350,7 +1350,7 @@ export const EN_DEFAULTS: Record<string, string> = {
   'roadmap.lotConflict.proposal.touches_default_queue': 'It also touches the default queue: adopting such a change is not supported yet.',
   'roadmap.lotConflict.proposal.default_queue_moved': 'The default queue changed since this change was written: it was not replayed.',
   'roadmap.lotConflict.proposal.default_queue_omitted': 'The default queue is too large to be shown: it was not replayed.',
-  'roadmap.lotConflict.proposal.default_queue_ranked': 'It also ranks the cards of the default queue, which a resolution cannot write: it was not replayed.',
+  'roadmap.lotConflict.proposal.default_queue_ranked': 'It also clears or removes cards of the default queue, which a resolution cannot write: it was not replayed.',
   'roadmap.lotConflict.refusal.conflict_not_open': 'The conflict is no longer open.',
   'roadmap.lotConflict.refusal.fact_conflict': 'A conflict between two copies of a fact adopts no change.',
   'roadmap.lotConflict.refusal.effects_unsupported': 'The broker tells no executions.',

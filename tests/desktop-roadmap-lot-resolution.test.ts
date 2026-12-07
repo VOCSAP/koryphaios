@@ -14,6 +14,7 @@ import {
   type LotConflictBranch,
   type LotConflictBranchLot,
   type LotConflictBranchQueue,
+  type LotConflictRankOp,
   type LotConflictCurrent,
   type LotConflictInput,
   type LotConflictSnapshot,
@@ -256,6 +257,74 @@ describe("adopting a branch that touches the default queue", () => {
     expect(refusal(compose(request, adopt))).toEqual({ code: "card_elsewhere", card_ids: ["a"] });
   });
 
+  describe("a branch that ranks the cards of the default queue", () => {
+    const ranked = (queue: LotConflictBranchQueue, cards: Record<string, Partial<LotResolutionCard>> = {}) => {
+      const request = world({
+        current: [held(L, snapshot())],
+        branch: [offline(snapshot({ name: "Offline" }))],
+        queue,
+        cards: { ...queued, ...cards }
+      });
+      request.input.card_ids.push(...Object.keys({ ...queued, ...cards }));
+      return request;
+    };
+
+    test("carries its ranks under the revision read, and the principal's judge writes the ranks that changed", () => {
+      const request = ranked({ entering: [], leaving: [], ranks: [{ op: "place", ids: ["q-2"], at: "start" }] });
+      const done = accepted(request, compose(request, adopt));
+      expect(done.resolution.ops).toEqual([{ op: "place", ids: ["q-2"], at: "start", lot_id: "default" }]);
+      expect(done.resolution.lots).toContainEqual(rev);
+      expect(done.moves).toEqual([{ id: "q-1", lot_id: "default", queue: 2 }]);
+    });
+
+    test("ranks a card after the move that takes it into the queue", () => {
+      const request = world({
+        current: [held(L, snapshot())],
+        branch: [offline(lotWith(["b", "c"], [["b"]]))],
+        queue: { entering: ["a"], leaving: [], ranks: [{ op: "place", ids: ["a"], before: "q-1" }] },
+        cards: queued
+      });
+      request.input.card_ids.push("q-1", "q-2");
+      const done = accepted(request, compose(request, adopt));
+      expect(done.resolution.ops).toEqual([
+        { op: "move_members", ids: ["a"], from: L, to: "default" },
+        { op: "place", ids: ["a"], before: "q-1", lot_id: "default" }
+      ]);
+    });
+
+    test("leaves out the cards finished or set aside, and a rank anchored on one", () => {
+      const request = ranked(
+        {
+          entering: [],
+          leaving: [],
+          ranks: [
+            { op: "place", ids: ["q-1", "q-2"], at: "end" },
+            { op: "join", ids: ["q-1"], anchor: "q-3" }
+          ]
+        },
+        { "q-2": { terminal: true }, "q-3": { lot_id: "default", inactive: true } }
+      );
+      const done = accepted(request, compose(request, adopt));
+      expect(done.resolution.ops).toEqual([{ op: "place", ids: ["q-1"], at: "end", lot_id: "default" }]);
+    });
+
+    test("lists the default queue only when a rank survives", () => {
+      const request = ranked({ entering: [], leaving: [], ranks: [{ op: "place", ids: ["q-2"], at: "end" }] }, { "q-2": { terminal: true } });
+      const done = accepted(request, compose(request, adopt));
+      expect([done.resolution.ops, (done.resolution.lots as { lot_id: string }[]).map((lot) => lot.lot_id)]).toEqual([[], [L]]);
+    });
+
+    test.each([
+      ["a ranked card", { op: "place", ids: ["q-1", "held"], at: "end" }],
+      ["the card a rank goes before", { op: "place", ids: ["q-1"], before: "held" }],
+      ["the card a rank goes after", { op: "place", ids: ["q-1"], after: "held" }],
+      ["the anchor of a join", { op: "join", ids: ["q-1"], anchor: "held" }]
+    ] as [string, LotConflictRankOp][])("is refused when %s is held outside the default queue", (_what, rank) => {
+      const request = ranked({ entering: [], leaving: [], ranks: [rank] }, { held: { lot_id: OUTSIDE } });
+      expect(refusal(compose(request, adopt))).toEqual({ code: "card_elsewhere", card_ids: ["held"] });
+    });
+  });
+
   test("a branch that touches no default queue writes none", () => {
     const request = world({ current: [held(L, snapshot())], branch: [offline(snapshot({ name: "Offline" }))], cards: queued });
     expect((accepted(request, compose(request, adopt)).resolution.lots as { lot_id: string }[]).map((lot) => lot.lot_id)).toEqual([L]);
@@ -401,6 +470,17 @@ describe("a lot closed on the principal", () => {
     expect(made).not.toBe(L);
     expect(lot).toEqual({ name: "Offline name", color: 4, closed_at: null, members: ["a", "b"], waves: [["b"], ["a"]] });
     expect(done.restored).toEqual([]);
+  });
+
+  test("the ranks the branch made on the default queue are not carried into a new lot", () => {
+    const request = stranded({
+      queue: { entering: [], leaving: [], ranks: [{ op: "place", ids: ["q-1"], at: "end" }] },
+      cards: { c: { terminal: true }, "q-1": { lot_id: "default" } }
+    });
+    request.input.card_ids.push("q-1");
+    const done = accepted(request, compose(request, newLot));
+    expect((done.resolution.ops as { lot_id?: string }[]).filter((op) => op.lot_id === "default")).toEqual([]);
+    expect((done.resolution.lots as { lot_id: string }[]).map((lot) => lot.lot_id)).not.toContain("default");
   });
 
   test("the open lots of the same branch are adopted with it", () => {

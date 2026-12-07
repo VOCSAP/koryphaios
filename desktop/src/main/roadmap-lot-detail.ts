@@ -24,6 +24,7 @@ import type {
   LotConflictCurrent,
   LotConflictEffects,
   LotConflictInput,
+  LotConflictRankOp,
   LotConflictSnapshot,
   LotEffectsReading,
   LotOwnEffectsReading
@@ -81,18 +82,16 @@ type Replay =
   | LotProposal
   | { ok: false; code: 'touches_default_queue' | 'default_queue_moved' | 'default_queue_omitted' | 'default_queue_ranked' }
 
-/** Default-queue rank edits stay refused because the resolution grammar can only move cards. */
 function replay(delta: AutonomousDelta, served: ServedQueue): Replay {
   if (delta.default_queue === null) return proposeLots(delta, null)
   if (served.default_queue_omitted !== undefined) return { ok: false, code: 'default_queue_omitted' }
   if (served.default_queue === undefined) return { ok: false, code: 'touches_default_queue' }
-  if (delta.ops.some((op) => op.op !== 'move_members' && op.lot_id === DEFAULT_ROADMAP_LOT_ID)) {
+  if (delta.ops.some((op) => (op.op === 'clear' || op.op === 'remove') && op.lot_id === DEFAULT_ROADMAP_LOT_ID)) {
     return { ok: false, code: 'default_queue_ranked' }
   }
   const quoted = delta.default_queue.expected_queue_rev
-  return quoted === undefined || quoted === served.default_queue.rev
-    ? proposeLots(delta, null)
-    : { ok: false, code: 'default_queue_moved' }
+  if (quoted === undefined) return proposeLots(delta, null)
+  return quoted === served.default_queue.rev ? proposeLots(delta, served.default_queue.waves) : { ok: false, code: 'default_queue_moved' }
 }
 
 function branchQueue(delta: AutonomousDelta, proposal: Extract<LotProposal, { ok: true }>): LotConflictBranchQueue | undefined {
@@ -104,7 +103,12 @@ function branchQueue(delta: AutonomousDelta, proposal: Extract<LotProposal, { ok
     if (now === DEFAULT_ROADMAP_LOT_ID && origin !== DEFAULT_ROADMAP_LOT_ID) entering.push(id)
     if (origin === DEFAULT_ROADMAP_LOT_ID && now !== DEFAULT_ROADMAP_LOT_ID) leaving.push(id)
   }
-  return { entering: entering.sort(), leaving: leaving.sort() }
+  const ranks = delta.ops.flatMap((op): LotConflictRankOp[] => {
+    if ((op.op !== 'place' && op.op !== 'join') || op.lot_id !== DEFAULT_ROADMAP_LOT_ID) return []
+    const { lot_id: _, ...rank } = op
+    return [rank]
+  })
+  return { entering: entering.sort(), leaving: leaving.sort(), ...(ranks.length > 0 ? { ranks } : {}) }
 }
 
 /** A served mutation replayed over its own bases; throws on one its own grammar refuses. */

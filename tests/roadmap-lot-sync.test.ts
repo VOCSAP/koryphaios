@@ -1553,7 +1553,7 @@ describe("conflict resolution", () => {
     ]).toEqual(["invalid", "invalid", "invalid"]);
   });
 
-  test("a default queue card moves under the listed queue revision, and no queue operation touches it", () => {
+  test("a default queue card moves under the listed queue revision, and a clear does not touch it", () => {
     const state = resolving({
       conflict: { card_ids: ["x", "d1"] },
       cards: { d1: card("default", 1), d2: card("default", 2) },
@@ -1577,6 +1577,75 @@ describe("conflict resolution", () => {
         state
       )
     ).toBe("invalid");
+  });
+
+  describe("ranking the default queue", () => {
+    const WAVES = [["d1"], ["d2"], ["d3"], ["d4"]];
+    const queued = (queues: number[]) =>
+      Object.fromEntries(WAVES.map(([id], at) => [id!, card("default", queues[at]!)]));
+    const ranking = (cardIds: string[], ops: object[], defaultRev?: number) => ({
+      state: resolving({ conflict: { card_ids: cardIds }, cards: queued([1, 2, 3, 4]), waves: WAVES }),
+      raw: decision({
+        lots: listedAt({ A: 5, B: 6, ...(defaultRev === undefined ? {} : { default: defaultRev }) }),
+        ops,
+      }),
+    });
+    const before = (id: string, anchor: string) => ({ op: "place", lot_id: "default", ids: [id], before: anchor });
+
+    test("a place ranks the card under the listed revision and writes the ranks that changed", () => {
+      const { state, raw } = ranking(["d3", "d4"], [before("d4", "d3")], 4);
+      const outcome = accepted(raw, state);
+
+      expect(outcome.moves).toEqual([
+        { id: "d3", lot_id: "default", queue: 4 },
+        { id: "d4", lot_id: "default", queue: 3 },
+      ]);
+      expect(outcome.delta.default_queue).toEqual({ expected_queue_rev: 4 });
+    });
+
+    test("a join ranks the card in the wave of its anchor", () => {
+      const { state, raw } = ranking(["d1", "d4"], [{ op: "join", lot_id: "default", ids: ["d4"], anchor: "d1" }], 4);
+
+      expect(accepted(raw, state).moves).toEqual([{ id: "d4", lot_id: "default", queue: 1 }]);
+    });
+
+    test("ranks held apart are renumbered with the cards the operations name, named or not", () => {
+      const state = resolving({ conflict: { card_ids: ["d3", "d4"] }, cards: queued([10, 20, 30, 40]), waves: WAVES });
+      const { raw } = ranking(["d3", "d4"], [before("d4", "d3")], 4);
+
+      expect(accepted(raw, state).moves.map(({ id, queue }) => [id, queue])).toEqual([
+        ["d1", 1],
+        ["d2", 2],
+        ["d3", 4],
+        ["d4", 3],
+      ]);
+    });
+
+    test("a revision the operator did not read is stale, and a rank without the queue listed is invalid", () => {
+      const { state, raw } = ranking(["d3", "d4"], [before("d4", "d3")], 3);
+      const unlisted = ranking(["d3", "d4"], [before("d4", "d3")]);
+
+      expect([refusal(raw, state), refusal(unlisted.raw, unlisted.state)]).toEqual(["stale", "invalid"]);
+    });
+
+    test.each([
+      ["a clear", [{ op: "clear", lot_id: "default" }]],
+      ["a remove", [{ op: "remove", lot_id: "default", ids: ["d4"] }]],
+    ])("%s of the default queue is refused", (_, ops) => {
+      const { state, raw } = ranking(["d4"], ops, 4);
+
+      expect(refusal(raw, state)).toBe("invalid");
+    });
+
+    test.each([
+      ["a card", [{ op: "place", lot_id: "default", ids: ["d1"], before: "d4" }]],
+      ["an anchor", [before("d4", "d1")]],
+    ])("%s outside the conflict is not ranked", (_, ops) => {
+      const { state, raw } = ranking(["d4"], ops, 4);
+      const outcome = validateResolution(raw, state);
+
+      expect(outcome.ok ? "accepted" : outcome.error).toContain("outside the conflict");
+    });
   });
 
   test("the bounds of a version 3 envelope hold, restorations counted", () => {

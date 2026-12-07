@@ -1540,7 +1540,8 @@ export function lotResolutionSizeRefusal(changes: {
  * where `lots` names every lot of the conflict at the revision the operator read,
  * plus the default queue when a card passes through it. It may write a lot of the
  * conflict, a lot never heard of that it creates and leaves holding a card, and
- * the default queue as one end of a move; the current state is the base of each.
+ * the default queue as one end of a move or ranked by place and join; the
+ * current state is the base of each.
  * A purged lot comes back through `restore: [{ lot_id, members }]` alone: closed
  * at its tombstone date, named by the conflict base, holding chosen cards that
  * are terminal and in no lot. Without any change the resolution keeps what the
@@ -1602,8 +1603,8 @@ export function validateResolution(raw: unknown, state: LotResolutionState): Lot
     if (members.length > 0) restoredOps.push({ op: "move_members", ids: members, from: null, to: lot_id });
   }
 
-  if (ops.some((op) => op.op !== "move_members" && op.lot_id === DEFAULT_ROADMAP_LOT_ID)) {
-    return refuse("invalid", "a resolution reorders no default queue", { lot_id: DEFAULT_ROADMAP_LOT_ID });
+  if (ops.some((op) => (op.op === "clear" || op.op === "remove") && op.lot_id === DEFAULT_ROADMAP_LOT_ID)) {
+    return refuse("invalid", "a resolution ranks the default queue by place and join alone", { lot_id: DEFAULT_ROADMAP_LOT_ID });
   }
   const changed = new Map<string, LotDeltaMeta[]>();
   for (const change of meta) {

@@ -166,13 +166,28 @@ describe("a lot conflict detail", () => {
     expect(refusedOf(result)).toEqual([]);
   });
 
+  test("a mutation that ranks the default queue at the revision served is replayed over the waves served and tells its ranks", () => {
+    const rank = [{ op: "place", lot_id: "default", ids: ["queued-2"], at: "start" }];
+    const result = over(overQueue(rank, 9, true));
+    expect(result.input.branches).toMatchObject([{ proposal: "replayed", queue: { entering: [], leaving: [], ranks: [{ op: "place", ids: ["queued-2"], at: "start" }] } }]);
+    expect(refusedOf(result)).toEqual([]);
+  });
+
+  test("a rank the waves served cannot take is not replayed", () => {
+    const result = over(overQueue([{ op: "place", lot_id: "default", ids: ["queued-2"], before: "gone" }], 9, true));
+    expect(result.input.branches).toMatchObject([{ proposal: "invalid" }]);
+    expect(refusedOf(result)).toEqual(["branch_not_replayable"]);
+  });
+
   const MOVE = [{ op: "move_members", ids: ["card-a"], from: L, to: "default" }];
   const RANK = [{ op: "place", lot_id: "default", ids: ["queued-2"], at: "start" }];
+  const CLEAR = [{ op: "clear", lot_id: "default" }];
   test.each([
     ["a revision other than the one served", overQueue(MOVE, 8), { default_queue: QUEUE }, "default_queue_moved"],
+    ["a rank quoting a revision other than the one served", overQueue(RANK, 8, true), { default_queue: QUEUE }, "default_queue_moved"],
     ["a default queue the principal omits", overQueue(MOVE, 9), { default_queue_omitted: "queue_over_limit" }, "default_queue_omitted"],
     ["a default queue the principal does not serve", overQueue(MOVE, 9), {}, "touches_default_queue"],
-    ["ranks of the default queue, which a resolution cannot write", overQueue(RANK, 9, true), { default_queue: QUEUE }, "default_queue_ranked"]
+    ["a clear of the default queue, which a resolution cannot write", overQueue(CLEAR, 9, true), { default_queue: QUEUE }, "default_queue_ranked"]
   ])("a mutation over %s is not replayed, tells no queue and cannot be adopted", (_what, mutation, served, proposal) => {
     const result = over(mutation, served);
     expect(result.input.branches).toMatchObject([{ proposal }]);
