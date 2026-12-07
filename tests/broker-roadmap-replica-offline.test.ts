@@ -2242,6 +2242,135 @@ test(
   SLOW
 );
 
+const movesOf = (entry: ReturnType<typeof journal>[number], card: string) =>
+  entry.ops.filter((op) => op.op === "move_members" && (op.ids as string[]).includes(card));
+
+test(
+  "a card moved from a lot into the default queue and then ranked is moved once by the entry the next gesture joins",
+  async () => {
+    forgetGestures();
+    const { lot, cards } = await adoptedLot("moved then ranked", "kept in the lot");
+    const [moved] = cards as [string, string];
+    const queue = [await queuedUpstream(1001), await queuedUpstream(1002), await queuedUpstream(1003)];
+    const last = queue[2]!;
+
+    await whileCutOff(async () => {
+      await gesture("move", { ids: [moved], from: lot, to: "default" });
+      await post(replica, "/roadmap/upsert", { project_key: PK, id: last, queue: 1000, by: "offline-seeder" });
+      await post(replica, "/roadmap/upsert", { project_key: PK, id: moved, queue: 1001, by: "offline-seeder" });
+      await gesture("rename", { lot_id: lot, name: "ours" });
+    });
+
+    const [entry, ...others] = journal();
+    expect(others).toEqual([]);
+    expect(movesOf(entry!, moved), "the ranked card enters the default queue once").toEqual([
+      { op: "move_members", ids: [moved], from: lot, to: "default" },
+    ]);
+    expect(entry!.ops.some((op) => op.op === "join" && (op.ids as string[]).includes(moved))).toBe(true);
+    expect((await sendToPrincipal(entry!)).outcome).toBe("applied");
+  },
+  SLOW
+);
+
+test(
+  "a card with no lot moved into the default queue and then ranked is moved once by the entry a later move joins",
+  async () => {
+    forgetGestures();
+    const [ranked, later] = (await pulledCards("no lot, moved then ranked", "no lot, moved after")) as [string, string];
+    await queuedUpstream(1001);
+    await queuedUpstream(1002);
+
+    await whileCutOff(async () => {
+      await gesture("move", { ids: [ranked], from: null, to: "default" });
+      await post(replica, "/roadmap/upsert", { project_key: PK, id: ranked, queue: 1000, by: "offline-seeder" });
+      await gesture("move", { ids: [later], from: null, to: "default" });
+    });
+
+    const [entry, ...others] = journal();
+    expect(others).toEqual([]);
+    expect([movesOf(entry!, ranked).length, movesOf(entry!, later).length], "one move to the default queue per card").toEqual([
+      1, 1,
+    ]);
+    expect((await sendToPrincipal(entry!)).outcome).toBe("applied");
+  },
+  SLOW
+);
+
+test(
+  "a card taken out of its lot and then ranked still enters the default queue by the entry after the one that took it out",
+  async () => {
+    forgetGestures();
+    const { lot, cards } = await adoptedLot("taken out of its lot, then ranked");
+    const [taken] = cards as [string];
+    const [later] = (await pulledCards("no lot, moved after")) as [string];
+    await queuedUpstream(1001);
+
+    await whileCutOff(async () => {
+      await gesture("move", { ids: [taken], from: lot, to: null });
+      await post(replica, "/roadmap/upsert", { project_key: PK, id: taken, queue: 1000, by: "offline-seeder" });
+      await gesture("move", { ids: [later], from: null, to: "default" });
+    });
+
+    const entries = journal();
+    expect(
+      entries.map((entry) => movesOf(entry, taken).map((op) => op.to)),
+      "a move out of a lot does not count as an entry into the default queue"
+    ).toEqual([[null], ["default"]]);
+    for (const entry of entries) expect((await sendToPrincipal(entry)).outcome).toBe("applied");
+  },
+  SLOW
+);
+
+test(
+  "a gesture whose merge leaves an older entry out still counts what that entry moves into the default queue",
+  async () => {
+    forgetGestures();
+    const [ranked, later] = (await pulledCards("bounded earlier", "bounded later")) as [string, string];
+    const rev = upstreamDefaultRev();
+    const padded = [
+      { op: "move_members", ids: [ranked], from: null, to: "default" },
+      ...Array.from({ length: 499 }, () => ({ op: "remove", lot_id: "default", ids: [randomUUID()] })),
+    ];
+
+    await whileCutOff(async () => {
+      sql(replica, "UPDATE roadmap_items SET lot_id = ?, queue = 1000 WHERE id = ?", "default", ranked);
+      sql(
+        replica,
+        `INSERT INTO roadmap_queue_outbox (project_key, mutation_id, version, lots, bases, meta, ops, expected_queue_rev, withheld)
+         VALUES (?, ?, 3, ?, ?, ?, ?, ?, ?)`,
+        PK,
+        randomUUID(),
+        JSON.stringify(["default"]),
+        "[]",
+        "[]",
+        JSON.stringify(padded),
+        rev,
+        "{}"
+      );
+      sql(
+        replica,
+        `INSERT INTO roadmap_queue_outbox (project_key, mutation_id, version, lots, ops, expected_queue_rev, withheld)
+         VALUES (?, ?, 1, NULL, ?, ?, ?)`,
+        PK,
+        randomUUID(),
+        JSON.stringify([{ op: "place", ids: [ranked], at: "end" }]),
+        rev,
+        JSON.stringify({ [ranked]: null })
+      );
+      await gesture("move", { ids: [later], from: null, to: "default" });
+    });
+
+    const entries = journal();
+    expect(entries.length, "the 500 operations of the older entry keep it out of the merge").toBe(2);
+    expect(movesOf(entries[1]!, ranked), "the entry after it does not move the card into the default queue again").toEqual([]);
+    expect(
+      entries[1]!.ops.some((op) => op.op === "place" && (op.ids as string[]).includes(ranked)),
+      "the entry after it still ranks the card"
+    ).toBe(true);
+  },
+  SLOW
+);
+
 // --- Requests bound to the upstream the lots were read from ---
 
 const OTHER_BROKER = "broker-somebody-else";

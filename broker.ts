@@ -16900,9 +16900,21 @@ function upstreamPlacesOf(
 }
 
 /** A pending entry of either version as a mutation across lots. */
-function pendingLotDelta(entry: QueueOutboxRow): AutonomousDelta {
+function pendingLotDelta(entry: QueueOutboxRow, all: readonly QueueOutboxRow[] = []): AutonomousDelta {
   if (entry.version === 1) {
-    const unqueued = Object.entries(parseWithheld(entry.withheld)).filter(([, rank]) => rank === null);
+    // A card an earlier entry moves into the default queue is in it by the time this one is sent.
+    const entered = new Set(
+      all.flatMap((earlier) =>
+        earlier.seq < entry.seq
+          ? (JSON.parse(earlier.ops) as LotQueueDeltaOp[]).flatMap((op) =>
+              op.op === "move_members" && op.to === DEFAULT_ROADMAP_LOT_ID ? op.ids : []
+            )
+          : []
+      )
+    );
+    const unqueued = Object.entries(parseWithheld(entry.withheld)).filter(
+      ([id, rank]) => rank === null && !entered.has(id)
+    );
     return defaultQueueDelta(
       JSON.parse(entry.ops) as QueueDeltaOp[],
       new Set(unqueued.map(([id]) => id)),
@@ -16964,7 +16976,7 @@ function appendLotMutation(
   let from = 0;
   let merged: AutonomousDelta | null = null;
   for (; from < chain.length; from++) {
-    const candidate = mergeLotDeltas([...chain.slice(from).map(pendingLotDelta), delta]);
+    const candidate = mergeLotDeltas([...chain.slice(from).map((pending) => pendingLotDelta(pending, entries)), delta]);
     if (candidate && unfit(candidate) === null) {
       merged = candidate;
       break;
