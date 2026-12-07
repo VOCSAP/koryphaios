@@ -400,6 +400,19 @@ test("an open send lists its card with a Remove that sets aside exactly that sen
   expect(fake.calls.filter((c) => c[0] === "roadmapLotRemoveSend")).toEqual([["roadmapLotRemoveSend", "L1", 5, "x"]]);
 });
 
+test("an open send reads its sending time in the digits of the configured locale", async () => {
+  fakeUseDeck.setState({ config: { locale: "ar-EG" } });
+  fake.state = {
+    ...fake.state,
+    execution: EXECUTION_HERE,
+    open_sends: [{ card_id: "x", epoch: 5, mode: "wave", target_peer_id: "peer-ar", sent_at: "2026-11-29T10:05:00Z", claimed_at: null, own: true }],
+  };
+  await mount();
+  await selectLot("L1 name");
+  const said = (container.querySelector(".h-band .wf-send-meta")?.textContent ?? "").replace("peer-ar", "");
+  expect([/[0-9]/.test(said), /\p{Nd}{2}\D+\p{Nd}{2}/u.test(said)]).toEqual([false, true]);
+});
+
 const sendTo = (card_id: string, own: boolean) => ({
   card_id,
   epoch: 5,

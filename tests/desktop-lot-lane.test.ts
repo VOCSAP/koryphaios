@@ -326,7 +326,10 @@ test("a quiet lot and a lot still loading tell nothing; branches, cards done els
 });
 
 test("a lot instant reads as a day and a time, not as the ISO text", () => {
-  const said = lotWhen("2026-12-05T00:12:00.000Z", "en-GB");
-  expect([said.includes("T00:12"), said.includes("5 Dec"), said.includes("00:12")]).toEqual([false, true, true]);
+  const iso = "2026-12-15T09:05:00.000Z";
+  const at = new Date(iso);
+  const part = (n: number) => String(n).padStart(2, "0");
+  const expected = new RegExp(`^${at.getDate()}\\D+Dec(?![a-z])\\D+${part(at.getHours())}\\D+${part(at.getMinutes())}$`);
+  expect(lotWhen(iso, "en-GB")).toMatch(expected);
   expect(lotWhen("not a date", "en-GB")).toBe("not a date");
 });
