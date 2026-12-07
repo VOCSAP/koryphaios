@@ -799,7 +799,7 @@ test.each([
   }
 });
 
-test("SessionService restart does not replace a live PTY", async () => {
+test("SessionService restart refuses a live PTY", async () => {
   const home = mkdtempSync(join(tmpdir(), "kory-pty-restart-"));
   const cwd = join(home, "project");
   const service = createSessionService(home, cwd);
@@ -807,10 +807,9 @@ test("SessionService restart does not replace a live PTY", async () => {
   try {
     const initial = service.create({});
     const first = sessionPtys.at(-1)!;
-    const restarted = await service.restart(initial.id);
+    await expect(service.restart(initial.id)).rejects.toThrow("is live");
 
     expect(sessionPtys).toHaveLength(1);
-    expect(restarted.pid).toBe(first.pid);
     expect(service.list().find((runtime) => runtime.id === initial.id)!.pid).toBe(first.pid);
   } finally {
     service.closeAll();
@@ -1772,6 +1771,7 @@ describe("clodexContextTokens reaches the spawned child env", () => {
   test("a restart relaunches with the stored value", async () => {
     await withBridgeService(false, async (service) => {
       const tile = service.create({ name: "r", bridge: "clodex", clodexContextTokens: 410_000 });
+      sessionPtys.at(-1)!.exit(1);
       await service.restart(tile.id);
       expect(sessionPtys.at(-1)!.env[VAR]).toBe("410000");
     });

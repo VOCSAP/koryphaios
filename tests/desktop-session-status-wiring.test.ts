@@ -27,16 +27,23 @@ interface FakeProc {
   exit(code: number): void;
   /** Deliver PTY output as node-pty's onData would. */
   output(data: string): void;
+  kills: number;
 }
 const spawned: FakeProc[] = [];
 let nextPid = 40000;
+/** While set, kill() records the call and leaves the exit to the test. */
+let holdKills = false;
+/** While set, the next spawn throws it. */
+let spawnFailure: Error | null = null;
 
 mock.module("node-pty", () => ({
   spawn(file: string, args: string[], opts: { env: Record<string, string | undefined>; cols: number; rows: number }) {
+    if (spawnFailure) throw spawnFailure;
     let onExit: ((e: { exitCode: number }) => void) | null = null;
     let onData: ((d: string) => void) | null = null;
     const proc: FakeProc & Record<string, unknown> = {
       pid: nextPid++,
+      kills: 0,
       file,
       args,
       env: opts.env,
@@ -54,7 +61,10 @@ mock.module("node-pty", () => ({
       },
       write() {},
       resize() {},
-      kill: () => onExit?.({ exitCode: 0 }),
+      kill: () => {
+        proc.kills++;
+        if (!holdKills) onExit?.({ exitCode: 0 });
+      },
     };
     spawned.push(proc);
     return proc;
@@ -84,6 +94,8 @@ afterEach(() => {
   for (const s of services.splice(0)) s.stop();
   for (const d of tmpDirs.splice(0)) rmSync(d, { recursive: true, force: true });
   spawned.length = 0;
+  holdKills = false;
+  spawnFailure = null;
 });
 
 function setup(
@@ -294,7 +306,7 @@ test("each tile ending path stops telemetry for its own launch", async () => {
   await exercise(async (_svc, _id) => { spawned.at(-1)!.exit(1); await Promise.resolve(); });
   await exercise((svc, id) => svc.remove(id));
   await exercise((svc) => svc.closeAll());
-  await exercise((svc, id) => svc.restart(id));
+  await exercise((svc, id) => svc.restart(id, undefined, { replaceLive: true }));
   await exercise((svc) => svc.restoreFrom([]));
   await exercise((svc) => svc.stop());
 });
@@ -2087,18 +2099,19 @@ test("a restore that keeps the tile id emits the old sequence's last view after 
   expect(late[0]!.spawnGeneration, "the late view carries the spawn it ran in").toBe(before.spawnGeneration);
 });
 
-test("a restart that finds its session already live spawns nothing, so the tile keeps its spawn generation and the running sequence's views", async () => {
+test("a restart that finds its session live is refused and spawns nothing, so the tile keeps its spawn generation and the running sequence's views", async () => {
   const lead = leadTile();
   await lead.svc.runSkillSequence(lead.tile.id, "start");
   await settle();
   const before = lead.svc.list().find((s) => s.id === lead.tile.id)!;
   const spawnsBefore = spawned.length;
 
-  const restarted = await lead.svc.restart(lead.tile.id);
+  await expect(lead.svc.restart(lead.tile.id)).rejects.toThrow("is live");
 
+  const after = lead.svc.list().find((s) => s.id === lead.tile.id)!;
   expect(spawned.length, "no new PTY").toBe(spawnsBefore);
-  expect(restarted.spawnGeneration, "the restarted tile").toBe(before.spawnGeneration);
-  expect(lead.views.at(-1), "the running sequence of the live PTY").toMatchObject({ phase: "running", spawnGeneration: restarted.spawnGeneration });
+  expect(after.spawnGeneration, "the refused tile").toBe(before.spawnGeneration);
+  expect(lead.views.at(-1), "the running sequence of the live PTY").toMatchObject({ phase: "running", spawnGeneration: after.spawnGeneration });
 });
 
 test("a sequence reads its settings from the configured state directory, never from the working directory", async () => {
@@ -2363,4 +2376,313 @@ test("a directive queued before a new sequence's first view never re-emits the p
   expect(lead.views.at(-1), "the new sequence's first view carries the wait").toMatchObject({ phase: "running", waitingDirectives: ["compact"] });
   lead.svc.cancelSequence(lead.tile.id);
   expect(await reachedWithin(queued, "the queued compact", 1500)).toBe("ran");
+});
+
+const REPLACE = { replaceLive: true } as const;
+
+function makeResumable(home: string, cwd: string, sessionId: string): void {
+  const projDir = join(home, ".claude", "projects", encodeProjectDir(cwd));
+  mkdirSync(projDir, { recursive: true });
+  writeFileSync(join(projDir, `${sessionId}.jsonl`), "{}\n");
+}
+
+const registryOf = (svc: InstanceType<typeof SessionService>) =>
+  (svc as unknown as { registry: { has(id: string): boolean; snapshot(): Set<string> } }).registry;
+
+function liveResumable(created: ReturnType<typeof setup> = setup()) {
+  const tile = created.svc.create({});
+  makeResumable(created.home, created.cwd, tile.sessionId);
+  return { ...created, tile, oldId: tile.sessionId, first: spawned.at(-1)! };
+}
+
+/** PtyManager keeps the 3000 ms kill-ack timer it scheduled at construction; the test fires it. */
+function setupWithKillTimers() {
+  const pending: Array<() => void> = [];
+  const real = globalThis.setTimeout;
+  globalThis.setTimeout = ((callback: () => void, ms?: number, ...rest: unknown[]) =>
+    ms === 3000 ? (pending.push(callback), 0) : real(callback, ms, ...rest)) as unknown as typeof setTimeout;
+  try {
+    return { ...setup(), fireKillAck: () => pending.splice(0).forEach((callback) => callback()) };
+  } finally {
+    globalThis.setTimeout = real;
+  }
+}
+
+test("a replacement of a live tile kills the old process once and spawns one that resumes its session", async () => {
+  const { svc, tile, first } = liveResumable();
+
+  const out = await svc.restart(tile.id, undefined, REPLACE);
+
+  expect(first.kills, "the old process is killed once").toBe(1);
+  expect(spawned, "one new process").toHaveLength(2);
+  expect(out.pid, "the runtime reports the new process").toBe(spawned[1]!.pid);
+  expect(out.pid).not.toBe(first.pid);
+  expect(out.status).toBe("running");
+  expect(lastLine(), "the new process resumes the old session").toContain("--fork-session");
+});
+
+test("a restart without the replacement option refuses a live tile and touches nothing", async () => {
+  const { svc, tile, first } = liveResumable();
+  const stops: string[] = [];
+  svc.setPeerTelemetryPublisher({
+    start: () => {},
+    publish: () => {},
+    stop: (id: string) => {
+      stops.push(id);
+      return Promise.resolve();
+    }
+  } as never);
+
+  await expect(svc.restart(tile.id)).rejects.toThrow("is live");
+
+  expect(first.kills, "nothing is killed").toBe(0);
+  expect(spawned, "nothing is spawned").toHaveLength(1);
+  expect(stops, "the running launch keeps its telemetry").toEqual([]);
+  expect(svc.list()[0]!.pid).toBe(first.pid);
+});
+
+test("the replacement is not spawned before the old process has exited, and that exit closes nothing", async () => {
+  const { svc, tile, first } = liveResumable();
+  const exits: unknown[] = [];
+  svc.on("exit", (event) => exits.push(event));
+  holdKills = true;
+
+  const replacing = svc.restart(tile.id, undefined, REPLACE);
+  await settle();
+  expect(first.kills).toBe(1);
+  expect(spawned, "the old process has not acknowledged its kill").toHaveLength(1);
+
+  first.exit(0);
+  const out = await reachedWithin(replacing, "the replacement");
+
+  expect(spawned).toHaveLength(2);
+  expect(out.pid).toBe(spawned[1]!.pid);
+  expect(exits, "an exit of the replaced process, code 0 included, is not an exit of the tile").toEqual([]);
+  expect(svc.list().map((s) => s.id)).toEqual([tile.id]);
+});
+
+test("after a replacement the registry holds the new session id and not the old one", async () => {
+  const { svc, tile, oldId } = liveResumable();
+
+  await svc.restart(tile.id, undefined, REPLACE);
+
+  const newId = svc.list()[0]!.sessionId;
+  expect(newId).not.toBe(oldId);
+  expect(registryOf(svc).has(newId), "the new process's session is reserved").toBe(true);
+  expect(registryOf(svc).has(oldId), "the replaced session is free").toBe(false);
+});
+
+test("a replacement revokes the hold of the replaced process", async () => {
+  const { svc, tile } = liveResumable();
+  const revoke = spyOn(svc, "revokeHold");
+
+  await svc.restart(tile.id, undefined, REPLACE);
+
+  expect(revoke).toHaveBeenCalledWith(tile.id, "pty replaced");
+});
+
+test("a process that does not exit is never replaced, and the tile restarts once it has exited", async () => {
+  const created = setupWithKillTimers();
+  const { svc, tile, first } = liveResumable(created);
+  holdKills = true;
+
+  const failure = svc.restart(tile.id, undefined, REPLACE).then(() => null, (error: Error) => error);
+  await settle();
+  created.fireKillAck();
+  expect((await reachedWithin(failure, "the rejected replacement"))?.message).toContain("did not exit");
+
+  expect(spawned, "no second process beside the one that may still run").toHaveLength(1);
+  expect(registryOf(svc).has(tile.sessionId), "the process that may still run keeps its session reserved").toBe(true);
+  await expect(svc.restart(tile.id)).rejects.toThrow("has not exited yet");
+
+  first.exit(0);
+  await svc.restart(tile.id);
+  expect(spawned, "the late exit lets the tile restart at once").toHaveLength(2);
+});
+
+test("a closed tile's late exit never frees a session another tile has taken", async () => {
+  const created = setupWithKillTimers();
+  const { svc, tile, first, oldId } = liveResumable(created);
+  holdKills = true;
+  const failure = svc.restart(tile.id, undefined, REPLACE).then(() => null, (error: Error) => error);
+  await settle();
+  created.fireKillAck();
+  await reachedWithin(failure, "the rejected replacement");
+  await reachedWithin(svc.remove(tile.id), "the close of the tile");
+  (svc as unknown as { registry: { add(id: string): boolean } }).registry.add(oldId);
+
+  first.exit(0);
+  await eventually(() => !(svc as unknown as { retiredHolds: Map<string, string> }).retiredHolds.has(tile.id), "the hold of the closed tile ends");
+
+  expect(registryOf(svc).has(oldId)).toBe(true);
+});
+
+test("a session whose killed process may still run is refused to every other tile until that process exits", async () => {
+  const created = setupWithKillTimers();
+  const { svc, tile, first, oldId } = liveResumable(created);
+  const other = svc.create({});
+  spawned.at(-1)!.exit(1);
+  (svc as unknown as { defs: Array<{ id: string; sessionId: string }> }).defs.find((d) => d.id === other.id)!.sessionId = oldId;
+  holdKills = true;
+  const failure = svc.restart(tile.id, undefined, REPLACE).then(() => null, (error: Error) => error);
+  await settle();
+  created.fireKillAck();
+  expect((await reachedWithin(failure, "the rejected replacement"))?.message).toContain("did not exit");
+
+  await svc.restart(other.id);
+  expect(spawned, "the same session is not resumed beside the process that may still run").toHaveLength(2);
+
+  first.exit(0);
+  await eventually(() => !registryOf(svc).has(oldId), "the late exit frees the session");
+  await svc.restart(other.id);
+  expect(spawned, "once that process is gone the session can be resumed").toHaveLength(3);
+});
+
+test("a tile closed while its process is being killed for replacement is not replaced and reserves nothing", async () => {
+  const { svc, tile, first } = liveResumable();
+  holdKills = true;
+
+  const failure = svc.restart(tile.id, undefined, REPLACE).then(() => null, (error: Error) => error);
+  await settle();
+  await reachedWithin(svc.remove(tile.id), "the close of the tile");
+  first.exit(0);
+
+  expect((await reachedWithin(failure, "the rejected replacement"))?.message).toContain("session removed or replaced during restart");
+  expect(first.kills, "one kill").toBe(1);
+  expect(spawned, "no spawn").toHaveLength(1);
+  expect(registryOf(svc).snapshot().size).toBe(0);
+});
+
+test("a launch dependency that throws after the id was minted does not bypass the rollback", async () => {
+  const { svc, tile, oldId } = liveResumable();
+  (svc as unknown as { getScopeEnv: () => never }).getScopeEnv = () => {
+    throw new Error("scope env unreadable");
+  };
+
+  await expect(svc.restart(tile.id, undefined, REPLACE)).rejects.toThrow("scope env unreadable");
+
+  expect(svc.list()[0]!.sessionId, "the resume key is the one from before the restart").toBe(oldId);
+  expect(registryOf(svc).snapshot().size, "neither the old nor the minted id stays reserved").toBe(0);
+});
+
+test("a replacement whose spawn throws rejects, keeps the tile resumable and reserves nothing", async () => {
+  const { svc, tile, oldId } = liveResumable();
+  spawnFailure = new Error("pty gone");
+
+  await expect(svc.restart(tile.id, undefined, REPLACE)).rejects.toThrow("was not replaced");
+
+  const after = svc.list()[0]!;
+  expect(after.status).toBe("exited");
+  expect(after.sessionId, "the resume key is the one from before the restart").toBe(oldId);
+  expect(registryOf(svc).snapshot().size, "neither the old nor the minted id stays reserved").toBe(0);
+
+  spawnFailure = null;
+  await svc.restart(tile.id);
+  expect(lastLine(), "the tile resumes its session").toContain("--fork-session");
+});
+
+test("a replacement refused before any id was minted frees the id it held", async () => {
+  const { svc, tile, oldId } = liveResumable();
+
+  await expect(svc.restart(tile.id, { attemptId: "a", refused: "no sandbox" } as never, REPLACE)).rejects.toThrow("was not replaced");
+
+  expect(svc.list()[0]!.sessionId).toBe(oldId);
+  expect(registryOf(svc).snapshot().size).toBe(0);
+});
+
+test("a replacement of a tile with no transcript frees the old id even when the fresh spawn throws", async () => {
+  const { svc } = setup();
+  const tile = svc.create({});
+  spawnFailure = new Error("pty gone");
+
+  await expect(svc.restart(tile.id, undefined, REPLACE)).rejects.toThrow("was not replaced");
+
+  expect(svc.list()[0]!.sessionId, "nothing to resume").toBe("");
+  expect(registryOf(svc).snapshot().size).toBe(0);
+});
+
+test("a failed restart of an exited tile restores its session id and still resolves", async () => {
+  const { svc, tile, oldId, first } = liveResumable();
+  first.exit(1);
+  spawnFailure = new Error("pty gone");
+
+  await svc.restart(tile.id);
+
+  expect(svc.list()[0]!.sessionId).toBe(oldId);
+  expect(registryOf(svc).snapshot().size).toBe(0);
+});
+
+test("a tile removed while its process is exiting is not replaced", async () => {
+  const { svc, tile, first } = liveResumable();
+  holdKills = true;
+
+  const failure = svc.restart(tile.id, undefined, REPLACE).then(() => null, (error: Error) => error);
+  await settle();
+  svc.closeAll();
+  first.exit(0);
+  expect((await reachedWithin(failure, "the rejected replacement"))?.message).toContain("session removed or replaced during restart");
+
+  expect(spawned).toHaveLength(1);
+  expect(registryOf(svc).snapshot().size).toBe(0);
+});
+
+test("two concurrent replacements share one operation, one kill and one spawn", async () => {
+  const { svc, tile, first } = liveResumable();
+
+  const a = svc.restart(tile.id, undefined, REPLACE);
+  const b = svc.restart(tile.id, undefined, REPLACE);
+  expect(a, "concurrent callers receive the same operation").toBe(b);
+  await a;
+
+  expect(first.kills).toBe(1);
+  expect(spawned).toHaveLength(2);
+});
+
+const { deskSessionPath } = await import("../desktop/src/main/desk-session.ts");
+
+async function eventually(condition: () => boolean, what: string, ms = 5000): Promise<void> {
+  await reachedWithin(
+    (async () => {
+      while (!condition()) await new Promise((resolve) => setTimeout(resolve, 20));
+    })(),
+    what,
+    ms
+  );
+}
+
+test("a wait armed before a replacement ends empty at the kill and never sees the new process's output", async () => {
+  const { svc, tile } = liveResumable();
+  let seen = "";
+  const waiting = svc.waitForOutput(tile.id, 60_000, (buf) => {
+    seen = buf;
+    return null;
+  });
+
+  await svc.restart(tile.id, undefined, REPLACE);
+
+  expect(await reachedWithin(waiting, "the wait of the replaced process")).toBeNull();
+  spawned[1]!.output("from the new process");
+  expect(seen).toBe("");
+});
+
+test("a wait armed after a replacement belongs to the new process", async () => {
+  const { svc, tile } = liveResumable();
+  await svc.restart(tile.id, undefined, REPLACE);
+
+  const waiting = svc.waitForOutput(tile.id, 60_000, (buf) => (buf.includes("ready") ? "hit" : null));
+  spawned[1]!.output("ready");
+
+  expect(await reachedWithin(waiting, "the wait of the new process")).toBe("hit");
+});
+
+test("after a replacement only the discovery loop of the current process adopts the back-channel id", async () => {
+  const { svc, tile, peersDir } = liveResumable();
+  await svc.restart(tile.id, undefined, REPLACE);
+  const real = "11111111-2222-4333-8444-555555555555";
+  mkdirSync(peersDir, { recursive: true });
+  writeFileSync(deskSessionPath(tile.id, peersDir), real);
+
+  await eventually(() => svc.list()[0]!.sessionId === real, "the adoption of the back-channel id");
+
+  expect([...registryOf(svc).snapshot()], "the placeholder minted for the replacement is not left reserved").toEqual([real]);
 });

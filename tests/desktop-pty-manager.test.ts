@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { IPty } from "node-pty";
 import { PtyManager, validPtyDimensions } from "../desktop/src/main/pty-manager.ts";
+import { reachedWithin } from "./_bounded-await";
 
 type DataListener = (data: string) => void;
 type ExitListener = (event: { exitCode: number }) => void;
@@ -360,4 +361,123 @@ test("PtyManager rejects invalid sizes and preserves dimensions when native resi
   expect(manager.resize("tile-7", 120, 40)).toBe(false);
   expect(dimensionsOf(manager, "tile-7")).toEqual({ cols: 100, rows: 30 });
   expect(reports).toEqual([["pty", "failed to resize PTY for tile tile-7", failure]]);
+});
+
+const turn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+function watch<T>(promise: Promise<T>): { settled: () => boolean; value: () => Promise<T> } {
+  let done = false;
+  const value = promise.then((v) => {
+    done = true;
+    return v;
+  });
+  return { settled: () => done, value: () => reachedWithin(value, "the kill outcome") };
+}
+
+test("PtyManager killAndWait retires the live process at once and resolves exited only after that process exits", async () => {
+  const adapter = new FakePtyAdapter();
+  const { manager } = createManager(adapter);
+  manager.spawn("tile-7", "C:/work", opts("first"));
+  const first = adapter.calls[0]!.proc;
+
+  const waiting = watch(manager.killAndWait("tile-7"));
+  await turn();
+
+  expect(first.killCalls).toBe(1);
+  expect(manager.isAlive("tile-7")).toBe(false);
+  expect(waiting.settled(), "no outcome before the process exited").toBe(false);
+  first.emitExit(0);
+  expect(await waiting.value()).toBe("exited");
+});
+
+test("PtyManager killAndWait resolves unacknowledged when the kill-ack timer fires, and a late exit changes nothing", async () => {
+  const adapter = new FakePtyAdapter();
+  const { manager, timers } = createManager(adapter);
+  manager.spawn("tile-7", "C:/work", opts("first"));
+  const first = adapter.calls[0]!.proc;
+
+  const waiting = watch(manager.killAndWait("tile-7"));
+  timers.fire(3_000);
+  expect(await waiting.value()).toBe("unacknowledged");
+  expect(manager.hasRetired("tile-7")).toBe(true);
+
+  first.emitExit(0);
+  expect(manager.hasRetired("tile-7")).toBe(false);
+  expect(await waiting.value()).toBe("unacknowledged");
+});
+
+test("PtyManager killAndWait after a spawn over a live process waits for both retired processes", async () => {
+  const adapter = new FakePtyAdapter();
+  const { manager } = createManager(adapter);
+  manager.spawn("tile-7", "C:/first", opts("first"));
+  manager.spawn("tile-7", "C:/second", opts("second"));
+  const [first, second] = [adapter.calls[0]!.proc, adapter.calls[1]!.proc];
+
+  const waiting = watch(manager.killAndWait("tile-7"));
+  second.emitExit(0);
+  await turn();
+  expect(waiting.settled(), "the older retired process is still alive").toBe(false);
+  first.emitExit(0);
+  expect(await waiting.value()).toBe("exited");
+});
+
+test("PtyManager killAndWait of a tile with nothing live or retired resolves exited at once", async () => {
+  const { manager } = createManager(new FakePtyAdapter());
+  expect(await reachedWithin(manager.killAndWait("tile-7"), "an idle tile's kill outcome")).toBe("exited");
+});
+
+test("PtyManager hasRetired follows the retired process of its own tile only", () => {
+  const adapter = new FakePtyAdapter();
+  const { manager } = createManager(adapter);
+  manager.spawn("tile-7", "C:/work", opts("first"));
+  manager.spawn("tile-8", "C:/work", opts("other"));
+  const first = adapter.calls[0]!.proc;
+
+  expect(manager.hasRetired("tile-7")).toBe(false);
+  manager.kill("tile-7");
+  expect(manager.hasRetired("tile-7")).toBe(true);
+  expect(manager.hasRetired("tile-8")).toBe(false);
+  first.emitExit(0);
+  expect(manager.hasRetired("tile-7")).toBe(false);
+});
+
+test("PtyManager killAndWait after a synchronous kill failure stays pending until the kill-ack timer", async () => {
+  const adapter = new FakePtyAdapter();
+  const { manager, reports, timers } = createManager(adapter);
+  manager.spawn("tile-7", "C:/work", opts("first"));
+  adapter.calls[0]!.proc.killError = new Error("access denied");
+
+  const waiting = watch(manager.killAndWait("tile-7"));
+  await turn();
+  expect(waiting.settled()).toBe(false);
+  expect(reports).toHaveLength(1);
+  timers.fire(3_000);
+  expect(await waiting.value()).toBe("unacknowledged");
+});
+
+test("PtyManager killAndWait ignores a retired process of another tile", async () => {
+  const adapter = new FakePtyAdapter();
+  const { manager } = createManager(adapter);
+  manager.spawn("tile-7", "C:/work", opts("first"));
+  manager.spawn("tile-8", "C:/work", opts("other"));
+  const first = adapter.calls[0]!.proc;
+  manager.kill("tile-8");
+
+  const waiting = watch(manager.killAndWait("tile-7"));
+  first.emitExit(0);
+  expect(await waiting.value()).toBe("exited");
+  expect(manager.hasRetired("tile-8")).toBe(true);
+});
+
+test("PtyManager two killAndWait calls on one tile issue one kill and share the outcome", async () => {
+  const adapter = new FakePtyAdapter();
+  const { manager } = createManager(adapter);
+  manager.spawn("tile-7", "C:/work", opts("first"));
+  const first = adapter.calls[0]!.proc;
+
+  const a = watch(manager.killAndWait("tile-7"));
+  const b = watch(manager.killAndWait("tile-7"));
+  first.emitExit(0);
+  expect([await a.value(), await b.value()]).toEqual(["exited", "exited"]);
+  expect(first.killCalls).toBe(1);
 });

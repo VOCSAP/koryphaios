@@ -16,8 +16,10 @@ for (const name of ["session-status", "palette", "role", "reorder", "workflow", 
   if (existsSync(real)) mock.module(`@shared/${name}`, () => require(real));
 }
 
+const spawnedPtys: { exit(): void }[] = [];
 function fakePty() {
   let onExit: ((e: { exitCode: number }) => void) | null = null;
+  spawnedPtys.push({ exit: () => onExit?.({ exitCode: 1 }) });
   return {
     pid: 42000,
     onData: () => ({ dispose() {} }),
@@ -143,17 +145,29 @@ test("stopping during restart cleanup prevents a late PTY", async () => {
   });
   const registry = new LaunchAttemptRegistry();
   service.setLaunchAttemptRegistry(registry);
+  spawnedPtys.at(-1)!.exit();
+  const spawnedBefore = spawnedPtys.length;
+  let markEntered: () => void = () => {};
+  const restartEntered = new Promise<void>((resolve) => { markEntered = resolve; });
+  const originalRestart = service.restart.bind(service);
+  service.restart = (...args) => {
+    const pending = originalRestart(...args);
+    markEntered();
+    return pending;
+  };
 
   const restart = restartSessionGated(service, id, {
     sandboxGate: async () => null,
     warmSandboxTranscripts: async () => {},
     modLaunch: { registry, prepare: async (attempt) => ({ attemptId: attempt.attemptId, mode: "host", modDirs: [], diagnostics: [] }) }
   });
+  await restartEntered;
   await cleanupStarted;
   service.stop();
   releaseCleanup();
 
   await expect(restart).rejects.toThrow("mod launch superseded");
+  expect(spawnedPtys.length, "no PTY is spawned once the restart was stopped").toBe(spawnedBefore);
 });
 
 test("restoreFrom preserves its plans while cancelling replaced tile attempts", () => {

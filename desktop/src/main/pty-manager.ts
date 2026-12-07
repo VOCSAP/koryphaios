@@ -80,10 +80,15 @@ interface Spawned {
   kickTimers: NodeJS.Timeout[]
 }
 
+/** 'unacknowledged': the kill-ack timer fired before the process exited; it may still be alive. */
+export type KillOutcome = 'exited' | 'unacknowledged'
+
 interface Retired {
   id: string
   pid: number
   killTimer: NodeJS.Timeout | null
+  settled: Promise<KillOutcome>
+  settle: (outcome: KillOutcome) => void
 }
 
 interface PtyManagerDeps {
@@ -192,6 +197,7 @@ export class PtyManager extends EventEmitter {
       if (retired) {
         this.retired.delete(proc)
         if (retired.killTimer) this.cancel(retired.killTimer)
+        retired.settle('exited')
         return
       }
       if (this.procs.get(id) !== state) return
@@ -323,12 +329,17 @@ export class PtyManager extends EventEmitter {
 
   private retire(id: string, state: Spawned): void {
     for (const timer of state.kickTimers) this.cancel(timer)
-    const retired: Retired = { id, pid: state.proc.pid, killTimer: null }
+    let settle!: (outcome: KillOutcome) => void
+    const settled = new Promise<KillOutcome>((resolve) => {
+      settle = resolve
+    })
+    const retired: Retired = { id, pid: state.proc.pid, killTimer: null, settled, settle }
     this.retired.set(state.proc, retired)
     retired.killTimer = this.schedule(() => {
       if (this.retired.get(state.proc) !== retired) return
       retired.killTimer = null
       this.reportError('pty', `kill not acknowledged for tile ${retired.id} pid ${retired.pid}`)
+      retired.settle('unacknowledged')
     }, KILL_ACK_TIMEOUT_MS)
     this.retryKill(state.proc, retired)
   }
@@ -338,6 +349,23 @@ export class PtyManager extends EventEmitter {
     if (!state) return
     this.procs.delete(id)
     this.retire(id, state)
+  }
+
+  /** Whether a process of this tile was killed and has not exited yet. */
+  hasRetired(id: string): boolean {
+    for (const retired of this.retired.values()) if (retired.id === id) return true
+    return false
+  }
+
+  /**
+   * Kills the tile's live process, then waits for every retired process of the
+   * tile: 'unacknowledged' when one of them outlives the kill-ack timer.
+   */
+  async killAndWait(id: string): Promise<KillOutcome> {
+    this.kill(id)
+    const pending = [...this.retired.values()].filter((retired) => retired.id === id).map((retired) => retired.settled)
+    const outcomes = await Promise.all(pending)
+    return outcomes.includes('unacknowledged') ? 'unacknowledged' : 'exited'
   }
 
   killAll(): void {

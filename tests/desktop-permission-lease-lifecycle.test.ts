@@ -89,7 +89,7 @@ test("all destructive SessionService lifecycle paths revoke a lease before repla
   expect(revokesBefore(methodBody(source, /stop\(\): void \{/), "this.revokeAllPermissionLeases()", "this.pty.killAll()")).toBe(true);
   expect(revokesBefore(methodBody(source, /closeAll\(\): void \{/), "this.revokeAllPermissionLeases()", "this.pty.killAll()")).toBe(true);
   expect(revokesBefore(methodBody(source, /restoreFrom\(defs: SessionDef\[\], modPlans\?: ReadonlyMap<string, LaunchModPlan>\): SessionRuntime\[\] \{/), "this.revokeAllPermissionLeases()", "this.pty.killAll()")).toBe(true);
-  expect(revokesBefore(methodBody(source, /restart\(id: string, modPlan\?: LaunchModPlan\): Promise<SessionRuntime> \{/), "this.revokePermissionLease(id)", "await this.cleanupSandbox")).toBe(true);
+  expect(revokesBefore(methodBody(source, /restart\(id: string, modPlan\?: LaunchModPlan, options: \{ replaceLive\?: boolean \} = \{\}\): Promise<SessionRuntime> \{/), "this.revokePermissionLease(id)", "await this.cleanupSandbox")).toBe(true);
   expect(revokesBefore(methodBody(source, /async remove\(id: string\): Promise<void> \{/), "this.revokePermissionLease(id)", "await gracefulClose")).toBe(true);
   const startPty = methodBody(source, /private startPty\(def: SessionDef, mode: SpawnMode, modPlan\?: LaunchModPlan\): void \{/);
   expect(revokesBefore(startPty, "this.revokePermissionLease(def.id)", "this.pty.spawn(")).toBe(true);

@@ -200,6 +200,8 @@ export interface TilePeerScope {
 /** Discovery: poll cadence + deadline to capture Claude's real (minted) session id. */
 const DISCOVERY_POLL_MS = 800
 const DISCOVERY_DEADLINE_MS = 30_000
+/** How often a reserved session id checks whether its killed process has exited. */
+const RETIRED_POLL_MS = 250
 
 /**
  * Every poll tick stats one file per id in a tile's sessionIdHistory, so an
@@ -626,6 +628,8 @@ export class SessionService extends EventEmitter {
   private sandboxCleanup = new Map<string, () => Promise<void>>()
   private sandboxCleanupInFlight = new Map<string, Promise<void>>()
   private restartInFlight = new Map<string, Promise<SessionRuntime>>()
+  /** Tile id -> session id kept reserved for a killed process that has not exited yet. */
+  private retiredHolds = new Map<string, string>()
 
   /** Container-side transcript lookup; default = "sandbox off, use the host". */
   private sandboxTranscripts: SandboxTranscriptLookup = () => null
@@ -1668,25 +1672,49 @@ export class SessionService extends EventEmitter {
    * (no transcript) starts fresh with the stored args (the "start new" action of
    * the expired overlay) by clearing its dead id first.
    */
-  restart(id: string, modPlan?: LaunchModPlan): Promise<SessionRuntime> {
+  restart(id: string, modPlan?: LaunchModPlan, options: { replaceLive?: boolean } = {}): Promise<SessionRuntime> {
     const inFlight = this.restartInFlight.get(id)
     if (inFlight) return inFlight
 
     const def = this.defs.find((d) => d.id === id)
     if (!def) return Promise.reject(new Error(`unknown session ${id}`))
 
+    const live = this.pty.isAlive(id)
+    if (live && options.replaceLive !== true) {
+      return Promise.reject(new Error(`session "${def.name}" is live: close it (deck_close_session) or restart it once it has exited`))
+    }
+    if (!live) this.releaseIfRetiredGone(def)
+    if (!live && this.pty.hasRetired(id)) {
+      return Promise.reject(new Error(`session "${def.name}": its previous process has not exited yet`))
+    }
+
     this.revokePermissionLease(id)
     void this.peerTelemetryPublisher?.stop(id)
     const restart = (async (): Promise<SessionRuntime> => {
-      await this.cleanupSandbox(def.id, def.name)
-      if (modPlan && this.launchAttempts && !this.launchAttempts.isCurrent(modPlan.attemptId)) {
-        throw new Error('mod launch superseded')
+      // Once exit is acknowledged, a failed replacement frees the old reservation; an unacknowledged process keeps it through retiredHolds.
+      try {
+        if (live) {
+          this.emit('generation-end', { id })
+          if ((await this.pty.killAndWait(id)) === 'unacknowledged') {
+            this.holdUntilRetiredExits(def)
+            throw new Error(`session "${def.name}" was not replaced: its process did not exit`)
+          }
+          this.revokeHold(id, 'pty replaced')
+        }
+        await this.cleanupSandbox(def.id, def.name)
+        if (modPlan && this.launchAttempts && !this.launchAttempts.isCurrent(modPlan.attemptId)) {
+          throw new Error('mod launch superseded')
+        }
+        if (!this.defs.includes(def)) throw new Error('session removed or replaced during restart')
+      } catch (error) {
+        if (live && !this.retiredHolds.has(def.id)) this.registry.release(def.sessionId)
+        throw error
       }
-      if (!this.defs.includes(def)) throw new Error('session removed or replaced during restart')
       // spawnSession downgrades to a fresh launch automatically when there is no
       // transcript to resume, so a single 'resume' request covers both cases.
-      this.spawnSession(def, 'resume', modPlan)
+      const refusal = this.spawnSession(def, 'resume', modPlan, live)
       this.broadcast()
+      if (live && refusal !== null) throw new Error(`session "${def.name}" was not replaced: ${refusal}`)
       return this.toRuntime(def)
     })()
     this.restartInFlight.set(id, restart)
@@ -1728,18 +1756,20 @@ export class SessionService extends EventEmitter {
    * restoring multiple sessions is instant and parallel. A resume whose stored
    * REAL id has no transcript is flagged expired and not spawned.
    */
-  private spawnSession(def: SessionDef, mode: SpawnMode, modPlan?: LaunchModPlan): void {
+  private spawnSession(def: SessionDef, mode: SpawnMode, modPlan?: LaunchModPlan, replacing = false): string | null {
     const r = this.runtime.get(def.id)
-    if (!r) return // removed before we got here
+    if (!r) return null // removed before we got here
 
     let effectiveMode: SpawnMode = mode
     if (mode === 'resume') {
-      if (def.sessionId && this.registry.has(def.sessionId)) return // already live
+      // A replacement holds the reservation of the process it just killed.
+      if (def.sessionId && this.registry.has(def.sessionId) && !replacing) return null // already live
       // Resume only if there is actually a transcript to resume. A session that
       // was opened but never used leaves no transcript -> there is nothing to
       // resume, so start it FRESH (a working terminal) rather than show a scary
       // "expired" overlay. Claude writes the transcript only after real activity.
       if (!def.sessionId || !this.hasTranscript(def.cwd, def.sessionId)) {
+        if (replacing) this.registry.release(def.sessionId)
         effectiveMode = 'fresh'
         def.sessionId = '' // -> startPty mints a new id
       }
@@ -1748,9 +1778,21 @@ export class SessionService extends EventEmitter {
 
     const before = new Set(this.transcriptsOf(def.cwd).map((e) => e.id))
     this.spawnGenerations.set(def.id, (this.spawnGenerations.get(def.id) ?? 0) + 1)
-    this.startPty(def, effectiveMode, modPlan) // INSTANT
+    const idBefore = def.sessionId
+    try {
+      this.startPty(def, effectiveMode, modPlan) // INSTANT
+    } catch (error) {
+      this.abandonLaunch(def, idBefore, replacing)
+      throw error
+    }
+    if (!this.pty.isAlive(def.id)) {
+      this.abandonLaunch(def, idBefore, replacing)
+      return 'no process was started, the cause is in the Deck log'
+    }
+    if (def.sessionId !== idBefore) this.registry.release(idBefore)
     // Fire-and-forget: discovery must never block terminal visibility.
     void this.discoverRealId(def, before)
+    return null
   }
 
   /**
@@ -1777,10 +1819,13 @@ export class SessionService extends EventEmitter {
 
   private async discoverRealId(def: SessionDef, before: Set<string>): Promise<void> {
     const placeholder = def.sessionId
+    const life = this.pty.life(def.id)
     const deadline = Date.now() + DISCOVERY_DEADLINE_MS
     while (Date.now() < deadline) {
       await new Promise((res) => setTimeout(res, DISCOVERY_POLL_MS))
-      if (!this.pty.isAlive(def.id)) return // died before writing anything
+      // A replacement shares the tile's back-channel file: only the loop of the current process may adopt from it.
+      const current = this.pty.life(def.id)
+      if (current === null || current !== life) return // died or replaced before writing anything
 
       // Preferred: the deterministic back-channel file keyed by this tile's token
       // (CLAUDE_PEERS_DESK_SESSION = def.id). server.ts writes the real minted id
@@ -2105,6 +2150,40 @@ export class SessionService extends EventEmitter {
         r.exitCode = -1
       }
     }
+  }
+
+  /**
+   * A launch that started no process leaves the tile resumable: its previous
+   * session id back, the id this launch minted freed, and the previous id freed
+   * only when this launch held it (a replacement).
+   */
+  private abandonLaunch(def: SessionDef, idBefore: string, replacing: boolean): void {
+    if (def.sessionId !== idBefore) this.registry.release(def.sessionId)
+    if (replacing) this.registry.release(idBefore)
+    def.sessionId = idBefore
+    this.persist()
+  }
+
+  /** A killed process that never acknowledged may still run: its session id stays reserved until it exits. */
+  private holdUntilRetiredExits(def: SessionDef): void {
+    this.retiredHolds.set(def.id, def.sessionId)
+    const wait = (): void => {
+      const timer = setTimeout(() => {
+        if (!this.releaseIfRetiredGone(def)) wait()
+      }, RETIRED_POLL_MS)
+      if (typeof timer.unref === 'function') timer.unref()
+    }
+    wait()
+  }
+
+  /** True once the tile holds no reservation for a killed process; a removed tile's id was freed by its removal. */
+  private releaseIfRetiredGone(def: SessionDef): boolean {
+    const held = this.retiredHolds.get(def.id)
+    if (held === undefined) return true
+    if (this.defs.includes(def) && this.pty.hasRetired(def.id)) return false
+    this.retiredHolds.delete(def.id)
+    if (this.defs.includes(def)) this.registry.release(held)
+    return true
   }
 
   private toRuntime(def: SessionDef): SessionRuntime {
@@ -2479,6 +2558,7 @@ export class SessionService extends EventEmitter {
         done = true
         this.off('data', onData)
         this.off('exit', onExit)
+        this.off('generation-end', onExit)
         clearTimeout(timer)
         resolve(val)
       }
@@ -2496,6 +2576,8 @@ export class SessionService extends EventEmitter {
       if (typeof timer.unref === 'function') timer.unref()
       this.on('data', onData)
       this.on('exit', onExit)
+      // A killed replaced process emits no exit.
+      this.on('generation-end', onExit)
     })
   }
 
