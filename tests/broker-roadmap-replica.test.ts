@@ -5659,6 +5659,104 @@ test("a pull page with an unreadable lot or lot rank is refused whole: the card 
   }
 }, 120_000);
 
+function heldCard(broker: TestBroker, id: string): unknown {
+  const db = openBrokerDb(broker.dbPath, { readonly: true });
+  try {
+    return db
+      .query(
+        "SELECT project_key, title, description, queue, sync_state, sync_remote, sync_base_rev, sync_base FROM roadmap_items WHERE id = ?"
+      )
+      .get(id);
+  } finally {
+    db.close();
+  }
+}
+
+test("a pulled row naming another project than the card held under its id is skipped and counted, and the card and the cursor are not taken by it", async () => {
+  const card = await createOn(upstream, { by: "agent-upstream", title: "held under one project", description: "first" });
+  await waitForItem("the card arrives", replica, card.id, () => true);
+  await waitPasses(2);
+  const before = heldCard(replica, card.id);
+  const counted = (await syncStatus()).pull_foreign_project;
+  expect(typeof counted, "the counter is published in replica mode before anything is skipped").toBe("number");
+  const cursor = localSyncMeta(replica, "upstream_cursor");
+  const logStart = replicaLog().length;
+  const sentinel = `foreign${crypto.randomUUID().replaceAll("-", "")}`;
+  let served = 0;
+  pullRewrite = (page) => {
+    for (const item of page.items) {
+      if (item.id !== card.id) continue;
+      Object.assign(item, { project_key: "github.com/vocsap/another-project", title: sentinel, description: sentinel, lot_rank: 3 });
+      served += 1;
+    }
+  };
+  try {
+    await createOn(upstream, { id: card.id, by: "agent-upstream", description: "changed upstream" });
+    await pollUntil("the foreign row is skipped and counted", 20_000, async () => {
+      const value = (await syncStatus()).pull_foreign_project;
+      return { done: served >= 1 && value === (counted ?? 0) + served, value: { served, value } };
+    });
+    expect(heldCard(replica, card.id), "the card is as it was").toEqual(before);
+    expect(localSyncMeta(replica, "upstream_cursor"), "the cursor moved past the row").toBeGreaterThan(cursor);
+    const lines = replicaLog()
+      .slice(logStart)
+      .split("\n")
+      .filter((line) => line.includes(card.id) && line.includes("it names another project than the card held here"));
+    expect(lines.length, "the refusal is traced").toBeGreaterThanOrEqual(1);
+    expect(replicaLog().slice(logStart), "nothing of the row is logged").not.toContain(sentinel);
+  } finally {
+    pullRewrite = null;
+  }
+  await createOn(upstream, { id: card.id, by: "agent-upstream", description: "second edit" });
+  await waitForItem("the next readable row applies", replica, card.id, (item) => item.description === "second edit");
+}, 90_000);
+
+test.each<[string, string | number]>([
+  ["a number SQLite would read as the text id of a card held under another project", 12345678],
+  ["a string outside the id grammar", "not a card id"],
+])("a pulled row whose id is %s is skipped and counted", async (_, servedId) => {
+  const held = "12345678";
+  const now = new Date().toISOString();
+  // A non-null base and a clean flag keep the pass from pushing a card the upstream never held.
+  sqlOn(
+    replica,
+    "INSERT INTO roadmap_items (id, project_key, kind, title, created_at, updated_at, sync_base_rev, sync_dirty) VALUES (?, ?, 'feature', 'held under its own project', ?, ?, 1, 0)",
+    held,
+    PK,
+    now,
+    now
+  );
+  const carrier = await createOn(upstream, { by: "agent-upstream", title: "carries the numeric id", description: "first" });
+  await waitForItem("the carrier arrives", replica, carrier.id, () => true);
+  await waitPasses(2);
+  const before = heldCard(replica, held);
+  expect(before, "non-vacuity: the card under the text id is held here").toMatchObject({ project_key: PK });
+  const counted = (await syncStatus()).pull_foreign_project ?? 0;
+  const logStart = replicaLog().length;
+  const sentinel = `foreign${crypto.randomUUID().replaceAll("-", "")}`;
+  const sentId = typeof servedId === "string" ? `${servedId} ${sentinel}` : servedId;
+  let served = 0;
+  pullRewrite = (page) => {
+    for (const item of page.items) {
+      if (item.id !== carrier.id) continue;
+      Object.assign(item, { id: sentId, project_key: "github.com/vocsap/another-project", title: sentinel, description: sentinel });
+      served += 1;
+    }
+  };
+  try {
+    await createOn(upstream, { id: carrier.id, by: "agent-upstream", description: "changed upstream" });
+    await pollUntil("the numeric row is served", 20_000, async () => ({ done: served >= 1, value: served }));
+    await waitPasses(2);
+    expect(heldCard(replica, held), "the card under the text id is as it was").toEqual(before);
+    if (typeof sentId === "string") expect(heldCard(replica, sentId), "no card is created under that id").toBeNull();
+    expect((await syncStatus()).pull_foreign_project, "the row is counted").toBe(counted + served);
+    expect(replicaLog().slice(logStart), "nothing of the row is logged").not.toContain(sentinel);
+  } finally {
+    pullRewrite = null;
+    sqlOn(replica, "DELETE FROM roadmap_items WHERE id = ?", held);
+  }
+}, 90_000);
+
 test("an acknowledgement with an unreadable lot is not applied and its entry stays in the journal", async () => {
   const [a, b, named] = (await queueCards("lot-ack-unreadable", 3)) as [RoadmapItem, RoadmapItem, RoadmapItem];
   const lot = await upstreamLot();

@@ -1668,6 +1668,33 @@ test(
 );
 
 test(
+  "a pulled row naming another project than the card held here leaves its upstream place as it was",
+  async () => {
+    const lot = upstreamLot();
+    const card = await upstreamMember("place kept", lot, 4);
+    await until("its place is recorded", () => upstreamPlaces(card).length === 1);
+    const before = upstreamPlaces(card);
+    let served = 0;
+    rewrite = (answer) => {
+      for (const item of answer.items) {
+        if (item.id !== card) continue;
+        Object.assign(item, { project_key: "github.com/vocsap/another-project", lot_rank: 9 });
+        served += 1;
+      }
+    };
+    try {
+      await call("/roadmap/upsert", { project_key: PK, id: card, description: "changed upstream", by: "offline-seeder" });
+      await until("the row is served", () => served >= 1);
+      await furtherPulls(2);
+      expect(upstreamPlaces(card)).toEqual(before);
+    } finally {
+      rewrite = null;
+    }
+  },
+  SLOW
+);
+
+test(
   "taking in a moved lot reads the upstream places and start facts of that lot alone, each through its index",
   async () => {
     const moved = upstreamLot();

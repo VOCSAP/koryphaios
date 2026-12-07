@@ -14605,6 +14605,7 @@ function handleRoadmapSyncStatus(body: RoadmapSyncStatusRequest): RoadmapSyncSta
     refused: syncPublished.refused,
     refused_locks: syncPublished.refused_locks,
     queue_replaced: syncPublished.queue_replaced,
+    pull_foreign_project: syncPublished.pull_foreign_project,
     queue_outbox: {
       pending: (db.query("SELECT COUNT(*) AS n FROM roadmap_queue_outbox").get() as { n: number }).n,
       refused: syncPublished.queue_refusals,
@@ -15017,6 +15018,7 @@ interface SyncPublishedState {
   refused: number;
   refused_locks: number;
   queue_replaced: number;
+  pull_foreign_project: number;
   queue_refusals: RoadmapQueueOutboxRefusal[];
   queue_last_failure: string | null;
   federation: FederationStatus;
@@ -15030,6 +15032,7 @@ let syncPublished: SyncPublishedState = {
   refused: 0,
   refused_locks: 0,
   queue_replaced: 0,
+  pull_foreign_project: 0,
   queue_refusals: [],
   queue_last_failure: null,
   federation: { active: true, relayed: 0, remote: 0, queued: 0, refused_groups: 0, last_error: null },
@@ -15045,6 +15048,8 @@ let syncPublished: SyncPublishedState = {
  * count would read as zero again on the very next tick.
  */
 let syncQueueReplacedTotal = 0;
+/** Pulled rows skipped for naming another project than the card held under their id, or for carrying no valid card id; monotonic for the same reason. */
+let syncPulledForeignProjectTotal = 0;
 let syncInFlight = false;
 let syncFailures = 0;
 let syncBackoffMs = SYNC_TICK_MS;
@@ -15569,6 +15574,27 @@ function guardedPlace(
   return kind === "directive" && named !== null && !alreadyThere ? OUTSIDE_LOTS : place;
 }
 
+/**
+ * A card id names one project: a pulled row that gives it another is not the card held here.
+ * Judged ahead of both writers of the row, the upstream place and the card itself.
+ */
+function heldUnderAnotherProject(remote: RoadmapSyncRow): boolean {
+  // The id column is TEXT: a number sent as an id would be read as the text id of a card of any project.
+  const id: unknown = remote.id;
+  if (typeof id !== "string" || !ROADMAP_ID_REGEX.test(id)) {
+    syncPulledForeignProjectTotal += 1;
+    log.warn("roadmap sync: a pulled row skipped, its id is not a card id");
+    return true;
+  }
+  const held = db.query("SELECT project_key FROM roadmap_items WHERE id = ?").get(id) as {
+    project_key: string;
+  } | null;
+  if (held === null || held.project_key === remote.project_key) return false;
+  syncPulledForeignProjectTotal += 1;
+  log.warn(`roadmap sync: pulled card ${remote.id} skipped, it names another project than the card held here`);
+  return true;
+}
+
 /** Records where the upstream holds a pulled card, whatever this database does with the row. */
 function storeUpstreamPlace(remote: RoadmapSyncRow): void {
   // A row without lot_id says nothing about lots.
@@ -16083,6 +16109,7 @@ function applyPulledPage(
     loadHeldLots();
     let queueReplaced = 0;
     for (const remote of items) {
+      if (heldUnderAnotherProject(remote)) continue;
       if (LOT_OFFLINE_REPLICA && takesPlaces) storeUpstreamPlace(remote);
       if (applyPulledRow(remote, takesPlaces)) queueReplaced += 1;
     }
@@ -19148,6 +19175,7 @@ async function runSyncPass(): Promise<void> {
       refused: syncRefusedPushes.size,
       refused_locks: syncRefusedLocks.size,
       queue_replaced: syncQueueReplacedTotal,
+      pull_foreign_project: syncPulledForeignProjectTotal,
       queue_refusals: [...syncQueueRefusals],
       queue_last_failure: [...syncQueueDeltaFailures.values()].pop()?.message ?? null,
       federation: federationSnapshot(),

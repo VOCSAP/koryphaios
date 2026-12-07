@@ -1319,6 +1319,12 @@ export interface RoadmapSyncStatus {
    */
   queue_replaced?: number;
   /**
+   * Pulled rows skipped because they name another project than the card held
+   * under their id here, or carry no valid card id. Cumulative since this
+   * broker started.
+   */
+  pull_foreign_project?: number;
+  /**
    * Queue mutations waiting for the upstream, the latest it refused since this
    * broker started (most recent last, at most 20), and the last failure to
    * deliver one (transport, 5xx, retry-later, route refused), null once a send
