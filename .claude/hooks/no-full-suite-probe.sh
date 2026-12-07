@@ -37,7 +37,7 @@ print(json.dumps({"tool_name": sys.argv[1], "tool_input": {"command": sys.argv[2
 check() {
   local label="$1" want="$2" tool="$3" cmd="$4"
   local got
-  payload "$tool" "$cmd" | bash "$HOOK" >/dev/null 2>&1
+  { if [ -n "${RAW:-}" ]; then printf '%s' "$RAW"; else payload "$tool" "$cmd"; fi; } | PATH="${HOOK_PATH:-$PATH}" bash "$HOOK" >/dev/null 2>&1
   got=$?
   if [ "$got" -eq "$want" ]; then
     PASS=$((PASS + 1))
@@ -47,6 +47,15 @@ check() {
     printf 'FAIL  %-46s want=%s got=%s  %s\n' "$label" "$want" "$got" "$cmd"
   fi
 }
+
+# A case whose JSON is written by hand: Git Bash re-encodes a non-ASCII argument
+# before python sees it, so the character is carried as a \u escape instead.
+check_raw() {
+  RAW="$3" check "$1" "$2" Bash "$3"
+}
+U='\u'
+STAR="${U}2605"
+EACUTE="${U}00e9"
 
 # --- Control 1: clean index, inside a repo ---------------------------------
 # Nothing staged, so every full-suite spelling must be REFUSED (exit 2).
@@ -69,6 +78,22 @@ check "compound, second segment" 2 Bash 'cd desktop && bun test'
 check "leading whitespace"      2 Bash '   bun test'
 check "after a semicolon"       2 Bash 'echo hi; bun test'
 check "unknown flag, no path"   2 Bash 'bun test --bail --reporter=junit'
+check "quoted pipe, no file"    2 Bash 'bun test -t "a|b"'
+check "piped into bun test"     2 Bash 'echo "x" | bun test'
+check "after a lone ampersand"  2 Bash 'echo x & bun test --coverage'
+check "newline before the verb" 2 Bash $'echo x\nbun test --coverage'
+check "two spaces before test"  2 Bash 'bun  test --coverage'
+check "tab before test"         2 Bash $'bun\ttest --coverage'
+check "substitution runs a verb" 2 Bash 'echo "$(echo x; bun test --coverage)"'
+check "backtick runs a verb"    2 Bash 'echo "`echo x; bun test --coverage`"'
+check_raw "payload that cannot be parsed" 2 'not json, bun test'
+HOOK_PATH=/usr/bin:/ucrt64/bin check "python3 absent from PATH" 2 Bash 'bun test --coverage'
+check "quoted pipe run, then bare" 2 Bash 'bun test -t "a|b" ./tests/x.test.ts ; bun test'
+check "unclosed quote hides a verb" 2 Bash 'echo "x; bun test'
+check "unclosed quote, no file" 2 Bash 'bun test -t "a|b'
+check "escaped quote hides nothing" 2 Bash 'echo \" ; bun test "'
+check_raw "char outside cp1252, no file" 2 "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"bun test -t \\\"$STAR\\\"\"}}"
+check_raw "cp1252 and non-cp1252 chars" 2 "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"bun test -t \\\"$EACUTE$STAR\\\" \"}}"
 
 echo
 echo "== allow: targeted runs and innocent commands =="
@@ -76,6 +101,16 @@ check "one target file"         0 Bash 'bun test tests/desktop-tile-area.test.ts
 check "flags before the path"   0 Bash 'bun test --timeout 10000 tests/x.test.ts'
 check "several target files"    0 Bash 'bun test tests/a.test.ts tests/b.test.ts'
 check "tsx target"              0 Bash 'bun test tests/c.test.tsx'
+check "pipe quoted in a filter" 0 Bash 'bun test -t "a|b" ./tests/x.test.ts'
+check "semicolon quoted in a filter" 0 Bash "bun test -t 'a;b' tests/x.test.ts"
+check "long flags, several pipes" 0 Bash 'bun test --cwd=/c/x --timeout 60000 -t "a|b|c" ./tests/x.test.ts'
+check "verb inside a quoted arg" 0 Bash 'echo "a; bun test x"'
+check "moira folder, then a targeted run" 0 Bash 'T=$(moira mktemp --format posix); TEMP=$T bun test ./tests/x.test.ts'
+check "stderr merged, piped"    0 Bash 'bun test 2>&1 tests/x.test.ts | tail -3'
+check "ampersand redirect"      0 Bash 'bun test &> /tmp/out tests/x.test.ts'
+check "two targeted lines"      0 Bash $'bun test tests/x.test.ts\nbun test tests/y.test.ts'
+check "escaped quote in a $'' filter" 0 Bash "bun test -t \$'a\\'b|c' ./tests/x.test.ts"
+check_raw "char outside cp1252, file named" 0 "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"bun test -t \\\"$STAR\\\" tests/x.test.ts\"}}"
 check "mention inside an arg"   0 Bash "grep 'bun test' TESTING.md"
 check "mention in a pipeline"   0 Bash "cat TESTING.md | grep 'npm test'"
 check "no mention at all"       0 Bash 'echo hello'
