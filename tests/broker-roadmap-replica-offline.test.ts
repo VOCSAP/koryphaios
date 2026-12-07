@@ -311,8 +311,24 @@ beforeAll(async () => {
   plain = await startBroker(replicaEnv());
 }, SLOW);
 
+/** Cards the upstream holds queued keep their rank: a pull rewrites it, and a test may read it. */
+function resetLocalRanks() {
+  const queued = rows<{ id: string }>(
+    upstream,
+    "SELECT id FROM roadmap_items WHERE project_key = ? AND lot_id = 'default' AND queue IS NOT NULL",
+    PK
+  ).map((row) => row.id);
+  sql(
+    replica,
+    `UPDATE roadmap_items SET queue = NULL WHERE project_key = ? AND lot_id = 'default' AND queue IS NOT NULL AND id NOT IN (${queued.map(() => "?").join(",")})`,
+    PK,
+    ...queued
+  );
+}
+
 /** Every way the proxy departs from forwarding, undone so that a failed test does not reach the next. */
 afterEach(() => {
+  resetLocalRanks();
   rewrite = null;
   beforePull = null;
   queueDeltaAnswer = null;
@@ -2367,6 +2383,55 @@ test(
       entries[1]!.ops.some((op) => op.op === "place" && (op.ids as string[]).includes(ranked)),
       "the entry after it still ranks the card"
     ).toBe(true);
+  },
+  SLOW
+);
+
+let heldQueued = "";
+
+test(
+  "a card ranked on the replica alone keeps its rank until the test ends, next to a card the upstream holds queued",
+  async () => {
+    forgetGestures();
+    heldQueued = await queuedUpstream(1001);
+    const [stray] = (await pulledCards("rank left on the replica alone")) as [string];
+    await whileCutOff(async () => {
+      await post(replica, "/roadmap/upsert", { project_key: PK, id: stray, queue: 1000, by: "offline-seeder" });
+    });
+    expect(rows(replica, "SELECT queue FROM roadmap_items WHERE id = ?", stray)).toEqual([{ queue: 1000 }]);
+  },
+  SLOW
+);
+
+test(
+  "a card ranked below what the previous test left on the replica alone is accepted by the principal, and a queued card keeps its rank",
+  async () => {
+    expect(heldQueued, "the test before this one ranks a card the upstream holds queued").not.toBe("");
+    expect(
+      rows<{ queue: number | null }>(replica, "SELECT queue FROM roadmap_items WHERE id = ?", heldQueued)[0]?.queue ?? null,
+      "a card the upstream holds queued keeps its rank after the test that ranked it"
+    ).not.toBeNull();
+    forgetGestures();
+    const [later] = (await pulledCards("no lot, moved after")) as [string];
+    const queue = [await queuedUpstream(1001), await queuedUpstream(1002)];
+    const taken = queue[1]!;
+
+    try {
+      await whileCutOff(async () => {
+        await gesture("move", { ids: [taken], from: "default", to: null });
+        await post(replica, "/roadmap/upsert", { project_key: PK, id: taken, queue: 999, by: "offline-seeder" });
+        await gesture("move", { ids: [later], from: null, to: "default" });
+      });
+
+      const [entry, ...others] = journal();
+      expect(others).toEqual([]);
+      expect(
+        (await sendToPrincipal(entry!)).outcome,
+        "no rank left on the replica alone by an earlier test becomes the anchor of this one"
+      ).toBe("applied");
+    } finally {
+      unranked(taken);
+    }
   },
   SLOW
 );
