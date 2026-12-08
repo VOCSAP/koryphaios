@@ -161,7 +161,7 @@ function makeResolveBaseCommand(launchCommand: string, sandboxPeersDir: string |
   wrapped: string[];
 } {
   const body = extractPrivateBody(
-    /private resolveBaseCommand\(def: SessionDef\): (?:string|ResolvedCommand) \{/,
+    /private resolveBaseCommand\(def: [^)]+\): (?:string|ResolvedCommand) \{/,
     "resolveBaseCommand()"
   );
   const wrapped: string[] = [];
@@ -378,8 +378,8 @@ export function checkSpawnBridgeWiring(src: string): string | null {
     return `expected exactly one raw \`def.command.trim()\` resolution in session-service.ts, found ${raw} -- every spawn path must resolve through resolveBaseCommand, or a bridged tile silently starts on the unwrapped binary at that one path`;
   }
 
-  const resolverMatch = /private resolveBaseCommand\(def: SessionDef\): (?:string|ResolvedCommand) \{/.exec(src);
-  if (!resolverMatch) return "private resolveBaseCommand(def: SessionDef) not found -- has it been renamed?";
+  const resolverMatch = /private resolveBaseCommand\(def: [^)]+\): (?:string|ResolvedCommand) \{/.exec(src);
+  if (!resolverMatch) return "private resolveBaseCommand(def: ...) not found -- has it been renamed?";
   const resolverBody = codeOnly(
     extractBracedBody(src, resolverMatch.index + resolverMatch[0].length - 1)
   );
@@ -425,8 +425,8 @@ export function checkSpawnBridgeWiring(src: string): string | null {
     return "bridgedCommand reports directly -- resolveBaseCommand must stay pure";
   }
 
-  const claudeMatch = /private resolveClaudeLaunch\(def: SessionDef\): boolean \{/.exec(src);
-  if (!claudeMatch) return "private resolveClaudeLaunch(def: SessionDef): boolean not found -- has it been renamed?";
+  const claudeMatch = /private resolveClaudeLaunch\(def: [^)]+\): boolean \{/.exec(src);
+  if (!claudeMatch) return "private resolveClaudeLaunch(def: ...): boolean not found -- has it been renamed?";
   const claudeBody = codeOnly(
     extractBracedBody(src, claudeMatch.index + claudeMatch[0].length - 1)
   );

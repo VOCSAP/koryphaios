@@ -87,6 +87,7 @@ import { gracefulClose } from './session-close'
 import { createOscParser, type OscSnapshot } from './detect/osc'
 import { createActivityTracker, ACTIVITY_IDLE_MS, type Activity } from './detect/activity'
 import { logInfo, logWarn, reportError } from './log'
+import { isRemoteCall } from './remote-call'
 import {
   effectiveAgent,
   isTeamLeadAgent,
@@ -1010,7 +1011,7 @@ export class SessionService extends EventEmitter {
    * `def.bridge` comes back from persisted session/workspace files, so it is
    * re-validated here as the exact string rather than tested for truthiness.
    */
-  private resolveBaseCommand(def: SessionDef): ResolvedCommand {
+  private resolveBaseCommand(def: Pick<SessionDef, 'command' | 'bridge' | 'supervisor'>): ResolvedCommand {
     const override = def.command.trim()
     const hasOverride = Boolean(override)
     const base = override || this.launchCommand
@@ -1078,6 +1079,33 @@ export class SessionService extends EventEmitter {
       .filter(Boolean)
       .join(' ')
     input = this.withoutSandboxedLeadBridge(input, opts?.hasDeckLeadTools === true)
+    if (input.lead === true && isRemoteCall()) {
+      reportError('session', 'the crown was refused for a paired companion', new Error(`session "${input.name?.trim() || 'unnamed session'}": a paired companion cannot take the crown`))
+      input = { ...input, lead: undefined }
+    }
+    // Strict enum, like every other agent-/companion-reachable field that
+    // reaches a command line: only the exact string requests the wrapper. It is
+    // stored as a marker and applied at every spawn (resolveBaseCommand), so
+    // `command` stays the operator's own override and nothing else.
+    const bridge = input.bridge === 'clodex' ? 'clodex' : undefined
+    let crowned = false
+    if (input.lead === true && !input.supervisor) {
+      const refusal = this.crownRefusal(input.name?.trim() || 'unnamed session', {
+        claude: this.resolveClaudeLaunch({
+          command: input.command?.trim() ?? '',
+          bridge,
+          supervisor: input.supervisor
+        }),
+        ownMcpConfig: Boolean(input.mcpConfig?.trim()) && opts?.hasDeckLeadTools !== true
+      })
+      if (refusal) {
+        reportError('session', 'the crown was refused for a new tile', new Error(refusal))
+        input = { ...input, lead: undefined }
+      } else {
+        this.assertCrownFree([this.defs.find((d) => d.lead)])
+        crowned = true
+      }
+    }
     // Mirrors the mcpConfig the agent-spawned route already carries, but only
     // when the caller posed opts.teamLeadDeckBridge itself; other callers
     // (template, workspace-restore, one-shot-agent) never pass opts and fall
@@ -1085,8 +1113,8 @@ export class SessionService extends EventEmitter {
     // Kept in team-lead-bridge.ts, a module with no @shared import, so it stays
     // testable under a plain bun test run.
     const launched = effectiveAgent(agent, input.args)
-    const launchedAgent = this.flagValue('effective agent', launched.agent)
-    const teamLeadMarker = opts?.teamLeadDeckBridge === true
+    const launchedAgent = crowned ? 'team-lead' : this.flagValue('effective agent', launched.agent)
+    const teamLeadMarker = opts?.teamLeadDeckBridge === true || crowned
     const resolvedMcpConfig = resolveMcpConfig(
       input,
       launchedAgent,
@@ -1096,11 +1124,6 @@ export class SessionService extends EventEmitter {
       launched.ambiguity ?? this.sandboxBridgeRefusal(input, launchedAgent, teamLeadMarker, input.supervisor)
     )
     const mcpConfig = resolvedMcpConfig?.mcpConfig
-    // Strict enum, like every other agent-/companion-reachable field that
-    // reaches a command line: only the exact string requests the wrapper. It is
-    // stored as a marker and applied at every spawn (resolveBaseCommand), so
-    // `command` stays the operator's own override and nothing else.
-    const bridge = input.bridge === 'clodex' ? 'clodex' : undefined
     const def: SessionDef = {
       id: randomUUID(),
       name: input.name?.trim() || this.defaultName(agent),
@@ -1137,11 +1160,8 @@ export class SessionService extends EventEmitter {
     if (wantsDeckLeadPlugin(resolvedMcpConfig, def.supervisor, opts?.hasDeckLeadTools === true)) {
       this.deckLeadPluginTiles.add(def.id)
     }
-    // Single team-lead per window: designating a new one demotes the previous.
-    if (def.lead) {
-      for (const d of this.defs) delete d.lead
-    }
     this.defs.push(def)
+    if (def.lead) this.crown(def)
     this.runtime.set(def.id, {
       status: 'starting',
       exitCode: null,
@@ -1417,6 +1437,19 @@ export class SessionService extends EventEmitter {
     for (const id of [...this.spawnGenerations.keys()]) {
       if (!this.defs.some((d) => d.id === id)) this.spawnGenerations.delete(id)
     }
+    for (const d of this.defs) {
+      if (!d.lead) continue
+      if (isRemoteCall()) {
+        reportError('session', 'the crown was refused for a paired companion', new Error(`session "${d.name}": a paired companion cannot take the crown`))
+        delete d.lead
+        continue
+      }
+      const refusal = this.crownRefusal(d.name, { supervisor: d.supervisor, claude: this.resolveClaudeLaunch(d) })
+      if (refusal) {
+        reportError('session', 'the crown was refused for a restored tile', new Error(refusal))
+        delete d.lead
+      }
+    }
     // Restored data may carry several leads (hand-edited file): keep the first.
     let leadSeen = false
     for (const d of this.defs) {
@@ -1428,9 +1461,10 @@ export class SessionService extends EventEmitter {
     for (const d of this.defs) {
       const { agent, ambiguity } = effectiveAgent(undefined, d.args)
       const bridgeInput = { name: d.name }
+      const crowned = d.lead === true && this.resolveClaudeLaunch(d)
       // A withdrawn tile resolves as no team-lead agent: a false marker would log a refusal at every restore.
-      const bridgeAgent = d.leadToolsWithdrawn === true && d.lead !== true ? '' : (agent ?? '')
-      const teamLeadMarker = isTeamLeadAgent(agent)
+      const bridgeAgent = d.leadToolsWithdrawn === true && d.lead !== true ? '' : crowned ? 'team-lead' : (agent ?? '')
+      const teamLeadMarker = isTeamLeadAgent(agent) || crowned
       const resolvedMcpConfig = resolveMcpConfig(
         bridgeInput,
         bridgeAgent,
@@ -1528,22 +1562,16 @@ export class SessionService extends EventEmitter {
   ): Promise<SessionRuntime> {
     const winner = this.defs.find((d) => d.id === id)
     if (!winner) throw new Error(`unknown session ${id}`)
-    if (winner.supervisor) throw new Error(`session "${winner.name}" is the supervisor: it cannot be the lead`)
-    if (this.runsInSandbox(winner)) throw new Error(`session "${winner.name}" runs in the sandbox: it cannot be the lead`)
-    if (this.runtime.get(id)?.claudeLaunch === false) {
-      throw new Error(`session "${winner.name}" does not run Claude Code: it cannot be the lead`)
-    }
-    if (winner.lead) return this.toRuntime(winner)
     const holdsBridge = this.deckLeadPluginTiles.has(id)
-    if (winner.mcpConfig && !holdsBridge) {
-      throw new Error(`session "${winner.name}" has its own MCP config: the lead bridge cannot replace it`)
-    }
+    const refusal = this.crownRefusal(winner.name, {
+      supervisor: winner.supervisor,
+      claude: this.runtime.get(id)?.claudeLaunch !== false,
+      ownMcpConfig: !winner.lead && Boolean(winner.mcpConfig) && !holdsBridge
+    })
+    if (refusal) throw new Error(refusal)
+    if (winner.lead) return this.toRuntime(winner)
     const current = this.defs.find((d) => d.lead)
-    if (this.leadMove) throw new Error('a lead move is already in progress')
-    for (const tile of [winner, current]) {
-      if (tile && this.roleChanges.has(tile.id)) throw new Error(`session "${tile.name}": a role change is in progress`)
-      if (tile && this.restartInFlight.has(tile.id)) throw new Error(`session "${tile.name}": a restart is in progress`)
-    }
+    this.assertCrownFree([winner, current])
     this.leadMove = new Set(current ? [id, current.id] : [id])
     let minted = false
     try {
@@ -1565,14 +1593,7 @@ export class SessionService extends EventEmitter {
       throw error
     }
     try {
-      const loser = this.defs.find((d) => d.lead && d !== winner)
-      for (const d of this.defs) delete d.lead
-      winner.lead = true
-      delete winner.leadToolsWithdrawn
-      if (loser) {
-        loser.leadToolsWithdrawn = true
-        this.stripLeadBridge(loser)
-      }
+      const loser = this.crown(winner)
       this.persist()
       this.broadcast()
       if (loser && this.pty.isAlive(loser.id)) {
@@ -1587,6 +1608,40 @@ export class SessionService extends EventEmitter {
     } finally {
       this.leadMove = null
     }
+  }
+
+  /** The first reason the tile named `name` cannot hold the crown; null when it can. */
+  private crownRefusal(
+    name: string,
+    tile: { supervisor?: boolean; claude: boolean; ownMcpConfig?: boolean }
+  ): string | null {
+    if (tile.supervisor) return `session "${name}" is the supervisor: it cannot be the lead`
+    if (this.runsInSandbox(tile)) return `session "${name}" runs in the sandbox: it cannot be the lead`
+    if (!tile.claude) return `session "${name}" does not run Claude Code: it cannot be the lead`
+    if (tile.ownMcpConfig) return `session "${name}" has its own MCP config: the lead bridge cannot replace it`
+    return null
+  }
+
+  /** Throws, before any write, when a lead move or a change on one of `tiles` is under way. */
+  private assertCrownFree(tiles: Array<SessionDef | undefined>): void {
+    if (this.leadMove) throw new Error('a lead move is already in progress')
+    for (const tile of tiles) {
+      if (tile && this.roleChanges.has(tile.id)) throw new Error(`session "${tile.name}": a role change is in progress`)
+      if (tile && this.restartInFlight.has(tile.id)) throw new Error(`session "${tile.name}": a restart is in progress`)
+    }
+  }
+
+  /** Moves the crown to `winner`; the tile that held it is marked, stripped of its bridge and returned. */
+  private crown(winner: SessionDef): SessionDef | undefined {
+    const loser = this.defs.find((d) => d.lead && d !== winner)
+    for (const d of this.defs) delete d.lead
+    winner.lead = true
+    delete winner.leadToolsWithdrawn
+    if (loser) {
+      loser.leadToolsWithdrawn = true
+      this.stripLeadBridge(loser)
+    }
+    return loser
   }
 
   private stripLeadBridge(def: SessionDef): void {
@@ -2343,7 +2398,7 @@ export class SessionService extends EventEmitter {
    * frozen-at-spawn value -- never called afterward to re-derive a live
    * session's answer (see RuntimeState.claudeLaunch).
    */
-  private resolveClaudeLaunch(def: SessionDef): boolean {
+  private resolveClaudeLaunch(def: Pick<SessionDef, 'command' | 'bridge' | 'supervisor'>): boolean {
     return isClaudeLaunch(this.resolveBaseCommand(def).command)
   }
 

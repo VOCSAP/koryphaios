@@ -7,6 +7,7 @@
 // mainWindow.webContents.send directly at their call sites.
 
 import { ipcMain } from 'electron'
+import { runAsRemoteCall } from './remote-call'
 
 // The registered handlers keep their precise (event, ...typed args) shapes at
 // their call sites; here we only need to store and re-dispatch them, so the
@@ -49,17 +50,21 @@ export function isLocalIpcEvent(e: unknown): boolean {
   return e !== null && typeof e === 'object' && e !== REMOTE_EVENT && 'sender' in e
 }
 
-/** Invoke a handler on behalf of a remote client. Throws on unknown channel. */
+/**
+ * Invoke a handler on behalf of a remote client. Throws on unknown channel.
+ * Everything the handler awaits reads `isRemoteCall()` as true: a paired
+ * companion cannot move the laurel, whichever channel carries the request.
+ */
 export async function invokeRemote(channel: string, args: unknown[]): Promise<unknown> {
   const fn = invokeHandlers.get(channel)
   if (!fn) throw new Error(`unknown channel: ${channel}`)
-  return await fn(REMOTE_EVENT, ...args)
+  return await runAsRemoteCall(() => fn(REMOTE_EVENT, ...args))
 }
 
 /** Fire-and-forget from a remote client (pty:input & friends). */
 export function sendRemote(channel: string, args: unknown[]): void {
   const fn = sendHandlers.get(channel)
-  if (fn) void fn(REMOTE_EVENT, ...args)
+  if (fn) void runAsRemoteCall(() => fn(REMOTE_EVENT, ...args))
 }
 
 // ----- state-event fan-out -----

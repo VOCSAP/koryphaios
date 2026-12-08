@@ -11,6 +11,7 @@ import { NATIVE_COMMANDS } from "../desktop/src/main/session-skill-sequence.ts";
 import { writeSessionSkills } from "../desktop/src/main/session-skills.ts";
 import { ATTENTION_CONFIRMATION_DELAY_MS } from "../desktop/src/main/attention.ts";
 import { fromWorkspaceSessions, toWorkspaceSessions } from "../desktop/src/main/workspace-session-map.ts";
+import { runAsRemoteCall } from "../desktop/src/main/remote-call.ts";
 
 const SHARED = join(import.meta.dir, "..", "desktop", "src", "shared");
 for (const name of ["session-status", "palette", "role", "reorder", "workflow", "announce", "types"]) {
@@ -3269,7 +3270,8 @@ test("a demoted lead is not given its bridge back by a workspace round trip, whi
   const sub = restored("sub");
   expect(sub.tools, "a never-crowned team-lead profile keeps its tools").toBe(true);
   expect(sub.line).toContain("--mcp-config");
-  expect(w.mints() - minted, "only the never-crowned tile was minted").toBe(1);
+  expect(restored("next").tools, "the tile holding the crown is given its bridge without any team-lead profile").toBe(true);
+  expect(w.mints() - minted, "the never-crowned team-lead tile and the crowned tile were minted, the demoted one was not").toBe(2);
 });
 
 test("a tile holding the crown is given its bridge at restore even when a stale marker sits on it", () => {
@@ -3311,4 +3313,223 @@ test("a lead move whose winner relaunch is refused marks nobody", async () => {
   expect(withdrawnOf(svc, old.id), "the old lead was not demoted").toBeUndefined();
   expect(withdrawnOf(svc, next.id)).toBeUndefined();
   expect(restoreRoundTrip(svc)("old").tools, "so a restore still gives it its bridge").toBe(true);
+});
+
+function reportsDuring<T>(run: () => T): { out: T; reports: string[] } {
+  const reports: string[] = [];
+  onDeckError((_scope, text) => reports.push(text));
+  try {
+    return { out: run(), reports };
+  } finally {
+    onDeckError(() => {});
+  }
+}
+
+test("a create that takes the crown mints the bridge for the new tile and strips, marks and revokes the old holder", () => {
+  const w = leadWorld();
+  const { svc, old } = w;
+
+  const third = svc.create({ name: "third", lead: true });
+
+  expect(svc.getLead()!.id).toBe(third.id);
+  expect(svc.hasDeckLeadTools(third.id), "the crowned tile holds the lead tools without any team-lead profile").toBe(true);
+  expect(svc.mintedCallerOf(third.id)).toBe("caller-2");
+  expect(w.bridgeOf(third.id)).toBe("/state/bridge-2.json");
+  expect(spawned.at(-1)!.args.join(" ")).toContain("/state/bridge-2.json");
+  expect(withdrawnOf(svc, third.id)).toBeUndefined();
+  expect(svc.hasDeckLeadTools(old.id), "the old holder loses the lead tools").toBe(false);
+  expect(w.bridgeOf(old.id)).toBeUndefined();
+  expect(svc.mintedCallerOf(old.id)).toBeNull();
+  expect(withdrawnOf(svc, old.id), "and is marked so a restore keeps them off").toBe(true);
+  expect(w.revoked, "its caller is revoked while the runtime still names it").toEqual(["caller-1"]);
+
+  const restored = restoreRoundTrip(svc);
+  expect(restored("third").tools).toBe(true);
+  expect(restored("old").tools).toBe(false);
+});
+
+test("a restore does not mint the bridge for a crowned tile that does not run Claude Code", () => {
+  const w = leadWorld();
+  const { svc, old } = w;
+  const minted = w.mints();
+  const defs = svc.captureSessions();
+  const crowned = defs.find((d) => d.id === old.id)!;
+  crowned.command = "bash";
+  crowned.args = "";
+
+  svc.restoreFrom(defs);
+
+  expect(svc.hasDeckLeadTools(old.id)).toBe(false);
+  expect(w.mints(), "nothing was minted").toBe(minted);
+});
+
+test("a create that takes the crown from an exited holder writes its state and relaunches nothing", async () => {
+  const w = leadWorld();
+  const { svc, old } = w;
+  spawned[0]!.exit(1);
+  await settle();
+
+  const third = svc.create({ name: "third", lead: true });
+
+  expect(svc.getLead()!.id).toBe(third.id);
+  expect(svc.hasDeckLeadTools(old.id)).toBe(false);
+  expect(withdrawnOf(svc, old.id)).toBe(true);
+  expect(w.revoked).toEqual(["caller-1"]);
+  expect(spawned, "the exited tile was not relaunched by the create").toHaveLength(3);
+});
+
+test("a create with the lead flag on a window with no lead crowns and mints", () => {
+  let minted = 0;
+  const solo = setup({ mintTeamLeadBridge: () => ({ mcpConfig: `/state/solo-${++minted}.json`, callerId: `solo-${minted}` }) });
+
+  const tile = solo.svc.create({ name: "alone", lead: true });
+
+  expect(solo.svc.getLead()!.id).toBe(tile.id);
+  expect(solo.svc.mintedCallerOf(tile.id)).toBe("solo-1");
+  expect(minted).toBe(1);
+});
+
+test("a create without the lead flag leaves the crown, the bridges and the markers alone", () => {
+  const w = leadWorld();
+  const { svc, old } = w;
+
+  svc.create({ name: "plain" });
+
+  expect(svc.getLead()!.id).toBe(old.id);
+  expect(svc.hasDeckLeadTools(old.id)).toBe(true);
+  expect(withdrawnOf(svc, old.id)).toBeUndefined();
+  expect(w.mints()).toBe(1);
+});
+
+test.each([
+  ["a tile in the sandbox", { name: "boxed", lead: true }, { sandbox: true }, "sandbox"],
+  ["a tile that does not run Claude Code", { name: "shell", lead: true, command: "bash" }, {}, "Claude Code"],
+  ["a tile with its own MCP config", { name: "own", lead: true, mcpConfig: "/own.json" }, {}, "own MCP config"]
+] as const)("a create asking for the crown on %s is created without it, reported, and the old holder keeps crown and bridge", (_label, input, flags, cause) => {
+  const w = leadWorld();
+  const { svc, old } = w;
+  if ("sandbox" in flags) svc.setSandboxProvider(() => null, undefined, () => "/peers");
+
+  const { out: tile, reports } = reportsDuring(() => svc.create({ ...input }));
+
+  expect(svc.list().some((s) => s.id === tile.id), "the tile is created").toBe(true);
+  expect(tile.lead, "without the crown").toBeFalsy();
+  expect(svc.getLead()!.id).toBe(old.id);
+  expect(svc.hasDeckLeadTools(old.id)).toBe(true);
+  expect(withdrawnOf(svc, old.id)).toBeUndefined();
+  expect(w.mints(), "nothing was minted for the refused crown").toBe(1);
+  expect(reports.some((text) => text.includes("the crown was refused for a new tile") && text.includes(cause)), "the refusal and its cause are traced").toBe(true);
+});
+
+test("a create asking for the crown is refused before any write while a lead move is in progress", async () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+  holdKills = true;
+  const moving = svc.setLead(next.id, w.hooks);
+  await settle();
+  const tiles = svc.list().length;
+
+  expect(() => svc.create({ name: "late", lead: true })).toThrow("a lead move is already in progress");
+  expect(svc.list(), "no tile was created").toHaveLength(tiles);
+  expect(w.mints(), "nothing was minted").toBe(2);
+
+  spawned[1]!.exit(0);
+  await settle();
+  spawned[0]!.exit(0);
+  await reachedWithin(moving, "the lead move");
+  expect(svc.getLead()!.id).toBe(next.id);
+  expect(svc.create({ name: "after", lead: true }).id, "a finished move no longer blocks the create").toBe(svc.getLead()!.id);
+  expect(old.id).not.toBe(svc.getLead()!.id);
+});
+
+test("a create asking for the crown is refused while the current holder is restarting or changing role, and a plain create is not", async () => {
+  for (const [label, start] of [
+    ["restart", (svc: ReturnType<typeof leadWorld>["svc"], id: string) => svc.restart(id, undefined, REPLACE)],
+    ["role change", (svc: ReturnType<typeof leadWorld>["svc"], id: string) => svc.setRole(id, "reviewer", () => svc.restart(id, undefined, REPLACE))]
+  ] as const) {
+    const w = leadWorld();
+    const { svc, old } = w;
+    const [oldProc] = spawned.slice(-2);
+    holdKills = true;
+    const busy = start(svc, old.id);
+    await settle();
+
+    expect(() => svc.create({ name: "late", lead: true }), label).toThrow(label === "restart" ? "a restart is in progress" : "a role change is in progress");
+    expect(() => svc.create({ name: "plain" }), `${label}: a create without the flag goes through`).not.toThrow();
+    expect(svc.getLead()!.id, label).toBe(old.id);
+
+    oldProc!.exit(0);
+    await reachedWithin(busy, `the ${label}`);
+    holdKills = false;
+  }
+});
+
+test.each([
+  ["a paired companion applies a template asking for the crown in replace", true],
+  ["the operator applies the same template", false]
+] as const)("%s: the tiles open and the crown is taken only by the operator", async (_label, remote) => {
+  const w = leadWorld();
+  const { svc } = w;
+  svc.closeAll();
+  const before = w.mints();
+  const reports: string[] = [];
+  onDeckError((_scope, text) => reports.push(text));
+  const apply = async () => {
+    await settle();
+    return [svc.create({ name: "boss", lead: true }), svc.create({ name: "worker" })];
+  };
+
+  let tiles: Awaited<ReturnType<typeof apply>>;
+  try {
+    tiles = remote ? await runAsRemoteCall(apply) : await apply();
+  } finally {
+    onDeckError(() => {});
+  }
+
+  expect(svc.list().map((s) => s.name), "the template is applied either way").toEqual(["boss", "worker"]);
+  expect(svc.getLead()?.id ?? null, "the crown").toBe(remote ? null : tiles[0]!.id);
+  expect(w.mints() - before, "the bridge is minted for the crown only").toBe(remote ? 0 : 1);
+  expect(reports.some((text) => text.includes("the crown was refused for a paired companion")), "the refusal is traced").toBe(remote);
+});
+
+test.each([
+  ["a paired companion restores a workspace", true],
+  ["the operator restores the same workspace", false]
+] as const)("%s: the saved lead keeps its crown and its bridge only for the operator", async (_label, remote) => {
+  const w = leadWorld();
+  const { svc, next } = w;
+  await svc.setLead(next.id, w.hooks);
+  const reports: string[] = [];
+  onDeckError((_scope, text) => reports.push(text));
+
+  let tileOf: ReturnType<typeof restoreRoundTrip>;
+  try {
+    tileOf = remote ? runAsRemoteCall(() => restoreRoundTrip(svc)) : restoreRoundTrip(svc);
+  } finally {
+    onDeckError(() => {});
+  }
+
+  expect(svc.getLead()?.name ?? null, "the crown").toBe(remote ? null : "next");
+  expect(tileOf("next").tools, "the bridge").toBe(!remote);
+  expect(reports.some((text) => text.includes("the crown was refused for a paired companion")), "the refusal is traced").toBe(remote);
+});
+
+test("a restored lead that cannot hold the crown loses it before the uniqueness pass, so a valid second lead keeps it", () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+  const reports: string[] = [];
+  onDeckError((_scope, text) => reports.push(text));
+
+  const captured = svc.captureSessions();
+  captured.find((d) => d.id === old.id)!.command = "bash";
+  captured.find((d) => d.id === next.id)!.lead = true;
+  try {
+    svc.restoreFrom(captured);
+  } finally {
+    onDeckError(() => {});
+  }
+
+  expect(svc.getLead()?.id, "the second lead is the one left").toBe(next.id);
+  expect(svc.captureSessions().filter((d) => d.lead), "one lead only").toHaveLength(1);
+  expect(reports.some((text) => text.includes("the crown was refused for a restored tile") && text.includes("Claude Code")), "the refusal and its cause are traced").toBe(true);
 });

@@ -1498,6 +1498,16 @@ test("a sandboxed tile that is not a lead leaves no bridge trace, and an operato
   });
 });
 
+test("a sandboxed tile created with the lead flag is born without the crown and without a bridge, and the refusal is traced", async () => {
+  await withBridgeService(true, (service, probe) => {
+    service.create({ name: "lead", lead: true });
+
+    expect(probe.mints, "the bridge must not even be minted for the crown").toBe(0);
+    expect(service.captureSessions()[0]?.lead, "the sandbox never receives the crown").toBeUndefined();
+    expect(reportsOf(service).some(([scope, text]) => scope === "session" && text.includes("the crown was refused for a new tile"))).toBe(true);
+  });
+});
+
 test("the supervisor is never sandboxed, so it keeps its bridge when the sandbox is on", async () => {
   await withBridgeService(true, (service, probe) => {
     service.create({ name: "supervisor", agent: "team-lead", supervisor: true }, { teamLeadDeckBridge: true } as never);
@@ -1517,6 +1527,22 @@ test.each([
     expect(probe.mints).toBe(mints);
     expect(mcpConfigOf(service)).toBe(mcpConfig);
     expect(bridgeRefusals(service).length > 0).toBe(sandboxed);
+  });
+});
+
+test.each([
+  [true, null],
+  [false, "restored-lead"]
+] as const)("a restored lead tile under sandbox=%s leaves the crown on getLead() = %s", async (sandboxed, leadId) => {
+  await withBridgeService(sandboxed, (service) => {
+    service.restoreFrom([{ ...restoredDef("restored-lead", "lead"), lead: true }]);
+
+    expect(service.getLead()?.id ?? null).toBe(leadId);
+    expect(service.captureSessions()[0]?.lead === true).toBe(!sandboxed);
+    expect(
+      reportsOf(service).some(([scope, text]) => scope === "session" && text.includes("the crown was refused for a restored tile")),
+      "the refusal is traced"
+    ).toBe(sandboxed);
   });
 });
 

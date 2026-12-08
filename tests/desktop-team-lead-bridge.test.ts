@@ -328,7 +328,7 @@ function extractCreateBridgeDecision(src: string): string {
   }
   const callHead = "const resolvedMcpConfig = resolveMcpConfig(";
   const callIdx = src.indexOf(callHead, start);
-  if (callIdx === -1 || callIdx - start > 200) throw new Error(`"${callHead}" does not follow "${head}"`);
+  if (callIdx === -1 || callIdx - start > 300) throw new Error(`"${callHead}" does not follow "${head}"`);
   const openIdx = callIdx + callHead.length - 1;
   return `${src.slice(start, openIdx)}(${extractParenBody(src, openIdx)})\nconst mcpConfig = resolvedMcpConfig?.mcpConfig\nreturn { mcpConfig, callerId: resolvedMcpConfig?.callerId }`;
 }
@@ -344,7 +344,7 @@ function extractFlagValue(src: string): (field: string, raw: string | undefined,
   return (field, raw, report) => fn(field, raw, sanitizeFlagValue, report) as string;
 }
 
-function runCreateBridgeDecision(agent: string, input: { args?: string; name?: string }, marker: boolean) {
+function runCreateBridgeDecision(agent: string, input: { args?: string; name?: string }, marker: boolean, crowned = false) {
   const src = readFileSync(SESSION_SERVICE_PATH, "utf-8");
   const flagValue = extractFlagValue(src);
   const mintCalls: string[] = [];
@@ -358,6 +358,7 @@ function runCreateBridgeDecision(agent: string, input: { args?: string; name?: s
     "agent",
     "input",
     "opts",
+    "crowned",
     extractCreateBridgeDecision(src)
   );
   const result = run.call(
@@ -376,7 +377,8 @@ function runCreateBridgeDecision(agent: string, input: { args?: string; name?: s
     (_scope: string, message: string) => reports.push(message),
     agent,
     input,
-    { teamLeadDeckBridge: marker }
+    { teamLeadDeckBridge: marker },
+    crowned
   ) as { mcpConfig: string | undefined; callerId?: string };
   return { ...result, mintCalls: mintCalls.length, reports };
 }

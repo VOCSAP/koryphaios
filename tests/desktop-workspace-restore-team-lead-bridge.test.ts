@@ -135,6 +135,17 @@ test("hasTeamLeadAgentSession: true when the team-lead --agent comes last, false
   expect(svc.hasTeamLeadAgentSession(notPlain.id)).toBe(false);
 });
 
+test("hasTeamLeadAgentSession: true for a session holding the crown with no team-lead agent, false for a plain one", () => {
+  const proj = freshProject();
+  const svc = new WorkspaceService(minimalDeps(proj));
+  const crowned = sampleWorkspace([["--model", '"opus"']]);
+  crowned.sessions[0]!.lead = true;
+  const plain = sampleWorkspace([["--model", '"opus"']]);
+  for (const ws of [crowned, plain]) saveFresh(proj, ws);
+  expect(svc.hasTeamLeadAgentSession(crowned.id), "the control server must be up before a crowned tile is minted").toBe(true);
+  expect(svc.hasTeamLeadAgentSession(plain.id)).toBe(false);
+});
+
 test("hasTeamLeadAgentSession: false for an unknown workspace id", () => {
   const proj = freshProject();
   const svc = new WorkspaceService(minimalDeps(proj));

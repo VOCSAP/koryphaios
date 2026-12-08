@@ -695,3 +695,70 @@ test("sessions:create spawns from the stripped input", () => {
     "sessions:create spawns from the unstripped input"
   ).toBe(true);
 });
+
+function leadCreateService(previous: { id: string; status: string } | null, options: { restartFails?: boolean; stillLead?: boolean } = {}) {
+  const calls: string[] = [];
+  const service = {
+    getLead: () => {
+      calls.push("getLead");
+      return previous as SessionRuntime | null;
+    },
+    create(input: CreateSessionInput) {
+      calls.push(`create:${input.lead === true}`);
+      return { id: "new-tile" } as SessionRuntime;
+    },
+    list: () => (previous ? ([{ ...previous, lead: options.stillLead === true }] as unknown as SessionRuntime[]) : []),
+    restart(id: string, _plan: unknown, restartOptions?: { replaceLive?: boolean }) {
+      calls.push(`restart:${id}:${restartOptions?.replaceLive === true}`);
+      return options.restartFails ? Promise.reject(new Error("pty gone")) : Promise.resolve({} as SessionRuntime);
+    }
+  } as unknown as SessionService;
+  return { service, calls };
+}
+
+test("a create that takes the crown relaunches the previous holder while it runs, after the new tile exists", async () => {
+  const { service, calls } = leadCreateService({ id: "old", status: "running" });
+
+  const out = await createSessionWithWorktree(service, PROJECT, { lead: true }, NO_SANDBOX);
+
+  expect(out.id).toBe("new-tile");
+  expect(calls, "the holder is read before the create, relaunched in place after it").toEqual(["getLead", "create:true", "restart:old:true"]);
+});
+
+test("a create that takes the crown relaunches nothing when the previous holder is exited or kept the crown", async () => {
+  for (const [label, previous, options] of [
+    ["exited", { id: "old", status: "exited" }, {}],
+    ["still the lead", { id: "old", status: "running" }, { stillLead: true }],
+    ["no previous lead", null, {}]
+  ] as const) {
+    const { service, calls } = leadCreateService(previous, options);
+    await createSessionWithWorktree(service, PROJECT, { lead: true }, NO_SANDBOX);
+    expect(calls.filter((call) => call.startsWith("restart")), label).toEqual([]);
+  }
+});
+
+test("a create without the lead flag never reads or relaunches the lead", async () => {
+  const { service, calls } = leadCreateService({ id: "old", status: "running" });
+
+  await createSessionWithWorktree(service, PROJECT, {}, NO_SANDBOX);
+  await createSessionWithWorktree(service, PROJECT, { lead: true, supervisor: true }, NO_SANDBOX);
+
+  expect(calls).toEqual(["create:false", "create:true"]);
+});
+
+test("a failed relaunch of the previous holder is reported and the created tile is still returned", async () => {
+  const { onDeckError } = await import("../desktop/src/main/log");
+  const reports: string[] = [];
+  onDeckError((_scope, text) => reports.push(text));
+  try {
+    const { service, calls } = leadCreateService({ id: "old", status: "running" }, { restartFails: true });
+
+    const out = await createSessionWithWorktree(service, PROJECT, { lead: true }, NO_SANDBOX);
+
+    expect(out.id, "the tile exists, so the call does not reject").toBe("new-tile");
+    expect(calls).toContain("restart:old:true");
+    expect(reports.some((text) => text.includes("was not relaunched")), "the failure leaves a trace").toBe(true);
+  } finally {
+    onDeckError(() => {});
+  }
+});

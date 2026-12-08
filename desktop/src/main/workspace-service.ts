@@ -449,7 +449,7 @@ export class WorkspaceService {
     const ref = this.refOf(id)
     const ws = ref && loadWorkspace(ref)
     if (!ws) return false
-    return ws.sessions.some((s) => isTeamLeadAgent(effectiveAgent(undefined, joinArgs(s.args)).agent))
+    return ws.sessions.some((s) => s.lead === true || isTeamLeadAgent(effectiveAgent(undefined, joinArgs(s.args)).agent))
   }
 
   async restore(id: string, attendance: CallerAttendance): Promise<WorkspaceRestoreResult> {

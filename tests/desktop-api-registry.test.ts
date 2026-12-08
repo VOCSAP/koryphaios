@@ -12,7 +12,8 @@ mock.module("electron", () => ({
   ipcMain: { handle: (channel: string, fn: (...args: unknown[]) => unknown) => ipcHandlers.set(channel, fn), on: () => {} },
 }));
 
-const { isLocalIpcEvent, regHandle, invokeRemote } = await import("../desktop/src/main/api-registry.ts");
+const { isLocalIpcEvent, regHandle, regOn, invokeRemote, sendRemote } = await import("../desktop/src/main/api-registry.ts");
+const { isRemoteCall } = await import("../desktop/src/main/remote-call.ts");
 const { previewHandler } = await import("../desktop/src/main/image-preview-service.ts");
 const { CompanionServer } = await import("../desktop/src/main/companion-server.ts");
 const { createAssigner, registerAssignChannel } = await import("../desktop/src/main/dispatch.ts");
@@ -130,4 +131,34 @@ test("a companion assignment of a named lot card is refused with nothing posted,
   expect(posted).toEqual([]);
   expect(await ipcHandlers.get("roadmap:assign")!({ sender: {} }, card.id, "lead")).toMatchObject({ sent: true });
   expect(posted).toEqual(["execute"]);
+});
+
+test("a handler reads isRemoteCall() as true for a companion call, after its awaits, and as false for a local call, on any channel", async () => {
+  const seen: Array<[string, boolean, boolean]> = [];
+  const reading = (label: string) => async (_event: unknown) => {
+    const first = isRemoteCall();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    seen.push([label, first, isRemoteCall()]);
+    return { ok: true };
+  };
+  regHandle("template:apply", reading("template:apply"));
+  regHandle("workspace:restore", reading("workspace:restore"));
+
+  await invokeRemote("template:apply", ["/t.json", "replace"]);
+  await invokeRemote("workspace:restore", ["w1"]);
+  await ipcHandlers.get("template:apply")!({ sender: {} }, "/t.json", "replace");
+
+  expect(seen).toEqual([
+    ["template:apply", true, true],
+    ["workspace:restore", true, true],
+    ["template:apply", false, false]
+  ]);
+  expect(isRemoteCall(), "the marker does not outlive the call").toBe(false);
+});
+
+test("a companion send reads isRemoteCall() as true too", async () => {
+  const seen: boolean[] = [];
+  regOn("pty:input", () => void seen.push(isRemoteCall()));
+  sendRemote("pty:input", []);
+  expect(seen).toEqual([true]);
 });

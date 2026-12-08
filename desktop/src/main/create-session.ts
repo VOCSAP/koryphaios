@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { resolve, sep } from 'node:path'
 import type { CreateSessionInput, SessionRuntime } from '@shared/types'
 import { assertClodexContextInput } from '../shared/clodex-context'
+import { reportError } from './log'
 import type { SessionService } from './session-service'
 import { createWorktree, runWorktreeInit } from './worktree-service'
 import { type LaunchAttemptRegistry, type LaunchModPlan } from './mod-launch-plan'
@@ -122,6 +123,30 @@ export function setLeadGated(service: SessionService, id: string, deps: SandboxS
 }
 
 /**
+ * `create` moves the crown synchronously; the demoted holder, when it is
+ * still running, is relaunched here so its process drops the lead tools. A
+ * failed relaunch is reported and the created tile is still returned.
+ */
+async function createAndRelaunchDemotedLead(
+  service: SessionService,
+  req: CreateSessionInput,
+  create: () => SessionRuntime,
+  deps: SandboxSpawnDeps
+): Promise<SessionRuntime> {
+  const previous = req.lead === true && !req.supervisor ? service.getLead() : null
+  const created = create()
+  if (!previous) return created
+  const demoted = service.list().find((s) => s.id === previous.id)
+  if (!demoted || demoted.lead || demoted.status === 'exited') return created
+  try {
+    await restartSessionGated(service, previous.id, deps, { replaceLive: true })
+  } catch (error) {
+    reportError('session', 'the demoted lead was not relaunched after a lead create', error)
+  }
+  return created
+}
+
+/**
  * Who decides each field of a new session. sessions:create is an operator
  * channel (the paired companion is the operator on the move), so dropping the
  * main-side fields keeps a request from naming state only the main process
@@ -226,10 +251,10 @@ export async function createSessionWithWorktree(
       await warmSandboxTranscripts(req.cwd?.trim() || root)
       assertCurrent()
     }
-    if (!modLaunch || !attempt) return service.create(req, opts)
+    if (!modLaunch || !attempt) return await createAndRelaunchDemotedLead(service, req, () => service.create(req, opts), deps)
     const modPlan = await modLaunch.prepare(attempt, { supervisor: input.supervisor === true })
     assertCurrent()
-    return service.create(req, { ...opts, modPlan })
+    return await createAndRelaunchDemotedLead(service, req, () => service.create(req, { ...opts, modPlan }), deps)
   } finally {
     if (attempt) modLaunch!.registry.complete(targetKey, attempt.attemptId)
   }

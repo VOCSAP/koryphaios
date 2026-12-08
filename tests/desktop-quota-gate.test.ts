@@ -272,7 +272,7 @@ test("MINOR (mutation review): isClaudeSession leans claude (true) when there is
 });
 
 function extractResolveClaudeLaunchBody(src: string): string {
-  const pattern = /private resolveClaudeLaunch\(def: SessionDef\): boolean \{/;
+  const pattern = /private resolveClaudeLaunch\(def: [^)]+\): boolean \{/;
   assertSingleDeclaration(src, pattern, "resolveClaudeLaunch()");
   const fnMatch = pattern.exec(src);
   if (!fnMatch) {
@@ -288,7 +288,7 @@ type ResolvedCommand = {
 };
 
 function extractResolveBaseCommandBody(src: string): string {
-  const pattern = /private resolveBaseCommand\(def: SessionDef\): (?:string|ResolvedCommand) \{/;
+  const pattern = /private resolveBaseCommand\(def: [^)]+\): (?:string|ResolvedCommand) \{/;
   assertSingleDeclaration(src, pattern, "resolveBaseCommand()");
   const fnMatch = pattern.exec(src);
   if (!fnMatch) {
