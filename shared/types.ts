@@ -757,6 +757,12 @@ export interface RoadmapSyncPullRequest {
   lot_pages?: 1;
   /** With `lot_pages`: the `lots_next` of the last page that listed lots, `[project_key, id]`; absent to start from the first lot. */
   lots_after?: [string, string];
+  /** 1 from a replica that reads the queue revisions in pages, with `lot_offline_protocol`; without it they come whole on every page. */
+  lot_revs_pages?: 1;
+  /** With `lot_revs_pages`: the `lot_queue_revs_next` of the last page that listed revisions, `[project_key, lot_id]`; absent to start from the first. */
+  lot_revs_after?: [string, string];
+  /** With `lot_revs_pages`: the `lot_queue_revs_high_water` of a reading's first page, sent back until it ends; absent to start one. */
+  lot_revs_high_water?: number;
 }
 
 /** Revision of a lot's coordination state on the upstream, 0 when never moved. */
@@ -895,8 +901,18 @@ export interface RoadmapSyncPullResponse {
   queue_revs?: Record<string, number>;
   /** 2 from an upstream that takes the multi-lot queue delta; absent from one that predates it. */
   lot_protocol?: 2;
-  /** Revision of every lot's queue, default included, by project then lot id. */
+  /**
+   * Revision of every lot's queue, default included, by project then lot id. Whole beside `queue_revs`, which an
+   * upstream that does not page the revisions always sends; else a slice of at most 500 entries after
+   * `lot_revs_after`, by project then lot id, served to a request that sent `lot_revs_pages` and then sent no
+   * `queue_revs`. The first slice of an upstream with no state lists none and names no `lot_queue_revs_next`. Only a
+   * page whose cards are the last carries it, and a continuation that lists none carries neither field.
+   */
   lot_queue_revs?: Record<string, Record<string, number>>;
+  /** With a paged `lot_queue_revs`: the key of the last entry listed. */
+  lot_queue_revs_next?: [string, string];
+  /** The change number a reading of paged revisions stops at: a state made past it comes in the next reading. */
+  lot_queue_revs_high_water?: number;
   /**
    * Lots of every project, closed ones included, to be read only. Whole beside no `lots_next`; else 1 to 500
    * after `lots_after`, by project then id, to a request that sent `lot_pages`. Only a page whose cards are the

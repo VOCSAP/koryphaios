@@ -6323,7 +6323,7 @@ test("an upstream with no configured token serves and receives nothing of offlin
 }, 30_000);
 
 test("a pull refuses a malformed lot cursor, and reads none without the capability", async () => {
-  for (const name of ["facts_since", "conflicts_since", "tombstones_since", "lot_states_since", "lot_states_high_water"]) {
+  for (const name of ["facts_since", "conflicts_since", "tombstones_since", "lot_states_since", "lot_states_high_water", "lot_revs_high_water"]) {
     for (const value of [-1, 1.5, "0", null]) {
       expect([name, value, (await pullLots({ since_rev: 0, [name]: value })).status]).toEqual([name, value, 400]);
     }
@@ -6334,6 +6334,14 @@ test("a pull refuses a malformed lot cursor, and reads none without the capabili
     expect([value, (await pullLots({ ...asked, lot_pages: 1 })).status, (await pullLots(asked)).status]).toEqual([value, 400, 200]);
   }
   expect((await pullLots({ since_rev: 0, lot_pages: 1, lots_after: [PK, "a"] })).status).toBe(200);
+  for (const value of malformedAfter) {
+    const asked = { since_rev: 0, lot_revs_after: value };
+    expect([value, (await pullLots({ ...asked, lot_revs_pages: 1 })).status, (await pullLots(asked)).status]).toEqual([
+      value,
+      400,
+      200,
+    ]);
+  }
   for (const b of [shared, offline]) {
     const ignored = await pullPastCards(b, { ...(b === shared ? { lot_offline_protocol: 1 } : {}), lot_pages: 1, lots_after: "x" });
     expect([b === shared, ignored.status, "lots_next" in ignored.body]).toEqual([b === shared, 200, false]);
@@ -6470,6 +6478,168 @@ test("lots wait for the last page of cards, and an asker without the capability 
     expect("lots_next" in unlisted, "an upstream without the flag pages nothing").toBe(false);
   } finally {
     dropPagedLots();
+  }
+}, 60_000);
+
+const PAGED_REVS = "github.com/vocsap/paged-revs";
+
+const seedPagedRevs = (prefix: string, count: number) =>
+  lotSql(
+    offline,
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+     INSERT INTO roadmap_queue_state (project_key, lot_id, rev)
+     SELECT ?, printf('%s-%03d', ?, i), i FROM n`,
+    count,
+    PAGED_REVS,
+    prefix
+  );
+
+const dropPagedRevs = () => lotSql(offline, "DELETE FROM roadmap_queue_state WHERE project_key = ?", PAGED_REVS);
+
+type RevEntry = [string, string, number];
+const revEntriesOf = (revs: Record<string, Record<string, number>> | undefined): RevEntry[] =>
+  Object.entries(revs ?? {}).flatMap(([project, lots]) => Object.entries(lots).map(([lot, rev]): RevEntry => [project, lot, rev]));
+const byRevKey = (a: RevEntry, b: RevEntry) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : 1) : a[0] < b[0] ? -1 : 1);
+const storedRevs = () =>
+  offlineRows<{ project_key: string; lot_id: string; rev: number }>(
+    offline,
+    "SELECT project_key, lot_id, rev FROM roadmap_queue_state ORDER BY project_key, lot_id"
+  ).map((row): RevEntry => [row.project_key, row.lot_id, row.rev]);
+
+test("the queue revisions of an offline pull come in slices of 500 behind lot_revs_after, and the snapshot waits for the last", async () => {
+  try {
+    seedPagedRevs("rv", 501);
+    const stored = storedRevs();
+    expect(stored.length, "non-vacuity: more than a slice of revisions").toBeGreaterThan(500);
+
+    const cursors = { ...brokerCursors(), lot_revs_pages: 1 };
+    const pages: RoadmapSyncPullResponse[] = [];
+    let after: LotKey | undefined;
+    let mark: number | undefined;
+    for (let i = 0; i < 12; i += 1) {
+      const { body } = await pullLots({
+        ...cursors,
+        ...(after ? { lot_revs_after: after } : {}),
+        ...(mark === undefined ? {} : { lot_revs_high_water: mark }),
+      });
+      pages.push(body);
+      mark ??= body.lot_queue_revs_high_water;
+      if (body.snapshot_complete) break;
+      after = body.lot_queue_revs_next;
+    }
+    expect(typeof mark, "the first slice names the mark the reading stops at").toBe("number");
+
+    const expectedSizes = Array.from({ length: Math.floor(stored.length / 500) + 1 }, (_, i) =>
+      Math.min(500, stored.length - i * 500)
+    );
+    expect(pages.map((page) => revEntriesOf(page.lot_queue_revs).length), "a slice holds 500 entries at most").toEqual(expectedSizes);
+    expect(pages.map((page) => page.snapshot_complete)).toEqual(pages.map((_, i) => i === pages.length - 1));
+    expect(pages.some((page) => "queue_revs" in page), "a request for slices is sent no queue_revs").toBe(false);
+    expect(
+      JSON.stringify(pages.flatMap((page) => revEntriesOf(page.lot_queue_revs).sort(byRevKey))) === JSON.stringify(stored),
+      "the slices list every state once, by project then lot"
+    ).toBe(true);
+    for (const page of pages.slice(0, -1)) {
+      const greatest = revEntriesOf(page.lot_queue_revs).sort(byRevKey).at(-1)!;
+      expect(page.lot_queue_revs_next, "a slice is resumed from its greatest entry").toEqual([greatest[0], greatest[1]]);
+    }
+
+    const last = stored.at(-1)!;
+    const past = (await pullLots({ ...cursors, lot_revs_after: [last[0], last[1]] })).body;
+    expect(
+      [past.lot_queue_revs, past.lot_queue_revs_next, past.snapshot_complete],
+      "a continuation with no entry lists none"
+    ).toEqual([undefined, undefined, true]);
+
+    const cardsRemain = (await pullLots({ ...cursors, since_rev: 0, limit: 1 })).body;
+    expect(cardsRemain.items.length, "non-vacuity: a card remains after the first one").toBe(1);
+    expect(
+      [cardsRemain.lot_queue_revs, cardsRemain.lot_queue_revs_next, cardsRemain.snapshot_complete],
+      "revisions wait for the last page of cards"
+    ).toEqual([undefined, undefined, false]);
+  } finally {
+    dropPagedRevs();
+  }
+}, 60_000);
+
+test("a state made after a reading of revisions began comes in the next reading, and the current one ends", async () => {
+  try {
+    seedPagedRevs("hv", 501);
+    const stored = storedRevs();
+    expect(stored.length, "non-vacuity: more than a slice of revisions").toBeGreaterThan(500);
+    const cursors = { ...brokerCursors(), lot_revs_pages: 1 };
+
+    const first = (await pullLots(cursors)).body;
+    seedPagedRevs("hz", 600);
+    seedPagedRevs("ha", 1);
+    const second = (
+      await pullLots({
+        ...cursors,
+        lot_revs_after: first.lot_queue_revs_next,
+        lot_revs_high_water: first.lot_queue_revs_high_water,
+      })
+    ).body;
+
+    expect(revEntriesOf(first.lot_queue_revs).sort(byRevKey)).toEqual(stored.slice(0, 500));
+    expect(revEntriesOf(second.lot_queue_revs).sort(byRevKey), "the reading lists the states it began with").toEqual(stored.slice(500));
+    expect([first.snapshot_complete, second.snapshot_complete]).toEqual([false, true]);
+    expect(second.lot_queue_revs_high_water, "the mark stays where the reading fixed it").toBe(first.lot_queue_revs_high_water);
+
+    const listed: RevEntry[] = [];
+    let after: LotKey | undefined;
+    for (let i = 0; i < 6; i += 1) {
+      const { body } = await pullLots({ ...cursors, ...(after ? { lot_revs_after: after } : {}) });
+      listed.push(...revEntriesOf(body.lot_queue_revs));
+      if (body.snapshot_complete) break;
+      after = body.lot_queue_revs_next;
+    }
+    expect(listed.length, "the next reading lists the states made meanwhile").toBe(stored.length + 601);
+  } finally {
+    dropPagedRevs();
+  }
+}, 60_000);
+
+test("a project named __proto__ is an entry of the revisions like another, whole or in slices", async () => {
+  try {
+    lotSql(offline, "INSERT INTO roadmap_queue_state (project_key, lot_id, rev) VALUES ('__proto__', 'polluted', 7), ('__proto__', 'default', 3)");
+    const whole = (await pullLots(brokerCursors())).body;
+    const sliced = (await pullLots({ ...brokerCursors(), lot_revs_pages: 1 })).body;
+
+    for (const [what, revs] of [["whole", whole.lot_queue_revs], ["sliced", sliced.lot_queue_revs]] as const) {
+      expect(Object.keys(revs ?? {}), `${what}: an own entry`).toContain("__proto__");
+      expect(JSON.parse(JSON.stringify(revs))["__proto__"], what).toEqual({ polluted: 7, default: 3 });
+    }
+    expect(JSON.parse(JSON.stringify(whole.queue_revs))["__proto__"], "queue_revs too").toBe(3);
+    expect(({} as Record<string, unknown>).polluted, "nothing reached Object.prototype here").toBeUndefined();
+  } finally {
+    lotSql(offline, "DELETE FROM roadmap_queue_state WHERE project_key = '__proto__'");
+  }
+}, 60_000);
+
+test("an asker without lot_revs_pages, or without the offline capability, is answered the whole revisions as before", async () => {
+  try {
+    seedPagedRevs("rw", 501);
+    const stored = storedRevs();
+
+    const whole = (await pullLots(brokerCursors())).body;
+    expect(revEntriesOf(whole.lot_queue_revs).sort(byRevKey)).toEqual(stored);
+    expect(["queue_revs" in whole, "lot_queue_revs_next" in whole, "lot_queue_revs_high_water" in whole]).toEqual([true, false, false]);
+    for (const body of [
+      (await pullPastCards(offline, { lot_revs_pages: 1 })).body,
+      (await pullPastCards(shared, { lot_offline_protocol: 1, lot_revs_pages: 1 })).body,
+    ]) {
+      expect([
+        "queue_revs" in body,
+        "lot_queue_revs_next" in body,
+        "lot_queue_revs" in body,
+        "lot_queue_revs_high_water" in body,
+      ]).toEqual([true, false, true, false]);
+    }
+    // A page whose cards remain carries the whole list too: only the last page of a reading is sliced.
+    const cardsRemain = (await pullLots({ ...brokerCursors(), since_rev: 0, limit: 1 })).body;
+    expect(revEntriesOf(cardsRemain.lot_queue_revs).length).toBe(stored.length);
+  } finally {
+    dropPagedRevs();
   }
 }, 60_000);
 

@@ -18,6 +18,7 @@ import {
   LOT_READING_ITEMS_MAX,
   LOT_READING_LOTS_MAX,
   LOT_READING_PAGES_MAX,
+  LOT_REVS_PAGE,
   LOT_STATE_PAGE,
   LOT_TOMBSTONE_PAGE,
   canonicalAutonomousDelta,
@@ -913,6 +914,8 @@ test.each<[string, (answer: Answer) => void]>([
     rewrite = (answer) => {
       disguise(answer);
       answer.lot_queue_revs = { [PK]: { default: 4242 } };
+      answer.queue_revs = { [PK]: 4242 };
+      delete answer.lot_queue_revs_next;
     };
     await furtherPulls(1);
     const sent = queueDeltas;
@@ -1740,6 +1743,124 @@ test(
         for (const broker of [upstream, replica]) sql(broker, `DELETE FROM ${table} WHERE lot_id LIKE 'zzzy-%'`);
       }
       for (const broker of [upstream, replica]) sql(broker, "DELETE FROM roadmap_lots WHERE id LIKE 'zzzy-%'");
+    }
+    await replicaPasses(2);
+  },
+  SLOW
+);
+
+type RevRow = { project_key: string; lot_id: string; rev: number };
+const upstreamRevs = () =>
+  rows<RevRow>(upstream, "SELECT project_key, lot_id, rev FROM roadmap_queue_state ORDER BY project_key, lot_id");
+const heldRevs = () =>
+  rows<RevRow>(replica, "SELECT project_key, lot_id, rev FROM roadmap_queue_upstream ORDER BY project_key, lot_id");
+const seedUpstreamRevs = (prefix: string) =>
+  sql(
+    upstream,
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+     INSERT INTO roadmap_queue_state (project_key, lot_id, rev)
+     SELECT ?, printf('${prefix}-%04d', i), i FROM n`,
+    LOT_REVS_PAGE + 1,
+    PK
+  );
+const dropUpstreamRevs = (prefix: string) =>
+  sql(upstream, "DELETE FROM roadmap_queue_state WHERE lot_id LIKE ?", `${prefix}-%`);
+const replicaHoldsUpstreamRevs = () => JSON.stringify(heldRevs()) === JSON.stringify(upstreamRevs());
+
+test(
+  "a replica reads the queue revisions of its upstream in slices and adopts them once, with the snapshot that completes",
+  async () => {
+    await until("the replica holds the revisions of its upstream", replicaHoldsUpstreamRevs);
+    const before = heldRevs().length;
+    const first = exchanges.length;
+    const sizes: number[] = [];
+    const heldAtSlice: number[] = [];
+    let read = false;
+    rewrite = (answer) => {
+      if (read || answer.lot_queue_revs_next === undefined) return;
+      sizes.push(Object.values(answer.lot_queue_revs as Record<string, object>).reduce((n, lots) => n + Object.keys(lots).length, 0));
+      heldAtSlice.push(heldRevs().length);
+      read = answer.snapshot_complete === true;
+    };
+    try {
+      seedUpstreamRevs("zzzx");
+      await until("the replica holds every revision", () => read && replicaHoldsUpstreamRevs());
+
+      expect(sizes.length, "non-vacuity: the revisions came in more than one slice").toBeGreaterThan(1);
+      expect(Math.max(...sizes), "a slice holds 500 entries at most").toBeLessThanOrEqual(LOT_REVS_PAGE);
+      expect(heldAtSlice, "nothing was adopted before the slice that completes the snapshot").toEqual(sizes.map(() => before));
+      expect(heldRevs().length).toBe(before + LOT_REVS_PAGE + 1);
+      const requests = exchanges.slice(first).map((exchange) => exchange.request);
+      expect(requests.every((request) => request.lot_revs_pages === 1)).toBe(true);
+    } finally {
+      rewrite = null;
+      dropUpstreamRevs("zzzx");
+    }
+    await replicaPasses(2);
+  },
+  SLOW
+);
+
+test(
+  "a reading that took the revisions in slices refuses a page carrying a whole list, and adopts nothing",
+  async () => {
+    await until("the replica holds the revisions of its upstream", replicaHoldsUpstreamRevs);
+    const before = JSON.stringify(heldRevs());
+    let switched = 0;
+    // The last slice of the reading is replaced by a whole list beside queue_revs, which would empty the table.
+    rewrite = (answer) => {
+      if (answer.lot_queue_revs_next === undefined || answer.snapshot_complete !== true) return;
+      answer.lot_queue_revs = { [PK]: { default: 1 } };
+      answer.queue_revs = { [PK]: 1 };
+      delete answer.lot_queue_revs_next;
+      switched += 1;
+    };
+    try {
+      seedUpstreamRevs("zzzv");
+      await until("a whole list followed slices", () => switched > 0);
+      await furtherPulls(2);
+
+      expect(JSON.stringify(heldRevs()), "the table is as it was: nothing of the reading was adopted").toBe(before);
+    } finally {
+      rewrite = null;
+      dropUpstreamRevs("zzzv");
+    }
+    await replicaPasses(2);
+  },
+  SLOW
+);
+
+test(
+  "a replica reads an upstream that does not page the revisions: a list beside queue_revs is the whole of it, whatever it asks",
+  async () => {
+    await until("the replica holds the revisions of its upstream", replicaHoldsUpstreamRevs);
+    let answered = 0;
+    // An upstream that does not implement revision paging: the whole list beside queue_revs on every page, no
+    // cursor, and a reading of two pages, the second of which completes the snapshot.
+    rewrite = (answer) => {
+      if (answer.lot_queue_revs === undefined) return;
+      const whole: Record<string, Record<string, number>> = {};
+      const byProject: Record<string, number> = {};
+      for (const { project_key, lot_id, rev } of upstreamRevs()) {
+        (whole[project_key] ??= {})[lot_id] = rev;
+        if (lot_id === "default") byProject[project_key] = rev;
+      }
+      answer.lot_queue_revs = whole;
+      answer.queue_revs = byProject;
+      delete answer.lot_queue_revs_next;
+      delete answer.lot_queue_revs_high_water;
+      answered += 1;
+      answer.snapshot_complete = answered % 2 === 0;
+      if (answer.snapshot_complete) answer.lot_states_latest = answer.lot_states_high_water;
+      else delete answer.lot_states_latest;
+    };
+    try {
+      seedUpstreamRevs("zzzw");
+      await until("the replica holds every revision", () => answered > 1 && replicaHoldsUpstreamRevs());
+      expect(answered, "non-vacuity: more than one page carried the whole list").toBeGreaterThan(1);
+    } finally {
+      rewrite = null;
+      dropUpstreamRevs("zzzw");
     }
     await replicaPasses(2);
   },

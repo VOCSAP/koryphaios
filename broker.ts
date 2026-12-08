@@ -33,7 +33,10 @@ import {
   LOT_FACT_PAGE,
   LOT_FRONTIER_MAX,
   LOT_LIST_PAGE,
+  LOT_READING_LOTS_MAX,
   LOT_READING_PAGES_MAX,
+  LOT_READING_REVS_MAX,
+  LOT_REVS_PAGE,
   LOT_STATE_PAGE,
   LOT_TOMBSTONE_PAGE,
   QUEUE_MUTATION_ID_REGEX,
@@ -59,6 +62,7 @@ import {
   lotStartFrontier,
   lotStructureHolds,
   mergeLotDeltas,
+  mergeLotQueueRevs,
   parseAutonomousDelta,
   pickLotConflictSummary,
   planApply,
@@ -11322,19 +11326,9 @@ function handleRoadmapSyncPull(
     // asking for more simply gets a page plus a cursor to continue with.
     limit = Math.min(asked, SYNC_PULL_LIMIT_MAX);
   }
-  const queue_revs: Record<string, number> = {};
-  for (const state of db
-    .query("SELECT project_key, rev FROM roadmap_queue_state WHERE lot_id = ?")
-    .all(DEFAULT_ROADMAP_LOT_ID) as { project_key: string; rev: number }[]) {
-    queue_revs[state.project_key] = state.rev;
-  }
-  const lot_queue_revs: Record<string, Record<string, number>> = {};
-  for (const state of db
-    .query("SELECT project_key, lot_id, rev FROM roadmap_queue_state")
-    .all() as { project_key: string; lot_id: string; rev: number }[]) {
-    (lot_queue_revs[state.project_key] ??= {})[state.lot_id] = state.rev;
-  }
   const asksOffline = LOT_OFFLINE_UPSTREAM && body.lot_offline_protocol === 1;
+  const pagesRevs = asksOffline && body.lot_revs_pages === 1;
+  const whole = pagesRevs ? null : wholeQueueRevs();
   const cursors: LotPageCursors = { facts_since: 0, conflicts_since: 0, tombstones_since: 0, lot_states_since: 0 };
   for (const name of asksOffline ? LOT_CURSOR_NAMES : []) {
     if (body[name] === undefined) continue;
@@ -11348,6 +11342,11 @@ function handleRoadmapSyncPull(
     if ("error" in after) return after;
     cursors.lots_after = after;
   }
+  if (pagesRevs && body.lot_revs_after !== undefined) {
+    const after = syncLotsCursor(body.lot_revs_after, "lot_revs_after");
+    if ("error" in after) return after;
+    cursors.lot_revs_after = after;
+  }
   const rows = db
     .query("SELECT * FROM roadmap_items WHERE rev > ? ORDER BY rev LIMIT ?")
     .all(since, limit) as RoadmapRow[];
@@ -11358,27 +11357,57 @@ function handleRoadmapSyncPull(
   return {
     items,
     next_rev,
-    queue_revs,
+    ...(whole ? { queue_revs: whole.queue_revs } : {}),
     lot_protocol: 2,
-    lot_queue_revs,
+    ...(whole ? { lot_queue_revs: whole.lot_queue_revs } : {}),
     // A page filled to its limit may have a successor, so it is not known to be the last.
     ...(!asksOffline && rows.length < limit ? { lots: shownRoadmapLots() } : {}),
     ...(LOT_OFFLINE_UPSTREAM ? { lot_offline_protocol: 1 as const } : {}),
-    ...(asksOffline ? offlineLotPage(cursors, rows.length < limit, asksPages) : {}),
+    ...(asksOffline ? offlineLotPage(cursors, rows.length < limit, asksPages, pagesRevs) : {}),
   };
 }
 
-/** A `lots_after` off the wire: the project and the id of the last lot of a page, refused rather than read as the start. */
-function syncLotsCursor(value: unknown): [string, string] | { error: string; status: number } {
+/** The queue revision of every project, and of every lot of each, as a request that does not page them is answered. */
+function wholeQueueRevs(): {
+  queue_revs: Record<string, number>;
+  lot_queue_revs: Record<string, Record<string, number>>;
+} {
+  const queue_revs: Record<string, number> = Object.create(null);
+  for (const state of db
+    .query("SELECT project_key, rev FROM roadmap_queue_state WHERE lot_id = ?")
+    .all(DEFAULT_ROADMAP_LOT_ID) as { project_key: string; rev: number }[]) {
+    queue_revs[state.project_key] = state.rev;
+  }
+  const lot_queue_revs = groupQueueRevs(
+    db.query("SELECT project_key, lot_id, rev FROM roadmap_queue_state").all() as QueueRevRow[]
+  );
+  return { queue_revs, lot_queue_revs };
+}
+
+interface QueueRevRow {
+  project_key: string;
+  lot_id: string;
+  rev: number;
+}
+
+/** Without a prototype, so that a project or a lot named `__proto__` is an entry like another. */
+function groupQueueRevs(rows: readonly QueueRevRow[]): Record<string, Record<string, number>> {
+  const grouped: Record<string, Record<string, number>> = Object.create(null);
+  for (const state of rows) (grouped[state.project_key] ??= Object.create(null) as Record<string, number>)[state.lot_id] = state.rev;
+  return grouped;
+}
+
+/** A cursor off the wire (`lots_after`, `lot_revs_after`): a project and an id, refused rather than read as the start. */
+function syncLotsCursor(value: unknown, name = "lots_after"): [string, string] | { error: string; status: number } {
   if (!Array.isArray(value) || value.length !== 2) {
-    return { error: "lots_after must be a project key and a lot id", status: 400 };
+    return { error: `${name} must be a project key and an id`, status: 400 };
   }
   const [projectKey, id] = value as unknown[];
   if (typeof projectKey !== "string" || !validateProjectKey(projectKey).ok || projectKeyCaseRefusal(projectKey)) {
-    return { error: "lots_after must name a valid project key", status: 400 };
+    return { error: `${name} must name a valid project key`, status: 400 };
   }
   if (typeof id !== "string" || !ROADMAP_ID_REGEX.test(id)) {
-    return { error: "lots_after must name a valid lot id", status: 400 };
+    return { error: `${name} must name a valid id`, status: 400 };
   }
   return [projectKey, id];
 }
@@ -11389,9 +11418,25 @@ const LOT_CURSOR_NAMES = [
   "tombstones_since",
   "lot_states_since",
   "lot_states_high_water",
+  "lot_revs_high_water",
 ] as const;
-type LotPageCursors = Required<Pick<RoadmapSyncPullRequest, Exclude<(typeof LOT_CURSOR_NAMES)[number], "lot_states_high_water">>> &
-  Pick<RoadmapSyncPullRequest, "lot_states_high_water" | "lots_after">;
+type LotPageCursors = Required<
+  Pick<RoadmapSyncPullRequest, Exclude<(typeof LOT_CURSOR_NAMES)[number], "lot_states_high_water" | "lot_revs_high_water">>
+> &
+  Pick<RoadmapSyncPullRequest, "lot_states_high_water" | "lot_revs_high_water" | "lots_after" | "lot_revs_after">;
+
+/**
+ * The queue revisions of one slice, by project then lot, from the entries after `after` and at most LOT_REVS_PAGE.
+ * A state made after `highWater` has a greater rowid, which nothing reuses: the table is only inserted into and upserted.
+ */
+function queueRevSlice(highWater: number, after?: readonly [string, string]): QueueRevRow[] {
+  return db
+    .query(
+      `SELECT project_key, lot_id, rev FROM roadmap_queue_state WHERE rowid <= ?
+        ${after === undefined ? "" : "AND (project_key, lot_id) > (?, ?)"} ORDER BY project_key, lot_id LIMIT ?`
+    )
+    .all(highWater, ...(after ?? []), LOT_REVS_PAGE) as QueueRevRow[];
+}
 
 /**
  * What a pull adds for lots processed offline. A caller adopts bases and ranks
@@ -11401,7 +11446,7 @@ type LotPageCursors = Required<Pick<RoadmapSyncPullRequest, Exclude<(typeof LOT_
  * started, so that writes cannot keep it open: a lot moved past it comes in the
  * next reading.
  */
-function offlineLotPage(cursors: LotPageCursors, itemsFinal: boolean, pagesLots: boolean) {
+function offlineLotPage(cursors: LotPageCursors, itemsFinal: boolean, pagesLots: boolean, pagesRevs: boolean) {
   const facts = lotFactsAfter(cursors.facts_since);
   const changed = lotConflictsAfter(cursors.conflicts_since);
   const tombstones = db
@@ -11425,20 +11470,33 @@ function offlineLotPage(cursors: LotPageCursors, itemsFinal: boolean, pagesLots:
   // Listed once the cards are the last: a lot read with an earlier page of them would be read again with each.
   // A replica that does not page them is answered as before, with the whole list.
   const lots = !itemsFinal ? null : pagesLots ? shownRoadmapLotsPage(highWater, cursors.lots_after) : shownRoadmapLots();
+  // The revisions of a lot go with the cards that rank it: read in the same step as the last page of cards.
+  const mark =
+    itemsFinal && pagesRevs
+      ? (cursors.lot_revs_high_water ??
+        (db.query("SELECT COALESCE(MAX(rowid), 0) AS mark FROM roadmap_queue_state").get() as { mark: number }).mark)
+      : null;
+  const revs = mark === null ? null : queueRevSlice(mark, cursors.lot_revs_after);
   const complete =
     itemsFinal &&
     facts.final &&
     changed.final &&
     statesFinal &&
     tombstones.length < LOT_TOMBSTONE_PAGE &&
-    (!pagesLots || lots!.length < LOT_LIST_PAGE);
+    (!pagesLots || lots!.length < LOT_LIST_PAGE) &&
+    (revs?.length ?? 0) < LOT_REVS_PAGE;
   const last = pagesLots ? lots?.at(-1) : undefined;
+  const lastRev = revs?.at(-1);
   // A continuation that lists no lot says nothing: the replica holds what it read.
   const continuesEmpty = pagesLots && cursors.lots_after !== undefined && lots?.length === 0;
+  const revsContinueEmpty = cursors.lot_revs_after !== undefined && revs?.length === 0;
   return {
     broker_id: BROKER_ID,
     ...(lots && !continuesEmpty ? { lots } : {}),
     ...(last ? { lots_next: [last.project_key, last.id] as [string, string] } : {}),
+    ...(revs && !revsContinueEmpty ? { lot_queue_revs: groupQueueRevs(revs) } : {}),
+    ...(lastRev ? { lot_queue_revs_next: [lastRev.project_key, lastRev.lot_id] as [string, string] } : {}),
+    ...(mark !== null ? { lot_queue_revs_high_water: mark } : {}),
     lot_states: states.map(({ change_seq: _, ...state }) => state),
     lot_states_next: statesFinal ? highWater : states.at(-1)!.change_seq,
     lot_states_high_water: highWater,
@@ -15998,11 +16056,18 @@ let lotAnnouncements = 0;
  */
 function adoptUpstreamAnnouncement(
   page: RoadmapSyncPullResponse,
-  listedLots: unknown
+  listedLots: unknown,
+  reading: LotReading | null
 ): ReadonlyMap<string, RoadmapLot> | null {
   const takesLots = page.lot_protocol === 2;
-  const queueRevs = announcedQueueRevs(page);
-  if (queueRevs !== undefined) adoptUpstreamQueueRevs(queueRevs, takesLots);
+  // A reading that took slices holds the whole list: the page that completes it carries the last slice or none.
+  // A reading that took none leaves the list the page itself carries.
+  const read = reading === null ? undefined : mergeLotQueueRevs(reading.revs);
+  if (typeof read === "string") refuseQueueRevs(read);
+  else {
+    const queueRevs = read ?? announcedQueueRevs(page);
+    if (queueRevs !== undefined) adoptUpstreamQueueRevs(queueRevs, takesLots);
+  }
   const lots = takesLots && listedLots !== undefined ? adoptUpstreamLots(listedLots) : null;
   if (takesLots) lotAnnouncements += 1;
   // A row pulled before the upstream sent named ranks carries none here.
@@ -16201,7 +16266,16 @@ function applyPulledPage(
   const { items } = page;
   const offered =
     offline && page.lot_offline_protocol === 1
-      ? readLotPullPage(page, offline.asked, offline.reading.items, offline.reading.lots?.length ?? 0)
+      ? readLotPullPage(
+          page,
+          offline.asked,
+          offline.reading.items,
+          offline.reading.lots?.length ?? 0,
+          LOT_READING_LOTS_MAX,
+          offline.reading.revCount,
+          LOT_READING_REVS_MAX,
+          offline.reading.revsMode
+        )
       : null;
   const refusal =
     lotFieldsRefusal(items, page.lot_protocol === 2) ?? (offered && !offered.ok ? offered.error : null);
@@ -16251,7 +16325,9 @@ function applyPulledPage(
         dropListedTombstones(offline!.reading.states);
         syncMetaSet("lot_foreign_rows", "0");
       }
-      const listed = takesPlaces ? adoptUpstreamAnnouncement(page, offline?.reading.lots ?? page.lots) : null;
+      const listed = takesPlaces
+        ? adoptUpstreamAnnouncement(page, offline?.reading.lots ?? page.lots, offline?.reading ?? null)
+        : null;
       // Bases and purges are judged on a whole reading alone.
       if (lots && listed) {
         // A lot moved past the mark would pair its listed revision with newer cards: the next reading takes the bases.
@@ -16333,7 +16409,9 @@ async function syncPullPass(): Promise<void> {
   if (LOT_OFFLINE_REPLICA && syncMetaGet("upstream_cursor") !== (syncMetaGet("lot_places_cursor") ?? "0")) {
     restartUpstreamPull("the pull cursor moved without the upstream card places");
   }
-  const reading: LotReading | null = LOT_OFFLINE_REPLICA ? { next: {}, states: [], lots: null, items: 0 } : null;
+  const reading: LotReading | null = LOT_OFFLINE_REPLICA
+    ? { next: {}, revsMode: "unknown", states: [], lots: null, revs: [], revCount: 0, items: 0 }
+    : null;
   // Bounded so one pass cannot loop forever on a broker whose cursor never
   // advances; the next pass simply continues where this one stopped.
   for (let page = 0; page < LOT_READING_PAGES_MAX; page++) {
@@ -16346,7 +16424,7 @@ async function syncPullPass(): Promise<void> {
         replica_id: REPLICA_ID,
         since_rev: Number.isFinite(since) ? since : 0,
         limit: SYNC_PULL_LIMIT_MAX,
-        ...(offline ? { lot_offline_protocol: 1, lot_pages: 1, ...offline.asked } : {}),
+        ...(offline ? { lot_offline_protocol: 1, lot_pages: 1, lot_revs_pages: 1, ...offline.asked } : {}),
       },
       UPSTREAM_BODY_MAX_PAGE
     );
@@ -16366,7 +16444,9 @@ async function syncPullPass(): Promise<void> {
     const nextRev = typeof res.body.next_rev === "number" ? res.body.next_rev : since;
     const finalPage = applyPulledPage(res.body, nextRev, res.body.items.length < SYNC_PULL_LIMIT_MAX, offline);
     if (finalPage) {
-      if (announcedQueueRevs(res.body) === undefined) refuseQueueRevs("it is absent: the upstream predates queue-delta");
+      if (!offline?.reading.revs.length && announcedQueueRevs(res.body) === undefined) {
+        refuseQueueRevs("it is absent: the upstream predates queue-delta");
+      }
       return;
     }
     // A page that brings nothing and moves no cursor would be answered again as it was: the next pass reads on.

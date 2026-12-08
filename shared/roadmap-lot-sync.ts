@@ -1695,6 +1695,7 @@ export const LOT_FACT_PAGE = 500;
 export const LOT_CONFLICT_PAGE = 64;
 export const LOT_TOMBSTONE_PAGE = 500;
 export const LOT_LIST_PAGE = 500;
+export const LOT_REVS_PAGE = 500;
 /** The most entries of the four lists one reading takes: twice the lot states one pull pass can page through. */
 export const LOT_READING_ITEMS_MAX = 100_000;
 /** The pages one pull pass reads at most, and a reading does not outlive its pass. */
@@ -1704,6 +1705,8 @@ export const LOT_READING_PAGES_MAX = 100;
  * and the other lists. More would never reach a complete snapshot, so the page that passes it is refused.
  */
 export const LOT_READING_LOTS_MAX = LOT_LIST_PAGE * (LOT_READING_PAGES_MAX / 2);
+/** The queue revisions one reading takes, bounded as its lots are. */
+export const LOT_READING_REVS_MAX = LOT_REVS_PAGE * (LOT_READING_PAGES_MAX / 2);
 
 // A summary can list megabytes of card ids, so a page of them is bounded in bytes as well as in rows.
 export const LOT_CONFLICT_PAGE_BYTES = 4_194_304;
@@ -1726,38 +1729,95 @@ export interface LotPullCursors {
   lot_states_since?: number;
   lot_states_high_water?: number;
   lots_after?: [string, string];
+  lot_revs_after?: [string, string];
+  lot_revs_high_water?: number;
 }
+
+/** How a reading took the queue revisions: not yet, as one list per page, or as the slices of one list. */
+export type LotRevsMode = "unknown" | "whole" | "paged";
 
 /**
  * One reading of the upstream's lot pages, over the pages of one pass. A pass
  * that ends before the reading is complete drops it, and the next starts over.
  */
 export interface LotReading {
-  next: Pick<LotPullCursors, "lot_states_since" | "lot_states_high_water" | "lots_after">;
+  next: Pick<
+    LotPullCursors,
+    "lot_states_since" | "lot_states_high_water" | "lots_after" | "lot_revs_after" | "lot_revs_high_water"
+  >;
+  /** Fixed by the first page that carries queue revisions, and never changed within the reading. */
+  revsMode: LotRevsMode;
   /** The lot states read so far. */
   states: RoadmapLotUpstreamRev[];
   /** The lots read so far, as the upstream wrote them: null until a page lists some. */
   lots: unknown[] | null;
+  /** The queue revision lists read so far, as the upstream wrote them: the slices of one list, or its whole. */
+  revs: unknown[];
+  /** The queue revisions the slices of `revs` list together. */
+  revCount: number;
   /** Entries taken so far, the lists together. */
   items: number;
 }
 
+/** The entries of a queue revision list, by project then lot. */
+const queueRevEntries = (revs: unknown): number =>
+  Object.values(Object(revs) as Record<string, unknown>).reduce<number>(
+    (count, lots) => count + Object.keys(Object(lots) as Record<string, unknown>).length,
+    0
+  );
+
 export function takeLotPage(reading: LotReading, page: LotPullPage): void {
   const paged = page.lots !== null && page.lots_next !== null;
+  const pagedRevs = page.lot_queue_revs_kind === "paged";
+  const revEntries = pagedRevs ? queueRevEntries(page.lot_queue_revs) : 0;
   reading.items +=
     page.lot_states.length + page.facts.length + page.lot_conflicts.length + page.tombstones.length +
-    (paged ? page.lots!.length : 0);
+    (paged ? page.lots!.length : 0) + revEntries;
   reading.states.push(...page.lot_states);
   if (page.lots !== null) {
     if (paged) (reading.lots ??= []).push(...page.lots);
     else reading.lots = page.lots;
   }
+  if (page.lot_queue_revs_kind !== "none") {
+    reading.revsMode = page.lot_queue_revs_kind;
+    if (pagedRevs) {
+      reading.revs.push(page.lot_queue_revs);
+      reading.revCount += revEntries;
+    } else {
+      reading.revs = [page.lot_queue_revs];
+      reading.revCount = 0;
+    }
+  }
   const lotsAfter = page.lots_next ?? reading.next.lots_after;
+  const revsAfter = page.lot_queue_revs_next ?? reading.next.lot_revs_after;
+  const revsMark = page.lot_queue_revs_high_water ?? reading.next.lot_revs_high_water;
   reading.next = {
     lot_states_since: page.lot_states_next,
     lot_states_high_water: page.lot_states_high_water,
     ...(lotsAfter ? { lots_after: lotsAfter } : {}),
+    ...(revsAfter ? { lot_revs_after: revsAfter } : {}),
+    ...(revsMark !== undefined ? { lot_revs_high_water: revsMark } : {}),
   };
+}
+
+/**
+ * The queue revisions a reading took, as one list: undefined when none came, the list as written when it came
+ * whole or in one slice, else the slices joined. A fault is named in the string returned.
+ */
+export function mergeLotQueueRevs(slices: readonly unknown[]): Record<string, Record<string, unknown>> | string | undefined {
+  if (slices.length === 0) return undefined;
+  if (slices.length === 1) return slices[0] as Record<string, Record<string, unknown>>;
+  const merged: Record<string, Record<string, unknown>> = Object.create(null);
+  for (const slice of slices) {
+    for (const [project, lots] of Object.entries(Object(slice) as Record<string, unknown>)) {
+      const into = (merged[project] ??= Object.create(null) as Record<string, unknown>);
+      for (const [lotId, rev] of Object.entries(Object(lots) as Record<string, unknown>)) {
+        if (lotId in into) return `a lot is listed twice in the queue revisions: ${JSON.stringify(lotId).slice(0, 200)}`;
+        into[lotId] = rev;
+      }
+    }
+  }
+  return merged;
 }
 
 export interface LotPullPage {
@@ -1777,6 +1837,12 @@ export interface LotPullPage {
   /** Null on a page whose cards are not the last; with `lots_next` null, the whole list of lots. */
   lots: unknown[] | null;
   lots_next: [string, string] | null;
+  /** As the upstream wrote it, undefined when the page lists none. */
+  lot_queue_revs: unknown;
+  lot_queue_revs_next: [string, string] | null;
+  /** Whole beside `queue_revs`, which an upstream that does not page the revisions always sends; else a slice. */
+  lot_queue_revs_kind: "none" | "whole" | "paged";
+  lot_queue_revs_high_water: number | null;
 }
 
 /** The keys of a wire shape: one the type gains does not compile until it is listed. */
@@ -1788,6 +1854,8 @@ const PULL_PAGE_KEYS = keysOf<RoadmapSyncPullResponse>({
   queue_revs: true,
   lot_protocol: true,
   lot_queue_revs: true,
+  lot_queue_revs_next: true,
+  lot_queue_revs_high_water: true,
   lots: true,
   lots_next: true,
   lot_offline_protocol: true,
@@ -1903,10 +1971,10 @@ function conflictListBytes(raw: unknown): number {
 }
 
 /** The `[project_key, id]` of a lot, where a page of lots stopped. */
-function readLotsCursor(value: unknown): [string, string] {
-  const entries = list(value, "lots_next");
-  if (entries.length !== 2) throw new TypeError("lots_next must name a project and a lot");
-  return [readProjectKey(entries[0]), readId(entries[1], "lots_next")];
+function readLotsCursor(value: unknown, where = "lots_next"): [string, string] {
+  const entries = list(value, where);
+  if (entries.length !== 2) throw new TypeError(`${where} must name a project and a lot`);
+  return [readProjectKey(entries[0]), readId(entries[1], where)];
 }
 
 /** Whether `a` comes before `b` in the order the lots are listed by: project, then id. */
@@ -1924,6 +1992,75 @@ function checkLotsRun(lots: unknown[] | null, next: readonly [string, string], a
     last = key;
   }
   if (last![0] !== next[0] || last![1] !== next[1]) throw new TypeError("lots_next is not the last lot listed");
+}
+
+const revsObject = (value: unknown): Record<string, unknown> => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new TypeError("lot_queue_revs must be an object by project then lot");
+  }
+  return value as Record<string, unknown>;
+};
+
+/**
+ * A paged list of queue revisions is not empty, holds LOT_REVS_PAGE entries at most, all after the cursor asked,
+ * and its greatest entry is the one `next` names. The entries come in an object, which keeps no order of its own.
+ * Returns the entries counted.
+ */
+function readQueueRevSlice(raw: unknown, next: readonly [string, string], after: readonly [string, string] | undefined): number {
+  let count = 0;
+  let last: [string, string] | undefined;
+  for (const [project, lots] of Object.entries(revsObject(raw))) {
+    readProjectKey(project);
+    for (const lotId of Object.keys(revsObject(lots))) {
+      readId(lotId, "lot_queue_revs");
+      const key: [string, string] = [project, lotId];
+      if (after !== undefined && !lotsBefore(after, key)) {
+        throw new TypeError("lot_queue_revs lists an entry that is not after lot_revs_after");
+      }
+      if (last === undefined || lotsBefore(last, key)) last = key;
+      count += 1;
+      if (count > LOT_REVS_PAGE) throw new TypeError(`lot_queue_revs holds more than ${LOT_REVS_PAGE} entries`);
+    }
+  }
+  if (last === undefined) throw new TypeError("lot_queue_revs_next comes without entries");
+  if (last[0] !== next[0] || last[1] !== next[1]) throw new TypeError("lot_queue_revs_next is not the last entry listed");
+  return count;
+}
+
+/**
+ * The queue revisions of a page, refused whole on the first fault. They are a whole list beside `queue_revs`,
+ * which an upstream that does not page them always sends and one that does never does, else a slice; a reading
+ * keeps the way it first took them. The first slice of an upstream with none lists none and names no cursor.
+ * `paged` is the entries of a slice.
+ */
+function readQueueRevsPart(
+  o: Record<string, unknown>,
+  asked: LotPullCursors,
+  mode: LotRevsMode,
+  heldRevs: number,
+  revsMax: number
+): { kind: LotPullPage["lot_queue_revs_kind"]; next: [string, string] | null; mark: number | null; paged: number } {
+  const next = o.lot_queue_revs_next === undefined ? null : readLotsCursor(o.lot_queue_revs_next, "lot_queue_revs_next");
+  const mark =
+    o.lot_queue_revs_high_water === undefined ? null : readCursor(o.lot_queue_revs_high_water, 0, "lot_queue_revs_high_water");
+  if (asked.lot_revs_high_water !== undefined && mark !== null && mark !== asked.lot_revs_high_water) {
+    throw new TypeError(`lot_queue_revs_high_water moved from ${asked.lot_revs_high_water} within a reading`);
+  }
+  const kind = o.lot_queue_revs === undefined ? "none" : o.queue_revs !== undefined ? "whole" : "paged";
+  if (kind === "none" && next !== null) throw new TypeError("lot_queue_revs_next comes without entries");
+  if (kind === "whole" && next !== null) throw new TypeError("lot_queue_revs_next comes beside a whole list");
+  if (kind !== "none" && mode !== "unknown" && mode !== kind) {
+    throw new TypeError(`the queue revisions came ${kind} in a reading that took them ${mode}`);
+  }
+  let paged = 0;
+  if (kind === "paged" && next !== null) paged = readQueueRevSlice(o.lot_queue_revs, next, asked.lot_revs_after);
+  else if (kind === "paged" && (asked.lot_revs_after !== undefined || Object.keys(revsObject(o.lot_queue_revs)).length > 0)) {
+    throw new TypeError("lot_queue_revs lists entries but names no lot_queue_revs_next");
+  }
+  // A whole list replaces the one before it, so it is bounded alone. Negated so that a count that is no number is refused too.
+  const would = kind === "whole" ? queueRevEntries(o.lot_queue_revs) : heldRevs + paged;
+  if (!(would <= revsMax)) throw new TypeError(`the reading would list ${would} queue revisions, ${revsMax} at most`);
+  return { kind, next, mark, paged };
 }
 
 function readUpstreamLotRev(raw: unknown): RoadmapLotUpstreamRev {
@@ -1955,7 +2092,10 @@ export function readLotPullPage(
   asked: LotPullCursors,
   held: number,
   heldLots = 0,
-  lotsMax = LOT_READING_LOTS_MAX
+  lotsMax = LOT_READING_LOTS_MAX,
+  heldRevs = 0,
+  revsMax = LOT_READING_REVS_MAX,
+  revsMode: LotRevsMode = "unknown"
 ): { ok: true; page: LotPullPage } | { ok: false; error: string } {
   try {
     const o = exactly(raw, PULL_PAGE_KEYS, "page");
@@ -1986,8 +2126,13 @@ export function readLotPullPage(
     if (!(heldLots + pagedLots <= lotsMax)) {
       throw new TypeError(`the reading would list ${heldLots + pagedLots} lots, ${lotsMax} at most`);
     }
+    const revs = readQueueRevsPart(o, asked, revsMode, heldRevs, revsMax);
+    const pagedRevs = revs.paged;
     if (
-      !(held + states.length + facts.length + conflicts.length + tombstones.length + pagedLots <= LOT_READING_ITEMS_MAX)
+      !(
+        held + states.length + facts.length + conflicts.length + tombstones.length + pagedLots + pagedRevs <=
+        LOT_READING_ITEMS_MAX
+      )
     ) {
       throw new TypeError(`the reading would take more than ${LOT_READING_ITEMS_MAX} entries`);
     }
@@ -2012,6 +2157,10 @@ export function readLotPullPage(
         lot_states_latest: latest,
         lots,
         lots_next: lotsNext,
+        lot_queue_revs: o.lot_queue_revs,
+        lot_queue_revs_next: revs.next,
+        lot_queue_revs_kind: revs.kind,
+        lot_queue_revs_high_water: revs.mark,
       },
     };
   } catch (error) {

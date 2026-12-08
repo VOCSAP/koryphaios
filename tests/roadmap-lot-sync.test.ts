@@ -32,7 +32,10 @@ import {
   LOT_LIST_PAGE,
   LOT_READING_LOTS_MAX,
   LOT_READING_PAGES_MAX,
+  LOT_READING_REVS_MAX,
+  LOT_REVS_PAGE,
   LOT_TOMBSTONE_PAGE,
+  mergeLotQueueRevs,
   readLotMutationReceipt,
   readLotPullPage,
   rebaseLotDeltas,
@@ -1829,6 +1832,10 @@ describe("lot fields of a pull page", () => {
         lot_states_latest: null,
         lots: [],
         lots_next: null,
+        lot_queue_revs: undefined,
+        lot_queue_revs_next: null,
+        lot_queue_revs_kind: "none",
+        lot_queue_revs_high_water: null,
       },
     });
   });
@@ -1978,12 +1985,12 @@ describe("lot fields of a pull page", () => {
     });
 
     test("a reading replaces a whole list, appends the pages of a paged one and keeps the cursor through a page with none", () => {
-      const whole: LotReading = { next: {}, states: [], lots: null, items: 0 };
+      const whole: LotReading = { next: {}, states: [], lots: null, revsMode: "unknown", revs: [], revCount: 0, items: 0 };
       takeLotPage(whole, read({ lots: [lot("a")] }));
       takeLotPage(whole, read({ lots: [lot("a"), lot("b")] }));
       expect([whole.lots, whole.items, whole.next.lots_after]).toEqual([[lot("a"), lot("b")], 8, undefined]);
 
-      const paged: LotReading = { next: {}, states: [], lots: null, items: 0 };
+      const paged: LotReading = { next: {}, states: [], lots: null, revsMode: "unknown", revs: [], revCount: 0, items: 0 };
       takeLotPage(paged, read({ lots: [lot("a"), lot("b")], lots_next: next("b") }));
       takeLotPage(paged, read({}));
       expect(paged.next.lots_after, "a page with no lots leaves the cursor where it was").toEqual(next("b"));
@@ -2055,7 +2062,7 @@ describe("lot fields of a pull page", () => {
   test("a reading counts the entries of its pages and takes no more than its bound", () => {
     const first = readLotPullPage(page(), asked, 0);
     if (!first.ok) throw new Error(first.error);
-    const reading: LotReading = { next: {}, states: [], lots: null, items: 0 };
+    const reading: LotReading = { next: {}, states: [], lots: null, revsMode: "unknown", revs: [], revCount: 0, items: 0 };
     takeLotPage(reading, first.page);
     takeLotPage(reading, first.page);
 
@@ -2063,6 +2070,9 @@ describe("lot fields of a pull page", () => {
       next: { lot_states_since: 7, lot_states_high_water: 9 },
       states: [...first.page.lot_states, ...first.page.lot_states],
       lots: null,
+      revsMode: "unknown",
+      revs: [],
+      revCount: 0,
       items: 8,
     });
     const after = (held: number) => readLotPullPage(page(), asked, held).ok;
@@ -2071,6 +2081,142 @@ describe("lot fields of a pull page", () => {
       false,
       false,
     ]);
+  });
+
+  describe("queue revisions of a page", () => {
+    const revs = (...ids: string[]) => ({ [PROJECT]: Object.fromEntries(ids.map((id, i) => [id, i + 1])) });
+    const next = (id: string): [string, string] => [PROJECT, id];
+    const read = (over: Record<string, unknown>, cursors: LotPullCursors = asked) => {
+      const result = readLotPullPage(page(over), cursors, 0);
+      if (!result.ok) throw new Error(result.error);
+      return result.page;
+    };
+    const fresh = (): LotReading => ({ next: {}, states: [], lots: null, revsMode: "unknown", revs: [], revCount: 0, items: 0 });
+
+    test("a list beside queue_revs is the whole list, and a list without it is a slice whose greatest entry the cursor names", () => {
+      expect(read({})).toMatchObject({ lot_queue_revs: undefined, lot_queue_revs_next: null, lot_queue_revs_kind: "none" });
+      expect(read({ lot_queue_revs: revs("a", "b"), queue_revs: {} })).toMatchObject({
+        lot_queue_revs: revs("a", "b"),
+        lot_queue_revs_next: null,
+        lot_queue_revs_kind: "whole",
+      });
+      expect(read({ lot_queue_revs: revs("a", "b"), lot_queue_revs_next: next("b") })).toMatchObject({
+        lot_queue_revs_next: next("b"),
+        lot_queue_revs_kind: "paged",
+      });
+      expect(read({ lot_queue_revs: {} }), "the first slice of an upstream with no state is empty and names no cursor").toMatchObject({
+        lot_queue_revs_next: null,
+        lot_queue_revs_kind: "paged",
+      });
+      expect(read({ lot_queue_revs_high_water: 6 }, { ...asked, lot_revs_high_water: 6 })).toMatchObject({
+        lot_queue_revs_high_water: 6,
+      });
+      expect(
+        read({ lot_queue_revs: { [PROJECT]: { b: 1, a: 2 } }, lot_queue_revs_next: next("b") }),
+        "an object keeps no order, so the greatest entry is the last one"
+      ).toMatchObject({ lot_queue_revs_next: next("b") });
+      expect(
+        read({ lot_queue_revs: revs("c", "d"), lot_queue_revs_next: next("d") }, { ...asked, lot_revs_after: next("b") })
+      ).toMatchObject({ lot_queue_revs_next: next("d") });
+    });
+
+    test.each<[string, Record<string, unknown>, Partial<LotPullCursors>]>([
+      ["a cursor without a list", { lot_queue_revs_next: next("a") }, {}],
+      ["a paged list that is no object", { lot_queue_revs: [], lot_queue_revs_next: next("a") }, {}],
+      ["a paged list with no entry", { lot_queue_revs: {}, lot_queue_revs_next: next("a") }, {}],
+      ["a paged project with no lot", { lot_queue_revs: { [PROJECT]: {} }, lot_queue_revs_next: next("a") }, {}],
+      ["a cursor that is no pair", { lot_queue_revs: revs("a"), lot_queue_revs_next: "a" }, {}],
+      ["a cursor that is not the greatest entry", { lot_queue_revs: revs("a", "b"), lot_queue_revs_next: next("a") }, {}],
+      ["a cursor of another project than the greatest entry", { lot_queue_revs: revs("a"), lot_queue_revs_next: ["github.com/test/other", "a"] }, {}],
+      ["an entry equal to the cursor asked", { lot_queue_revs: revs("b"), lot_queue_revs_next: next("b") }, { lot_revs_after: next("b") }],
+      ["an entry before the cursor asked", { lot_queue_revs: revs("a"), lot_queue_revs_next: next("a") }, { lot_revs_after: next("b") }],
+      ["a project key out of its grammar", { lot_queue_revs: { "Not A Key": { a: 1 } }, lot_queue_revs_next: ["Not A Key", "a"] }, {}],
+      ["a lot id out of its grammar", { lot_queue_revs: revs("not an id"), lot_queue_revs_next: next("not an id") }, {}],
+      ["a whole list beside a cursor", { lot_queue_revs: revs("a"), queue_revs: {}, lot_queue_revs_next: next("a") }, {}],
+      ["a slice of entries that names no cursor", { lot_queue_revs: revs("a") }, {}],
+      ["an empty slice past the cursor asked", { lot_queue_revs: {} }, { lot_revs_after: next("a") }],
+      ["a high-water mark that moved within the reading", { lot_queue_revs_high_water: 7 }, { lot_revs_high_water: 6 }],
+      ["a high-water mark that is no count", { lot_queue_revs_high_water: -1 }, {}],
+    ])("%s refuses the whole page", (_, over, cursors) => {
+      expect(readLotPullPage(page(over), { ...asked, ...cursors }, 0)).toMatchObject({ ok: false });
+    });
+
+    test("a reading keeps the way it first took the revisions: slices after a whole list and a whole list after slices are refused", () => {
+      const slice = { lot_queue_revs: revs("a"), lot_queue_revs_next: next("a") };
+      const whole = { lot_queue_revs: revs("a", "b"), queue_revs: {} };
+      const takes = (over: Record<string, unknown>, mode: LotReading["revsMode"]) =>
+        readLotPullPage(page(over), asked, 0, 0, undefined, 0, undefined, mode).ok;
+
+      expect([takes(slice, "unknown"), takes(slice, "paged"), takes(slice, "whole")]).toEqual([true, true, false]);
+      expect([takes(whole, "unknown"), takes(whole, "whole"), takes(whole, "paged")]).toEqual([true, true, false]);
+      expect([takes({}, "paged"), takes({}, "whole")], "a page with no revisions fits either").toEqual([true, true]);
+
+      const reading = fresh();
+      takeLotPage(reading, read(slice));
+      expect(reading.revsMode).toBe("paged");
+      takeLotPage(reading, read({}));
+      expect(reading.revsMode, "a page with none leaves the way as it was").toBe("paged");
+    });
+
+    test("a whole list is bounded as the revisions of a reading, alone since it replaces the one before", () => {
+      const max = 10;
+      const ids = (count: number) => Array.from({ length: count }, (_, i) => `lot-${String(i).padStart(3, "0")}`);
+      const takes = (count: number, heldRevs: number) =>
+        readLotPullPage(page({ lot_queue_revs: revs(...ids(count)), queue_revs: {} }), asked, 0, 0, undefined, heldRevs, max).ok;
+
+      expect([takes(max, 0), takes(max + 1, 0), takes(max, max)]).toEqual([true, false, true]);
+    });
+
+    test("a slice holds LOT_REVS_PAGE entries at most", () => {
+      const ids = (count: number) => Array.from({ length: count }, (_, i) => `lot-${String(i).padStart(7, "0")}`);
+      const holding = (count: number) =>
+        readLotPullPage(page({ lot_queue_revs: revs(...ids(count)), lot_queue_revs_next: next(ids(count).at(-1)!) }), asked, 0).ok;
+
+      expect([holding(LOT_REVS_PAGE), holding(LOT_REVS_PAGE + 1)]).toEqual([true, false]);
+    });
+
+    test("a reading lists no more revisions than its budget, a whole list adding nothing to it", () => {
+      const max = 10;
+      const read = (heldRevs: number) =>
+        readLotPullPage(page({ lot_queue_revs: revs("a", "b"), lot_queue_revs_next: next("b") }), asked, 0, 0, undefined, heldRevs, max);
+
+      expect(read(max - 2).ok).toBe(true);
+      expect(read(max - 1)).toEqual({ ok: false, error: expect.stringContaining(`${max + 1} queue revisions, ${max} at most`) });
+      expect(readLotPullPage(page({ lot_queue_revs: revs("a", "b"), queue_revs: {} }), asked, 0, 0, undefined, max, max).ok).toBe(true);
+      expect(LOT_READING_REVS_MAX / LOT_REVS_PAGE + 1).toBeLessThanOrEqual(LOT_READING_PAGES_MAX);
+    });
+
+    test("a reading replaces a whole list, appends the slices of a paged one and keeps the cursor through a page with none", () => {
+      const whole = fresh();
+      takeLotPage(whole, read({ lot_queue_revs: revs("a"), queue_revs: {} }));
+      takeLotPage(whole, read({ lot_queue_revs: revs("a", "b"), queue_revs: {} }));
+      expect([whole.revs, whole.revCount, whole.items, whole.next.lot_revs_after]).toEqual([[revs("a", "b")], 0, 8, undefined]);
+
+      const paged = fresh();
+      takeLotPage(paged, read({ lot_queue_revs: revs("a", "b"), lot_queue_revs_next: next("b"), lot_queue_revs_high_water: 9 }));
+      takeLotPage(paged, read({}));
+      expect(paged.next.lot_revs_after, "a page with no revisions leaves the cursor where it was").toEqual(next("b"));
+      expect(paged.next.lot_revs_high_water, "and the high-water mark").toBe(9);
+      takeLotPage(paged, read({ lot_queue_revs: revs("c"), lot_queue_revs_next: next("c") }));
+      expect([paged.revs, paged.revCount, paged.items, paged.next.lot_revs_after, paged.next.lot_revs_high_water]).toEqual([
+        [revs("a", "b"), revs("c")],
+        3,
+        15,
+        next("c"),
+        9,
+      ]);
+    });
+
+    test("the slices of a reading join into one list, a whole one stays as written and a lot listed twice is named", () => {
+      expect(mergeLotQueueRevs([])).toBeUndefined();
+      expect(mergeLotQueueRevs([revs("a")])).toEqual(revs("a"));
+      expect(mergeLotQueueRevs([revs("a", "b"), { [PROJECT]: { c: 3 }, "github.com/test/other": { a: 1 } }])).toEqual({
+        [PROJECT]: { a: 1, b: 2, c: 3 },
+        "github.com/test/other": { a: 1 },
+      });
+      expect(mergeLotQueueRevs([revs("a"), revs("a")])).toEqual(expect.stringContaining("listed twice"));
+      expect(Object.getPrototypeOf(mergeLotQueueRevs([revs("a"), revs("b")]))).toBeNull();
+    });
   });
 });
 
