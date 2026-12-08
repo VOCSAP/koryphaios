@@ -33,11 +33,12 @@ export function adoptedContentDate(carried: string | null, sameContent: boolean,
   return sameContent ? local : carried;
 }
 
-// `auth` and `public_key` are the fields the Deck's operator signature adds;
+// `auth` and `public_key` are the fields the Deck's operator signature adds, `route` the door it signs for;
 // `project_key` is ignored by a patch, and the Deck sends it on every upsert.
 const CHANGE_ORIGIN_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   "id",
   "project_key",
+  "route",
   "by",
   "status",
   "locked",

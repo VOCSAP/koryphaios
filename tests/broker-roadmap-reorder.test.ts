@@ -23,14 +23,14 @@ async function upsert(fields: Record<string, unknown>) {
   // Card 39c40571 layer 2: by:'deck' carries an operator signature now.
   return post<{ item: RoadmapItem } | { error: string }>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: KEY, ...fields })
+    deckAuthored({ project_key: KEY, ...fields }, "/roadmap/upsert")
   );
 }
 
 async function reorder(fields: Record<string, unknown>) {
   return post<{ items: RoadmapItem[] } | { error: string }>(
     `${broker.url}/roadmap/reorder`,
-    deckAuthored({ project_key: KEY, ...fields })
+    deckAuthored({ project_key: KEY, ...fields }, "/roadmap/reorder")
   );
 }
 
@@ -615,7 +615,7 @@ test("a card created done with a rank is stored unranked, and a ranked card crea
 test("archiving a ranked card drops its rank, so the active set reorders without it", async () => {
   const kept = await create("wf archive kept", { queue: 1 });
   const archived = await create("wf archive gone", { queue: 2 });
-  const res = await post<{ item: RoadmapItem }>(`${broker.url}/roadmap/archive`, deckAuthored({ id: archived.id }));
+  const res = await post<{ item: RoadmapItem }>(`${broker.url}/roadmap/archive`, deckAuthored({ id: archived.id }, "/roadmap/archive"));
   expect(res.status).toBe(200);
   expect(res.body.item.status).toBe("archived");
   expect(res.body.item.queue, "an archived card holds no rank").toBeNull();

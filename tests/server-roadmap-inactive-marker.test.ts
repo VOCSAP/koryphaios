@@ -152,7 +152,7 @@ test.skipIf(NO_MEASURABLE_GENERATION)("inactive marker is discriminant across MC
   // `id` alone -- the patch path never reads `project_key` once `id` is set.
   const parked = await post<ItemRes>(
     `${h.b.url}/roadmap/upsert`,
-    deckAuthored({ id: idTargetFull, inactive: true })
+    deckAuthored({ id: idTargetFull, inactive: true }, "/roadmap/upsert")
   );
   expect(parked.status).toBe(200);
   expect(parked.body.item.inactive).toBe(true);

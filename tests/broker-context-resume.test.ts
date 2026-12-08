@@ -99,7 +99,7 @@ test("a cleared context resume delivers only before acknowledgement", async () =
     target_peer_id: registered.body.peer_id,
     deposit_id: deposited.body.deposit_id,
     action: "reserve",
-  }));
+  }, "/context/transaction"));
   const released = await post(`${broker.url}/context/transaction`, deckAuthored({
     group_id: groupIdValue,
     group_secret_hash: groupSecretHash,
@@ -108,7 +108,7 @@ test("a cleared context resume delivers only before acknowledgement", async () =
     action: "release",
     attempt_id: reserved.body.attempt_id,
     cleared: true,
-  }));
+  }, "/context/transaction"));
   expect(released).toMatchObject({ status: 200, body: { state: "resuming", resume_delivery: "pending" } });
 
   const first = await openAuthenticated(registered.body.instance_token);

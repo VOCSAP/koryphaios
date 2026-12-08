@@ -111,7 +111,7 @@ test("import of a locked card is skipped even when `by` is 'deck' (no exemption 
   // be real -- an unsigned 401 would make it pass for the wrong reason.
   const res = await post<ImportRes>(
     `${broker.url}/roadmap/import`,
-    deckAuthored({ project_key: PK, items: [importItem(card)] })
+    deckAuthored({ project_key: PK, items: [importItem(card)] }, "/roadmap/import")
   );
   expect(res.status).toBe(200);
   expect(res.body.imported).toBe(0);
@@ -835,7 +835,7 @@ test("an import skips a card of a lot under execution, force and a re-keying pro
 
   const same = await post<ImportRes>(
     `${broker.url}/roadmap/import`,
-    deckAuthored({ project_key: PK, force: true, items })
+    deckAuthored({ project_key: PK, force: true, items }, "/roadmap/import")
   );
   const rekeyed = await post<ImportRes>(`${broker.url}/roadmap/import`, {
     project_key: "github.com/vocsap/import-elsewhere",
@@ -1218,7 +1218,7 @@ test("two lots, one of them closed, come back from an export into an empty broke
   const pk = freshProject();
   const open = await createNamedLot(broker, pk, "open", [{ title: "w1" }, { title: "w2" }, { title: "w3" }]);
   const shut = await createNamedLot(broker, pk, "shut", [{ title: "s1", status: "done" }]);
-  await post(`${broker.url}/roadmap/upsert`, deckAuthored({ project_key: pk, title: "loose", queue: 2 }));
+  await post(`${broker.url}/roadmap/upsert`, deckAuthored({ project_key: pk, title: "loose", queue: 2 }, "/roadmap/upsert"));
   open.ids.forEach((id, i) => onDb((db) => db.run("UPDATE roadmap_items SET queue = ? WHERE id = ?", [[1, 1, 2][i]!, id])));
   onDb((db) => db.run("UPDATE roadmap_lots SET closed_at = ?, color = NULL WHERE id = ?", ["2026-02-01T00:00:00.000Z", shut.lotId]));
   // An old date, so that a restore stamping its own would differ whatever the clock reads.

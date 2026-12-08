@@ -370,7 +370,7 @@ test("a context resume is framed to MCP, acknowledged after notification, and ab
     target_peer_id: deposited.body.owner_peer_id,
     deposit_id: deposited.body.deposit_id,
     action: "reserve",
-  }));
+  }, "/context/transaction"));
   const released = await post(`${broker.url}/context/transaction`, deckAuthored({
     group_id: groupIdValue,
     group_secret_hash: groupSecretHash,
@@ -379,7 +379,7 @@ test("a context resume is framed to MCP, acknowledged after notification, and ab
     action: "release",
     attempt_id: reserved.body.attempt_id,
     cleared: true,
-  }));
+  }, "/context/transaction"));
   if (released.status !== 200) throw new Error(`release refused: ${JSON.stringify(released.body)}`);
 
   const notification = await session.readNotification();

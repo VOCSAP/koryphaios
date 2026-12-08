@@ -194,7 +194,7 @@ test("archive hides the item from default lists; restore via status patch", asyn
   // Card 39c40571 layer 2: an operator-authored write is signed.
   const arch = await post<UpsertRes>(
     `${broker.url}/roadmap/archive`,
-    deckAuthored({ id: item.id })
+    deckAuthored({ id: item.id }, "/roadmap/archive")
   );
   expect(arch.status).toBe(200);
   expect(arch.body.item.status).toBe("archived");
@@ -218,7 +218,7 @@ test("archive hides the item from default lists; restore via status patch", asyn
   // Restore: any non-archived status clears the soft delete.
   const restored = await post<UpsertRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ id: item.id, status: "planned" })
+    deckAuthored({ id: item.id, status: "planned" }, "/roadmap/upsert")
   );
   expect(restored.body.item.status).toBe("planned");
   expect(restored.body.item.deleted_at).toBeNull();
@@ -231,7 +231,7 @@ test("archive hides the item from default lists; restore via status patch", asyn
 
 test("export/import round-trips items with ids, statuses and timestamps intact", async () => {
   const item = await add({ title: "Survives migration", kind: "debt", tags: ["migration"] });
-  await post(`${broker.url}/roadmap/archive`, deckAuthored({ id: item.id }));
+  await post(`${broker.url}/roadmap/archive`, deckAuthored({ id: item.id }, "/roadmap/archive"));
 
   const exportRes = await fetch(
     `${broker.url}/roadmap/export?project_key=${encodeURIComponent(PK)}`
@@ -614,7 +614,7 @@ test("archiving and reopening a card date it, inactive toggling too", async () =
   const reopened = await patchAs(item.id, { status: "idea" });
   expect(reopened.body.item.content_updated_at).not.toBe(LONG_AGO);
   setStoredContentDate(item.id, LONG_AGO);
-  const toggled = await post<UpsertRes>(`${broker.url}/roadmap/upsert`, deckAuthored({ id: item.id, inactive: true }));
+  const toggled = await post<UpsertRes>(`${broker.url}/roadmap/upsert`, deckAuthored({ id: item.id, inactive: true }, "/roadmap/upsert"));
   expect(toggled.status).toBe(200);
   expect(toggled.body.item.content_updated_at).not.toBe(LONG_AGO);
 });
@@ -640,7 +640,7 @@ test("attribution, queue and lock-only writes leave the date alone", async () =>
   expect(byOther.body.item.updated_by).toBe("another-author");
   expect(byOther.body.item.content_updated_at, "attribution only").toBe(LONG_AGO);
 
-  const signed = await post<UpsertRes>(`${broker.url}/roadmap/upsert`, deckAuthored({ id: item.id }));
+  const signed = await post<UpsertRes>(`${broker.url}/roadmap/upsert`, deckAuthored({ id: item.id }, "/roadmap/upsert"));
   expect(signed.body.item.operator_id).toBeTruthy();
   expect(signed.body.item.content_updated_at, "an operator signature alone").toBe(LONG_AGO);
 
@@ -683,7 +683,7 @@ test("the idle-lock watcher's marked release moves status without dating the car
   const item = await lockedInProgress();
   const res = await post<UpsertRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ id: item.id, project_key: PK, ...WATCHER_RELEASE })
+    deckAuthored({ id: item.id, project_key: PK, ...WATCHER_RELEASE }, "/roadmap/upsert")
   );
   expect(res.status).toBe(200);
   expect(res.body.item.status).toBe("planned");
@@ -695,7 +695,7 @@ test("the operator's stop, the same release without the marker, dates the card",
   const item = await lockedInProgress();
   const res = await post<UpsertRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ id: item.id, project_key: PK, status: "planned", locked: false })
+    deckAuthored({ id: item.id, project_key: PK, status: "planned", locked: false }, "/roadmap/upsert")
   );
   expect(res.status).toBe(200);
   expect(res.body.item.status).toBe("planned");
@@ -706,13 +706,13 @@ test("the marker is refused, never silently honoured, outside the strict signed 
   const item = await lockedInProgress();
   const attempts: [string, Record<string, unknown>][] = [
     ["an unsigned write", { id: item.id, by: "test-peer", ...WATCHER_RELEASE }],
-    ["a title change", deckAuthored({ id: item.id, title: "sneaky", ...WATCHER_RELEASE })],
-    ["a context change", deckAuthored({ id: item.id, context: "sneaky", ...WATCHER_RELEASE })],
-    ["a priority change", deckAuthored({ id: item.id, priority: "must", ...WATCHER_RELEASE })],
-    ["a status other than planned", deckAuthored({ id: item.id, ...WATCHER_RELEASE, status: "done" })],
-    ["no status", deckAuthored({ id: item.id, locked: false, change_origin: "idle_lock_sweep" })],
-    ["a create", deckAuthored({ project_key: PK, title: "new", ...WATCHER_RELEASE })],
-    ["an unknown origin", deckAuthored({ id: item.id, ...WATCHER_RELEASE, change_origin: "anything" })],
+    ["a title change", deckAuthored({ id: item.id, title: "sneaky", ...WATCHER_RELEASE }, "/roadmap/upsert")],
+    ["a context change", deckAuthored({ id: item.id, context: "sneaky", ...WATCHER_RELEASE }, "/roadmap/upsert")],
+    ["a priority change", deckAuthored({ id: item.id, priority: "must", ...WATCHER_RELEASE }, "/roadmap/upsert")],
+    ["a status other than planned", deckAuthored({ id: item.id, ...WATCHER_RELEASE, status: "done" }, "/roadmap/upsert")],
+    ["no status", deckAuthored({ id: item.id, locked: false, change_origin: "idle_lock_sweep" }, "/roadmap/upsert")],
+    ["a create", deckAuthored({ project_key: PK, title: "new", ...WATCHER_RELEASE }, "/roadmap/upsert")],
+    ["an unknown origin", deckAuthored({ id: item.id, ...WATCHER_RELEASE, change_origin: "anything" }, "/roadmap/upsert")],
   ];
   for (const [what, body] of attempts) {
     const res = await post<ErrRes>(`${broker.url}/roadmap/upsert`, body);
@@ -730,7 +730,7 @@ test("the marker never reopens a card that is not locked and in_progress", async
     const item = await datedLongAgo({ status });
     const res = await post<ErrRes>(
       `${broker.url}/roadmap/upsert`,
-      deckAuthored({ id: item.id, project_key: PK, ...WATCHER_RELEASE })
+      deckAuthored({ id: item.id, project_key: PK, ...WATCHER_RELEASE }, "/roadmap/upsert")
     );
     expect(res.status, `a marked release of a ${status} card`).toBe(400);
     expect(res.body.error).toContain("locked in_progress");
@@ -744,7 +744,7 @@ test("the marker never reopens a card that is not locked and in_progress", async
   setStoredContentDate(archived.id, LONG_AGO);
   const refused = await post<ErrRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ id: archived.id, project_key: PK, ...WATCHER_RELEASE })
+    deckAuthored({ id: archived.id, project_key: PK, ...WATCHER_RELEASE }, "/roadmap/upsert")
   );
   expect(refused.status, "a stale snapshot cannot reopen an archived card").toBe(400);
   expect(storedContentDate(archived.id)).toBe(LONG_AGO);

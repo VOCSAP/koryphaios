@@ -1021,7 +1021,7 @@ test("both sides editing one card yields a conflict the operator resolves three 
   // 'remote': the upstream content is adopted, locally and definitively.
   const remoteChoice = await post<{ item: RoadmapItem }>(
     `${replica.url}/roadmap/sync/resolve`,
-    deckAuthored({ id: cards[0]!.id, choice: "remote" })
+    deckAuthored({ id: cards[0]!.id, choice: "remote" }, "/roadmap/sync/resolve")
   );
   expect(remoteChoice.status).toBe(200);
   expect(remoteChoice.body.item.description).toBe("the upstream's version");
@@ -1043,7 +1043,7 @@ test("both sides editing one card yields a conflict the operator resolves three 
   // 'local': the replica's content is kept and pushed on the next pass.
   const localChoice = await post<{ item: RoadmapItem }>(
     `${replica.url}/roadmap/sync/resolve`,
-    deckAuthored({ id: cards[1]!.id, choice: "local" })
+    deckAuthored({ id: cards[1]!.id, choice: "local" }, "/roadmap/sync/resolve")
   );
   expect(localChoice.status).toBe(200);
   expect(localChoice.body.item.description).toBe("the replica's version");
@@ -1058,7 +1058,7 @@ test("both sides editing one card yields a conflict the operator resolves three 
   // 'merge_reopen': field by field, then the card comes back open.
   const merged = await post<{ item: RoadmapItem }>(
     `${replica.url}/roadmap/sync/resolve`,
-    deckAuthored({ id: cards[2]!.id, choice: "merge_reopen" })
+    deckAuthored({ id: cards[2]!.id, choice: "merge_reopen" }, "/roadmap/sync/resolve")
   );
   expect(merged.status).toBe(200);
   expect([
@@ -1248,7 +1248,7 @@ test("a card work-locked upstream refuses the replica's push and lands in the op
   // happens at push time, not in the dialog.
   const resolved = await post<{ item: RoadmapItem }>(
     `${replica.url}/roadmap/sync/resolve`,
-    deckAuthored({ id: held.id, choice: "local" })
+    deckAuthored({ id: held.id, choice: "local" }, "/roadmap/sync/resolve")
   );
   expect(resolved.status).toBe(200);
   const again = await pollUntil("the lock still refuses the kept local version", 20_000, async () => {
@@ -1783,7 +1783,7 @@ test("an author relayed through the upstream comes back stripped of the relay th
   // their own writes credited to a machine.
   const card = await createOn(
     replica,
-    deckAuthored({ project_key: PK, title: "signed by the operator", description: "operator work" })
+    deckAuthored({ project_key: PK, title: "signed by the operator", description: "operator work" }, "/roadmap/upsert")
   );
   const relayed = await waitForItem(
     "the signed card reaches the upstream",
@@ -1857,7 +1857,7 @@ test("an import on the replica is a local edit like any other: counted as pendin
           status: card.status,
         },
       ],
-    })
+    }, "/roadmap/import")
   );
   expect([imported.status, imported.body.imported]).toEqual([200, 1]);
   const afterImport = await syncStatus();
@@ -1898,7 +1898,7 @@ test("an import on the replica is a local edit like any other: counted as pendin
           status: card.status,
         },
       ],
-    })
+    }, "/roadmap/import")
   );
   expect(reimported.status).toBe(200);
   expect([
@@ -2047,7 +2047,7 @@ test("a claim the upstream refuses because the card is inactive is not read as c
   expect([taken.locked, taken.lock_scope]).toEqual([true, "local"]);
   const setAside = await post<UpsertRes>(
     `${upstream.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, id: card.id, inactive: true })
+    deckAuthored({ project_key: PK, id: card.id, inactive: true }, "/roadmap/upsert")
   );
   expect(setAside.body.item.inactive).toBe(true);
 
@@ -2105,7 +2105,7 @@ test("an arbitration carries no credential and no operator proof, on either side
   });
   await post<UpsertRes>(
     `${replica.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, id: card.id, description: "the replica's version" })
+    deckAuthored({ project_key: PK, id: card.id, description: "the replica's version" }, "/roadmap/upsert")
   );
   await createOn(upstream, { id: card.id, by: "agent-upstream", description: "the upstream's version" });
   await goOnline();
@@ -2182,7 +2182,7 @@ test("an arbitration carries no credential and no operator proof, on either side
   ]);
   const resolved = await post<{ item: RoadmapItem }>(
     `${replica.url}/roadmap/sync/resolve`,
-    deckAuthored({ id: card.id, choice: "local" })
+    deckAuthored({ id: card.id, choice: "local" }, "/roadmap/sync/resolve")
   );
   expect(resolved.status).toBe(200);
   expect(
@@ -2613,7 +2613,7 @@ test("resolving 'remote' onto an upstream row parked by a refused push is refuse
 
     const refused = await post<{ error?: string }>(
       `${replica.url}/roadmap/sync/resolve`,
-      deckAuthored({ id: card.id, choice: "remote" })
+      deckAuthored({ id: card.id, choice: "remote" }, "/roadmap/sync/resolve")
     );
     expect(refused.status).toBe(409);
     expect(refused.body.error).toContain("title exceeds");
@@ -2621,7 +2621,7 @@ test("resolving 'remote' onto an upstream row parked by a refused push is refuse
 
     const kept = await post<{ item: RoadmapItem }>(
       `${replica.url}/roadmap/sync/resolve`,
-      deckAuthored({ id: card.id, choice: "local" })
+      deckAuthored({ id: card.id, choice: "local" }, "/roadmap/sync/resolve")
     );
     expect(kept.status, "'local' still resolves: it writes nothing from the parked row").toBe(200);
   } finally {
@@ -2992,7 +2992,7 @@ test("a conflict resolved remote, local or merged keeps the date of the side who
   });
 
   const resolve = (id: string, choice: string) =>
-    post<{ item: RoadmapItem }>(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id, choice }));
+    post<{ item: RoadmapItem }>(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id, choice }, "/roadmap/sync/resolve"));
 
   const remoteChoice = await resolve(cards[0]!.id, "remote");
   expect(remoteChoice.body.item.content_updated_at, "'remote' keeps the remote date").toBe(remoteSide[0]!.content_updated_at);
@@ -3240,7 +3240,7 @@ test("a merge equal to one side keeps that side's date, whatever it is, includin
   });
 
   const merge = (id: string) =>
-    post<{ item: RoadmapItem }>(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id, choice: "merge_reopen" }));
+    post<{ item: RoadmapItem }>(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id, choice: "merge_reopen" }, "/roadmap/sync/resolve"));
 
   const equalRemote = (await merge(cards[0]!.id)).body.item;
   expect(equalRemote.rationale).toBe("upstream extra");
@@ -4482,7 +4482,7 @@ for (const [closed, closedAs] of [
     expect((await refusedMutationIds()).filter((id) => !refusedBefore.includes(id)), "no mutation was refused").toEqual([]);
     const ranks = (await ranksOf(upstream, [a, b, c])).map((rank) => rank ?? null);
     expect(ranks, "the rest of the gesture applied; an archived card is not listed").toEqual([2, 1, null]);
-    expect((await post(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id: c.id, choice: "remote" }))).status).toBe(200);
+    expect((await post(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id: c.id, choice: "remote" }, "/roadmap/sync/resolve"))).status).toBe(200);
   }, 120_000);
 }
 
@@ -4505,7 +4505,7 @@ test("a reorder made while a card is in conflict with a closed upstream row does
   await journalEmpties();
   expect((await refusedMutationIds()).filter((id) => !refusedBefore.includes(id)), "no mutation was refused").toEqual([]);
   expect(await ranksOf(upstream, [a, b, c]), "the rest of the gesture applied").toEqual([2, 1, null]);
-  expect((await post(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id: c.id, choice: "remote" }))).status).toBe(200);
+  expect((await post(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id: c.id, choice: "remote" }, "/roadmap/sync/resolve"))).status).toBe(200);
 }, 120_000);
 
 test("resolving a conflict in favour of the upstream, which closed the card, takes it out of the unsent entry that names it", async () => {
@@ -4513,7 +4513,7 @@ test("resolving a conflict in favour of the upstream, which closed the card, tak
   const refusedBefore = await refusedMutationIds();
   try {
     expect(JSON.stringify(journaledOps()), "the unsent entry names the card").toContain(c.id);
-    expect((await post(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id: c.id, choice: "remote" }))).status).toBe(200);
+    expect((await post(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id: c.id, choice: "remote" }, "/roadmap/sync/resolve"))).status).toBe(200);
     expect(JSON.stringify(journaledOps()), "no operation names the card the operator gave to the upstream").not.toContain(c.id);
   } finally {
     pullQueueRevsOverride = undefined;
@@ -4554,7 +4554,7 @@ test("a new rank on a card in conflict that the upstream closed is refused here,
   await journalEmpties();
   expect((await refusedMutationIds()).filter((id) => !refusedBefore.includes(id)), "no mutation was refused").toEqual([]);
   expect(await ranksOf(upstream, [a, b, c]), "the healthy move applied").toEqual([1, 1, null]);
-  expect((await post(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id: c.id, choice: "remote" }))).status).toBe(200);
+  expect((await post(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id: c.id, choice: "remote" }, "/roadmap/sync/resolve"))).status).toBe(200);
 }, 120_000);
 
 test("a card done here and reopened with a rank is judged on its new status, and the rank is accepted", async () => {
@@ -4615,7 +4615,7 @@ test("an entry not sent yet that names a card closed upstream during a conflict 
     true,
     null,
   ]);
-  expect((await post(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id: c.id, choice: "remote" }))).status).toBe(200);
+  expect((await post(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id: c.id, choice: "remote" }, "/roadmap/sync/resolve"))).status).toBe(200);
 }, 120_000);
 
 function sentEntryCount(): number {
@@ -5169,7 +5169,7 @@ test("a lot change made upstream reaches the replica whatever the lock state of 
   await waitPasses(2);
 
   await goOffline();
-  await post(`${upstream.url}/roadmap/upsert`, deckAuthored({ id: released.id, status: "planned" }));
+  await post(`${upstream.url}/roadmap/upsert`, deckAuthored({ id: released.id, status: "planned" }, "/roadmap/upsert"));
   await moveUpstream([free.id, heldUpstream.id, released.id, heldHere.id], lot);
   const unseen = await createOn(upstream, { by: "agent-upstream", title: "born in a lot while the replica is away", queue: 1 });
   await moveUpstream([unseen.id], lot);
@@ -6728,7 +6728,7 @@ async function archiveOn(broker: TestBroker, id: string, by: string): Promise<vo
 async function takeUpstream(cards: RoadmapItem[]): Promise<void> {
   const parked = await conflictIds();
   for (const card of cards.filter((c) => parked.includes(c.id))) {
-    expect((await post(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id: card.id, choice: "remote" }))).status).toBe(200);
+    expect((await post(`${replica.url}/roadmap/sync/resolve`, deckAuthored({ id: card.id, choice: "remote" }, "/roadmap/sync/resolve"))).status).toBe(200);
   }
 }
 

@@ -28,7 +28,7 @@ async function listAll(): Promise<RoadmapItem[]> {
 test("upsert-create: a deck-signed create stamps operator_id with the signer's digest", async () => {
   const res = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "create cell" })
+    deckAuthored({ project_key: PK, title: "create cell" }, "/roadmap/upsert")
   );
   expect(res.status).toBe(200);
   expect(res.body.item.operator_id).toBe(FIXTURE_OPERATOR_ID);
@@ -57,7 +57,7 @@ test("upsert-patch: a deck-signed patch stamps operator_id on a row that had non
 
   const patched = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, id, title: "renamed by signed patch" })
+    deckAuthored({ project_key: PK, id, title: "renamed by signed patch" }, "/roadmap/upsert")
   );
   expect(patched.status).toBe(200);
   expect(patched.body.item.operator_id).toBe(FIXTURE_OPERATOR_ID);
@@ -66,7 +66,7 @@ test("upsert-patch: a deck-signed patch stamps operator_id on a row that had non
 test("upsert-patch: an unsigned patch preserves the previously signed operator_id (COALESCE)", async () => {
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "patch cell" })
+    deckAuthored({ project_key: PK, title: "patch cell" }, "/roadmap/upsert")
   );
   const id = created.body.item.id;
   expect(created.body.item.operator_id).toBe(FIXTURE_OPERATOR_ID);
@@ -95,7 +95,7 @@ test("archive: a deck-signed archive stamps operator_id on a row that had none",
 
   const archived = await post<ItemRes>(
     `${broker.url}/roadmap/archive`,
-    deckAuthored({ id })
+    deckAuthored({ id }, "/roadmap/archive")
   );
   expect(archived.status).toBe(200);
   expect(archived.body.item.operator_id).toBe(FIXTURE_OPERATOR_ID);
@@ -104,7 +104,7 @@ test("archive: a deck-signed archive stamps operator_id on a row that had none",
 test("archive: an unsigned archive preserves the previously signed operator_id", async () => {
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "archive cell" })
+    deckAuthored({ project_key: PK, title: "archive cell" }, "/roadmap/upsert")
   );
   const id = created.body.item.id;
 
@@ -130,7 +130,7 @@ test("context-append: a deck-signed append stamps operator_id on a card that had
 
   const appended = await post<ItemRes>(
     `${broker.url}/roadmap/append-context`,
-    deckAuthored({ project_key: PK, id, text: "signed note" })
+    deckAuthored({ project_key: PK, id, text: "signed note" }, "/roadmap/append-context")
   );
   expect(appended.status).toBe(200);
   expect(appended.body.item.context).toContain("signed note");
@@ -142,7 +142,7 @@ test("context-append: a deck-signed append stamps operator_id on a card that had
 test("import: an unsigned import preserves the existing signed operator_id", async () => {
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "import preserve cell" })
+    deckAuthored({ project_key: PK, title: "import preserve cell" }, "/roadmap/upsert")
   );
   const card = created.body.item;
   expect(card.operator_id).toBe(FIXTURE_OPERATOR_ID);
@@ -173,7 +173,7 @@ test("import: a deck-signed import stamps operator_id on a brand-new row", async
     deckAuthored({
       project_key: PK,
       items: [{ id: newId, kind: "feature", title: "signed import new row" }],
-    })
+    }, "/roadmap/import")
   );
   expect(res.status).toBe(200);
   expect(res.body.imported).toBe(1);
@@ -197,14 +197,14 @@ test("import: a deck-signed import stamps operator_id on a brand-new row", async
 test("reorder: rewriting the queue does not erase a previously signed operator_id (reorder itself never stamps one)", async () => {
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "reorder cell" })
+    deckAuthored({ project_key: PK, title: "reorder cell" }, "/roadmap/upsert")
   );
   const id = created.body.item.id;
   expect(created.body.item.operator_id).toBe(FIXTURE_OPERATOR_ID);
 
   const reordered = await post<ItemsRes>(
     `${broker.url}/roadmap/reorder`,
-    deckAuthored({ project_key: PK, ids: [id], waves: [[id]] })
+    deckAuthored({ project_key: PK, ids: [id], waves: [[id]] }, "/roadmap/reorder")
   );
   expect(reordered.status).toBe(200);
   const after = reordered.body.items.find((i) => i.id === id)!;

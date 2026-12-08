@@ -78,7 +78,7 @@ async function patch(
   // Any layer-2 refusal case must post its body directly, as
   // broker-roadmap-author-auth.test.ts does.
   const body =
-    by === "deck" ? deckAuthored({ id, ...fields }) : { id, by, ...fields };
+    by === "deck" ? deckAuthored({ id, ...fields }, "/roadmap/upsert") : { id, by, ...fields };
   const res = await post<UpsertRes & { error?: string }>(`${broker.url}/roadmap/upsert`, body);
   return { status: res.status, item: res.body.item, error: res.body.error };
 }
@@ -446,6 +446,7 @@ test("TTL sweep clears operator_id alongside locked_by, but only after a signed 
     const credential = FIXTURE_OPERATOR;
     const operatorId = FIXTURE_OPERATOR_ID;
     const body = {
+      route: "/roadmap/upsert",
       project_key: PK,
       title: "stale-signed",
       status: "in_progress",
@@ -669,6 +670,7 @@ test("card e344fa79: rowToRoadmapItem's response covers every roadmap_items colu
   const credential = FIXTURE_OPERATOR;
   const operatorId = FIXTURE_OPERATOR_ID;
   const createBody = {
+    route: "/roadmap/upsert",
     project_key: PK,
     title: "pick-list coverage probe",
     by: "deck",
@@ -1168,6 +1170,7 @@ test("force:true by a signed operator bypasses the lock guard on a card locked i
   const credential = FIXTURE_OPERATOR;
   const operatorId = FIXTURE_OPERATOR_ID;
   const body = {
+    route: "/roadmap/upsert",
     id: item.body.item.id,
     by: "operator",
     status: "planned",
@@ -1198,6 +1201,7 @@ test("release:true by a signed operator across groups is refused with the operat
 
   const credential = FIXTURE_OPERATOR;
   const body = {
+    route: "/roadmap/upsert",
     id: item.body.item.id,
     by: "operator",
     status: "planned",
@@ -1332,6 +1336,7 @@ test("release:true by a signed operator on a no-group lock names force:true as t
 
   const credential = FIXTURE_OPERATOR;
   const releaseBody = {
+    route: "/roadmap/upsert",
     id: item.id,
     by: "operator",
     status: "planned",
@@ -1348,6 +1353,7 @@ test("release:true by a signed operator on a no-group lock names force:true as t
   );
 
   const forceBody = {
+    route: "/roadmap/upsert",
     id: item.id,
     by: "operator",
     status: "planned",
@@ -1596,6 +1602,7 @@ test("card e344fa79, review round 3 (ROUTE-LEVEL): the Deck's ORDINARY signed wr
   const credential = FIXTURE_OPERATOR;
   const operatorId = FIXTURE_OPERATOR_ID;
   const ordinaryBody = {
+    route: "/roadmap/upsert",
     id: item.body.item.id,
     by: "deck",
     context: "an unrelated edit, saved by the Deck while the card stays locked",
@@ -1994,8 +2001,8 @@ describe("a card of a named lot under execution", () => {
     return lot;
   };
 
-  const byOtherOperator = (payload: Record<string, unknown>) => {
-    const body = { ...payload, by: "deck", public_key: OTHER_OPERATOR.publicKey };
+  const byOtherOperator = (payload: Record<string, unknown>, route: string) => {
+    const body = { route, ...payload, by: "deck", public_key: OTHER_OPERATOR.publicKey };
     const operator_id = deriveOperatorId(OTHER_OPERATOR.publicKey);
     return { ...body, auth: buildAuthProof(OTHER_OPERATOR.privateKey, body, { kind: "operator", operator_id }) };
   };
@@ -2027,7 +2034,7 @@ describe("a card of a named lot under execution", () => {
     expect(claimed.body.error).toStartWith("lot_execution_not_started:");
     const deck = await post<{ error?: string }>(
       `${broker.url}/roadmap/upsert`,
-      deckAuthored({ id: lot.ids[0]!, status: "in_progress", run_ref: run.run, group_id: group.id })
+      deckAuthored({ id: lot.ids[0]!, status: "in_progress", run_ref: run.run, group_id: group.id }, "/roadmap/upsert")
     );
     expect(deck.status, JSON.stringify(deck.body)).toBe(409);
     expect(lotExecutionRow(broker, lot)).toBeNull();
@@ -2071,7 +2078,7 @@ describe("a card of a named lot under execution", () => {
     // The Deck editor resends the stored status with every save.
     const edited = await post(
       `${broker.url}/roadmap/upsert`,
-      deckAuthored({ id: lot.ids[0]!, status: "in_progress", title: "retitled by the operator" })
+      deckAuthored({ id: lot.ids[0]!, status: "in_progress", title: "retitled by the operator" }, "/roadmap/upsert")
     );
     expect(edited.status, JSON.stringify(edited.body)).toBe(200);
   });
@@ -2135,15 +2142,15 @@ describe("a card of a named lot under execution", () => {
     expect(refused.body.error).toStartWith("lot_execution_held:");
 
     for (const route of ["/roadmap/lock-park", "/roadmap/lock-release"]) {
-      const foreign = await post<Record<string, string[]>>(`${broker.url}${route}`, byOtherOperator(peers));
+      const foreign = await post<Record<string, string[]>>(`${broker.url}${route}`, byOtherOperator(peers, route));
       expect([route, foreign.status, foreign.body.failed]).toEqual([route, 200, [controller.peer_id]]);
     }
-    const parked = await post<{ parked: string[] }>(`${broker.url}/roadmap/lock-park`, deckAuthored(peers));
+    const parked = await post<{ parked: string[] }>(`${broker.url}/roadmap/lock-park`, deckAuthored(peers, "/roadmap/lock-park"));
     expect(parked.body.parked).toEqual([controller.peer_id]);
-    const released = await post<{ released: string[] }>(`${broker.url}/roadmap/lock-release`, deckAuthored(peers));
+    const released = await post<{ released: string[] }>(`${broker.url}/roadmap/lock-release`, deckAuthored(peers, "/roadmap/lock-release"));
     expect(released.body.released).toEqual([controller.peer_id]);
 
-    const byOperator = await post(`${broker.url}/roadmap/archive`, deckAuthored({ id: lot.ids[0]! }));
+    const byOperator = await post(`${broker.url}/roadmap/archive`, deckAuthored({ id: lot.ids[0]! }, "/roadmap/archive"));
     expect(byOperator.status, JSON.stringify(byOperator.body)).toBe(200);
   });
 

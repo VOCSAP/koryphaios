@@ -27,6 +27,7 @@ import {
   type NamedLot,
   type RunCredential,
 } from "./_helper.ts";
+import ts from "typescript6";
 import * as sharedTypes from "../shared/types.ts";
 import type { RegisterResponse, RoadmapItem } from "../shared/types.ts";
 import { createPrivateKey, sign } from "node:crypto";
@@ -296,7 +297,7 @@ function signedStatusOf(entry: { signedStatus?: number }): number {
  * itself; hasAliasOfResolveRoadmapAuthor covers that separately.
  */
 function discoverRoadmapAuthorRoutes(source: string): string[] {
-  const matches = [...source.matchAll(/resolveRoadmapAuthor\(\s*[^,]+\s*,\s*['"]([^'"]+)['"]\s*\)/g)];
+  const matches = [...source.matchAll(/resolveRoadmapAuthor\(\s*[^,]+\s*,\s*['"]([^'"]+)['"]\s*(?:,\s*[^)]*)?\)/g)];
   return matches.map((m) => m[1]).sort();
 }
 
@@ -311,9 +312,10 @@ function hasAliasOfResolveRoadmapAuthor(source: string): boolean {
 
 function signedBody(
   payload: Record<string, unknown>,
-  cred: { privateKey: string; publicKey: string }
+  cred: { privateKey: string; publicKey: string },
+  route?: string
 ): Record<string, unknown> {
-  const body = { ...payload, by: "deck", public_key: cred.publicKey };
+  const body = { ...(route === undefined ? {} : { route }), ...payload, by: "deck", public_key: cred.publicKey };
   return {
     ...body,
     auth: buildAuthProof(cred.privateKey, body, {
@@ -337,13 +339,171 @@ test("DECK_WRITE_ROUTES matches every route broker.ts actually resolves an autho
   expect(declared).toEqual(discovered);
 });
 
+type SymbolCall = { caller: string; args: string[]; thirdIsFalse: boolean };
+
+/**
+ * Reads a source through its syntax tree. Around a watched name only two forms are read: a top-level
+ * function declaration naming it, and a direct call made from the body of a top-level function declaration.
+ * `typeof name` in a type position is allowed. Every other occurrence is reported with its line.
+ */
+function astScanner(source: string) {
+  const file = ts.createSourceFile("broker.ts", source, ts.ScriptTarget.Latest, true);
+  const parseErrors = (file as unknown as { parseDiagnostics: unknown[] }).parseDiagnostics;
+  if (parseErrors.length > 0) throw new Error(`broker.ts does not parse (${parseErrors.length} diagnostics): the guard reads nothing`);
+  const lineOf = (node: ts.Node) => file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1;
+  const topLevel = file.statements.filter(ts.isFunctionDeclaration);
+
+  function symbol(name: string): { calls: SymbolCall[]; problems: string[] } {
+    const calls: SymbolCall[] = [];
+    const problems: string[] = [];
+    const visit = (node: ts.Node): void => {
+      if (ts.isIdentifier(node) && node.text === name) {
+        const parent = node.parent;
+        if (ts.isFunctionDeclaration(parent) && parent.name === node) {
+          // the declaration itself
+        } else if (ts.isTypeQueryNode(parent)) {
+          // `typeof name` in a type position
+        } else if (ts.isCallExpression(parent) && parent.expression === node) {
+          let holder: ts.Node = parent;
+          while (holder !== file && !ts.isFunctionLike(holder)) holder = holder.parent;
+          if (ts.isFunctionDeclaration(holder) && holder.parent === file && holder.name) {
+            calls.push({
+              caller: holder.name.text,
+              args: parent.arguments.map((arg) => arg.getText(file)),
+              thirdIsFalse: parent.arguments[2]?.kind === ts.SyntaxKind.FalseKeyword,
+            });
+          } else if (holder === file) {
+            problems.push(`call of ${name} outside a function declaration at line ${lineOf(node)}`);
+          } else {
+            problems.push(
+              `call of ${name} inside a ${ts.SyntaxKind[holder.kind]} at line ${lineOf(node)}: call it from a top-level function declaration`
+            );
+          }
+        } else {
+          problems.push(`alias or reference of ${name} at line ${lineOf(node)}: call it directly from a function declaration`);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(file);
+    return { calls, problems };
+  }
+
+  /** Handlers that reach `roots` through any chain of helpers, each with the first route literal of its body. */
+  function handlersReaching(roots: string[]): { handlers: string[]; problems: string[] } {
+    const seen = new Set(roots);
+    const queue = [...roots];
+    const handlers = new Set<string>();
+    const problems: string[] = [];
+    while (queue.length > 0) {
+      const found = symbol(queue.pop()!);
+      problems.push(...found.problems);
+      for (const { caller } of found.calls) {
+        if (caller.startsWith("handle")) handlers.add(caller);
+        else if (!seen.has(caller)) {
+          seen.add(caller);
+          queue.push(caller);
+        }
+      }
+    }
+    const routed = [...handlers].sort().map((handler) => {
+      let route = "<no route literal>";
+      const find = (node: ts.Node): void => {
+        if (route !== "<no route literal>") return;
+        if ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && node.text.startsWith("/roadmap/")) route = node.text;
+        else ts.forEachChild(node, find);
+      };
+      find(topLevel.find((fn) => fn.name?.text === handler)!);
+      return `${handler} ${route}`;
+    });
+    return { handlers: routed, problems };
+  }
+
+  return { symbol, handlersReaching };
+}
+
+function differences(what: string, actual: string[], expected: string[], ifIntended: string): string[] {
+  return [
+    ...actual
+      .filter((entry) => !expected.includes(entry))
+      .map((entry) => `${what}: \`${entry}\` is new. Check ${ifIntended}, then add it to the expected list.`),
+    ...expected
+      .filter((entry) => !actual.includes(entry))
+      .map((entry) => `${what}: \`${entry}\` is gone. Check its route is still bound some other way, then remove it from the expected list.`),
+  ];
+}
+
+const LOT_DOOR_OPT_OUTS = [
+  "handleRoadmapSyncResolve lotConflict",
+  "resolveExecutionRequest true",
+  "resolveLotWrite true",
+];
+
+// /roadmap/lot/execution/state is a read: its proof signs no route, and nothing is written.
+const LOT_DOOR_HANDLERS = [
+  "handleRoadmapImportLots /roadmap/import-lots",
+  "handleRoadmapLotClose /roadmap/lot/close",
+  "handleRoadmapLotCreate /roadmap/lot/create",
+  "handleRoadmapLotExecutionClose /roadmap/lot/execution/close",
+  "handleRoadmapLotExecutionConfirmBranch /roadmap/lot/execution/confirm-branch",
+  "handleRoadmapLotExecutionRemoveSend /roadmap/lot/execution/remove-send",
+  "handleRoadmapLotExecutionResume /roadmap/lot/execution/resume",
+  "handleRoadmapLotExecutionState /roadmap/lot/execution/state",
+  "handleRoadmapLotMove /roadmap/lot/move",
+  "handleRoadmapLotOrder /roadmap/lot/order",
+  "handleRoadmapLotRename /roadmap/lot/rename",
+];
+
+test("the only resolveRoadmapAuthor calls that skip the generic route binding are the lot doors, which bind route and broker themselves", () => {
+  const { calls, problems } = astScanner(readFileSync(join(import.meta.dir, "..", "broker.ts"), "utf8")).symbol(
+    "resolveRoadmapAuthor"
+  );
+  expect(calls.length).toBeGreaterThanOrEqual(8);
+  const optOuts = calls
+    .filter((call) => call.args.length > 2 && !call.thirdIsFalse)
+    .map((call) => `${call.caller} ${call.args[2]}`)
+    .sort();
+  expect(optOuts.length).toBeGreaterThan(0);
+  expect([
+    ...problems,
+    ...differences(
+      "resolveRoadmapAuthor third argument",
+      optOuts,
+      LOT_DOOR_OPT_OUTS,
+      "that the caller refuses an unbound proof itself (refuseUnboundLotWrite checks route and broker_id)"
+    ),
+  ]).toEqual([]);
+});
+
+test("the handlers that reach a lot opt-out through resolveLotWrite or resolveExecutionRequest are exactly the known lot doors", () => {
+  const { handlers, problems } = astScanner(readFileSync(join(import.meta.dir, "..", "broker.ts"), "utf8")).handlersReaching([
+    "resolveLotWrite",
+    "resolveExecutionRequest",
+  ]);
+  expect(handlers.length).toBeGreaterThan(0);
+  expect([
+    ...problems,
+    ...differences(
+      "lot door",
+      handlers,
+      LOT_DOOR_HANDLERS,
+      "that the handler binds route and broker_id (refuseUnboundLotWrite, directly or through resolveBoundLotWrite / resolveOperatorLotWrite)"
+    ),
+  ]).toEqual([]);
+});
+
 test("discoverRoadmapAuthorRoutes sees a new call site written through an intermediate variable, not just the literal identifier `body`", () => {
   const fixture = `
     const author = resolveRoadmapAuthor(body, "/roadmap/upsert");
     const b = body;
     const other = resolveRoadmapAuthor(b, "/roadmap/eighth-route");
+    const third = resolveRoadmapAuthor(b, "/roadmap/ninth-route", lotDoorFlag);
   `;
-  expect(discoverRoadmapAuthorRoutes(fixture)).toEqual(["/roadmap/eighth-route", "/roadmap/upsert"]);
+  expect(discoverRoadmapAuthorRoutes(fixture)).toEqual([
+    "/roadmap/eighth-route",
+    "/roadmap/ninth-route",
+    "/roadmap/upsert",
+  ]);
 });
 
 test("discoverRoadmapAuthorRoutes sees a new call site written with single quotes, not just double quotes", () => {
@@ -438,10 +598,57 @@ test("layer 2: the SAME writes signed with the operator credential are accepted"
     }
     const res = await post<{ error?: string }>(
       `${broker.url}${route}`,
-      signedBody(body(item.id), cred)
+      signedBody(body(item.id), cred, route)
     );
     expect({ route, status: res.status }).toEqual({ route, status: signedStatusOf(entry) });
   }
+});
+
+describe("layer 2: an operator proof is good on the route it was signed for", () => {
+  const routes = DECK_WRITE_ROUTES.map((entry) => entry.route);
+
+  test.each(routes)("%s refuses a proof that names no route, or an empty one, and says what to update", async (route) => {
+    const entry = DECK_WRITE_ROUTES.find((candidate) => candidate.route === route)!;
+    for (const signedRoute of [undefined, ""]) {
+      const item = await seed(`unrouted proof for ${route}`);
+      const res = await post<{ error?: string }>(
+        `${broker.url}${route}`,
+        signedBody(entry.body(item.id), FIXTURE_OPERATOR, signedRoute)
+      );
+      expect({ route, signedRoute, status: res.status }).toEqual({ route, signedRoute, status: 400 });
+      expect(res.body.error ?? "").toContain(`${route}: route is required`);
+      expect(res.body.error ?? "").toContain("A Deck older than this broker");
+    }
+  });
+
+  test.each(routes)("%s refuses a proof made for another route, and writes nothing", async (route) => {
+    const entry = DECK_WRITE_ROUTES.find((candidate) => candidate.route === route)!;
+    const other = routes[(routes.indexOf(route) + 1) % routes.length]!;
+    const item = await seed(`proof of ${other} presented to ${route}`);
+    const res = await post<{ error?: string }>(
+      `${broker.url}${route}`,
+      signedBody({ ...entry.body(item.id), description: "must not land" }, FIXTURE_OPERATOR, other)
+    );
+    expect({ route, other, status: res.status }).toEqual({ route, other, status: 403 });
+    expect(res.body.error ?? "").toContain(`${route}: this proof was made for another route`);
+    const listed = await post<{ items: RoadmapItem[] }>(`${broker.url}/roadmap/list`, { project_key: PK });
+    expect(listed.body.items.find((candidate) => candidate.id === item.id)?.description ?? "").not.toBe("must not land");
+  });
+
+  test("a proof with a broken signature is refused 401 before its route is read, and a route is no oracle to a caller without proof", async () => {
+    const item = await seed("tampered proof");
+    const signed = signedBody({ project_key: PK, id: item.id, description: "signed" }, FIXTURE_OPERATOR);
+    const res = await post<{ error?: string }>(`${broker.url}/roadmap/upsert`, { ...signed, description: "tampered" });
+    expect(res.status).toBe(401);
+    expect(res.body.error ?? "").not.toContain("route");
+  });
+
+  test("a proof signed for one route cannot be turned into another by editing its route afterwards", async () => {
+    const item = await seed("route edited after signing");
+    const signed = signedBody({ project_key: PK, id: item.id, description: "signed for archive" }, FIXTURE_OPERATOR, "/roadmap/archive");
+    const res = await post<{ error?: string }>(`${broker.url}/roadmap/upsert`, { ...signed, route: "/roadmap/upsert" });
+    expect(res.status).toBe(401);
+  });
 });
 
 test("layer 2: a SESSION credential may not sign a roadmap write", async () => {
@@ -817,7 +1024,7 @@ test("layer 2 bypass: the lock of another peer survives the attack", async () =>
 test("layer 2: a REPLAYED operator proof is refused, inherited from the nonce guard", async () => {
   const cred = FIXTURE_OPERATOR;
   const item = await seed("replay target");
-  const body = signedBody({ project_key: PK, id: item.id, description: "first" }, cred);
+  const body = signedBody({ project_key: PK, id: item.id, description: "first" }, cred, "/roadmap/upsert");
 
   const first = await post<{ error?: string }>(`${broker.url}/roadmap/upsert`, body);
   expect(first.status).toBe(200);
@@ -843,7 +1050,7 @@ describe("operator proof nonces across a restart", () => {
       title: "restart target",
     });
     cardId = seeded.body.item.id;
-    spent = signedBody({ project_key: PK, id: cardId, description: "spent before the restart" }, FIXTURE_OPERATOR);
+    spent = signedBody({ project_key: PK, id: cardId, description: "spent before the restart" }, FIXTURE_OPERATOR, "/roadmap/upsert");
     expect((await post(`${before.url}/roadmap/upsert`, spent)).status).toBe(200);
 
     before.proc.kill();
@@ -872,7 +1079,7 @@ describe("operator proof nonces across a restart", () => {
   test("a proof never spent is accepted by the restarted broker", async () => {
     const fresh = await post(
       `${after.url}/roadmap/upsert`,
-      signedBody({ project_key: PK, id: cardId, description: "fresh after the restart" }, FIXTURE_OPERATOR)
+      signedBody({ project_key: PK, id: cardId, description: "fresh after the restart" }, FIXTURE_OPERATOR, "/roadmap/upsert")
     );
     expect(fresh.status).toBe(200);
   });
@@ -893,7 +1100,7 @@ describe("operator proof nonces across a restart", () => {
   test("one proof sent at the same time to two brokers on one database is accepted by exactly one", async () => {
     const twin = await startBroker({ CLAUDE_PEERS_DB: before.dbPath }, { trustedOperators: [FIXTURE_OPERATOR.publicKey] });
     try {
-      const proof = signedBody({ project_key: PK, id: cardId, description: "sent to both brokers" }, FIXTURE_OPERATOR);
+      const proof = signedBody({ project_key: PK, id: cardId, description: "sent to both brokers" }, FIXTURE_OPERATOR, "/roadmap/upsert");
       const answers = await Promise.all([
         post(`${after.url}/roadmap/upsert`, proof),
         post(`${twin.url}/roadmap/upsert`, proof),
@@ -913,7 +1120,7 @@ describe("operator proof nonces across a restart", () => {
     }
     const refused = await post<{ error?: string }>(
       `${after.url}/roadmap/upsert`,
-      signedBody({ project_key: PK, id: cardId, description: "nowhere to record the nonce" }, FIXTURE_OPERATOR)
+      signedBody({ project_key: PK, id: cardId, description: "nowhere to record the nonce" }, FIXTURE_OPERATOR, "/roadmap/upsert")
     );
     expect(refused.status).toBe(503);
     expect(refused.body.error ?? "").toContain("nonce-store-unavailable");
@@ -953,7 +1160,7 @@ test("a proof whose nonce is outside the grammar is refused before it is kept, s
 
   const refused = await post<{ error?: string }>(
     `${broker.url}/roadmap/upsert`,
-    signedWithNonce({ project_key: PK, id: item.id, description: "a nonce of 4096 characters" }, FIXTURE_OPERATOR, "x".repeat(4096))
+    signedWithNonce({ route: "/roadmap/upsert", project_key: PK, id: item.id, description: "a nonce of 4096 characters" },FIXTURE_OPERATOR, "x".repeat(4096))
   );
   expect(refused.status).toBe(401);
   expect(refused.body.error ?? "").toContain("malformed-proof");
@@ -961,7 +1168,7 @@ test("a proof whose nonce is outside the grammar is refused before it is kept, s
 
   const accepted = await post(
     `${broker.url}/roadmap/upsert`,
-    signedWithNonce({ project_key: PK, id: item.id, description: "a nonce of 16 characters" }, FIXTURE_OPERATOR, "AAAAAAAAAAAAAAAA")
+    signedWithNonce({ route: "/roadmap/upsert", project_key: PK, id: item.id, description: "a nonce of 16 characters" },FIXTURE_OPERATOR, "AAAAAAAAAAAAAAAA")
   );
   expect(accepted.status, "the control: the same helper with a well-formed nonce is accepted").toBe(200);
   expect(nonceRows(), "an accepted nonce is kept").toBe(rows + 1);
@@ -1034,7 +1241,7 @@ describe("lot execution identity", () => {
     upsert({ id, by: peer.peer_id, instance_token: peer.instance_token, status: "in_progress", ...extra });
 
   const operatorWrite = (credential: typeof FIXTURE_OPERATOR, fields: Record<string, unknown>) => {
-    const body = { project_key: PK, ...fields, by: "deck", public_key: credential.publicKey };
+    const body = { route: "/roadmap/upsert", project_key: PK, ...fields, by: "deck", public_key: credential.publicKey };
     return post<UpsertRes>(`${broker.url}/roadmap/upsert`, {
       ...body,
       auth: buildAuthProof(credential.privateKey, body, {

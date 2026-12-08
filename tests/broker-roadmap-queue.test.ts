@@ -14,7 +14,7 @@ async function upsert(fields: Record<string, unknown>) {
   // Card 39c40571 layer 2: by:'deck' carries an operator signature now.
   return post<{ item: RoadmapItem } | { error: string }>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: KEY, ...fields })
+    deckAuthored({ project_key: KEY, ...fields }, "/roadmap/upsert")
   );
 }
 

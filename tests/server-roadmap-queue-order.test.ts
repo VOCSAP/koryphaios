@@ -156,13 +156,13 @@ test.skipIf(NO_MEASURABLE_GENERATION)("roadmap_list order:queue renders real dis
   // direct-broker, deck-signed, same pattern as the inactive-marker test;
   // that stays a legitimate second path (the Deck itself has no MCP tools),
   // not the only one.
-  const patchA = await post<ItemRes>(`${h.b.url}/roadmap/upsert`, deckAuthored({ id: fullA, queue: 2 }));
+  const patchA = await post<ItemRes>(`${h.b.url}/roadmap/upsert`, deckAuthored({ id: fullA, queue: 2 }, "/roadmap/upsert"));
   expect(patchA.status).toBe(200);
   expect(patchA.body.item.queue).toBe(2);
-  const patchB = await post<ItemRes>(`${h.b.url}/roadmap/upsert`, deckAuthored({ id: fullB, queue: 1 }));
+  const patchB = await post<ItemRes>(`${h.b.url}/roadmap/upsert`, deckAuthored({ id: fullB, queue: 1 }, "/roadmap/upsert"));
   expect(patchB.status).toBe(200);
   expect(patchB.body.item.queue).toBe(1);
-  const patchC = await post<ItemRes>(`${h.b.url}/roadmap/upsert`, deckAuthored({ id: fullC, queue: 1 }));
+  const patchC = await post<ItemRes>(`${h.b.url}/roadmap/upsert`, deckAuthored({ id: fullC, queue: 1 }, "/roadmap/upsert"));
   expect(patchC.status).toBe(200);
   expect(patchC.body.item.queue).toBe(1);
   // D is left with queue: null (never touched).

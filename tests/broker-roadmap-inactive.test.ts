@@ -50,7 +50,7 @@ async function listAll(): Promise<RoadmapItem[]> {
 test("upsert-create: a deck-signed create can stamp inactive=true on a virgin row", async () => {
   const res = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "born parked", inactive: true })
+    deckAuthored({ project_key: PK, title: "born parked", inactive: true }, "/roadmap/upsert")
   );
   expect(res.status).toBe(200);
   expect(res.body.item.inactive).toBe(true);
@@ -63,7 +63,7 @@ test("upsert-create: a deck-signed create can stamp inactive=true on a virgin ro
 test("upsert-create: a virgin row defaults inactive=false when unspecified", async () => {
   const res = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "born active" })
+    deckAuthored({ project_key: PK, title: "born active" }, "/roadmap/upsert")
   );
   expect(res.status).toBe(200);
   expect(res.body.item.inactive).toBe(false);
@@ -107,7 +107,7 @@ test("upsert-patch: an unsigned agent cannot toggle inactive on an existing row 
 
   const signed = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, id, inactive: true })
+    deckAuthored({ project_key: PK, id, inactive: true }, "/roadmap/upsert")
   );
   expect(signed.status).toBe(200);
   expect(signed.body.item.inactive).toBe(true);
@@ -121,7 +121,7 @@ test("upsert-patch: an unsigned agent cannot toggle inactive on an existing row 
 test("upsert-patch: an ordinary edit on an inactive card stays permitted (retitle, no status/locked change)", async () => {
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "parked, editable", inactive: true })
+    deckAuthored({ project_key: PK, title: "parked, editable", inactive: true }, "/roadmap/upsert")
   );
   const id = created.body.item.id;
 
@@ -140,7 +140,7 @@ test("upsert-patch: an ordinary edit on an inactive card stays permitted (retitl
 test("upsert-patch: claiming an inactive card (status=in_progress) is refused 403", async () => {
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "parked, claim attempt", inactive: true })
+    deckAuthored({ project_key: PK, title: "parked, claim attempt", inactive: true }, "/roadmap/upsert")
   );
   const id = created.body.item.id;
 
@@ -164,7 +164,7 @@ test("upsert-patch: claiming an inactive card (status=in_progress) is refused 40
 test("upsert-patch: queuing an inactive card (queue set) is refused 403", async () => {
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "parked, queue attempt", inactive: true })
+    deckAuthored({ project_key: PK, title: "parked, queue attempt", inactive: true }, "/roadmap/upsert")
   );
   const id = created.body.item.id;
 
@@ -183,7 +183,7 @@ test("upsert-patch: queuing an inactive card (queue set) is refused 403", async 
 test("upsert-patch: queuing a NON-inactive card succeeds (negative control)", async () => {
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "active, queue attempt" })
+    deckAuthored({ project_key: PK, title: "active, queue attempt" }, "/roadmap/upsert")
   );
   const id = created.body.item.id;
 
@@ -203,12 +203,12 @@ test("upsert-patch: un-queuing (queue: null) an inactive card stays permitted --
   // edit... stays permitted" test above).
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "queued then parked", queue: 1 })
+    deckAuthored({ project_key: PK, title: "queued then parked", queue: 1 }, "/roadmap/upsert")
   );
   const id = created.body.item.id;
   const parked = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, id, inactive: true })
+    deckAuthored({ project_key: PK, id, inactive: true }, "/roadmap/upsert")
   );
   expect(parked.body.item.queue).toBe(1);
 
@@ -225,7 +225,7 @@ test("upsert-patch: un-queuing (queue: null) an inactive card stays permitted --
 test("upsert-patch: an inactive card already queued can be edited on unrelated fields without re-sending the same queue value tripping the guard (delta form)", async () => {
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "queued then parked, re-save", queue: 2, inactive: true })
+    deckAuthored({ project_key: PK, title: "queued then parked, re-save", queue: 2, inactive: true }, "/roadmap/upsert")
   );
   const id = created.body.item.id;
 
@@ -246,13 +246,13 @@ test("upsert-patch: an inactive card already queued can be edited on unrelated f
 test("upsert-patch: same-request bypass is closed -- a signed write that clears inactive AND queues in one call is still refused", async () => {
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "parked, queue bypass attempt", inactive: true })
+    deckAuthored({ project_key: PK, title: "parked, queue bypass attempt", inactive: true }, "/roadmap/upsert")
   );
   const id = created.body.item.id;
 
   const bypass = await post<ErrRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, id, inactive: false, queue: 1 })
+    deckAuthored({ project_key: PK, id, inactive: false, queue: 1 }, "/roadmap/upsert")
   );
   expect(bypass.status).toBe(403);
 
@@ -264,13 +264,13 @@ test("upsert-patch: same-request bypass is closed -- a signed write that clears 
 test("upsert-patch: same-request bypass is closed -- a signed write that clears inactive AND claims in one call is still refused", async () => {
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "parked, bypass attempt", inactive: true })
+    deckAuthored({ project_key: PK, title: "parked, bypass attempt", inactive: true }, "/roadmap/upsert")
   );
   const id = created.body.item.id;
 
   const bypass = await post<ErrRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, id, inactive: false, status: "in_progress" })
+    deckAuthored({ project_key: PK, id, inactive: false, status: "in_progress" }, "/roadmap/upsert")
   );
   expect(bypass.status).toBe(403);
 
@@ -282,13 +282,13 @@ test("upsert-patch: same-request bypass is closed -- a signed write that clears 
 test("upsert-patch: two-step unpark works -- clear inactive first (signed), then claim (unsigned)", async () => {
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "parked, two-step unpark", inactive: true })
+    deckAuthored({ project_key: PK, title: "parked, two-step unpark", inactive: true }, "/roadmap/upsert")
   );
   const id = created.body.item.id;
 
   const cleared = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, id, inactive: false })
+    deckAuthored({ project_key: PK, id, inactive: false }, "/roadmap/upsert")
   );
   expect(cleared.status).toBe(200);
   expect(cleared.body.item.inactive).toBe(false);
@@ -306,7 +306,7 @@ test("upsert-patch: two-step unpark works -- clear inactive first (signed), then
 test("upsert-create: creating a row inactive AND in_progress in the same call is refused 403", async () => {
   const res = await post<ErrRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "born parked and claimed", inactive: true, status: "in_progress" })
+    deckAuthored({ project_key: PK, title: "born parked and claimed", inactive: true, status: "in_progress" }, "/roadmap/upsert")
   );
   expect(res.status).toBe(403);
 });
@@ -314,7 +314,7 @@ test("upsert-create: creating a row inactive AND in_progress in the same call is
 test("import: a row that would claim an inactive card is skipped, not the whole batch", async () => {
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "parked, import claim attempt", inactive: true })
+    deckAuthored({ project_key: PK, title: "parked, import claim attempt", inactive: true }, "/roadmap/upsert")
   );
   const parkedId = created.body.item.id;
   const otherId = crypto.randomUUID();
@@ -376,7 +376,7 @@ test("import: a deck-signed import legitimately restores inactive=true from the 
     deckAuthored({
       project_key: PK,
       items: [{ id, kind: created.body.item.kind, title: "restored parked", inactive: true }],
-    })
+    }, "/roadmap/import")
   );
   expect(imported.status).toBe(200);
   expect(imported.body.imported).toBe(1);
@@ -389,12 +389,12 @@ test("import: a deck-signed import legitimately restores inactive=true from the 
 test("major 1 regression: a force:true, deck-signed re-import of a parked+in_progress+locked row is not silently dropped", async () => {
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "import round-trip target", status: "in_progress" })
+    deckAuthored({ project_key: PK, title: "import round-trip target", status: "in_progress" }, "/roadmap/upsert")
   );
   const id = created.body.item.id;
   const parked = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, id, inactive: true })
+    deckAuthored({ project_key: PK, id, inactive: true }, "/roadmap/upsert")
   );
   expect(parked.body.item.inactive).toBe(true);
   expect(parked.body.item.status).toBe("in_progress");
@@ -418,7 +418,7 @@ test("major 1 regression: a force:true, deck-signed re-import of a parked+in_pro
           inactive: true,
         },
       ],
-    })
+    }, "/roadmap/import")
   );
   expect(imported.status).toBe(200);
   expect(imported.body.imported).toBe(1);
@@ -428,7 +428,7 @@ test("major 1 regression: a force:true, deck-signed re-import of a parked+in_pro
 test("major 3 regression: a deck-signed import cannot bypass the claim guard by clearing inactive and claiming in the same row", async () => {
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "import bypass target", inactive: true })
+    deckAuthored({ project_key: PK, title: "import bypass target", inactive: true }, "/roadmap/upsert")
   );
   const id = created.body.item.id;
   expect(created.body.item.status).not.toBe("in_progress");
@@ -438,7 +438,7 @@ test("major 3 regression: a deck-signed import cannot bypass the claim guard by 
     deckAuthored({
       project_key: PK,
       items: [{ id, kind: created.body.item.kind, title: "import bypass attempt", status: "in_progress", inactive: false }],
-    })
+    }, "/roadmap/import")
   );
   expect(imported.status).toBe(200);
   expect(imported.body.imported).toBe(0);
@@ -465,7 +465,7 @@ test("blocker 2 regression: parking an already in_progress card does not lock th
   // 1. P1 create (deck, status in_progress): 200
   const created = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "blocker 2 target", status: "in_progress" })
+    deckAuthored({ project_key: PK, title: "blocker 2 target", status: "in_progress" }, "/roadmap/upsert")
   );
   expect(created.status).toBe(200);
   expect(created.body.item.status).toBe("in_progress");
@@ -474,7 +474,7 @@ test("blocker 2 regression: parking an already in_progress card does not lock th
   // 2. P1 park (deck-signed, inactive:true): 200
   const parked = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, id, inactive: true })
+    deckAuthored({ project_key: PK, id, inactive: true }, "/roadmap/upsert")
   );
   expect(parked.status).toBe(200);
   expect(parked.body.item.inactive).toBe(true);
@@ -498,7 +498,7 @@ test("blocker 2 regression: parking an already in_progress card does not lock th
   // lift their own park without also having to change status in the same call.
   const unparked = await post<ItemRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, id, inactive: false })
+    deckAuthored({ project_key: PK, id, inactive: false }, "/roadmap/upsert")
   );
   expect(unparked.status).toBe(200);
   expect(unparked.body.item.inactive).toBe(false);
@@ -537,7 +537,7 @@ test("on a held lot the operator may set a card aside, retype it and send it bac
   expect(refused.body.error).toStartWith("lot_execution_held:");
 
   for (const fields of [{ inactive: true }, { inactive: false }, { kind: "bug" }, { status: "idea" }]) {
-    const res = await post<ItemRes>(`${broker.url}/roadmap/upsert`, deckAuthored({ id, ...fields }));
+    const res = await post<ItemRes>(`${broker.url}/roadmap/upsert`, deckAuthored({ id, ...fields }, "/roadmap/upsert"));
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.item).toMatchObject(fields);
   }

@@ -106,7 +106,7 @@ async function scenario(at: TestBroker = broker): Promise<Scenario> {
 async function card(s: Scenario, fields: Record<string, unknown> = {}, at: TestBroker = broker): Promise<RoadmapItem> {
   const res = await post<{ item: RoadmapItem }>(
     `${at.url}/roadmap/upsert`,
-    deckAuthored({ project_key: s.project, title: `card ${s.project} ${Math.random()}`, status: "planned", ...fields })
+    deckAuthored({ project_key: s.project, title: `card ${s.project} ${Math.random()}`, status: "planned", ...fields }, "/roadmap/upsert")
   );
   expect(res.status).toBe(200);
   return res.body.item;
@@ -152,7 +152,7 @@ function dispatch(
   at: TestBroker = broker,
   hash: string | null = s.group.hash
 ): Promise<{ status: number; body: Reply }> {
-  return post<Reply>(`${at.url}/roadmap/dispatch-atomic`, deckAuthored({ action, intent, group_secret_hash: hash }));
+  return post<Reply>(`${at.url}/roadmap/dispatch-atomic`, deckAuthored({ action, intent, group_secret_hash: hash }, "/roadmap/dispatch-atomic"));
 }
 
 function readDb<T = Record<string, unknown>>(sql: string, ...params: unknown[]): T[] {
@@ -330,7 +330,7 @@ const REFUSALS: Refusal[] = [
   [
     "a card whose content changed since it was read",
     async (s, items) => {
-      await post(`${broker.url}/roadmap/upsert`, deckAuthored({ id: items[1]!.id, title: "renamed meanwhile" }));
+      await post(`${broker.url}/roadmap/upsert`, deckAuthored({ id: items[1]!.id, title: "renamed meanwhile" }, "/roadmap/upsert"));
       return intentFor(s, items);
     },
     "card-changed",
@@ -647,7 +647,7 @@ test("another operator never reads this operator's result, even with the same op
   expect(mine.body.delivery).toBe("sent");
   const theirs = await post<Reply>(
     `${broker.url}/roadmap/dispatch-atomic`,
-    signedBy(otherOperator, { action: "resolve", intent, group_secret_hash: s.group.hash })
+    signedBy(otherOperator, { route: "/roadmap/dispatch-atomic", action: "resolve", intent, group_secret_hash: s.group.hash })
   );
   expect([theirs.status, theirs.body.reason]).toEqual([409, "cancelled-before-execution"]);
   expect((await dispatch(s, "resolve", intent)).body).toEqual(mine.body);
@@ -755,7 +755,7 @@ describe("dispatching a named lot", () => {
     const intent = intentFor(s, items, { lot, ...over });
     return post<Reply>(
       `${broker.url}/roadmap/dispatch-atomic`,
-      deckAuthored({ action: "execute", intent, group_secret_hash: s.group.hash, ...signed })
+      deckAuthored({ action: "execute", intent, group_secret_hash: s.group.hash, ...signed }, "/roadmap/dispatch-atomic")
     );
   }
 
@@ -955,7 +955,7 @@ describe("dispatching a named lot", () => {
 
     const route = async (name: string, body: Record<string, unknown>) => {
       const path = `/roadmap/lot/execution/${name}`;
-      const signed = name === "state" || name === "grant" ? deckAuthored(body) : await lotAuthored(broker, path, body);
+      const signed = name === "state" || name === "grant" ? deckAuthored(body, path) : await lotAuthored(broker, path, body);
       return post<RouteReply>(`${broker.url}${path}`, signed);
     };
     const named = (s: LotScenario) => ({ project_key: s.project, lot_id: s.lot.lotId });
@@ -995,7 +995,7 @@ describe("dispatching a named lot", () => {
         ...fields,
       });
     const asOperator = (id: string, fields: Record<string, unknown>) =>
-      post<RouteReply>(`${broker.url}/roadmap/upsert`, deckAuthored({ id, ...fields }));
+      post<RouteReply>(`${broker.url}/roadmap/upsert`, deckAuthored({ id, ...fields }, "/roadmap/upsert"));
     async function ok(pending: Promise<{ status: number; body: unknown }>): Promise<void> {
       const res = await pending;
       expect(res.status, JSON.stringify(res.body)).toBe(200);
@@ -1403,7 +1403,7 @@ describe("dispatching a named lot", () => {
 
       const res = await post<Reply>(
         `${broker.url}/roadmap/dispatch-atomic`,
-        deckAuthored({ action: "execute", intent: signedEarlier, group_secret_hash: s.group.hash, run_ref: s.run.run })
+        deckAuthored({ action: "execute", intent: signedEarlier, group_secret_hash: s.group.hash, run_ref: s.run.run }, "/roadmap/dispatch-atomic")
       );
 
       expect([res.body.delivery, res.body.reason], JSON.stringify(res.body)).toEqual(["not-sent", "lot_execution_stale"]);
@@ -1568,7 +1568,7 @@ describe("dispatching a named lot", () => {
       await ok(
         post<RouteReply>(
           `${broker.url}/roadmap/import`,
-          deckAuthored({ project_key: s.project, items: [{ ...stored!, status: "done" }] })
+          deckAuthored({ project_key: s.project, items: [{ ...stored!, status: "done" }] }, "/roadmap/import")
         )
       );
 
@@ -2642,7 +2642,7 @@ describe("dispatching a named lot", () => {
         const res = await fetch(`${broker.url}/roadmap/dispatch-atomic`, {
           method: "POST",
           headers: { "content-type": "application/json", [COUNT_QUERIES_HEADER]: "1" },
-          body: JSON.stringify(deckAuthored({ action: "execute", intent, group_secret_hash: s.group.hash, run_ref: s.run.run })),
+          body: JSON.stringify(deckAuthored({ action: "execute", intent, group_secret_hash: s.group.hash, run_ref: s.run.run }, "/roadmap/dispatch-atomic")),
         });
         expect(((await res.json()) as Reply).delivery).toBe("sent");
         return Number(res.headers.get(QUERY_COUNT_HEADER) ?? Number.NaN);
@@ -2700,7 +2700,7 @@ describe("dispatching a named lot", () => {
           ...(fact.kind === "settle" ? fact.payload.sends.map((sent) => s.lot.ids.indexOf(sent.card_id)) : []),
         ]);
       }
-      const archive = (id: string) => post<RouteReply>(`${broker.url}/roadmap/archive`, deckAuthored({ id }));
+      const archive = (id: string) => post<RouteReply>(`${broker.url}/roadmap/archive`, deckAuthored({ id }, "/roadmap/archive"));
 
       test("each send of a card is a fact of its own, a resend settling the earlier one first", async () => {
         const s = await started();
@@ -3315,7 +3315,7 @@ describe("dispatching a named lot", () => {
 
       const res = await post<Reply>(
         `${replica.url}/roadmap/dispatch-atomic`,
-        deckAuthored({ action: "execute", intent, group_secret_hash: group.hash, run_ref: run.run })
+        deckAuthored({ action: "execute", intent, group_secret_hash: group.hash, run_ref: run.run }, "/roadmap/dispatch-atomic")
       );
 
       expect([res.body.delivery, res.body.reason], JSON.stringify(res.body)).toEqual([

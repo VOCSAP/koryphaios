@@ -480,7 +480,7 @@ test("date: a card only reordered is absent from 'updated since 24h'", async () 
   await importCards(pk, [card(id, { status: "planned", created_at: lastWeek, content_updated_at: lastWeek })]);
   const reordered = await post<{ items: RoadmapItem[] }>(
     `${broker.url}/roadmap/reorder`,
-    deckAuthored({ project_key: pk, ids: [id], waves: [[id]] })
+    deckAuthored({ project_key: pk, ids: [id], waves: [[id]] }, "/roadmap/reorder")
   );
   expect(reordered.status).toBe(200);
   expect(reordered.body.items.find((i) => i.id === id)!.queue, "the reorder really moved the card").toBe(1);

@@ -27,7 +27,7 @@ async function add(fields: Record<string, unknown>) {
   // deck path they were written for.
   return post<UpsertRes & ErrRes>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, ...fields })
+    deckAuthored({ project_key: PK, ...fields }, "/roadmap/upsert")
   );
 }
 

@@ -160,7 +160,7 @@ async function transaction(
   cleared?: boolean
 ): Promise<Reply> {
   const body = transactionBody(group, targetPeerId, depositId, action, attemptId, cleared);
-  return call(b, "/context/transaction", operatorAuth ? deckAuthored(body) : body);
+  return call(b, "/context/transaction", operatorAuth ? deckAuthored(body, "/context/transaction") : body);
 }
 
 function withDb<T>(b: TestBroker, fn: (db: Database) => T): T {
@@ -542,7 +542,7 @@ describe("POST /context/transaction on a real broker", () => {
     const body = transactionBody(unpinned, peer.peer_id, deposited.body.deposit_id as string, "reserve");
     body.group_secret_hash = null;
 
-    const refusal = await call(broker, "/context/transaction", deckAuthored(body));
+    const refusal = await call(broker, "/context/transaction", deckAuthored(body, "/context/transaction"));
     expect(refusal).toMatchObject({ status: 403, body: { error: "context transaction group pins no secret on this broker" } });
   });
 
@@ -643,7 +643,7 @@ describe("POST /context/transaction on a real broker", () => {
     const malformed = await call(broker, "/context/transaction", deckAuthored({
       ...transactionBody(G, peer.peer_id, depositId, "release", attemptId),
       cleared: "yes",
-    }));
+    }, "/context/transaction"));
     expect(malformed).toMatchObject({ status: 400, body: { error: "cleared must be a boolean" } });
     const accepted = await call(broker, "/context/ack", { instance_token: peer.instance_token, deposit_id: depositId, attempt_id: attemptId });
     expect(accepted).toEqual({ status: 200, text: '{"ok":true}', body: { ok: true } });
@@ -826,12 +826,34 @@ async function toResuming(b: TestBroker, group: Group, peer: Peer, capability: s
 }
 
 function signedBy(key: { publicKey: string; privateKey: string }, payload: Record<string, unknown>): Record<string, unknown> {
-  const body = { ...payload, by: "deck", public_key: key.publicKey };
+  const body = { route: "/context/transaction", ...payload, by: "deck", public_key: key.publicKey };
   return {
     ...body,
     auth: buildAuthProof(key.privateKey, body, { kind: "operator", operator_id: deriveOperatorId(key.publicKey) }),
   };
 }
+
+describe("an operator proof of a context transaction is good on that route alone", () => {
+  test("a proof naming no route, an empty one, or another route is refused and leaves the deposit free", async () => {
+    const cap = newCapability();
+    const peer = await register(broker, G, { capability: cap });
+    const depositId = (await deposit(broker, cap, "route-bound-witness")).body.deposit_id as string;
+    const body = transactionBody(G, peer.peer_id, depositId, "reserve");
+
+    for (const [what, route, status, error] of [
+      ["no route", undefined, 400, "/context/transaction: route is required"],
+      ["an empty route", "", 400, "/context/transaction: route is required"],
+      ["another route", "/roadmap/upsert", 403, "/context/transaction: this proof was made for another route"],
+    ] as const) {
+      const res = await call(broker, "/context/transaction", deckAuthored(body, route));
+      expect({ what, status: res.status }).toEqual({ what, status });
+      expect(String(res.body.error), what).toContain(error);
+    }
+
+    const reserved = await transaction(broker, G, peer.peer_id, depositId, "reserve");
+    expect(reserved, "the refused proofs left the deposit free").toMatchObject({ status: 200, body: { ok: true, state: "reserved" } });
+  });
+});
 
 describe("a key outside the operator trust policy cannot transact on a deposit", () => {
   test("a fresh key signing with the right group secret is refused on reserve and release, and the policy key still transacts", async () => {

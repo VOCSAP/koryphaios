@@ -182,13 +182,16 @@ async function operatorProof(payload: Record<string, unknown>): Promise<RoadmapA
 }
 
 /**
- * Sign an operator-authored body. The proof covers the payload itself, so it
- * must be built from the FINAL body: adding a field afterwards would invalidate
- * the signature broker-side (verifyAuthProof hashes the whole payload).
+ * Sign an operator-authored body for one route. The proof covers the payload
+ * itself, so it must be built from the FINAL body: adding a field afterwards
+ * would invalidate the signature broker-side (verifyAuthProof hashes the whole
+ * payload). The route is signed with it, so the proof is good on that route alone;
+ * `null` is for a read the broker does not bind to a route.
  */
-async function signedAsOperator(body: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const fields = await operatorProof(body)
-  return fields ? { ...body, ...fields } : body
+async function signedAsOperator(route: string | null, fields: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const body = route === null ? fields : { ...fields, route }
+  const proof = await operatorProof(body)
+  return proof ? { ...body, ...proof } : body
 }
 
 /**
@@ -658,7 +661,7 @@ export async function upsertRoadmap(
   const res = await roadmapPost<RoadmapUpsertResponse>(
     endpoint,
     '/roadmap/upsert',
-    await signedAsOperator({
+    await signedAsOperator('/roadmap/upsert', {
       // project_key is ignored by the broker on patch (id set) and required on create.
       project_key: projectKey,
       by: DECK_AUTHOR,
@@ -743,7 +746,7 @@ export async function postAtomicDispatch(
   const path = '/roadmap/dispatch-atomic'
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (endpoint.token) headers['Authorization'] = `Bearer ${endpoint.token}`
-  const body = await signedAsOperator({
+  const body = await signedAsOperator(path, {
     by: DECK_AUTHOR,
     action: request.action,
     intent: request.intent,
@@ -1030,7 +1033,7 @@ export async function fetchLotExecutionState(
     await roadmapPost<unknown>(
       endpoint,
       path,
-      await signedAsOperator({ by: DECK_AUTHOR, ...asked, ...(windowAuth ? { window_auth: windowAuth } : {}) }),
+      await signedAsOperator(null, { by: DECK_AUTHOR, ...asked, ...(windowAuth ? { window_auth: windowAuth } : {}) }),
       signal
     )
   )
@@ -1100,7 +1103,7 @@ async function postSignedLotRequest(
 ): Promise<Record<string, unknown> | null> {
   const capability = await fetchAtomicDispatchCapability(endpoint)
   if (capability === null) throw new Error(`${path}: the broker names no id, nothing is sent`)
-  const body = await signedAsOperator({ by: DECK_AUTHOR, ...fields, route: path, broker_id: capability.broker_id })
+  const body = await signedAsOperator(path, { by: DECK_AUTHOR, ...fields, broker_id: capability.broker_id })
   return recordOf(await roadmapPost<unknown>(endpoint, path, body))
 }
 
@@ -1328,7 +1331,7 @@ export async function appendRoadmapContext(
   const res = await roadmapPost<RoadmapContextAppendResponse>(
     endpoint,
     '/roadmap/append-context',
-    await signedAsOperator({ id, by: DECK_AUTHOR, text })
+    await signedAsOperator('/roadmap/append-context', { id, by: DECK_AUTHOR, text })
   )
   return sanitizeOne(res?.item, '/roadmap/append-context')
 }
@@ -1346,7 +1349,7 @@ export async function reorderRoadmap(
   const res = await roadmapPost<RoadmapReorderResponse>(
     endpoint,
     '/roadmap/reorder',
-    await signedAsOperator({
+    await signedAsOperator('/roadmap/reorder', {
       project_key: projectKey,
       by: DECK_AUTHOR,
       ids,
@@ -1363,7 +1366,7 @@ export async function archiveRoadmap(endpoint: BrokerEndpoint, id: string): Prom
   const res = await roadmapPost<RoadmapArchiveResponse>(
     endpoint,
     '/roadmap/archive',
-    await signedAsOperator({
+    await signedAsOperator('/roadmap/archive', {
       id,
       by: DECK_AUTHOR
     })
@@ -1387,7 +1390,7 @@ async function roadmapLockPeers(
   const res = await roadmapPost<{ parked?: unknown; released?: unknown; failed?: unknown }>(
     endpoint,
     path,
-    await signedAsOperator({
+    await signedAsOperator(path, {
       project_key: projectKey,
       peer_ids: peerIds,
       by: DECK_AUTHOR
@@ -1928,7 +1931,7 @@ export async function fetchLotConflictDetail(
 
 /** One resolution of a lot conflict, signed anew at each send: a proof is good once. Answers the body as served. */
 export async function sendLotResolution(endpoint: BrokerEndpoint, decision: RoadmapSyncLotResolveRequest): Promise<unknown> {
-  return roadmapPost<unknown>(endpoint, '/roadmap/sync/resolve', await signedAsOperator({ ...decision }))
+  return roadmapPost<unknown>(endpoint, '/roadmap/sync/resolve', await signedAsOperator('/roadmap/sync/resolve', { ...decision }))
 }
 
 /**
@@ -1943,7 +1946,7 @@ export async function resolveRoadmapConflict(
   const res = await roadmapPost<{ item?: unknown }>(
     endpoint,
     '/roadmap/sync/resolve',
-    await signedAsOperator({ id, choice, by: DECK_AUTHOR })
+    await signedAsOperator('/roadmap/sync/resolve', { id, choice, by: DECK_AUTHOR })
   )
   return sanitizeOne(res?.item, '/roadmap/sync/resolve')
 }

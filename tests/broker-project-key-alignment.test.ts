@@ -414,7 +414,7 @@ test("roadmap/lock-park: a project_key with leading whitespace is refused with 4
   const b = shared;
   const res = await post<{ error: string }>(
     `${b.url}/roadmap/lock-park`,
-    deckAuthored({ project_key: " local:probe", peer_ids: ["some-peer"] })
+    deckAuthored({ project_key: " local:probe", peer_ids: ["some-peer"] }, "/roadmap/lock-park")
   );
   expect(res.status).toBe(400);
   expect(res.body.error).toContain("invalid");
@@ -424,7 +424,7 @@ test("roadmap/lock-release: a project_key with leading whitespace is refused wit
   const b = shared;
   const res = await post<{ error: string }>(
     `${b.url}/roadmap/lock-release`,
-    deckAuthored({ project_key: " local:probe", peer_ids: ["some-peer"] })
+    deckAuthored({ project_key: " local:probe", peer_ids: ["some-peer"] }, "/roadmap/lock-release")
   );
   expect(res.status).toBe(400);
   expect(res.body.error).toContain("invalid");

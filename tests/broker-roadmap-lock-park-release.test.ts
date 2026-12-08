@@ -114,7 +114,7 @@ test("lock-park: parks only the subset of peer_ids that actually hold a lock und
 
   const res = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-park`,
-    deckAuthored({ project_key: PK, peer_ids: ["peer-held", "peer-with-no-lock"] })
+    deckAuthored({ project_key: PK, peer_ids: ["peer-held", "peer-with-no-lock"] }, "/roadmap/lock-park")
   );
   expect(res.status).toBe(200);
   // Team-lead arbitration: a peer_id holding no lock is absent from BOTH
@@ -140,14 +140,14 @@ test("lock-release: fully frees the card (locked, locked_by, park columns cleare
   // just the lock -- Hard Stop's promise per this route's doc comment.
   const parkRes = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-park`,
-    deckAuthored({ project_key: PK, peer_ids: ["peer-to-release"] })
+    deckAuthored({ project_key: PK, peer_ids: ["peer-to-release"] }, "/roadmap/lock-park")
   );
   expect(parkRes.status).toBe(200);
   expect(parkRes.body.parked).toEqual(["peer-to-release"]);
 
   const res = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-release`,
-    deckAuthored({ project_key: PK, peer_ids: ["peer-to-release"] })
+    deckAuthored({ project_key: PK, peer_ids: ["peer-to-release"] }, "/roadmap/lock-release")
   );
   expect(res.status).toBe(200);
   expect(res.body.released).toEqual(["peer-to-release"]);
@@ -171,8 +171,8 @@ test("lock-release: fully frees the card (locked, locked_by, park columns cleare
 const OPERATOR_A = generateCredential();
 const OPERATOR_B = generateCredential();
 
-function lockParkAuthored(payload: Record<string, unknown>, credential: typeof OPERATOR_A): Record<string, unknown> {
-  const body = { ...payload, by: "deck", public_key: credential.publicKey };
+function lockParkAuthored(payload: Record<string, unknown>, credential: typeof OPERATOR_A, route: string): Record<string, unknown> {
+  const body = { route, ...payload, by: "deck", public_key: credential.publicKey };
   return {
     ...body,
     auth: buildAuthProof(credential.privateKey, body, {
@@ -190,14 +190,14 @@ test("end-to-end: parked via the lock-park ROUTE by operator A, archived via ups
 
   const parkRes = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-park`,
-    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-a"] }, OPERATOR_A)
+    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-a"] }, OPERATOR_A, "/roadmap/lock-park")
   );
   expect(parkRes.status).toBe(200);
   expect(parkRes.body.parked).toEqual(["peer-e2e-a"]);
   // Confirms the write this decision hinges on, before the archive call.
   expect(readItem(id).lock_parked_by).toBe(deriveOperatorId(OPERATOR_A.publicKey));
 
-  const res = await post<ArchiveRes>(`${broker.url}/roadmap/upsert`, lockParkAuthored({ id, status: "archived" }, OPERATOR_A));
+  const res = await post<ArchiveRes>(`${broker.url}/roadmap/upsert`, lockParkAuthored({ id, status: "archived" }, OPERATOR_A, "/roadmap/upsert"));
   expect(res.status).toBe(200);
   expect(res.body.item?.status).toBe("archived");
 });
@@ -208,12 +208,12 @@ test("end-to-end: parked via the lock-park ROUTE by operator A, archived via ups
 
   const parkRes = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-park`,
-    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-b"] }, OPERATOR_A)
+    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-b"] }, OPERATOR_A, "/roadmap/lock-park")
   );
   expect(parkRes.status).toBe(200);
   expect(parkRes.body.parked).toEqual(["peer-e2e-b"]);
 
-  const res = await post<ArchiveRes>(`${broker.url}/roadmap/upsert`, lockParkAuthored({ id, status: "archived" }, OPERATOR_B));
+  const res = await post<ArchiveRes>(`${broker.url}/roadmap/upsert`, lockParkAuthored({ id, status: "archived" }, OPERATOR_B, "/roadmap/upsert"));
   expect(res.status).toBe(409);
   expect(res.body.error).toContain("parked");
 });
@@ -230,14 +230,14 @@ test("lock-release: a park set by operator A is REFUSED by a lock-release call s
 
   const parkRes = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-park`,
-    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-release"] }, OPERATOR_A)
+    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-release"] }, OPERATOR_A, "/roadmap/lock-park")
   );
   expect(parkRes.status).toBe(200);
   expect(parkRes.body.parked).toEqual(["peer-e2e-release"]);
 
   const releaseRes = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-release`,
-    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-release"] }, OPERATOR_B)
+    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-release"] }, OPERATOR_B, "/roadmap/lock-release")
   );
   expect(releaseRes.status).toBe(200);
   expect(releaseRes.body.released ?? []).toEqual([]);
@@ -258,21 +258,21 @@ test("full bypass chain, in one test: A parks, B's release is refused, B's archi
 
   const parkRes = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-park`,
-    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-chain"] }, OPERATOR_A)
+    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-chain"] }, OPERATOR_A, "/roadmap/lock-park")
   );
   expect(parkRes.status).toBe(200);
   expect(parkRes.body.parked).toEqual(["peer-e2e-chain"]);
 
   const releaseRes = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-release`,
-    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-chain"] }, OPERATOR_B)
+    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-chain"] }, OPERATOR_B, "/roadmap/lock-release")
   );
   expect(releaseRes.status).toBe(200);
   expect(releaseRes.body.failed).toEqual(["peer-e2e-chain"]);
 
   const archiveRes = await post<ArchiveRes>(
     `${broker.url}/roadmap/upsert`,
-    lockParkAuthored({ id, status: "archived" }, OPERATOR_B)
+    lockParkAuthored({ id, status: "archived" }, OPERATOR_B, "/roadmap/upsert")
   );
   expect(archiveRes.status).toBe(409);
   expect(archiveRes.body.error).toContain("parked");
@@ -291,7 +291,7 @@ test("lock-release: a card that is locked but was NEVER parked is released by an
 
   const releaseRes = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-release`,
-    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-neverparked"] }, OPERATOR_B)
+    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-neverparked"] }, OPERATOR_B, "/roadmap/lock-release")
   );
   expect(releaseRes.status).toBe(200);
   expect(releaseRes.body.released).toEqual(["peer-e2e-neverparked"]);
@@ -309,12 +309,12 @@ test("lock-release: a mixed batch of peer_ids yields a genuine PARTIAL result --
 
   const parkOwn = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-park`,
-    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-mixed-own"] }, OPERATOR_B)
+    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-mixed-own"] }, OPERATOR_B, "/roadmap/lock-park")
   );
   expect(parkOwn.status).toBe(200);
   const parkForeign = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-park`,
-    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-mixed-foreign"] }, OPERATOR_A)
+    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-mixed-foreign"] }, OPERATOR_A, "/roadmap/lock-park")
   );
   expect(parkForeign.status).toBe(200);
 
@@ -322,7 +322,7 @@ test("lock-release: a mixed batch of peer_ids yields a genuine PARTIAL result --
   // park, releasable), A parked the second (foreign to B, refused).
   const releaseRes = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-release`,
-    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-mixed-own", "peer-e2e-mixed-foreign"] }, OPERATOR_B)
+    lockParkAuthored({ project_key: PK, peer_ids: ["peer-e2e-mixed-own", "peer-e2e-mixed-foreign"] }, OPERATOR_B, "/roadmap/lock-release")
   );
   expect(releaseRes.status).toBe(200);
   expect(releaseRes.body.released).toEqual(["peer-e2e-mixed-own"]);
@@ -335,7 +335,7 @@ test("lock-release: a mixed batch of peer_ids yields a genuine PARTIAL result --
 test("lock-park: project_key required", async () => {
   const res = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-park`,
-    deckAuthored({ project_key: "", peer_ids: ["some-peer"] })
+    deckAuthored({ project_key: "", peer_ids: ["some-peer"] }, "/roadmap/lock-park")
   );
   expect(res.status).toBe(400);
 });
@@ -343,7 +343,7 @@ test("lock-park: project_key required", async () => {
 test("lock-park: peer_ids must be a non-empty array", async () => {
   const res = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-park`,
-    deckAuthored({ project_key: PK, peer_ids: [] })
+    deckAuthored({ project_key: PK, peer_ids: [] }, "/roadmap/lock-park")
   );
   expect(res.status).toBe(400);
 });
@@ -355,7 +355,7 @@ test("lock-park: over LOCK_BATCH_MAX_TARGETS (65) is refused 400, loudly, before
   await Promise.all(ids.map((id, i) => lockDirectly(id, `peer-overcap-park-${i}`)));
 
   const peerIds = Array.from({ length: 65 }, (_, i) => `peer-overcap-park-${i}`);
-  const res = await post<LockParkRes>(`${broker.url}/roadmap/lock-park`, deckAuthored({ project_key: PK, peer_ids: peerIds }));
+  const res = await post<LockParkRes>(`${broker.url}/roadmap/lock-park`, deckAuthored({ project_key: PK, peer_ids: peerIds }, "/roadmap/lock-park"));
   expect(res.status).toBe(400);
   expect(res.body.error).toContain("too many peer_ids");
 
@@ -379,7 +379,7 @@ test("lock-park: exactly at LOCK_BATCH_MAX_TARGETS (64) -- nothing lost, every s
     peerIds.push(peerId);
   }
 
-  const res = await post<LockParkRes>(`${broker.url}/roadmap/lock-park`, deckAuthored({ project_key: PK, peer_ids: peerIds }));
+  const res = await post<LockParkRes>(`${broker.url}/roadmap/lock-park`, deckAuthored({ project_key: PK, peer_ids: peerIds }, "/roadmap/lock-park"));
   expect(res.status).toBe(200);
   expect(res.body.parked?.length).toBe(n);
   expect(res.body.failed ?? []).toEqual([]);
@@ -396,7 +396,7 @@ test("lock-release: over LOCK_BATCH_MAX_TARGETS (65) is refused 400, loudly, bef
   await Promise.all(ids.map((id, i) => lockDirectly(id, `peer-overcap-release-${i}`)));
 
   const peerIds = Array.from({ length: 65 }, (_, i) => `peer-overcap-release-${i}`);
-  const res = await post<LockParkRes>(`${broker.url}/roadmap/lock-release`, deckAuthored({ project_key: PK, peer_ids: peerIds }));
+  const res = await post<LockParkRes>(`${broker.url}/roadmap/lock-release`, deckAuthored({ project_key: PK, peer_ids: peerIds }, "/roadmap/lock-release"));
   expect(res.status).toBe(400);
   expect(res.body.error).toContain("too many peer_ids");
 
@@ -417,7 +417,7 @@ test("lock-release: exactly at LOCK_BATCH_MAX_TARGETS (64) -- nothing lost, ever
     peerIds.push(peerId);
   }
 
-  const res = await post<LockParkRes>(`${broker.url}/roadmap/lock-release`, deckAuthored({ project_key: PK, peer_ids: peerIds }));
+  const res = await post<LockParkRes>(`${broker.url}/roadmap/lock-release`, deckAuthored({ project_key: PK, peer_ids: peerIds }, "/roadmap/lock-release"));
   expect(res.status).toBe(200);
   expect(res.body.released?.length).toBe(n);
   expect(res.body.failed ?? []).toEqual([]);
@@ -444,14 +444,14 @@ test("lock-park: a card already parked by operator A is REFUSED when operator B 
 
   const parkA = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-park`,
-    lockParkAuthored({ project_key: PK, peer_ids: ["peer-repark"] }, OPERATOR_A)
+    lockParkAuthored({ project_key: PK, peer_ids: ["peer-repark"] }, OPERATOR_A, "/roadmap/lock-park")
   );
   expect(parkA.status).toBe(200);
   expect(parkA.body.parked).toEqual(["peer-repark"]);
 
   const parkB = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-park`,
-    lockParkAuthored({ project_key: PK, peer_ids: ["peer-repark"] }, OPERATOR_B)
+    lockParkAuthored({ project_key: PK, peer_ids: ["peer-repark"] }, OPERATOR_B, "/roadmap/lock-park")
   );
   expect(parkB.status).toBe(200);
   expect(parkB.body.parked ?? []).toEqual([]);
@@ -462,7 +462,7 @@ test("lock-park: a card already parked by operator A is REFUSED when operator B 
 
   const archiveRes = await post<ArchiveRes>(
     `${broker.url}/roadmap/upsert`,
-    lockParkAuthored({ id, status: "archived" }, OPERATOR_B)
+    lockParkAuthored({ id, status: "archived" }, OPERATOR_B, "/roadmap/upsert")
   );
   expect(archiveRes.status).toBe(409);
   expect(archiveRes.body.error).toContain("parked");
@@ -493,7 +493,7 @@ test("lock-release: an EXPIRED park (past LOCK_PARK_TTL_SEC) by operator A no lo
 
   const parkRes = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-park`,
-    lockParkAuthored({ project_key: PK, peer_ids: ["peer-expired-park"] }, OPERATOR_A)
+    lockParkAuthored({ project_key: PK, peer_ids: ["peer-expired-park"] }, OPERATOR_A, "/roadmap/lock-park")
   );
   expect(parkRes.status).toBe(200);
   expect(parkRes.body.parked).toEqual(["peer-expired-park"]);
@@ -505,7 +505,7 @@ test("lock-release: an EXPIRED park (past LOCK_PARK_TTL_SEC) by operator A no lo
 
   const releaseRes = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-release`,
-    lockParkAuthored({ project_key: PK, peer_ids: ["peer-expired-park"] }, OPERATOR_B)
+    lockParkAuthored({ project_key: PK, peer_ids: ["peer-expired-park"] }, OPERATOR_B, "/roadmap/lock-release")
   );
   expect(releaseRes.status).toBe(200);
   expect(releaseRes.body.released).toEqual(["peer-expired-park"]);
@@ -534,7 +534,7 @@ test("lock-park leaves the content date alone while it parks", async () => {
   const id = await createItem("lock-park: date untouched");
   lockDirectly(id, "peer-date-park");
   pinContentDate(id);
-  const res = await post<LockParkRes>(`${broker.url}/roadmap/lock-park`, deckAuthored({ project_key: PK, peer_ids: ["peer-date-park"] }));
+  const res = await post<LockParkRes>(`${broker.url}/roadmap/lock-park`, deckAuthored({ project_key: PK, peer_ids: ["peer-date-park"] }, "/roadmap/lock-park"));
   expect(res.body.parked).toEqual(["peer-date-park"]);
   expect(readItem(id).lock_parked_at, "the park itself happened").not.toBeNull();
   expect(contentDateOf(id)).toBe(PINNED_DATE);
@@ -553,7 +553,7 @@ test("lock-release dates an in_progress card it returns to planned, and not a ca
 
   const res = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-release`,
-    deckAuthored({ project_key: PK, peer_ids: ["peer-date-release", "peer-date-lock-only"] })
+    deckAuthored({ project_key: PK, peer_ids: ["peer-date-release", "peer-date-lock-only"] }, "/roadmap/lock-release")
   );
   expect(res.body.released?.sort()).toEqual(["peer-date-lock-only", "peer-date-release"]);
   expect(readItem(working).status).toBe("planned");

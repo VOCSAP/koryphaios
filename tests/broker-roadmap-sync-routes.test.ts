@@ -698,7 +698,7 @@ test("a pulled row never carries locked_by_token or operator_id, which the store
   const id = created.body.item.id;
   const signed = await post<UpsertRes>(
     `${b.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, id, description: "operator signed this" })
+    deckAuthored({ project_key: PK, id, description: "operator signed this" }, "/roadmap/upsert")
   );
   expect(signed.status).toBe(200);
 
@@ -1020,7 +1020,7 @@ test("push writes the queue but never the lock columns or operator_id", async ()
   // only kind a push may land behind at all.
   const signed = await post<UpsertRes>(
     `${b.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "queued and signed upstream", queue: 3 })
+    deckAuthored({ project_key: PK, title: "queued and signed upstream", queue: 3 }, "/roadmap/upsert")
   );
   expect(signed.status).toBe(200);
   const id = signed.body.item.id;
@@ -1077,7 +1077,7 @@ test("a push omitting queue entirely leaves the upstream rank untouched", async 
   const b = shared;
   const signed = await post<UpsertRes>(
     `${b.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "already ranked upstream", queue: 5 })
+    deckAuthored({ project_key: PK, title: "already ranked upstream", queue: 5 }, "/roadmap/upsert")
   );
   expect(signed.status).toBe(200);
   const id = signed.body.item.id;
@@ -1114,7 +1114,7 @@ test("a push with queue: null explicitly clears the upstream rank", async () => 
   const b = shared;
   const signed = await post<UpsertRes>(
     `${b.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "already ranked upstream", queue: 5 })
+    deckAuthored({ project_key: PK, title: "already ranked upstream", queue: 5 }, "/roadmap/upsert")
   );
   expect(signed.status).toBe(200);
   const id = signed.body.item.id;
@@ -1148,7 +1148,7 @@ test.each([true, false])(
     const b = shared;
     const signed = await post<UpsertRes>(
       `${b.url}/roadmap/upsert`,
-      deckAuthored({ project_key: PK, title: "ranked, closed on the replica", queue: 5 })
+      deckAuthored({ project_key: PK, title: "ranked, closed on the replica", queue: 5 }, "/roadmap/upsert")
     );
     expect(signed.status).toBe(200);
     const id = signed.body.item.id;
@@ -1383,7 +1383,7 @@ test("a replicated write carries content and never locks; a relayed claim still 
   const id = created.body.item.id;
   const setAside = await post<UpsertRes>(
     `${b.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, id, inactive: true })
+    deckAuthored({ project_key: PK, id, inactive: true }, "/roadmap/upsert")
   );
   expect(setAside.body.item.inactive).toBe(true);
 
@@ -2105,7 +2105,7 @@ test("a replica broker refuses to serve the upstream sync routes, and answers st
   expect(conflicts.status).toBe(409);
   const resolve = await post<{ error?: string }>(
     `${upstream.url}/roadmap/sync/resolve`,
-    deckAuthored({ id: "x", choice: "local" })
+    deckAuthored({ id: "x", choice: "local" }, "/roadmap/sync/resolve")
   );
   expect(resolve.status).toBe(409);
 
@@ -2473,13 +2473,13 @@ test("resolve requires the same author proof as any other Deck roadmap write", a
 
   const signedUnknown = await post<{ error?: string }>(
     `${replica.url}/roadmap/sync/resolve`,
-    deckAuthored({ id: "whatever", choice: "local" })
+    deckAuthored({ id: "whatever", choice: "local" }, "/roadmap/sync/resolve")
   );
   expect(signedUnknown.status).toBe(404);
 
   const badChoice = await post<{ error?: string }>(
     `${replica.url}/roadmap/sync/resolve`,
-    deckAuthored({ id: "whatever", choice: "take-mine" })
+    deckAuthored({ id: "whatever", choice: "take-mine" }, "/roadmap/sync/resolve")
   );
   expect(badChoice.status).toBe(400);
 }, 20_000);
@@ -2558,7 +2558,7 @@ test("queue-delta: a rank move depends on the queue revision alone, not on the c
   await seedQueue(b, project, [[a, 1], [c, 2], [d, 3]]);
   const edited = await post<UpsertRes>(
     `${b.url}/roadmap/upsert`,
-    deckAuthored({ project_key: project, id: d, title: "edited upstream after the replica read it" })
+    deckAuthored({ project_key: project, id: d, title: "edited upstream after the replica read it" }, "/roadmap/upsert")
   );
   expect(edited.status).toBe(200);
   const before = await queueRevOf(b, project);
@@ -2942,7 +2942,7 @@ test("queue-delta: a receipt keeps which cards moved, never their rows, and a re
 
   const edited = await post<UpsertRes>(
     `${b.url}/roadmap/upsert`,
-    deckAuthored({ project_key: project, id: a, title: "edited after the receipt was written" })
+    deckAuthored({ project_key: project, id: a, title: "edited after the receipt was written" }, "/roadmap/upsert")
   );
   expect(edited.status).toBe(200);
   const replay = await sendDelta(b, project, base, ops, { mutation_id });
@@ -2967,12 +2967,12 @@ test("queue revision: every writer of the rank moves the project's revision and 
     }
   };
   const writers: Array<[string, (project: string, id: string) => Promise<unknown>]> = [
-    ["an upsert creating a queued card", (p) => post(`${b.url}/roadmap/upsert`, deckAuthored({ project_key: p, title: "queued", queue: 7 }))],
-    ["an upsert changing the rank", (p, id) => post(`${b.url}/roadmap/upsert`, deckAuthored({ project_key: p, id, queue: 4 }))],
-    ["an upsert to a terminal status", (p, id) => post(`${b.url}/roadmap/upsert`, deckAuthored({ project_key: p, id, status: "done" }))],
-    ["an archive", (_p, id) => post(`${b.url}/roadmap/archive`, deckAuthored({ id }))],
-    ["a reorder", (p, id) => post(`${b.url}/roadmap/reorder`, deckAuthored({ project_key: p, ids: [id], waves: [[id]] }))],
-    ["a clearing reorder", (p) => post(`${b.url}/roadmap/reorder`, deckAuthored({ project_key: p, ids: [], waves: [] }))],
+    ["an upsert creating a queued card", (p) => post(`${b.url}/roadmap/upsert`, deckAuthored({ project_key: p, title: "queued", queue: 7 }, "/roadmap/upsert"))],
+    ["an upsert changing the rank", (p, id) => post(`${b.url}/roadmap/upsert`, deckAuthored({ project_key: p, id, queue: 4 }, "/roadmap/upsert"))],
+    ["an upsert to a terminal status", (p, id) => post(`${b.url}/roadmap/upsert`, deckAuthored({ project_key: p, id, status: "done" }, "/roadmap/upsert"))],
+    ["an archive", (_p, id) => post(`${b.url}/roadmap/archive`, deckAuthored({ id }, "/roadmap/archive"))],
+    ["a reorder", (p, id) => post(`${b.url}/roadmap/reorder`, deckAuthored({ project_key: p, ids: [id], waves: [[id]] }, "/roadmap/reorder"))],
+    ["a clearing reorder", (p) => post(`${b.url}/roadmap/reorder`, deckAuthored({ project_key: p, ids: [], waves: [] }, "/roadmap/reorder"))],
     [
       "a replica push carrying a rank",
       (p) =>
@@ -7339,7 +7339,7 @@ type ResolveBody = Partial<RoadmapSyncLotResolveResponse> & {
 };
 
 const resolveRoute = () => `${offline.url}/roadmap/sync/resolve`;
-const resolve = (body: Record<string, unknown>) => post<ResolveBody>(resolveRoute(), deckAuthored(body));
+const resolve = (body: Record<string, unknown>) => post<ResolveBody>(resolveRoute(), deckAuthored(body, "/roadmap/sync/resolve"));
 
 /** A body an operator signs under the author name given. */
 function signedAs(by: string, payload: Record<string, unknown>, operator = FIXTURE_OPERATOR) {
@@ -7521,12 +7521,12 @@ test("a resolution takes the operator's proof made for this door and this broker
   }
   expect(heldBy(project)).toEqual(before);
 
-  const flagOff = await post<ResolveBody>(`${shared.url}/roadmap/sync/resolve`, deckAuthored(body));
+  const flagOff = await post<ResolveBody>(`${shared.url}/roadmap/sync/resolve`, deckAuthored(body, "/roadmap/sync/resolve"));
   expect([flagOff.status, Object.keys(flagOff.body), flagOff.body.error!.includes("replica broker only")]).toEqual([409, ["error"], true]);
   const tokenless = await fetch(`${openOffline.url}/roadmap/sync/resolve`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(deckAuthored(body)),
+    body: JSON.stringify(deckAuthored(body, "/roadmap/sync/resolve")),
   });
   const refusal = (await tokenless.json()) as ResolveBody;
   expect([tokenless.status, refusal.error!.includes("broker_token")]).toEqual([403, true]);
@@ -7987,7 +7987,7 @@ test("a resolution is judged in as many reads for 1000 lots as for three", async
     const ops = Array.from({ length: moved }, (_, i) =>
       moveCards([`moving${lots}-card-${i + 1}`], `moving${lots}-lot-${i + 1}`, `moving${lots}-dst`)
     );
-    const send = async (body: Record<string, unknown>) => counted("/roadmap/sync/resolve", deckAuthored(body));
+    const send = async (body: Record<string, unknown>) => counted("/roadmap/sync/resolve", deckAuthored(body, "/roadmap/sync/resolve"));
     return [await send(await decision(still)), await send(await decision(moving, { ops }))] as const;
   };
 
@@ -8014,7 +8014,7 @@ test("a resolution of 501 changes is refused on either door before any lot it na
     }),
   ];
   const doors = [
-    (sent: typeof base) => counted("/roadmap/sync/resolve", deckAuthored(sent)),
+    (sent: typeof base) => counted("/roadmap/sync/resolve", deckAuthored(sent, "/roadmap/sync/resolve")),
     (sent: typeof base) => counted(RELAY_ROUTE, relayedBy(R1, sent)),
   ];
   const before = heldBy(project);

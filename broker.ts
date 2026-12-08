@@ -5194,6 +5194,8 @@ function handleContextTransaction(body: unknown): Response {
     "context-transaction"
   );
   if (isAuthError(auth)) return Response.json({ error: auth.error }, { status: auth.status });
+  const unbound = refuseUnboundOperatorProof("/context/transaction", input.route);
+  if (unbound) return Response.json({ error: unbound.error }, { status: unbound.status });
   if (typeof input.target_peer_id !== "string" || !input.target_peer_id) {
     return Response.json({ error: "target_peer_id is required" }, { status: 400 });
   }
@@ -7506,9 +7508,29 @@ function normalizeAuthorIdentity(
   return { ok: true, value };
 }
 
+const DECK_UPGRADE_HINT = " A Deck older than this broker does not sign yet -- update it.";
+
+/**
+ * The operator proof covers a body, not a door: a write signs the route it is for, so that it is good
+ * on that route alone. Judged after the signature, so a caller without a valid proof learns nothing of it.
+ */
+function refuseUnboundOperatorProof(route: string, signedRoute: unknown): { error: string; status: number } | null {
+  if (typeof signedRoute !== "string" || signedRoute === "") {
+    log.warn(`${route}: refused (400), the operator proof names no route`);
+    return { error: `${route}: route is required.${DECK_UPGRADE_HINT}`, status: 400 };
+  }
+  if (signedRoute !== route) {
+    log.warn(`${route}: refused (403), the operator proof was made for another route`);
+    return { error: `${route}: this proof was made for another route`, status: 403 };
+  }
+  return null;
+}
+
+/** `lotDoor`: the door binds the route itself (`refuseUnboundLotWrite`), together with the broker. */
 function resolveRoadmapAuthor(
-  body: { by?: unknown; instance_token?: unknown },
-  route: string
+  body: { by?: unknown; instance_token?: unknown; route?: unknown },
+  route: string,
+  lotDoor = false
 ): RoadmapAuthor | { error: string; status: number } {
   const rawBy = typeof body.by === "string" ? body.by.trim() : "";
   if (!rawBy) return { error: "by (author peer_id) is required", status: 400 };
@@ -7562,11 +7584,15 @@ function resolveRoadmapAuthor(
         reason: auth.error,
         status: auth.status,
       });
-      const deckUpgradeHint = auth.status === 401 ? " A Deck older than this broker does not sign yet -- update it." : "";
+      const deckUpgradeHint = auth.status === 401 ? DECK_UPGRADE_HINT : "";
       return {
         error: `author '${by}' is a reserved identity naming the operator: sign the write with the operator credential (${auth.error}).${deckUpgradeHint}`,
         status: auth.status,
       };
+    }
+    if (!lotDoor) {
+      const unbound = refuseUnboundOperatorProof(route, body.route);
+      if (unbound) return unbound;
     }
     return { by, proven: true, operator_id: auth.operator_id };
   }
@@ -9290,7 +9316,7 @@ function resolveLotWrite(
   body: { by?: unknown; instance_token?: unknown; project_key?: unknown },
   route: string
 ): { by: string; groupId: string | null; projectKey: string; author: RoadmapAuthor } | LotRouteRefusal {
-  const author = resolveRoadmapAuthor(body, route);
+  const author = resolveRoadmapAuthor(body, route, true);
   if ("error" in author) return refusedLotAuthor(author);
   // A lot written on a replica and not journaled would exist on this broker only.
   if (replicaRefusesLotWrite()) return refusedOnReplica(route);
@@ -9416,7 +9442,7 @@ function resolveExecutionRequest(
   body: { by?: unknown; instance_token?: unknown; project_key?: unknown; lot_id?: unknown },
   route: string
 ): { operatorId: string; author: RoadmapAuthor; projectKey: string; lotId: string } | LotRouteRefusal {
-  const author = resolveRoadmapAuthor(body, route);
+  const author = resolveRoadmapAuthor(body, route, true);
   if ("error" in author) return refusedLotAuthor(author);
   if (author.operator_id === undefined) {
     return { error: `${route} must be signed with the operator credential`, status: 403, code: "lot_unauthorized" };
@@ -14855,9 +14881,10 @@ function handleRoadmapSyncResolve(
   // Same author proof as /roadmap/upsert -- this is a Deck write, and 'deck'
   // names the operator -- resolved BEFORE the mode check so an unprovable
   // author is refused identically on every deployment.
-  const author = resolveRoadmapAuthor(body, "/roadmap/sync/resolve");
+  const lotConflict = (LOT_OFFLINE_UPSTREAM || LOT_OFFLINE_REPLICA) && (body as { target?: unknown }).target === "lot_conflict";
+  const author = resolveRoadmapAuthor(body, "/roadmap/sync/resolve", lotConflict);
   if ("error" in author) return author;
-  if ((LOT_OFFLINE_UPSTREAM || LOT_OFFLINE_REPLICA) && (body as { target?: unknown }).target === "lot_conflict") {
+  if (lotConflict) {
     return handleRoadmapSyncLotResolve(body as unknown as RoadmapSyncLotResolveRequest, author);
   }
   const refused = requireReplica("/roadmap/sync/resolve");

@@ -84,8 +84,8 @@ function readItem(id: string): RoadmapItem {
 const OPERATOR_A = generateCredential();
 const OPERATOR_B = generateCredential();
 
-function authoredBy(payload: Record<string, unknown>, credential: typeof OPERATOR_A): Record<string, unknown> {
-  const body = { ...payload, by: "deck", public_key: credential.publicKey };
+function authoredBy(payload: Record<string, unknown>, credential: typeof OPERATOR_A, route: string): Record<string, unknown> {
+  const body = { route, ...payload, by: "deck", public_key: credential.publicKey };
   return {
     ...body,
     auth: buildAuthProof(credential.privateKey, body, {
@@ -101,7 +101,7 @@ test("producer fix: on a non-UTC host, lock-park writes an ISO timestamp (with '
 
   const parkRes = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-park`,
-    authoredBy({ project_key: PK, peer_ids: ["peer-tz-producer"] }, OPERATOR_A)
+    authoredBy({ project_key: PK, peer_ids: ["peer-tz-producer"] }, OPERATOR_A, "/roadmap/lock-park")
   );
   expect(parkRes.status).toBe(200);
   expect(parkRes.body.parked).toEqual(["peer-tz-producer"]);
@@ -119,14 +119,14 @@ test("producer fix, end-to-end: a park written by lock-park on a non-UTC host st
 
   const parkRes = await post<LockParkRes>(
     `${broker.url}/roadmap/lock-park`,
-    authoredBy({ project_key: PK, peer_ids: ["peer-tz-e2e"] }, OPERATOR_A)
+    authoredBy({ project_key: PK, peer_ids: ["peer-tz-e2e"] }, OPERATOR_A, "/roadmap/lock-park")
   );
   expect(parkRes.status).toBe(200);
   expect(parkRes.body.parked).toEqual(["peer-tz-e2e"]);
 
   const archiveRes = await post<ArchiveRes>(
     `${broker.url}/roadmap/upsert`,
-    authoredBy({ id, status: "archived" }, OPERATOR_B)
+    authoredBy({ id, status: "archived" }, OPERATOR_B, "/roadmap/upsert")
   );
   // Under the pre-fix bug (bare datetime('now'), Europe/Paris host, +2h
   // summer offset > this test's 1h TTL) this park read as already-expired
@@ -149,7 +149,7 @@ test("consumer fix (domain coverage, not just this producer): a marker-less lock
 
   const archiveRes = await post<ArchiveRes>(
     `${broker.url}/roadmap/upsert`,
-    authoredBy({ id, status: "archived" }, OPERATOR_B)
+    authoredBy({ id, status: "archived" }, OPERATOR_B, "/roadmap/upsert")
   );
   expect(archiveRes.status).toBe(409);
   expect(archiveRes.body.error).toContain("parked");

@@ -140,7 +140,7 @@ test.skipIf(NO_MEASURABLE_GENERATION)("an agent's roadmap_update call cannot cle
   // this is the operator gesture the agent is about to try to undo.
   const parked = await post<ItemRes>(
     `${h.b.url}/roadmap/upsert`,
-    deckAuthored({ id: idFull, inactive: true })
+    deckAuthored({ id: idFull, inactive: true }, "/roadmap/upsert")
   );
   expect(parked.status).toBe(200);
   expect(parked.body.item.inactive).toBe(true);
@@ -164,7 +164,7 @@ test.skipIf(NO_MEASURABLE_GENERATION)("an agent's roadmap_update call cannot cle
   expect(detailAfter.split("\n")[0]).toContain("[INACTIVE -- do not claim]");
   expect(detailAfter).toContain("inactive: this card is inactive");
 
-  const directRead = await post<ItemRes>(`${h.b.url}/roadmap/upsert`, deckAuthored({ id: idFull }));
+  const directRead = await post<ItemRes>(`${h.b.url}/roadmap/upsert`, deckAuthored({ id: idFull }, "/roadmap/upsert"));
   expect(directRead.status).toBe(200);
   expect(directRead.body.item.inactive).toBe(true);
 }, 60_000);

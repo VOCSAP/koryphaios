@@ -79,6 +79,7 @@ import {
   upsertRoadmap,
   archiveRoadmap,
   reorderRoadmap,
+  resolveRoadmapConflict,
   RoadmapRequestError
 } from "../desktop/src/main/roadmap-service.ts";
 import { createLotGestures } from "../desktop/src/main/lot-gestures.ts";
@@ -451,6 +452,13 @@ test("broker errors surface as thrown messages", async () => {
   const endpoint = { url: broker.url, token: null };
   await expect(upsertRoadmap(endpoint, "k", { title: "" })).rejects.toThrow(/title/);
   await expect(archiveRoadmap(endpoint, "unknown-id")).rejects.toThrow(/unknown/);
+});
+
+// This broker is no replica: a proof its author gate accepts is then refused for the deployment, so that
+// refusal tells the signed route was /roadmap/sync/resolve (another route is a 403, none a 400).
+test("resolveRoadmapConflict signs the route of the door it posts to", async () => {
+  const endpoint = { url: broker.url, token: null };
+  await expect(resolveRoadmapConflict(endpoint, "no-such-card", "local")).rejects.toThrow(/replica broker only/);
 });
 
 // Waves (roadmap card 42edc88b phase 1): the optional param threads through

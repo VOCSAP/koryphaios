@@ -70,6 +70,7 @@ test("changeOriginRefusal accepts the strict lock-release shape and nothing else
   expect(
     changeOriginRefusal({ ...RELEASE, project_key: "p", public_key: "k", auth: { sig: "s" } }, true)
   ).toBeNull();
+  expect(changeOriginRefusal({ ...RELEASE, route: "/roadmap/upsert" }, true), "the route the operator signed accompanies a release").toBeNull();
 
   const refused: [string, Record<string, unknown>, boolean][] = [
     ["no operator proof", RELEASE, false],

@@ -703,7 +703,7 @@ test("every DELEGATING handler writes no card itself and reaches handleRoadmapUp
 test("a lot move, order, close and import leave an inactive card unclaimed: status, lock and flag unchanged", async () => {
   const create = await post<{ item: RoadmapItem }>(
     `${broker.url}/roadmap/upsert`,
-    deckAuthored({ project_key: PK, title: "inactive card moved to a lot", status: "planned", inactive: true })
+    deckAuthored({ project_key: PK, title: "inactive card moved to a lot", status: "planned", inactive: true }, "/roadmap/upsert")
   );
   expect(create.status, JSON.stringify(create.body)).toBe(200);
   const id = create.body.item.id;

@@ -1499,7 +1499,7 @@ test(
     ]);
 
     // The page on its way was asked from the cursor the resolution starts over.
-    await whileAPullTravels(() => post(replica, "/roadmap/sync/resolve", deckAuthored({ id: diverged, choice: "remote" })));
+    await whileAPullTravels(() => post(replica, "/roadmap/sync/resolve", deckAuthored({ id: diverged, choice: "remote" }, "/roadmap/sync/resolve")));
     await until("the resolved card takes its upstream lot", () => placed(diverged)?.lot_id === to);
     expect(places(edited, diverged)).toEqual([
       [from, 1],
@@ -3024,7 +3024,7 @@ async function sendCards(at: TestBroker, world: SendWorld, ids: string[], epoch:
   const res = await fetch(`${at.url}/roadmap/dispatch-atomic`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
-    body: JSON.stringify(deckAuthored({ action: "execute", intent, group_secret_hash: world.group.hash, run_ref: world.run.run })),
+    body: JSON.stringify(deckAuthored({ action: "execute", intent, group_secret_hash: world.group.hash, run_ref: world.run.run }, "/roadmap/dispatch-atomic")),
   });
   return { status: res.status, body: (await res.json()) as Answer };
 }
@@ -4719,7 +4719,7 @@ test(
       await until("the card conflict comes back", () => syncStateOf(done) === "conflict");
       expect(closedUpstream(done), "the base adopted since the gesture is not the one sent").toBe(false);
 
-      await post(replica, "/roadmap/sync/resolve", deckAuthored({ id: done, choice: "local" }));
+      await post(replica, "/roadmap/sync/resolve", deckAuthored({ id: done, choice: "local" }, "/roadmap/sync/resolve"));
       await until("the closure leaves over the order it now knows", () => closedUpstream(done));
     } finally {
       refusedPushes.delete(done);
@@ -6005,7 +6005,7 @@ async function resolveAt(broker: TestBroker, body: Answer): Promise<[number, Ans
   const res = await fetch(`${broker.url}/roadmap/sync/resolve`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
-    body: JSON.stringify(deckAuthored(body)),
+    body: JSON.stringify(deckAuthored(body, "/roadmap/sync/resolve")),
   });
   return [res.status, (await res.json()) as Answer];
 }
@@ -6973,7 +6973,7 @@ test(
     });
     expect([unsigned.status, ((await unsigned.json()) as Answer).code]).toEqual([403, "lot_resolution_unproven"]);
     // Sent by hand: the broker closes on an oversize body, which `fetch` may report as a reset.
-    const wide = await chunkedImport(replica, JSON.stringify(deckAuthored(body)).padEnd(2_097_153), "/roadmap/sync/resolve");
+    const wide = await chunkedImport(replica, JSON.stringify(deckAuthored(body, "/roadmap/sync/resolve")).padEnd(2_097_153), "/roadmap/sync/resolve");
     expect([/^HTTP\/1\.1 (\d{3})/.exec(wide)?.[1], /"code":"([a-z_]+)"/.exec(wide)?.[1]]).toEqual([
       "413",
       "lot_resolution_too_large",

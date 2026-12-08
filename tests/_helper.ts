@@ -303,8 +303,12 @@ export function approvalListBody(
   return { project_key: projectKey, ...extra };
 }
 
-export function deckAuthored(payload: Record<string, unknown>): Record<string, unknown> {
-  const body = { ...payload, by: "deck", public_key: FIXTURE_OPERATOR.publicKey };
+/**
+ * A write signed as the operator. A door that binds its proof to a route gets `route` from the caller,
+ * never from the payload's own shape; a field of `payload` named `route` overrides it.
+ */
+export function deckAuthored(payload: Record<string, unknown>, route?: string): Record<string, unknown> {
+  const body = { ...(route === undefined ? {} : { route }), ...payload, by: "deck", public_key: FIXTURE_OPERATOR.publicKey };
   return {
     ...body,
     auth: buildAuthProof(FIXTURE_OPERATOR.privateKey, body, {
@@ -321,7 +325,7 @@ export async function lotAuthored(
   payload: Record<string, unknown>
 ): Promise<Record<string, unknown>> {
   const health = await get<{ atomic_dispatch: { broker_id: string } }>(`${b.url}/health`);
-  return deckAuthored({ route: path, broker_id: health.body.atomic_dispatch.broker_id, ...payload });
+  return deckAuthored({ broker_id: health.body.atomic_dispatch.broker_id, ...payload }, path);
 }
 
 export const INBOX_TEST_PROJECT = "github.com/vocsap/koryphaios";
@@ -491,7 +495,7 @@ export async function createNamedLot(
   const created = await write<{ lot: { id: string } }>("/roadmap/lot/create", { name });
   const ids: string[] = [];
   for (const card of cards) {
-    const upsert = deckAuthored({ project_key: projectKey, status: "planned", ...card });
+    const upsert = deckAuthored({ project_key: projectKey, status: "planned", ...card }, "/roadmap/upsert");
     const { item } = await ok<{ item: { id: string } }>("/roadmap/upsert", upsert);
     ids.push(item.id);
   }

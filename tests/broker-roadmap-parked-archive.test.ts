@@ -33,7 +33,7 @@ const OPERATOR_A_ID = deriveOperatorId(OPERATOR_A.publicKey);
 const OPERATOR_B_ID = deriveOperatorId(OPERATOR_B.publicKey);
 
 function signedArchive(id: string, credential: typeof OPERATOR_A): Record<string, unknown> {
-  const body = { id, by: "deck", public_key: credential.publicKey };
+  const body = { route: "/roadmap/archive", id, by: "deck", public_key: credential.publicKey };
   return {
     ...body,
     auth: buildAuthProof(credential.privateKey, body, {
@@ -121,7 +121,7 @@ test("unparked card: archive by any author proceeds, refusesParkedArchive never 
 // since each route reaches the database independently.
 
 function signedUpsertArchive(id: string, credential: typeof OPERATOR_A): Record<string, unknown> {
-  const body = { id, by: "deck", status: "archived", public_key: credential.publicKey };
+  const body = { route: "/roadmap/upsert", id, by: "deck", status: "archived", public_key: credential.publicKey };
   return {
     ...body,
     auth: buildAuthProof(credential.privateKey, body, {
@@ -196,7 +196,7 @@ test("upsert: never parked card: archive via upsert by any author proceeds, refu
 // which only sees the row state the prior write left behind.
 
 function signedRelease(id: string, credential: typeof OPERATOR_A): Record<string, unknown> {
-  const body = { id, by: "deck", status: "planned", public_key: credential.publicKey };
+  const body = { route: "/roadmap/upsert", id, by: "deck", status: "planned", public_key: credential.publicKey };
   return {
     ...body,
     auth: buildAuthProof(credential.privateKey, body, {
@@ -264,7 +264,13 @@ function signedOperatorArchive(
   credential: typeof OPERATOR_A,
   force: boolean
 ): Record<string, unknown> {
-  const body: Record<string, unknown> = { id, by: "operator", status: "archived", public_key: credential.publicKey };
+  const body: Record<string, unknown> = {
+    route: "/roadmap/upsert",
+    id,
+    by: "operator",
+    status: "archived",
+    public_key: credential.publicKey,
+  };
   if (force) body.force = true;
   return {
     ...body,

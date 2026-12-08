@@ -2189,6 +2189,7 @@ async function contextTransaction(
   const payload = {
     group_id: activeScope.groupId,
     group_secret_hash: computeGroupSecretHash(activeScope.secret),
+    route: '/context/transaction',
     ...contextTransactionFields(request)
   }
   const signed = { ...payload, public_key: identity.publicKey }

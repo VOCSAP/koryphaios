@@ -83,7 +83,7 @@ const PATHS: ReleasePath[] = [
       const res = await postTo<{ released?: string[] }>(
         broker,
         "/roadmap/lock-release",
-        deckAuthored({ project_key: PK, peer_ids: ["holder-lock-release"] })
+        deckAuthored({ project_key: PK, peer_ids: ["holder-lock-release"] }, "/roadmap/lock-release")
       );
       expect(res.body.released).toEqual(["holder-lock-release"]);
     },
@@ -93,7 +93,7 @@ const PATHS: ReleasePath[] = [
     holder: "holder-archive",
     broker: () => broker,
     release: async (id) => {
-      expect((await postTo(broker, "/roadmap/archive", deckAuthored({ id }))).status).toBe(200);
+      expect((await postTo(broker, "/roadmap/archive", deckAuthored({ id }, "/roadmap/archive"))).status).toBe(200);
     },
   },
   {
@@ -101,7 +101,7 @@ const PATHS: ReleasePath[] = [
     holder: "holder-upsert",
     broker: () => broker,
     release: async (id) => {
-      expect((await postTo(broker, "/roadmap/upsert", deckAuthored({ id, status: "done" }))).status).toBe(200);
+      expect((await postTo(broker, "/roadmap/upsert", deckAuthored({ id, status: "done" }, "/roadmap/upsert"))).status).toBe(200);
     },
   },
   {
