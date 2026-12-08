@@ -161,6 +161,8 @@ const api: DeckApi = {
   serveStatus: () => ipcRenderer.invoke('serve:status'),
   serveStart: (dir: string) => ipcRenderer.invoke('serve:start', dir),
   serveStop: () => ipcRenderer.invoke('serve:stop'),
+  serveReveal: (dir: string) => ipcRenderer.invoke('serve:reveal', dir),
+  serveRevealLog: () => ipcRenderer.invoke('serve:revealLog'),
   onServeChanged: (cb: (state: ServeChannelState) => void) => subscribe('serve:changed', cb),
   onModelsChanged: (cb: () => void) => subscribe('models:changed', cb),
 

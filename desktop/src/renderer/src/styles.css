@@ -7761,6 +7761,21 @@ body:has(.rm-modal) .rm-conflict-modal {
   text-overflow: ellipsis;
 }
 
+/* The failed error opens the run's log: underlined like .text-link, but it keeps the failed colour so red still means failed. */
+.browser-serve-badge-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.browser-serve-badge-link:hover {
+  color: var(--fg);
+}
+
 .browser-serve-panel {
   position: absolute;
   inset: 0;

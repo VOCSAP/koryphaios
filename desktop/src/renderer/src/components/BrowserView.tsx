@@ -45,7 +45,15 @@ import type { WebviewIpcMessageEvent, WebviewNavigateEvent, WebviewTag } from '.
 import { GLYPHS, GLYPH_ACTIONS, GLYPH_BADGES } from './icons'
 import { errorText, useDeck } from '../store'
 import { useT, type TFn } from '../i18n'
-import { serveControl, servedUrlToLoad, serveRefusalOutcome, type ServeBadgeKind } from '../serve-control'
+import {
+  sandboxBlocksStart,
+  sandboxTraceDue,
+  serveAskAgentTarget,
+  serveControl,
+  servedUrlToLoad,
+  serveRefusalOutcome,
+  type ServeBadgeKind
+} from '../serve-control'
 
 const THEMES: Record<'dark' | 'light', ITheme> = {
   dark: { background: '#1e1e1e', foreground: '#d4d4d4', cursor: '#d4d4d4', selectionBackground: '#264f78' },
@@ -560,6 +568,43 @@ export function BrowserView({ active }: { active: boolean }): React.JSX.Element 
   }
 
   const serveUi = serveControl(serve, { sandboxEnabled, pending: servePending, stopPending: serveStopPending })
+  const serveSandboxBlocked = sandboxBlocksStart(serveUi)
+
+  useEffect(() => {
+    if (sandboxTraceDue(serveSandboxBlocked)) window.api.reportError('serve', 'starting the dev server is disabled: sandbox mode refuses a host process')
+  }, [serveSandboxBlocked])
+
+  function askAgentForServe(): void {
+    const prompt = t('serve.askAgentPrompt')
+    const target = serveAskAgentTarget(pairedRef.current, sessions)
+    if (target.kind === 'supervisor') {
+      window.api.ptyInput(target.id, bracketedPaste(prompt))
+      showToast('serve.askAgentSentSupervisor')
+      return
+    }
+    deliverPrompt(prompt, 'serve.askAgentSent', 'serve.askAgentCopied')
+  }
+
+  async function revealServeConfig(): Promise<void> {
+    try {
+      const result = await window.api.serveReveal(config.projectDir)
+      if (!result.ok) showToast('serve.revealFailed', 'error')
+      else if (!result.exact) showToast('serve.revealFolder', 'info')
+    } catch (e) {
+      window.api.reportError('serve', `serveReveal failed: ${errorText(e)}`)
+      showToast('serve.callFailed', 'error')
+    }
+  }
+
+  async function revealServeLog(): Promise<void> {
+    try {
+      const result = await window.api.serveRevealLog()
+      if (!result.ok) showToast(result.reason === 'missing' ? 'serve.logMissing' : 'serve.revealFailed', 'error')
+    } catch (e) {
+      window.api.reportError('serve', `serveRevealLog failed: ${errorText(e)}`)
+      showToast('serve.callFailed', 'error')
+    }
+  }
 
   async function stopServe(): Promise<void> {
     setServeStopPending(true)
@@ -1836,11 +1881,18 @@ export function BrowserView({ active }: { active: boolean }): React.JSX.Element 
               }
             >
               <span className={`dot ${SERVE_BADGE_DOT[serveUi.badge.kind]}`} />
-              <span className="browser-serve-badge-text">
-                {serveUi.badge.kind === 'failed' && serveUi.badge.text
-                  ? serveUi.badge.text
-                  : t(serveUi.badge.labelKey)}
-              </span>
+              {serveUi.badge.kind === 'failed' && serveUi.badge.text ? (
+                <button
+                  type="button"
+                  className="browser-serve-badge-text browser-serve-badge-link"
+                  title={`${serveUi.badge.text}\n${t('serve.openLog')}`}
+                  onClick={() => void revealServeLog()}
+                >
+                  {serveUi.badge.text}
+                </button>
+              ) : (
+                <span className="browser-serve-badge-text">{t(serveUi.badge.labelKey)}</span>
+              )}
             </span>
           )}
           <button
@@ -1925,14 +1977,11 @@ export function BrowserView({ active }: { active: boolean }): React.JSX.Element 
                 <p className="error-boundary-detail">{serveConfigError}</p>
                 <p className="browser-serve-panel-hint">{t('serve.noConfigHint')}</p>
                 <div className="browser-serve-panel-actions">
-                  <button
-                    type="button"
-                    className="primary"
-                    onClick={() =>
-                      deliverPrompt(t('serve.askAgentPrompt'), 'serve.askAgentSent', 'serve.askAgentCopied')
-                    }
-                  >
+                  <button type="button" className="primary" onClick={askAgentForServe}>
                     {t('serve.askAgent')}
+                  </button>
+                  <button type="button" className="btn" onClick={() => void revealServeConfig()}>
+                    {t('serve.writeMyself')}
                   </button>
                   <button type="button" className="btn" onClick={() => setServeConfigError(null)}>
                     {t('serve.dismiss')}

@@ -10,6 +10,7 @@ import { measureWindowsProcessStamp } from '../desktop/src/main/process-stamp.ts
 import { Journal } from '../desktop/src/main/journal.ts'
 import { initDeckLog, onDeckError, reportError } from '../desktop/src/main/log.ts'
 import {
+  SERVE_LOG_FILE,
   ServeService,
   runSystemCommand,
   type ServeChild,
@@ -554,6 +555,14 @@ test('reports a signal when the ready process exits unexpectedly', async () => {
 
   expect(h.service.state()).toMatchObject({ status: 'failed', error: 'serve process exited with signal SIGTERM' })
   expect(h.errors).toEqual(['serve process exited, detail in the Deck log file'])
+})
+
+test('logPath names serve.log inside the directory the run log is opened in', async () => {
+  const h = harness({ sessionDir: () => 'C:/state/sessions/run' })
+  await h.service.start(await action())
+
+  expect(h.logDirs).toEqual(['C:/state/sessions/run'])
+  expect(h.service.logPath()).toBe(join(h.logDirs[0]!, SERVE_LOG_FILE))
 })
 
 test('reports an error when the session serve log cannot be written', async () => {

@@ -1,4 +1,4 @@
-import type { ServeChannelState, ServeStartRefusal } from '../../shared/types'
+import type { ServeChannelState, ServeStartRefusal, SessionRuntime } from '../../shared/types'
 
 export type ServeBadgeKind = 'starting' | 'ready' | 'stopping' | 'failed'
 
@@ -44,6 +44,48 @@ export function serveControl(
     return { action: null, disabled: true, titleKey: 'serve.sandboxDisabled', badge: failed }
   }
   return { action: 'start', disabled: false, titleKey: status === 'failed' ? 'serve.retry' : 'serve.start', badge: failed }
+}
+
+/** True when the only thing keeping the start button off is the sandbox, which the journal must record. */
+export function sandboxBlocksStart(control: Pick<ServeControl, 'titleKey'>): boolean {
+  return control.titleKey === 'serve.sandboxDisabled'
+}
+
+/**
+ * True once per transition into a sandbox-blocked start. The memory lives
+ * outside the view because the browser view is unmounted and remounted while
+ * the sandbox stays on, and each remount would trace the same refusal again.
+ */
+export function createSandboxTraceGate(): (blocked: boolean) => boolean {
+  let traced = false
+  return (blocked) => {
+    if (!blocked) {
+      traced = false
+      return false
+    }
+    if (traced) return false
+    traced = true
+    return true
+  }
+}
+
+export const sandboxTraceDue = createSandboxTraceGate()
+
+type PromptSession =Pick<SessionRuntime, 'id' | 'status' | 'supervisor'>
+
+/**
+ * Where the serve.json request goes: the docked running tile, else the running
+ * supervisor, else the clipboard. The element picker never falls back to the
+ * supervisor; this request does, since writing serve.json is a project task.
+ */
+export function serveAskAgentTarget(
+  paired: PromptSession | null,
+  sessions: readonly PromptSession[]
+): { kind: 'paired' | 'supervisor'; id: string } | { kind: 'clipboard' } {
+  if (paired && paired.status === 'running') return { kind: 'paired', id: paired.id }
+  const supervisor = sessions.find((s) => s.supervisor && s.status === 'running')
+  if (supervisor) return { kind: 'supervisor', id: supervisor.id }
+  return { kind: 'clipboard' }
 }
 
 /**

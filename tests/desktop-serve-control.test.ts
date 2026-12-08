@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ServeChannelState, ServeStartRefusal } from '../desktop/src/shared/types'
-import { serveControl, servedUrlToLoad, serveRefusalOutcome } from '../desktop/src/renderer/src/serve-control'
+import { createSandboxTraceGate, sandboxBlocksStart, serveAskAgentTarget, serveControl, servedUrlToLoad, serveRefusalOutcome } from '../desktop/src/renderer/src/serve-control'
 
 const free = { sandboxEnabled: false, pending: false, stopPending: false }
 
@@ -131,4 +131,36 @@ describe('serveRefusalOutcome', () => {
     expect(serveRefusalOutcome('refused')).toEqual({ kind: 'toast', key: 'serve.refusedApproval', variant: 'info' })
     expect(serveRefusalOutcome('sandbox')).toEqual({ kind: 'toast', key: 'serve.refusedSandbox', variant: 'error' })
   })
+})
+
+describe('serveAskAgentTarget', () => {
+  const tile = (id: string, status: 'starting' | 'running' | 'exited', supervisor = false) => ({ id, status, supervisor })
+
+  test('the docked running tile wins over a running supervisor', () => {
+    expect(serveAskAgentTarget(tile('a', 'running'), [tile('a', 'running'), tile('s', 'running', true)])).toEqual({ kind: 'paired', id: 'a' })
+  })
+
+  test('without a running docked tile, the running supervisor receives the request', () => {
+    expect(serveAskAgentTarget(null, [tile('w', 'running'), tile('s', 'running', true)])).toEqual({ kind: 'supervisor', id: 's' })
+    expect(serveAskAgentTarget(tile('a', 'exited'), [tile('a', 'exited'), tile('s', 'running', true)])).toEqual({ kind: 'supervisor', id: 's' })
+  })
+
+  test('a supervisor that is not running, or a plain running worker, falls through to the clipboard', () => {
+    expect(serveAskAgentTarget(null, [tile('s', 'starting', true), tile('w', 'running')])).toEqual({ kind: 'clipboard' })
+  })
+})
+
+test('only the sandbox refusal of an otherwise startable server is recorded as sandbox-blocked', () => {
+  const blocked = serveControl({ status: 'idle' }, { ...free, sandboxEnabled: true })
+  expect(sandboxBlocksStart(blocked)).toBe(true)
+  expect(sandboxBlocksStart(serveControl({ status: 'idle' }, free))).toBe(false)
+  expect(sandboxBlocksStart(serveControl({ status: 'starting' }, { ...free, sandboxEnabled: true })), 'starting is not a sandbox refusal').toBe(false)
+  expect(sandboxBlocksStart(serveControl({ status: 'ready', url: 'http://localhost:3000/' }, { ...free, sandboxEnabled: true })), 'a running server can still be stopped').toBe(false)
+})
+
+test('the sandbox trace gate fires once per entry into the blocked state, however often it is asked', () => {
+  const due = createSandboxTraceGate()
+  expect([due(true), due(true), due(true)]).toEqual([true, false, false])
+  expect([due(false), due(false)]).toEqual([false, false])
+  expect([due(true), due(true)]).toEqual([true, false])
 })

@@ -314,6 +314,8 @@ export const BUILT_MESSAGES: readonly string[] = [
   "serve-config.ts: `could not read serve.json (${elected.rel}): ${res.reason}`",
   "serve-config.ts: `could not read serve.json (${elected.rel}): ${res.stat.nlink} hard links`",
   "serve-config.ts: `refusing serve.json: ${elected.path} is a link`",
+  "serve-ipc.ts: `serve reveal refused (${reason}): ${message}, detail in the Deck log file`",
+  "serve-ipc.ts: `serve reveal refused (${reason}): ${message}`",
   "serve-ipc.ts: `serve start refused (${reason}): ${message}`",
   "serve-service.ts: `Serve effect ${effect.kind} failed outside its failure path`",
   "serve-service.ts: `Serve lifecycle event ${event.kind} failed`",

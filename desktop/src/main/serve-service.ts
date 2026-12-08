@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { homedir, platform as hostPlatform } from 'node:os'
 import { EventEmitter } from 'node:events'
-import { win32 } from 'node:path'
+import { join, win32 } from 'node:path'
 import { createRollingLogger, logWarn, reportError } from './log'
 import { isMintedServeAction, type ApprovedServeAction, type ServeAction } from './serve-config'
 import {
@@ -249,6 +249,11 @@ export class ServeService extends EventEmitter {
 
   state(): ServeState {
     return { ...this.published }
+  }
+
+  /** The file the default log writes this Deck's server output to; it may not exist before a first run. */
+  logPath(): string {
+    return join(this.deps.sessionDir(), SERVE_LOG_FILE)
   }
 
   /** Only `started` means this call launched the run; its state may still end in `failed`. */

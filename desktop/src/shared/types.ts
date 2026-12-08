@@ -2836,6 +2836,9 @@ export type ServeChannelStartResult =
   | { ok: true; dir: string; state: ServeChannelState }
   | { ok: false; reason: ServeStartRefusal; message: string; state: ServeChannelState }
 
+/** `exact` is false when serve.json does not exist yet and a folder above it was shown instead. */
+export type ServeRevealResult = { ok: true; exact: boolean } | { ok: false; reason: 'dir' | 'outside' | 'missing' | 'failed' }
+
 export type NotificationSoundKind = 'permission' | 'question' | 'attention'
 
 /** Why relaunching a tile needs the operator's word: mid-turn, activity unreadable, or an answer awaited. */
@@ -3459,6 +3462,10 @@ export interface DeckApi {
    */
   serveStart(dir: string): Promise<ServeChannelStartResult>
   serveStop(): Promise<ServeChannelState>
+  /** Show serve.json of `dir` in the file manager, or the closest existing folder above it; nothing is created. */
+  serveReveal(dir: string): Promise<ServeRevealResult>
+  /** Show this Deck's serve.log in the file manager. */
+  serveRevealLog(): Promise<ServeRevealResult>
   onServeChanged(cb: (state: ServeChannelState) => void): () => void
   /** The model catalogs a surface holds are stale; refetch on the next need. */
   onModelsChanged(cb: () => void): () => void

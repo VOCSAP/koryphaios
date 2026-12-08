@@ -827,8 +827,15 @@ export const EN_DEFAULTS: Record<string, string> = {
   'serve.askAgentPrompt':
     'Use the project-serve skill to write or fix .claude/koryphaios/serve.json for this project, so Koryphaios can start its dev server.',
   'serve.askAgentSent': "Request pasted into the docked agent's prompt, not sent",
-  'serve.askAgentCopied': 'No running docked agent: request copied to the clipboard',
+  'serve.askAgentCopied': 'No running docked agent or supervisor: request copied to the clipboard',
+  'serve.askAgentSentSupervisor': "No running docked agent: request pasted into the supervisor's prompt, not sent",
   'serve.dismiss': 'Close',
+  'serve.writeMyself': 'Write the file myself',
+  'serve.revealFolder':
+    'serve.json does not exist yet: the closest existing folder is shown, create .claude/koryphaios/serve.json from there',
+  'serve.revealFailed': 'Could not show the file, see the journal',
+  'serve.openLog': 'Open the dev server log (serve.log)',
+  'serve.logMissing': 'No dev server log yet: the server wrote nothing',
   'browser.clipboardFailed': 'Could not copy to the clipboard, see the journal',
   'design.sourcePrefix': '[app: {source}] ',
   'nav.roadmap': 'Roadmap',

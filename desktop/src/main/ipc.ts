@@ -1021,11 +1021,16 @@ export function registerIpc({
     approvalsFile: serveApprovalsFile,
     confirm: confirmServe,
     serve,
-    reportError
+    reportError,
+    traceError: logWarn,
+    showItemInFolder: (path) => shell.showItemInFolder(path),
+    serveLogPath: () => serve.logPath()
   })
   regHandle('serve:status', () => serveIpc.status())
   regHandle('serve:start', (_e, dir: unknown) => serveIpc.start(dir))
   regHandle('serve:stop', () => serveIpc.stop())
+  regHandle('serve:reveal', (_e, dir: unknown) => serveIpc.reveal(dir))
+  regHandle('serve:revealLog', () => serveIpc.revealLog())
   serve.on('changed', () => broadcast('serve:changed', serveIpc.status()))
 
   // ----- diff / review (PLAN C13) -----

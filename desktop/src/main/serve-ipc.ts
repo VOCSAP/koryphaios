@@ -1,4 +1,8 @@
-import type { ServeChannelStartResult, ServeChannelState, ServeStartRefusal } from '../shared/types'
+import { stat } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import type { ServeChannelStartResult, ServeChannelState, ServeRevealResult, ServeStartRefusal } from '../shared/types'
+import { electProjectEntry, projectEntryCandidates } from '../shared/project-dirs'
+import { resolveWithin } from './explorer-service'
 import {
   resolveApprovedServeConfig,
   type ServeApprovalPrompt,
@@ -17,6 +21,11 @@ export interface ServeIpcDeps {
   confirm(prompt: ServeApprovalPrompt, servePath: string): Promise<boolean>
   serve: Pick<ServeService, 'start' | 'stop' | 'state'>
   reportError(scope: string, message: string, error?: unknown): void
+  /** The Deck log file only, never the journal: a paired phone reads the journal. */
+  traceError(scope: string, message: string, error: unknown): void
+  showItemInFolder(path: string): void
+  /** The rolling serve log of this Deck, under its session state. */
+  serveLogPath(): string
 }
 
 const SANDBOX_REFUSAL = 'starting a host server is refused in sandbox mode'
@@ -88,5 +97,67 @@ export function createServeIpc(deps: ServeIpcDeps) {
     return status()
   }
 
-  return { status, start, stop }
+  // A paired phone reads the journal: a host path, or an fs error quoting one, goes to the Deck log file only.
+  const revealRefused = (
+    reason: Exclude<ServeRevealResult, { ok: true }>['reason'],
+    message: string,
+    detail?: { text: string; error: unknown }
+  ): ServeRevealResult => {
+    if (detail) {
+      deps.traceError('serve', `serve reveal refused (${reason}): ${detail.text}`, detail.error)
+      deps.reportError('serve', `serve reveal refused (${reason}): ${message}, detail in the Deck log file`)
+    } else {
+      deps.reportError('serve', `serve reveal refused (${reason}): ${message}`)
+    }
+    return { ok: false, reason }
+  }
+
+  // Only shows: creating the folder would write into a cloned repository through a .claude that may be a link.
+  const reveal = async (requested: unknown): Promise<ServeRevealResult> => {
+    if (typeof requested !== 'string' || requested === '') {
+      return revealRefused('dir', 'the directory must be a non-empty string')
+    }
+    let dir: string
+    try {
+      dir = await deps.requireWorkDir(requested)
+    } catch (error) {
+      return revealRefused('dir', 'the directory is not one of this Deck project directories', {
+        text: `${requested} is not one of this Deck project directories`,
+        error
+      })
+    }
+    const elected = electProjectEntry(dir, 'serve.json')
+    const target = (elected ?? projectEntryCandidates(dir, 'serve.json')[0]!).rel
+    for (let rel = target; ; rel = dirname(rel)) {
+      let real: string
+      try {
+        real = await resolveWithin(dir, rel)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if ((code === 'ENOENT' || code === 'ENOTDIR') && rel !== '.') continue
+        if (code === undefined) {
+          return revealRefused('outside', 'the serve.json path resolves outside the project', { text: `${rel} resolves outside ${dir}`, error })
+        }
+        return revealRefused('failed', 'a folder of the serve.json path could not be resolved', { text: `could not resolve ${rel} in ${dir}`, error })
+      }
+      deps.showItemInFolder(real)
+      return { ok: true, exact: elected !== null && rel === target }
+    }
+  }
+
+  const revealLog = async (): Promise<ServeRevealResult> => {
+    const path = deps.serveLogPath()
+    try {
+      await stat(path)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return revealRefused('missing', 'no serve log yet, the dev server has not written one')
+      }
+      return revealRefused('failed', 'the serve log is not readable', { text: `no readable serve log at ${path}`, error })
+    }
+    deps.showItemInFolder(path)
+    return { ok: true, exact: true }
+  }
+
+  return { status, start, stop, reveal, revealLog }
 }

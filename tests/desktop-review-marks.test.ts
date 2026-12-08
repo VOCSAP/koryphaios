@@ -207,6 +207,10 @@ interface ServeMount {
   calls: { start: number; stop: number; unsubscribed: number }
   loads: string[]
   toasts: [string, string | undefined][]
+  reveals: unknown[]
+  readonly logReveals: number
+  pasted: [string, string][]
+  errors: string[]
   emit(state: ServeChannelState): Promise<void>
   readyWebview(): Promise<void>
   click(): Promise<void>
@@ -218,23 +222,38 @@ async function mountServe(opts: {
   preload?: Promise<string>
   start?: () => Promise<ServeChannelStartResult>
   stop?: () => Promise<ServeChannelState>
+  reveal?: () => Promise<{ ok: boolean; exact?: boolean; reason?: string }>
+  revealLog?: () => Promise<{ ok: boolean; exact?: boolean; reason?: string }>
+  sessions?: { id: string; status: string; supervisor?: boolean }[]
+  sandbox?: boolean
 }): Promise<ServeMount> {
   const calls = { start: 0, stop: 0, unsubscribed: 0 }
   const loads: string[] = []
   const toasts: [string, string | undefined][] = []
+  const reveals: unknown[] = []
+  const pasted: [string, string][] = []
+  const errors: string[] = []
+  const counts = { logReveals: 0 }
   let listener: ((state: ServeChannelState) => void) | null = null
   const preload = opts.preload ?? Promise.resolve('C:/deck/preload.js')
   const status = Promise.resolve(opts.status ?? IDLE)
-  await act(async () => {
-    fakeUseDeck.setState({ showToast: (key: string, variant?: string) => toasts.push([key, variant]) })
-  })
+  // The api goes in before the store changes: the view this file mounts in beforeAll reacts to that change too.
   ;(window as unknown as { api: unknown }).api = {
     getBrowserPreloadPath: () => preload,
     loadReview: async () => ({ version: realTypes.REVIEW_STATE_VERSION, pageUrl: PAGE, annotations: [] }),
     saveReview: async () => {},
     clearReview: async () => {},
-    reportError: () => {},
+    reportError: (_scope: string, message: string) => errors.push(message),
     setConfig: async () => {},
+    ptyInput: (id: string, data: string) => pasted.push([id, data]),
+    serveReveal: (dir: unknown) => {
+      reveals.push(dir)
+      return opts.reveal ? opts.reveal() : Promise.resolve({ ok: true, exact: true })
+    },
+    serveRevealLog: () => {
+      counts.logReveals++
+      return opts.revealLog ? opts.revealLog() : Promise.resolve({ ok: true, exact: true })
+    },
     serveStatus: () => status,
     onServeChanged: (cb: (state: ServeChannelState) => void) => {
       listener = cb
@@ -252,6 +271,14 @@ async function mountServe(opts: {
       return opts.stop ? opts.stop() : new Promise(() => {})
     }
   }
+  await act(async () => {
+    fakeUseDeck.setState({
+      showToast: (key: string, variant?: string) => toasts.push([key, variant]),
+      config: { browserUrl: PAGE, projectDir: 'C:/proj' },
+      sessions: opts.sessions ?? [],
+      sandboxStatus: opts.sandbox ? { enabled: true } : null
+    })
+  })
   const host = document.createElement('div')
   document.body.appendChild(host)
   const r = createRoot(host)
@@ -274,6 +301,12 @@ async function mountServe(opts: {
     calls,
     loads,
     toasts,
+    reveals,
+    get logReveals() {
+      return counts.logReveals
+    },
+    pasted,
+    errors,
     emit: async (state) => {
       await act(async () => {
         listener?.(state)
@@ -461,5 +494,105 @@ test('asking an agent with no docked agent toasts the copy only once the clipboa
     await m.unmount()
     if (original) Object.defineProperty(navigator, 'clipboard', original)
     else delete (navigator as unknown as { clipboard?: unknown }).clipboard
+  }
+})
+
+const FAILED: ServeChannelState = { status: 'failed', error: 'exited with code 1', dir: 'C:/proj' }
+
+async function panelButton(m: ServeMount, label: string): Promise<void> {
+  await act(async () => {
+    const button = Array.from(m.container.querySelectorAll<HTMLButtonElement>('.browser-serve-panel button')).find(
+      (b) => b.textContent === label
+    )
+    if (!button) throw new Error(`the declaration panel must carry ${label}`)
+    button.click()
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+}
+
+test('the declaration panel reveals serve.json of the Deck project, and says when only its folder could be shown', async () => {
+  const outcomes = [{ ok: true, exact: true }, { ok: true, exact: false }, { ok: false, reason: 'outside' }]
+  const m = await mountServe({
+    start: async () => ({ ok: false, reason: 'config', message: 'missing', state: IDLE }),
+    reveal: async () => outcomes.shift()!
+  })
+  try {
+    await m.click()
+    await panelButton(m, 'serve.writeMyself')
+    expect(m.reveals, 'the renderer names the project, never a path').toEqual(['C:/proj'])
+    expect(m.toasts).toEqual([])
+    await panelButton(m, 'serve.writeMyself')
+    expect(m.toasts).toContainEqual(['serve.revealFolder', 'info'])
+    await panelButton(m, 'serve.writeMyself')
+    expect(m.toasts).toContainEqual(['serve.revealFailed', 'error'])
+  } finally {
+    await m.unmount()
+  }
+})
+
+test('the failed error is a button that opens the serve log, and a missing log is said', async () => {
+  const outcomes = [{ ok: true, exact: true }, { ok: false, reason: 'missing' }]
+  const m = await mountServe({ status: FAILED, revealLog: async () => outcomes.shift()! })
+  try {
+    const error = m.container.querySelector<HTMLButtonElement>('.browser-serve-badge.is-failed button.browser-serve-badge-link')
+    expect(error?.textContent, 'the failed text main reported is the clickable label').toBe(FAILED.error)
+    expect(error?.type).toBe('button')
+    expect(error?.title, 'the ellipsised error stays readable in full on hover').toContain(FAILED.error!)
+    for (let i = 0; i < 2; i++) {
+      await act(async () => {
+        error!.click()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+    }
+    expect(m.logReveals).toBe(2)
+    expect(m.toasts).toEqual([['serve.logMissing', 'error']])
+  } finally {
+    await m.unmount()
+  }
+})
+
+test('asking an agent goes to the running supervisor when no docked tile runs, and names it', async () => {
+  const m = await mountServe({
+    start: async () => ({ ok: false, reason: 'config', message: 'missing', state: IDLE }),
+    sessions: [
+      { id: 'w', status: 'running' },
+      { id: 's', status: 'running', supervisor: true }
+    ]
+  })
+  try {
+    await m.click()
+    await panelButton(m, 'serve.askAgent')
+    expect(m.pasted.map(([id]) => id)).toEqual(['s'])
+    expect(m.pasted[0]![1], 'pasted, never submitted').not.toMatch(/\r$/)
+    expect(m.toasts.map(([key]) => key)).toEqual(['serve.askAgentSentSupervisor'])
+  } finally {
+    await m.unmount()
+  }
+})
+
+test('the sandbox refusal is traced once per transition, not on every render nor on every mount', async () => {
+  const traces = (mount: ServeMount): number => mount.errors.filter((message) => message.includes('sandbox')).length
+  const first = await mountServe({ sandbox: true })
+  expect(traces(first), 'entering sandbox mode traces the refusal once, whatever the number of mounted views').toBe(1)
+  await first.emit(IDLE)
+  await first.emit({ ...IDLE })
+  expect(traces(first), 'a serve:changed while blocked does not trace again').toBe(1)
+  await first.unmount()
+
+  const second = await mountServe({ sandbox: true })
+  try {
+    expect(traces(second), 'remounting the view while sandbox mode stays on is not a new refusal').toBe(0)
+    await act(async () => {
+      fakeUseDeck.setState({ sandboxStatus: null })
+    })
+    expect(traces(second), 'leaving sandbox mode is not a refusal').toBe(0)
+    await act(async () => {
+      fakeUseDeck.setState({ sandboxStatus: { enabled: true } })
+    })
+    expect(traces(second), 'entering sandbox mode again is a new refusal').toBe(1)
+  } finally {
+    await second.unmount()
   }
 })
