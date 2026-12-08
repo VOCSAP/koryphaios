@@ -1746,7 +1746,7 @@ export class SessionService extends EventEmitter {
       // transcript to resume, so a single 'resume' request covers both cases.
       const refusal = this.spawnSession(def, 'resume', modPlan, live)
       this.broadcast()
-      if (live && refusal !== null) throw new Error(`session "${def.name}" was not replaced: ${refusal}`)
+      if (refusal !== null) throw new Error(`session "${def.name}" was not ${live ? 'replaced' : 'restarted'}: ${refusal}`)
       return this.toRuntime(def)
     })()
     this.restartInFlight.set(id, restart)

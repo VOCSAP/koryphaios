@@ -1112,7 +1112,7 @@ test("refused plans retain their reason when restart and restore consume them", 
     service.setLaunchAttemptRegistry(registry);
     const restartAttempt = registry.begin(initial.id);
 
-    await service.restart(initial.id, { attemptId: restartAttempt.attemptId, refused: "restart preparation refused" });
+    await expect(service.restart(initial.id, { attemptId: restartAttempt.attemptId, refused: "restart preparation refused" })).rejects.toThrow("was not restarted");
 
     const restoreAttempt = registry.begin("restored-tile");
     service.restoreFrom(
@@ -1771,9 +1771,14 @@ describe("clodexContextTokens reaches the spawned child env", () => {
   test("a restart relaunches with the stored value", async () => {
     await withBridgeService(false, async (service) => {
       const tile = service.create({ name: "r", bridge: "clodex", clodexContextTokens: 410_000 });
-      sessionPtys.at(-1)!.exit(1);
+      const first = sessionPtys.at(-1)!;
+      first.exit(1);
+      const before = sessionPtys.length;
+      (service as unknown as { defs: Array<{ id: string; clodexContextTokens?: number }> }).defs.find((d) => d.id === tile.id)!.clodexContextTokens = 777_000;
       await service.restart(tile.id);
-      expect(sessionPtys.at(-1)!.env[VAR]).toBe("410000");
+      expect(sessionPtys, "the restart started one new process").toHaveLength(before + 1);
+      expect(sessionPtys.at(-1), "the process read is the new one").not.toBe(first);
+      expect(sessionPtys.at(-1)!.env[VAR], "the new process takes the stored value at its own spawn").toBe("777000");
     });
   });
 

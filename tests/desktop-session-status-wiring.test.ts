@@ -2601,15 +2601,30 @@ test("a replacement of a tile with no transcript frees the old id even when the 
   expect(registryOf(svc).snapshot().size).toBe(0);
 });
 
-test("a failed restart of an exited tile restores its session id and still resolves", async () => {
+test("a failed restart of an exited tile restores its session id and rejects", async () => {
   const { svc, tile, oldId, first } = liveResumable();
   first.exit(1);
   spawnFailure = new Error("pty gone");
 
-  await svc.restart(tile.id);
+  await expect(svc.restart(tile.id)).rejects.toThrow("was not restarted");
 
   expect(svc.list()[0]!.sessionId).toBe(oldId);
+  expect(svc.list()[0]!.status, "the tile stays exited and resumable").toBe("exited");
   expect(registryOf(svc).snapshot().size).toBe(0);
+
+  spawnFailure = null;
+  await svc.restart(tile.id);
+  expect(lastLine(), "the tile resumes its session").toContain("--fork-session");
+});
+
+test("a restart of an exited tile whose launch is refused before any process rejects and leaves it resumable", async () => {
+  const { svc, tile, oldId, first } = liveResumable();
+  first.exit(1);
+
+  await expect(svc.restart(tile.id, { attemptId: "a", refused: "no sandbox" } as never)).rejects.toThrow("was not restarted");
+
+  expect(svc.list()[0]!.sessionId).toBe(oldId);
+  expect(spawned, "no process was started").toHaveLength(1);
 });
 
 test("a tile removed while its process is exiting is not replaced", async () => {
@@ -2820,4 +2835,46 @@ test("a second role change on a tile whose change is still relaunching is refuse
 
   const next = await svc.setRole(tile.id, "architect", () => Promise.resolve(svc.list()[0]!));
   expect(next.role, "a finished change leaves no change in progress behind").toBe("architect");
+});
+
+function leaseWorld() {
+  const events: string[] = [];
+  let issued = 0;
+  const created = setup();
+  (created.svc as unknown as { permissionLeases: unknown }).permissionLeases = {
+    createLease: (tileId: string) => {
+      events.push("create");
+      return { tileId, n: issued++ };
+    },
+    descriptor: () => "lease",
+    revoke: (handle: { n: number }) => events.push("revoke:" + handle.n),
+    revokeAll: () => events.push("revokeAll"),
+  };
+  const tile = created.svc.create({});
+  makeResumable(created.home, created.cwd, tile.sessionId);
+  const first = spawned.at(-1)! as unknown as { kill: () => void; kills: number };
+  const realKill = first.kill;
+  first.kill = () => {
+    events.push("kill");
+    realKill();
+  };
+  return { ...created, tile, first, events };
+}
+
+test("a replacement revokes the tile's lease before it kills the old process", async () => {
+  const { svc, tile, events } = leaseWorld();
+  expect(events, "precondition: the first launch issued a lease").toEqual(["create"]);
+
+  await svc.restart(tile.id, undefined, REPLACE);
+
+  expect(events).toEqual(["create", "revoke:0", "kill", "create"]);
+});
+
+test("a restart refused because the tile is live revokes no lease and kills nothing", async () => {
+  const { svc, tile, first, events } = leaseWorld();
+
+  await expect(svc.restart(tile.id)).rejects.toThrow("is live");
+
+  expect(events, "the live tile keeps its lease").toEqual(["create"]);
+  expect(first.kills).toBe(0);
 });
