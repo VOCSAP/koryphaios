@@ -894,7 +894,7 @@ test("MUTATION PROOF: both template checkers REJECT a marker read from input.age
 
   const applyAgentFieldOnly = [
     "  regHandle('template:apply', async (_e, path, mode) => {",
-    "    if (inputs.some((i) => isTeamLeadAgent(effectiveAgent(i.agent, i.args).agent))) {",
+    "    if (inputs.some((i) => isTeamLeadAgent(effectiveAgent(i.agent, i.args).agent) || i.lead === true)) {",
     "      await ensureControlServer()",
     "    }",
     "    for (const input of inputs) {",
@@ -957,23 +957,280 @@ test("negative control: an extraction failure reads as 'could not extract', not 
   expect(reason).toContain("could not extract");
 });
 
+function blankComments(src: string, alsoLiterals = false): string {
+  let out = "";
+  let quote: string | null = null;
+  let i = 0;
+  const blank = (text: string): string => (alsoLiterals ? text.replace(/[^\n]/g, " ") : text);
+  while (i < src.length) {
+    const c = src[i]!;
+    if (quote) {
+      if (c === "\\") {
+        out += blank(src.slice(i, i + 2));
+        i += 2;
+        continue;
+      }
+      if (c === quote) {
+        quote = null;
+        out += c;
+      } else {
+        out += blank(c);
+      }
+      i++;
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "/") {
+      const eol = src.indexOf("\n", i);
+      const end = eol < 0 ? src.length : eol;
+      out += " ".repeat(end - i);
+      i = end;
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "*") {
+      const close = src.indexOf("*/", i + 2);
+      const end = close < 0 ? src.length : close + 2;
+      out += src.slice(i, end).replace(/[^\n]/g, " ");
+      i = end;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") quote = c;
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+/**
+ * SessionService.create mints the bridge synchronously, so deck-control must be
+ * started by a live pre-check that ends before the first createSessionWithWorktree(
+ * call, and there must be exactly one such start.
+ */
+function checkStartsBeforeCreate(body: string, precheck: RegExp, label: string): string | null {
+  const code = blankComments(body, true);
+  const starts = (code.match(/ensureControlServer\(\)/g) ?? []).length;
+  if (starts !== 1) return `${label} calls ensureControlServer() ${starts} time(s) outside comments and string literals, expected exactly one pre-check`;
+  const found = precheck.exec(code);
+  if (!found) return null;
+  const create = code.search(/createSessionWithWorktree\(/);
+  if (create < 0 || found.index + found[0].length > create) {
+    return `${label}'s deck-control pre-check does not end before the first createSessionWithWorktree( call -- the bridge is minted against a server not started yet`;
+  }
+  return null;
+}
+
+function anchorOccurrences(src: string, anchor: RegExp): number {
+  return (blankComments(src).match(new RegExp(anchor.source, "g")) ?? []).length;
+}
+
+const TEMPLATE_APPLY_ANCHOR = /regHandle\(\s*'template:apply'[\s\S]*?=>\s*\{/;
+const TEMPLATE_APPLY_PRECHECK =
+  /inputs\.some\(\(i\)\s*=>\s*isTeamLeadAgent\(effectiveAgent\(i\.agent,\s*i\.args\)\.agent\)\s*\|\|\s*i\.lead\s*===\s*true\)\s*\)\s*\{\s*(?:try\s*\{\s*)?await\s+ensureControlServer\(\)/;
+
 export function checkTemplateApplyWiring(src: string): string | null {
+  const anchors = anchorOccurrences(src, TEMPLATE_APPLY_ANCHOR);
+  if (anchors !== 1) return `expected exactly one regHandle('template:apply' anchor in ipc.ts, found ${anchors}`;
   return checkWiring(src, {
-    anchor: /regHandle\(\s*'template:apply'[\s\S]*?=>\s*\{/,
+    anchor: TEMPLATE_APPLY_ANCHOR,
     fileLabel: "ipc.ts",
     anchorLabel: "template:apply",
     marker: TEMPLATE_LINKED_MARKER,
     extraCheck: (body) => {
-      if (!/ensureControlServer\(\)/.test(body)) {
+      const code = blankComments(body, true);
+      if (!/ensureControlServer\(\)/.test(code)) {
         return "template:apply no longer calls ensureControlServer() -- a template-opened team-lead tile could mint against a server never started";
       }
-      if (!/inputs\.some\(\(i\)\s*=>\s*isTeamLeadAgent\(effectiveAgent\(i\.agent,\s*i\.args\)\.agent\)\)/.test(body)) {
+      if (!/inputs\.some\(\(i\)\s*=>\s*isTeamLeadAgent\(effectiveAgent\(i\.agent,\s*i\.args\)\.agent\)/.test(code)) {
         return "template:apply's ensureControlServer() pre-check does not resolve the agent through effectiveAgent(i.agent, i.args) -- an args-only team-lead would mint against a server never started";
       }
-      return null;
+      if (!TEMPLATE_APPLY_PRECHECK.test(code)) {
+        return "template:apply's ensureControlServer() pre-check ignores i.lead -- a crowned entry without an agent would mint against a server never started";
+      }
+      return checkStartsBeforeCreate(body, TEMPLATE_APPLY_PRECHECK, "template:apply");
     }
   });
 }
+
+const SESSIONS_CREATE_ANCHOR = /regHandle\(\s*'sessions:create'[\s\S]*?=>\s*\{/;
+const SESSIONS_CREATE_PRECHECK =
+  /if\s*\(\s*teamLeadDeckBridge\s*\|\|\s*input\?\.lead\s*===\s*true\s*\)\s*\{\s*try\s*\{\s*await\s+ensureControlServer\(\)/;
+
+export function checkSessionsCreateWiring(src: string): string | null {
+  const anchors = anchorOccurrences(src, SESSIONS_CREATE_ANCHOR);
+  if (anchors !== 1) return `expected exactly one regHandle('sessions:create' anchor in ipc.ts, found ${anchors}`;
+  return checkWiring(src, {
+    anchor: SESSIONS_CREATE_ANCHOR,
+    fileLabel: "ipc.ts",
+    anchorLabel: "sessions:create",
+    extraCheck: (body) => {
+      const code = blankComments(body, true);
+      if (!/const\s+teamLeadDeckBridge\s*=\s*isTeamLeadAgent\(input\?\.agent\)/.test(code)) {
+        return "sessions:create no longer computes teamLeadDeckBridge from input?.agent";
+      }
+      if (!SESSIONS_CREATE_PRECHECK.test(code)) {
+        return "sessions:create starts deck-control only for an agent:'team-lead' request, not for lead:true -- a crowned tile without an agent would mint against a server never started";
+      }
+      return checkStartsBeforeCreate(body, SESSIONS_CREATE_PRECHECK, "sessions:create");
+    }
+  });
+}
+
+test("ipc.ts's sessions:create starts deck-control for lead:true as well as for agent:'team-lead'", () => {
+  const src = readFileSync(IPC_PATH, "utf-8");
+  expect(checkSessionsCreateWiring(src)).toBeNull();
+});
+
+const SESSIONS_CREATE_SYNTHETIC = (precheck: string): string =>
+  [
+    "  regHandle('sessions:create', async (_e, input: CreateSessionInput) => {",
+    "    const teamLeadDeckBridge = isTeamLeadAgent(input?.agent)",
+    `    if (${precheck}) {`,
+    "      try {",
+    "        await ensureControlServer()",
+    "      } catch (e) {",
+    "        reportError('session', 'start failed', e)",
+    "      }",
+    "    }",
+    "    return createSessionWithWorktree(service, dir, input, deps, { teamLeadDeckBridge: isTeamLeadAgent(input?.agent) })",
+    "  })"
+  ].join("\n");
+
+test("negative control: the checker REJECTS a sessions:create that starts deck-control for the agent alone", () => {
+  expect(checkSessionsCreateWiring(SESSIONS_CREATE_SYNTHETIC("teamLeadDeckBridge"))).toContain("lead:true");
+});
+
+test("negative control: the checker ACCEPTS a sessions:create that also starts deck-control for lead:true", () => {
+  expect(checkSessionsCreateWiring(SESSIONS_CREATE_SYNTHETIC("teamLeadDeckBridge || input?.lead === true"))).toBeNull();
+});
+
+test("negative control: the checker REJECTS a template:apply pre-check that ignores i.lead", () => {
+  const mutated = [
+    "  regHandle('template:apply', async (_e, path, mode) => {",
+    "    if (inputs.some((i) => isTeamLeadAgent(effectiveAgent(i.agent, i.args).agent))) {",
+    "      await ensureControlServer()",
+    "    }",
+    "    for (const input of inputs) {",
+    "      await createSessionWithWorktree(",
+    "        service, getConfig().projectDir, input, undefined, getWorktreeInit(), undefined, undefined,",
+    "        { teamLeadDeckBridge: isTeamLeadAgent(effectiveAgent(input.agent, input.args).agent) }",
+    "      )",
+    "    }",
+    "  })"
+  ].join("\n");
+  expect(checkTemplateApplyWiring(mutated)).toContain("i.lead");
+});
+
+const SESSIONS_CREATE_OLD_PRECHECK = [
+  "    if (teamLeadDeckBridge) {",
+  "      try {",
+  "        await ensureControlServer()",
+  "      } catch (e) {",
+  "        reportError('session', 'start failed', e)",
+  "      }",
+  "    }"
+];
+const SESSIONS_CREATE_GOOD_PRECHECK = SESSIONS_CREATE_OLD_PRECHECK.map((line) =>
+  line.replace("if (teamLeadDeckBridge)", "if (teamLeadDeckBridge || input?.lead === true)")
+);
+
+function sessionsCreateBody(before: string[], after: string[]): string {
+  return [
+    "  regHandle('sessions:create', async (_e, input: CreateSessionInput) => {",
+    "    const teamLeadDeckBridge = isTeamLeadAgent(input?.agent)",
+    ...before,
+    "    const created = await createSessionWithWorktree(service, dir, input, deps, { teamLeadDeckBridge: isTeamLeadAgent(input?.agent) })",
+    ...after,
+    "    return created",
+    "  })"
+  ].join("\n");
+}
+
+test("negative control: sessions:create with the old pre-check live and the lead:true block only AFTER the creation is refused", () => {
+  const mutated = sessionsCreateBody(SESSIONS_CREATE_OLD_PRECHECK, SESSIONS_CREATE_GOOD_PRECHECK);
+  expect(checkSessionsCreateWiring(mutated)).toContain("outside comments");
+  const onlyAfter = sessionsCreateBody([], SESSIONS_CREATE_GOOD_PRECHECK);
+  expect(checkSessionsCreateWiring(onlyAfter)).toContain("does not end before the first createSessionWithWorktree(");
+});
+
+test("negative control: sessions:create with the lead:true block present only in a comment is refused", () => {
+  const asLineComments = SESSIONS_CREATE_GOOD_PRECHECK.map((line) => `    // ${line.trim()}`);
+  const mutated = sessionsCreateBody([...SESSIONS_CREATE_OLD_PRECHECK, ...asLineComments], []);
+  expect(checkSessionsCreateWiring(mutated)).toContain("lead:true");
+  const asBlockComment = ["    /*", ...SESSIONS_CREATE_GOOD_PRECHECK, "    */"];
+  expect(checkSessionsCreateWiring(sessionsCreateBody([...SESSIONS_CREATE_OLD_PRECHECK, ...asBlockComment], []))).toContain("lead:true");
+});
+
+test("negative control: a second sessions:create anchor in ipc.ts is refused instead of scanning the first", () => {
+  const good = sessionsCreateBody(SESSIONS_CREATE_GOOD_PRECHECK, []);
+  expect(checkSessionsCreateWiring(good)).toBeNull();
+  expect(checkSessionsCreateWiring(`${good}\n${good}`)).toContain("exactly one regHandle('sessions:create' anchor");
+});
+
+const TEMPLATE_OLD_PRECHECK = [
+  "    if (inputs.some((i) => isTeamLeadAgent(effectiveAgent(i.agent, i.args).agent))) {",
+  "      await ensureControlServer()",
+  "    }"
+];
+const TEMPLATE_GOOD_PRECHECK = [
+  "    if (inputs.some((i) => isTeamLeadAgent(effectiveAgent(i.agent, i.args).agent) || i.lead === true)) {",
+  "      await ensureControlServer()",
+  "    }"
+];
+
+function templateApplyBody(before: string[], after: string[]): string {
+  return [
+    "  regHandle('template:apply', async (_e, path, mode) => {",
+    ...before,
+    "    for (const input of inputs) {",
+    "      await createSessionWithWorktree(",
+    "        service, getConfig().projectDir, input, undefined, getWorktreeInit(), undefined, undefined,",
+    "        { teamLeadDeckBridge: isTeamLeadAgent(effectiveAgent(input.agent, input.args).agent) }",
+    "      )",
+    "    }",
+    ...after,
+    "  })"
+  ].join("\n");
+}
+
+test("negative control: template:apply with the old pre-check live and the lead:true block only AFTER the creation is refused", () => {
+  const mutated = templateApplyBody(TEMPLATE_OLD_PRECHECK, TEMPLATE_GOOD_PRECHECK);
+  expect(checkTemplateApplyWiring(mutated)).toContain("outside comments");
+  const onlyAfter = templateApplyBody([], TEMPLATE_GOOD_PRECHECK);
+  expect(checkTemplateApplyWiring(onlyAfter)).toContain("does not end before the first createSessionWithWorktree(");
+});
+
+test("negative control: template:apply with the lead:true block present only in a comment is refused", () => {
+  const asLineComments = TEMPLATE_GOOD_PRECHECK.map((line) => `    // ${line.trim()}`);
+  expect(checkTemplateApplyWiring(templateApplyBody([...TEMPLATE_OLD_PRECHECK, ...asLineComments], []))).toContain("i.lead");
+  const asBlockComment = ["    /*", ...TEMPLATE_GOOD_PRECHECK, "    */"];
+  expect(checkTemplateApplyWiring(templateApplyBody([...TEMPLATE_OLD_PRECHECK, ...asBlockComment], []))).toContain("i.lead");
+});
+
+test("negative control: the checker ACCEPTS a template:apply whose lead:true pre-check runs before the creation, and refuses a second anchor", () => {
+  const good = templateApplyBody(TEMPLATE_GOOD_PRECHECK, []);
+  expect(checkTemplateApplyWiring(good)).toBeNull();
+  expect(checkTemplateApplyWiring(`${good}\n${good}`)).toContain("exactly one regHandle('template:apply' anchor");
+});
+
+const asStringLiteral = (block: string[], quote: string): string =>
+  `    const decoy = ${quote}${block.map((line) => line.trim()).join(" ")}${quote}`;
+
+test("negative control: sessions:create with the lead:true block only inside a string literal before the creation, and no live start, is refused", () => {
+  for (const quote of ['"', "`"]) {
+    const mutated = sessionsCreateBody([asStringLiteral(SESSIONS_CREATE_GOOD_PRECHECK, quote)], []);
+    expect(checkSessionsCreateWiring(mutated), quote).toContain("lead:true");
+  }
+  const withOldLive = sessionsCreateBody([...SESSIONS_CREATE_OLD_PRECHECK, asStringLiteral(SESSIONS_CREATE_GOOD_PRECHECK, '"')], []);
+  expect(checkSessionsCreateWiring(withOldLive)).toContain("lead:true");
+});
+
+test("negative control: template:apply with the lead:true block only inside a string literal before the creation, and no live start, is refused", () => {
+  for (const quote of ['"', "`"]) {
+    const mutated = templateApplyBody([asStringLiteral(TEMPLATE_GOOD_PRECHECK, quote)], []);
+    expect(checkTemplateApplyWiring(mutated), quote).toContain("ensureControlServer");
+  }
+  const withOldLive = templateApplyBody([...TEMPLATE_OLD_PRECHECK, asStringLiteral(TEMPLATE_GOOD_PRECHECK, '"')], []);
+  expect(checkTemplateApplyWiring(withOldLive)).toContain("i.lead");
+});
 
 test("ipc.ts's template:apply calls ensureControlServer() and passes a linked isTeamLeadAgent(effectiveAgent(input.agent, input.args).agent) on every createSessionWithWorktree call", () => {
   const src = readFileSync(IPC_PATH, "utf-8");
@@ -1000,7 +1257,7 @@ test("negative control: the checker REJECTS a synthetic template:apply that neve
 test("negative control: the checker REJECTS a synthetic template:apply that grants the bridge unconditionally", () => {
   const mutated = [
     "  regHandle('template:apply', async (_e, path, mode) => {",
-    "    if (inputs.some((i) => isTeamLeadAgent(effectiveAgent(i.agent, i.args).agent))) {",
+    "    if (inputs.some((i) => isTeamLeadAgent(effectiveAgent(i.agent, i.args).agent) || i.lead === true)) {",
     "      await ensureControlServer()",
     "    }",
     "    for (const input of inputs) {",
@@ -1018,7 +1275,7 @@ test("negative control: the checker REJECTS a synthetic template:apply that gran
 test("MUTATION PROOF (template:apply): the checker REJECTS an inverted marker", () => {
   const mutated = [
     "  regHandle('template:apply', async (_e, path, mode) => {",
-    "    if (inputs.some((i) => isTeamLeadAgent(effectiveAgent(i.agent, i.args).agent))) {",
+    "    if (inputs.some((i) => isTeamLeadAgent(effectiveAgent(i.agent, i.args).agent) || i.lead === true)) {",
     "      await ensureControlServer()",
     "    }",
     "    for (const input of inputs) {",
@@ -1035,7 +1292,7 @@ test("MUTATION PROOF (template:apply): the checker REJECTS an inverted marker", 
 test("MUTATION PROOF (template:apply): the checker REJECTS a body with a second, unguarded createSessionWithWorktree(...) call", () => {
   const mutated = [
     "  regHandle('template:apply', async (_e, path, mode) => {",
-    "    if (inputs.some((i) => isTeamLeadAgent(effectiveAgent(i.agent, i.args).agent))) {",
+    "    if (inputs.some((i) => isTeamLeadAgent(effectiveAgent(i.agent, i.args).agent) || i.lead === true)) {",
     "      await ensureControlServer()",
     "    }",
     "    if (legacyInputs.length) {",

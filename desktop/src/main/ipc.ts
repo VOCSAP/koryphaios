@@ -366,7 +366,7 @@ export function registerIpc({
     // without the bridge (SessionService.create()'s own mintTeamLeadBridge
     // reads `controlServer` as still null and degrades the same way it
     // already does for every other "not started" case).
-    if (teamLeadDeckBridge) {
+    if (teamLeadDeckBridge || input?.lead === true) {
       try {
         await ensureControlServer()
       } catch (e) {
@@ -1439,7 +1439,7 @@ export function registerIpc({
     // (see that handler above). A failure here must not block the batch from
     // opening at all, only mean the team-lead tile(s) in it open without the
     // bridge.
-    if (inputs.some((i) => isTeamLeadAgent(effectiveAgent(i.agent, i.args).agent))) {
+    if (inputs.some((i) => isTeamLeadAgent(effectiveAgent(i.agent, i.args).agent) || i.lead === true)) {
       try {
         await ensureControlServer()
       } catch (e) {
