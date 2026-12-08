@@ -201,9 +201,10 @@ const wsClassed = (wanted: string) =>
     .map(([field]) => field)
     .sort();
 
-test("the free fields are name, color, role and position, cwd keeps its own gate and claudeSessionId is validated at parse", () => {
+test("the free fields are name, color, role, position and the withdrawn-tools marker, cwd keeps its own gate and claudeSessionId is validated at parse", () => {
   expect(wsClassed("free"), "the free set is the operator's decision: every other field asks for approval").toEqual([
     "color",
+    "leadToolsWithdrawn",
     "name",
     "position",
     "role",
@@ -379,6 +380,28 @@ test("a workspace saved with the denial inside args gets it lifted into the fiel
   expect(restored[1]!.disallowedTools).toBeUndefined();
   expect(restored[2]!.args, "a session that already has the field is left as saved").toBe('--disallowedTools "Bash"');
   expect(restored[2]!.disallowedTools).toEqual(["Write"]);
+});
+
+test("the withdrawn-tools marker round-trips def -> workspace file -> def, and only the boolean true is read back", () => {
+  const defs = [
+    { id: "a", name: "demoted", cwd: "/p", command: "", args: "", sessionId: "sid-a", color: "#111", createdAt: 1, leadToolsWithdrawn: true as const },
+    { id: "b", name: "other", cwd: "/p", command: "", args: "", sessionId: "sid-b", color: "#222", createdAt: 2 },
+  ];
+  const captured = toWorkspaceSessions(defs);
+  expect(captured[0]!.leadToolsWithdrawn, "the marker reaches the persisted session").toBe(true);
+  expect(captured[1], "a tile never demoted carries no marker").not.toHaveProperty("leadToolsWithdrawn");
+
+  const proj = freshProject();
+  ensureWorkspacesDir(freshRoot(proj));
+  saveFresh(proj, sampleWorkspace({ id: "wsp_withdrawn", sessions: captured }));
+  const restored = fromWorkspaceSessions(loadWorkspace(fresh(proj, "wsp_withdrawn"))!.sessions);
+  expect(restored[0]!.leadToolsWithdrawn, "the marker survives the file").toBe(true);
+  expect(restored[1], "an unmarked tile stays unmarked").not.toHaveProperty("leadToolsWithdrawn");
+
+  const hostile = fromWorkspaceSessions(
+    ["yes", 1, false, null, {}].map((value, position) => ({ ...captured[1]!, position, leadToolsWithdrawn: value as never })),
+  );
+  for (const def of hostile) expect(def, "a value other than true is dropped").not.toHaveProperty("leadToolsWithdrawn");
 });
 
 test("listWorkspaces sorts by updatedAt desc and skips malformed files", () => {

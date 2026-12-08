@@ -1428,14 +1428,16 @@ export class SessionService extends EventEmitter {
     for (const d of this.defs) {
       const { agent, ambiguity } = effectiveAgent(undefined, d.args)
       const bridgeInput = { name: d.name }
+      // A withdrawn tile resolves as no team-lead agent: a false marker would log a refusal at every restore.
+      const bridgeAgent = d.leadToolsWithdrawn === true && d.lead !== true ? '' : (agent ?? '')
       const teamLeadMarker = isTeamLeadAgent(agent)
       const resolvedMcpConfig = resolveMcpConfig(
         bridgeInput,
-        agent ?? '',
+        bridgeAgent,
         teamLeadMarker,
         this.mintTeamLeadBridge,
         reportError,
-        ambiguity ?? this.sandboxBridgeRefusal(bridgeInput, agent ?? '', teamLeadMarker, d.supervisor)
+        ambiguity ?? this.sandboxBridgeRefusal(bridgeInput, bridgeAgent, teamLeadMarker, d.supervisor)
       )
       if (wantsDeckLeadPlugin(resolvedMcpConfig, d.supervisor, false)) {
         this.deckLeadPluginTiles.add(d.id)
@@ -1566,7 +1568,11 @@ export class SessionService extends EventEmitter {
       const loser = this.defs.find((d) => d.lead && d !== winner)
       for (const d of this.defs) delete d.lead
       winner.lead = true
-      if (loser) this.stripLeadBridge(loser)
+      delete winner.leadToolsWithdrawn
+      if (loser) {
+        loser.leadToolsWithdrawn = true
+        this.stripLeadBridge(loser)
+      }
       this.persist()
       this.broadcast()
       if (loser && this.pty.isAlive(loser.id)) {

@@ -100,6 +100,12 @@ export interface SessionDef {
    */
   lead?: boolean
   /**
+   * Set on the tile a lead move demoted: a restore does not mint it the lead
+   * bridge its `--agent team-lead` args would otherwise earn, unless it holds
+   * the crown again. Cleared when the crown returns.
+   */
+  leadToolsWithdrawn?: true
+  /**
    * Path of a generated .mcp config file passed as `--mcp-config` on BOTH
    * fresh and resume spawns (like --effort, it is not restored by
    * --fork-session). Set only for the supervisor (deck-control bridge).

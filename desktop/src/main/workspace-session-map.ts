@@ -50,6 +50,7 @@ export function toWorkspaceSessions(defs: SessionDef[]): WorkspaceSession[] {
     ...(d.disallowedTools?.length ? { disallowedTools: [...d.disallowedTools] } : {}),
     ...(d.role ? { role: d.role } : {}),
     ...(d.lead ? { lead: true } : {}),
+    ...(d.leadToolsWithdrawn === true ? { leadToolsWithdrawn: true as const } : {}),
     color: d.color,
     position: i
   }))
@@ -105,6 +106,7 @@ export function fromWorkspaceSessions(sessions: WorkspaceSession[]): SessionDef[
         ...(disallowedTools ? { disallowedTools } : {}),
         ...(roleOf(s) ? { role: roleOf(s) } : {}),
         ...(s.lead === true ? { lead: true } : {}),
+        ...(s.leadToolsWithdrawn === true ? { leadToolsWithdrawn: true as const } : {}),
         args,
         sessionId: s.claudeSessionId,
         color: s.color,

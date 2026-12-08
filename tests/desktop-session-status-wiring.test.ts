@@ -10,6 +10,7 @@ import { START_TIMEOUT_MS } from "../desktop/src/main/session-turn-runner.ts";
 import { NATIVE_COMMANDS } from "../desktop/src/main/session-skill-sequence.ts";
 import { writeSessionSkills } from "../desktop/src/main/session-skills.ts";
 import { ATTENTION_CONFIRMATION_DELAY_MS } from "../desktop/src/main/attention.ts";
+import { fromWorkspaceSessions, toWorkspaceSessions } from "../desktop/src/main/workspace-session-map.ts";
 
 const SHARED = join(import.meta.dir, "..", "desktop", "src", "shared");
 for (const name of ["session-status", "palette", "role", "reorder", "workflow", "announce", "types"]) {
@@ -2944,9 +2945,15 @@ test("an old lead whose relaunch is refused stays stripped and the crown stays o
   expect(svc.mintedCallerOf(old.id)).toBeNull();
   expect(w.bridgeOf(old.id)).toBeUndefined();
   expect(w.revoked).toEqual(["caller-1"]);
+  expect(withdrawnOf(svc, old.id), "the old lead stays marked although its relaunch failed").toBe(true);
 
-  await svc.setLead(old.id, w.hooks);
-  expect(svc.getLead()!.id, "a move whose second relaunch failed leaves no move in progress behind").toBe(old.id);
+  const restored = restoreRoundTrip(svc);
+  const oldAfter = restored("old");
+  expect(oldAfter.tools, "a restore does not give the tools back to an old lead whose relaunch failed").toBe(false);
+  expect(oldAfter.line).not.toContain("--mcp-config");
+
+  await svc.setLead(oldAfter.id, w.hooks);
+  expect(svc.getLead()!.id, "a move whose second relaunch failed leaves no move in progress behind").toBe(oldAfter.id);
 });
 
 test("an exited winner gets the crown and the bridge without a relaunch and its next restart carries the bridge", async () => {
@@ -2964,9 +2971,23 @@ test("an exited winner gets the crown and the bridge without a relaunch and its 
 
   await svc.restart(next.id);
   expect(spawned.at(-1)!.args.join(" ")).toContain("/state/bridge-2.json");
+
+  expect(withdrawnOf(svc, old.id), "precondition: the old lead is marked").toBe(true);
+  spawned[2]!.exit(1);
+  await settle();
+  w.relaunched.length = 0;
+
+  await svc.setLead(old.id, w.hooks);
+
+  expect(w.relaunched.map((r) => r.tile), "the marked winner is exited and not relaunched, the live holder is").toEqual([next.id]);
+  expect(withdrawnOf(svc, old.id), "an exited winner gets its marker cleared too").toBeUndefined();
+  expect(withdrawnOf(svc, next.id)).toBe(true);
+  const restored = restoreRoundTrip(svc);
+  expect(restored("old").tools, "the exited winner holds its tools after a restore").toBe(true);
+  expect(restored("old").line).toContain("--mcp-config");
 });
 
-test("an exited old lead is stripped and its caller revoked without a relaunch", async () => {
+test("an exited old lead is stripped, marked and its caller revoked without a relaunch", async () => {
   const w = leadWorld();
   const { svc, old, next } = w;
   spawned[0]!.exit(1);
@@ -2979,6 +3000,11 @@ test("an exited old lead is stripped and its caller revoked without a relaunch",
   expect(svc.hasDeckLeadTools(old.id)).toBe(false);
   expect(w.bridgeOf(old.id)).toBeUndefined();
   expect(w.revoked).toEqual(["caller-1"]);
+  expect(withdrawnOf(svc, old.id), "an exited old lead is marked").toBe(true);
+
+  const restored = restoreRoundTrip(svc);
+  expect(restored("old").tools, "a restore does not give an exited old lead its tools back").toBe(false);
+  expect(restored("old").line).not.toContain("--mcp-config");
 });
 
 test("a lead move onto a tile that already holds the bridge mints nothing and undoes nothing on failure", async () => {
@@ -3199,4 +3225,90 @@ test("a restart refused because the tile is live revokes no lease and kills noth
 
   expect(events, "the live tile keeps its lease").toEqual(["create"]);
   expect(first.kills).toBe(0);
+});
+
+function withdrawnOf(svc: SessionService, id: string): true | undefined {
+  return svc.captureSessions().find((d) => d.id === id)!.leadToolsWithdrawn;
+}
+
+function restoreRoundTrip(svc: SessionService, edit?: (captured: ReturnType<SessionService["captureSessions"]>) => void) {
+  const captured = svc.captureSessions();
+  edit?.(captured);
+  const restored = fromWorkspaceSessions(toWorkspaceSessions(captured));
+  svc.restoreFrom(restored);
+  return (name: string) => {
+    const def = restored.find((d) => d.name === name)!;
+    const index = restored.indexOf(def);
+    const line = spawned[spawned.length - restored.length + index]!.args.join(" ");
+    return { id: def.id, tools: svc.hasDeckLeadTools(def.id), bridge: svc.captureSessions().find((d) => d.id === def.id)!.mcpConfig, line };
+  };
+}
+
+test("a demoted lead is not given its bridge back by a workspace round trip, while a never-crowned team-lead tile keeps its own", async () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+  svc.create({ name: "sub", agent: "team-lead" }, { teamLeadDeckBridge: true });
+  await svc.setLead(next.id, w.hooks);
+  expect(withdrawnOf(svc, old.id), "precondition: the demoted lead is marked").toBe(true);
+  const minted = w.mints();
+  const reports: string[] = [];
+  onDeckError((_scope, text) => reports.push(text));
+
+  let restored: ReturnType<typeof restoreRoundTrip>;
+  try {
+    restored = restoreRoundTrip(svc);
+  } finally {
+    onDeckError(() => {});
+  }
+
+  expect(reports.filter((text) => text.includes("bridge refused")), "a withdrawn tile is not a refused bridge").toEqual([]);
+  const demoted = restored("old");
+  expect(demoted.tools, "the demoted lead gets no lead tools back").toBe(false);
+  expect(demoted.bridge).toBeUndefined();
+  expect(demoted.line, "its process starts without the bridge").not.toContain("--mcp-config");
+  const sub = restored("sub");
+  expect(sub.tools, "a never-crowned team-lead profile keeps its tools").toBe(true);
+  expect(sub.line).toContain("--mcp-config");
+  expect(w.mints() - minted, "only the never-crowned tile was minted").toBe(1);
+});
+
+test("a tile holding the crown is given its bridge at restore even when a stale marker sits on it", () => {
+  const w = leadWorld();
+  const { svc, old } = w;
+
+  const restored = restoreRoundTrip(svc, (captured) => {
+    captured.find((d) => d.id === old.id)!.leadToolsWithdrawn = true;
+  });
+
+  expect(restored("old").tools, "the crown outranks the marker").toBe(true);
+  expect(restored("old").line).toContain("--mcp-config");
+});
+
+test("a lead move marks the demoted tile and clears the marker of the tile that gets the crown back", async () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+  expect(withdrawnOf(svc, old.id), "nobody is marked before a move").toBeUndefined();
+
+  await svc.setLead(next.id, w.hooks);
+  expect(withdrawnOf(svc, old.id), "the demoted lead is marked").toBe(true);
+  expect(withdrawnOf(svc, next.id), "the new lead is not").toBeUndefined();
+
+  await svc.setLead(old.id, w.hooks);
+  expect(withdrawnOf(svc, old.id), "the crown coming back clears the marker").toBeUndefined();
+  expect(withdrawnOf(svc, next.id), "the tile that lost it is marked").toBe(true);
+
+  const restored = restoreRoundTrip(svc);
+  expect(restored("old").tools, "the returned lead keeps its bridge across a restore").toBe(true);
+  expect(restored("next").tools).toBe(false);
+});
+
+test("a lead move whose winner relaunch is refused marks nobody", async () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+
+  await expect(svc.setLead(next.id, { relaunch: () => Promise.reject(new Error("relaunch refused")) })).rejects.toThrow("relaunch refused");
+
+  expect(withdrawnOf(svc, old.id), "the old lead was not demoted").toBeUndefined();
+  expect(withdrawnOf(svc, next.id)).toBeUndefined();
+  expect(restoreRoundTrip(svc)("old").tools, "so a restore still gives it its bridge").toBe(true);
 });

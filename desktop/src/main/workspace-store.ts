@@ -58,6 +58,8 @@ export interface WorkspaceSession {
   /** SessionDef.role and .lead; typed here, re-validated by fromWorkspaceSessions because the file comes from a repo. */
   role?: string
   lead?: boolean
+  /** SessionDef.leadToolsWithdrawn: only removes a capability, so a repo-cloned file gains nothing by naming it. */
+  leadToolsWithdrawn?: true
   color: string
   position: number
 }
@@ -184,6 +186,7 @@ export const WORKSPACE_SESSION_FIELD_CLASS = {
   name: TEMPLATE_SESSION_FIELD_CLASS.name,
   color: TEMPLATE_SESSION_FIELD_CLASS.color,
   role: TEMPLATE_SESSION_FIELD_CLASS.role,
+  leadToolsWithdrawn: 'free',
   position: 'free',
   cwd: 'own-gate',
   claudeSessionId: 'validated'
