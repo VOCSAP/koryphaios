@@ -29,6 +29,9 @@ import {
   LOT_FACT_PAGE,
   LOT_READING_ITEMS_MAX,
   LOT_STATE_PAGE,
+  LOT_LIST_PAGE,
+  LOT_READING_LOTS_MAX,
+  LOT_READING_PAGES_MAX,
   LOT_TOMBSTONE_PAGE,
   readLotMutationReceipt,
   readLotPullPage,
@@ -1824,6 +1827,8 @@ describe("lot fields of a pull page", () => {
         facts: [{ fact: fact("f1"), text: canonicalLotFact(fact("f1")) }],
         lot_conflicts: [resolved as RoadmapLotConflictSummary],
         lot_states_latest: null,
+        lots: [],
+        lots_next: null,
       },
     });
   });
@@ -1946,16 +1951,118 @@ describe("lot fields of a pull page", () => {
     expect([holds(pair(0)), holds(pair(1)), holds([alone])]).toEqual([true, false, true]);
   });
 
+  describe("the lots a page lists", () => {
+    const lot = (id: string) => ({
+      project_key: PROJECT,
+      id,
+      name: "lot",
+      created_by: "deck",
+      created_at: "2026-01-01T00:00:00.000Z",
+      closed_at: null,
+      color: null,
+    });
+    const next = (id: string): [string, string] => [PROJECT, id];
+    const read = (over: Record<string, unknown>, cursors: LotPullCursors = asked) => {
+      const result = readLotPullPage(page(over), cursors, 0);
+      if (!result.ok) throw new Error(result.error);
+      return result.page;
+    };
+
+    test("a list without a cursor is the whole list, and a list with one is a page after the last lot", () => {
+      expect(read({})).toMatchObject({ lots: null, lots_next: null });
+      expect(read({ lots: [lot("a")] })).toMatchObject({ lots: [lot("a")], lots_next: null });
+      expect(read({ lots: [lot("a")], lots_next: next("a") })).toMatchObject({ lots: [lot("a")], lots_next: next("a") });
+      expect(read({ lots: [lot("b"), lot("c")], lots_next: next("c") }, { ...asked, lots_after: next("a") })).toMatchObject({
+        lots_next: next("c"),
+      });
+    });
+
+    test("a reading replaces a whole list, appends the pages of a paged one and keeps the cursor through a page with none", () => {
+      const whole: LotReading = { next: {}, states: [], lots: null, items: 0 };
+      takeLotPage(whole, read({ lots: [lot("a")] }));
+      takeLotPage(whole, read({ lots: [lot("a"), lot("b")] }));
+      expect([whole.lots, whole.items, whole.next.lots_after]).toEqual([[lot("a"), lot("b")], 8, undefined]);
+
+      const paged: LotReading = { next: {}, states: [], lots: null, items: 0 };
+      takeLotPage(paged, read({ lots: [lot("a"), lot("b")], lots_next: next("b") }));
+      takeLotPage(paged, read({}));
+      expect(paged.next.lots_after, "a page with no lots leaves the cursor where it was").toEqual(next("b"));
+      takeLotPage(paged, read({ lots: [lot("c")], lots_next: next("c") }));
+      expect([paged.lots, paged.items, paged.next.lots_after]).toEqual([[lot("a"), lot("b"), lot("c")], 15, next("c")]);
+    });
+
+    test.each<[string, Record<string, unknown>, Partial<LotPullCursors>]>([
+      ["a cursor without a list", { lots_next: next("a") }, {}],
+      ["a list that is no list", { lots: {} }, {}],
+      ["a paged list with no lot", { lots: [], lots_next: next("a") }, {}],
+      ["a paged list with no lot, though the cursor is the one asked", { lots: [], lots_next: next("a") }, { lots_after: next("a") }],
+      ["a cursor that is no pair", { lots: [lot("a")], lots_next: "a" }, {}],
+      ["a cursor of three", { lots: [lot("a")], lots_next: [PROJECT, "a", "b"] }, {}],
+      ["a cursor with a mixed-case project", { lots: [lot("a")], lots_next: ["github.com/Test/lot-sync", "a"] }, {}],
+      ["a cursor with an id out of its grammar", { lots: [lot("a")], lots_next: [PROJECT, "not an id"] }, {}],
+      ["a cursor that is not the last lot", { lots: [lot("a"), lot("b")], lots_next: next("a") }, {}],
+      ["a cursor of another project than the last lot", { lots: [lot("a")], lots_next: ["github.com/test/other", "a"] }, {}],
+      ["lots out of order", { lots: [lot("b"), lot("a")], lots_next: next("a") }, {}],
+      ["a lot listed twice", { lots: [lot("a"), lot("a")], lots_next: next("a") }, {}],
+      ["a first lot equal to the cursor asked", { lots: [lot("b")], lots_next: next("b") }, { lots_after: next("b") }],
+      ["a first lot before the cursor asked", { lots: [lot("a")], lots_next: next("a") }, { lots_after: next("b") }],
+      ["a lot of an earlier project than the cursor asked", { lots: [lot("z")], lots_next: next("z") }, { lots_after: ["github.com/test/lot-sync-b", "a"] }],
+      ["a lot with no key", { lots: [{ name: "lot" }], lots_next: next("a") }, {}],
+    ])("%s refuses the whole page", (_, over, cursors) => {
+      expect(readLotPullPage(page(over), { ...asked, ...cursors }, 0)).toMatchObject({ ok: false });
+    });
+
+    test("a page of lots holds the lots an upstream page holds at most, and a whole list the bound of a reading", () => {
+      const ids = (count: number) => Array.from({ length: count }, (_, i) => `lot-${String(i).padStart(7, "0")}`);
+      const holding = (count: number, paged: boolean) =>
+        readLotPullPage(
+          page({ lots: ids(count).map(lot), ...(paged ? { lots_next: next(ids(count).at(-1)!) } : {}) }),
+          asked,
+          0
+        ).ok;
+
+      expect([holding(LOT_LIST_PAGE, true), holding(LOT_LIST_PAGE + 1, true)]).toEqual([true, false]);
+      expect([holding(LOT_LIST_PAGE + 1, false), holding(LOT_READING_ITEMS_MAX, false)]).toEqual([true, true]);
+      expect(holding(LOT_READING_ITEMS_MAX + 1, false)).toBe(false);
+    });
+
+    test("the lots of a paged page count in the bound of a reading, a whole list does not", () => {
+      const lots = [lot("a"), lot("b")];
+      const after = (held: number, over: Record<string, unknown>) =>
+        readLotPullPage(page({ lots, ...over }), asked, held).ok;
+      // The states, facts, conflicts and tombstones of the page count four.
+      const room = LOT_READING_ITEMS_MAX - 4;
+
+      expect([after(room - 2, { lots_next: next("b") }), after(room - 1, { lots_next: next("b") })]).toEqual([true, false]);
+      expect(after(room, {})).toBe(true);
+    });
+
+    test("a reading lists no more lots than its budget, and says how many it would have", () => {
+      const lots = [lot("a"), lot("b")];
+      const max = 10;
+      const read = (heldLots: number) => readLotPullPage(page({ lots, lots_next: next("b") }), asked, 0, heldLots, max);
+
+      expect(read(max - 2).ok).toBe(true);
+      expect(read(max - 1)).toEqual({ ok: false, error: expect.stringContaining(`${max + 1} lots, ${max} at most`) });
+      expect(readLotPullPage(page({ lots }), asked, 0, max, max).ok, "a whole list adds nothing to a reading's pages").toBe(true);
+    });
+
+    test("the budget of a reading fits the pages of a pass, with the page that closes it", () => {
+      expect(LOT_READING_LOTS_MAX / LOT_LIST_PAGE + 1).toBeLessThanOrEqual(LOT_READING_PAGES_MAX);
+    });
+  });
+
   test("a reading counts the entries of its pages and takes no more than its bound", () => {
     const first = readLotPullPage(page(), asked, 0);
     if (!first.ok) throw new Error(first.error);
-    const reading: LotReading = { next: {}, states: [], items: 0 };
+    const reading: LotReading = { next: {}, states: [], lots: null, items: 0 };
     takeLotPage(reading, first.page);
     takeLotPage(reading, first.page);
 
     expect(reading).toEqual({
       next: { lot_states_since: 7, lot_states_high_water: 9 },
       states: [...first.page.lot_states, ...first.page.lot_states],
+      lots: null,
       items: 8,
     });
     const after = (held: number) => readLotPullPage(page(), asked, held).ok;

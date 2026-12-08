@@ -1694,8 +1694,16 @@ export const LOT_STATE_PAGE = 500;
 export const LOT_FACT_PAGE = 500;
 export const LOT_CONFLICT_PAGE = 64;
 export const LOT_TOMBSTONE_PAGE = 500;
+export const LOT_LIST_PAGE = 500;
 /** The most entries of the four lists one reading takes: twice the lot states one pull pass can page through. */
 export const LOT_READING_ITEMS_MAX = 100_000;
+/** The pages one pull pass reads at most, and a reading does not outlive its pass. */
+export const LOT_READING_PAGES_MAX = 100;
+/**
+ * The lots one reading takes: those half of the pages of a pass can list, the rest being left to the cards
+ * and the other lists. More would never reach a complete snapshot, so the page that passes it is refused.
+ */
+export const LOT_READING_LOTS_MAX = LOT_LIST_PAGE * (LOT_READING_PAGES_MAX / 2);
 
 // A summary can list megabytes of card ids, so a page of them is bounded in bytes as well as in rows.
 export const LOT_CONFLICT_PAGE_BYTES = 4_194_304;
@@ -1717,6 +1725,7 @@ export interface LotPullCursors {
   tombstones_since: number;
   lot_states_since?: number;
   lot_states_high_water?: number;
+  lots_after?: [string, string];
 }
 
 /**
@@ -1724,17 +1733,31 @@ export interface LotPullCursors {
  * that ends before the reading is complete drops it, and the next starts over.
  */
 export interface LotReading {
-  next: Pick<LotPullCursors, "lot_states_since" | "lot_states_high_water">;
+  next: Pick<LotPullCursors, "lot_states_since" | "lot_states_high_water" | "lots_after">;
   /** The lot states read so far. */
   states: RoadmapLotUpstreamRev[];
-  /** Entries taken so far, the four lists together. */
+  /** The lots read so far, as the upstream wrote them: null until a page lists some. */
+  lots: unknown[] | null;
+  /** Entries taken so far, the lists together. */
   items: number;
 }
 
 export function takeLotPage(reading: LotReading, page: LotPullPage): void {
-  reading.items += page.lot_states.length + page.facts.length + page.lot_conflicts.length + page.tombstones.length;
+  const paged = page.lots !== null && page.lots_next !== null;
+  reading.items +=
+    page.lot_states.length + page.facts.length + page.lot_conflicts.length + page.tombstones.length +
+    (paged ? page.lots!.length : 0);
   reading.states.push(...page.lot_states);
-  reading.next = { lot_states_since: page.lot_states_next, lot_states_high_water: page.lot_states_high_water };
+  if (page.lots !== null) {
+    if (paged) (reading.lots ??= []).push(...page.lots);
+    else reading.lots = page.lots;
+  }
+  const lotsAfter = page.lots_next ?? reading.next.lots_after;
+  reading.next = {
+    lot_states_since: page.lot_states_next,
+    lot_states_high_water: page.lot_states_high_water,
+    ...(lotsAfter ? { lots_after: lotsAfter } : {}),
+  };
 }
 
 export interface LotPullPage {
@@ -1751,6 +1774,9 @@ export interface LotPullPage {
   snapshot_complete: boolean;
   /** Null on a page that does not complete its snapshot and names none. */
   lot_states_latest: number | null;
+  /** Null on a page whose cards are not the last; with `lots_next` null, the whole list of lots. */
+  lots: unknown[] | null;
+  lots_next: [string, string] | null;
 }
 
 /** The keys of a wire shape: one the type gains does not compile until it is listed. */
@@ -1763,6 +1789,7 @@ const PULL_PAGE_KEYS = keysOf<RoadmapSyncPullResponse>({
   lot_protocol: true,
   lot_queue_revs: true,
   lots: true,
+  lots_next: true,
   lot_offline_protocol: true,
   broker_id: true,
   lot_states: true,
@@ -1875,6 +1902,30 @@ function conflictListBytes(raw: unknown): number {
   );
 }
 
+/** The `[project_key, id]` of a lot, where a page of lots stopped. */
+function readLotsCursor(value: unknown): [string, string] {
+  const entries = list(value, "lots_next");
+  if (entries.length !== 2) throw new TypeError("lots_next must name a project and a lot");
+  return [readProjectKey(entries[0]), readId(entries[1], "lots_next")];
+}
+
+/** Whether `a` comes before `b` in the order the lots are listed by: project, then id. */
+const lotsBefore = (a: readonly [string, string], b: readonly [string, string]): boolean =>
+  a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
+
+/** A paged list is not empty, runs strictly after the cursor asked and ends on the lot `next` names. */
+function checkLotsRun(lots: unknown[] | null, next: readonly [string, string], after: readonly [string, string] | undefined): void {
+  if (lots === null || lots.length === 0) throw new TypeError("lots_next comes without lots");
+  let last = after;
+  for (const raw of lots) {
+    const o = Object(raw) as Record<string, unknown>;
+    const key: [string, string] = [readProjectKey(o.project_key), readId(o.id, "lot id")];
+    if (last !== undefined && !lotsBefore(last, key)) throw new TypeError("lots are not listed in order after lots_after");
+    last = key;
+  }
+  if (last![0] !== next[0] || last![1] !== next[1]) throw new TypeError("lots_next is not the last lot listed");
+}
+
 function readUpstreamLotRev(raw: unknown): RoadmapLotUpstreamRev {
   const o = exactly(raw, LOT_STATE_KEYS, "lot state");
   return {
@@ -1897,12 +1948,14 @@ function readTombstone(raw: unknown): RoadmapLotTombstone {
 /**
  * The lot fields of one page, rebuilt from the listed keys and refused whole on
  * the first fault: a part taken would leave its cursor past what was dropped.
- * `held` is the number of entries the reading has already taken.
+ * `held` is the number of entries the reading has already taken, `heldLots` the lots among them.
  */
 export function readLotPullPage(
   raw: unknown,
   asked: LotPullCursors,
-  held: number
+  held: number,
+  heldLots = 0,
+  lotsMax = LOT_READING_LOTS_MAX
 ): { ok: true; page: LotPullPage } | { ok: false; error: string } {
   try {
     const o = exactly(raw, PULL_PAGE_KEYS, "page");
@@ -1923,8 +1976,19 @@ export function readLotPullPage(
     const facts = boundedList(o.facts, LOT_FACT_PAGE, "facts");
     const conflicts = boundedList(o.lot_conflicts, LOT_CONFLICT_PAGE, "lot_conflicts");
     const tombstones = boundedList(o.tombstones, LOT_TOMBSTONE_PAGE, "tombstones");
+    const lotsNext = o.lots_next === undefined ? null : readLotsCursor(o.lots_next);
+    // Whole beside no cursor: the one list an upstream that does not page them writes.
+    const lots =
+      o.lots === undefined ? null : boundedList(o.lots, lotsNext === null ? LOT_READING_ITEMS_MAX : LOT_LIST_PAGE, "lots");
+    if (lotsNext !== null) checkLotsRun(lots, lotsNext, asked.lots_after);
+    const pagedLots = lotsNext === null ? 0 : lots!.length;
     // Negated so that a count that is no number is refused too.
-    if (!(held + states.length + facts.length + conflicts.length + tombstones.length <= LOT_READING_ITEMS_MAX)) {
+    if (!(heldLots + pagedLots <= lotsMax)) {
+      throw new TypeError(`the reading would list ${heldLots + pagedLots} lots, ${lotsMax} at most`);
+    }
+    if (
+      !(held + states.length + facts.length + conflicts.length + tombstones.length + pagedLots <= LOT_READING_ITEMS_MAX)
+    ) {
       throw new TypeError(`the reading would take more than ${LOT_READING_ITEMS_MAX} entries`);
     }
     // One summary is served whatever its size, so that no conflict can stall the pages.
@@ -1946,6 +2010,8 @@ export function readLotPullPage(
         tombstones_next: readCursor(o.tombstones_next, asked.tombstones_since, "tombstones_next"),
         snapshot_complete: o.snapshot_complete,
         lot_states_latest: latest,
+        lots,
+        lots_next: lotsNext,
       },
     };
   } catch (error) {

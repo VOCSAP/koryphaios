@@ -753,6 +753,10 @@ export interface RoadmapSyncPullRequest {
   lot_states_since?: number;
   /** The `lot_states_high_water` of a reading's first page, sent back until it ends; absent to start one. */
   lot_states_high_water?: number;
+  /** 1 from a replica that reads the lots in pages; without it the whole list comes on the last page of cards. */
+  lot_pages?: 1;
+  /** With `lot_pages`: the `lots_next` of the last page that listed lots, `[project_key, id]`; absent to start from the first lot. */
+  lots_after?: [string, string];
 }
 
 /** Revision of a lot's coordination state on the upstream, 0 when never moved. */
@@ -893,8 +897,14 @@ export interface RoadmapSyncPullResponse {
   lot_protocol?: 2;
   /** Revision of every lot's queue, default included, by project then lot id. */
   lot_queue_revs?: Record<string, Record<string, number>>;
-  /** Every lot of every project, closed ones included, to be read only. */
+  /**
+   * Lots of every project, closed ones included, to be read only. Whole beside no `lots_next`; else 1 to 500
+   * after `lots_after`, by project then id, to a request that sent `lot_pages`. Only a page whose cards are the
+   * last carries it, and a continuation that lists none carries neither field.
+   */
   lots?: RoadmapLot[];
+  /** With a paged `lots`: the key of the last lot listed. */
+  lots_next?: [string, string];
   /** 1 from an upstream that receives lot facts; absent otherwise. */
   lot_offline_protocol?: 1;
   /** Present with `facts_next` when the request asked for facts, 500 at most per page. */

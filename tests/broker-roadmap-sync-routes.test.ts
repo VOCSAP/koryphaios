@@ -168,6 +168,16 @@ function pull(b: TestBroker, since_rev: number, limit?: number) {
   });
 }
 
+/** A pull from the last card on: the page that ends the cards, whatever the table holds. */
+function pullPastCards(b: TestBroker, extra: Record<string, unknown> = {}) {
+  const { rev } = offlineRows<{ rev: number }>(b, "SELECT COALESCE(MAX(rev), 0) AS rev FROM roadmap_items")[0]!;
+  return post<RoadmapSyncPullResponse & { error?: string }>(`${b.url}/roadmap/sync/pull`, {
+    replica_id: R1,
+    since_rev: rev,
+    ...extra,
+  });
+}
+
 async function pollUntil<T>(
   budgetMs: number,
   intervalMs: number,
@@ -4147,9 +4157,7 @@ test("with the offline flag off, health, pull, push and queue-delta v2 answer as
 
   expect((await post(`${shared.url}/roadmap/sync/status`, {})).body).toEqual({ mode: "local" });
   const page = await pullFacts(shared, 0);
-  expect(Object.keys(page.body).sort()).toEqual(
-    ["items", "lot_protocol", "lot_queue_revs", "lots", "next_rev", "queue_revs"].sort()
-  );
+  expect(Object.keys(page.body).sort()).toEqual(["items", "lot_protocol", "lot_queue_revs", "next_rev", "queue_revs"].sort());
   expect((await pull(shared, 0, 1)).body).toEqual(page.body);
 
   const refused = await pushFacts(shared, [sendFact(project, "off-fact")]);
@@ -5157,7 +5165,7 @@ test("with the offline flag off a stored fact nobody can read is neither read no
   );
   try {
     const page = await pullFacts(shared, 0);
-    expect(Object.keys(page.body).sort()).toEqual(["items", "lot_protocol", "lot_queue_revs", "lots", "next_rev", "queue_revs"]);
+    expect(Object.keys(page.body).sort()).toEqual(["items", "lot_protocol", "lot_queue_revs", "next_rev", "queue_revs"]);
     expect((await post(`${shared.url}/roadmap/sync/status`, {})).body).toEqual({ mode: "local" });
   } finally {
     lotSql(shared, "DELETE FROM roadmap_lot_facts WHERE fact_id = 'off-unreadable'");
@@ -5522,7 +5530,7 @@ test("a lot made offline keeps its creator, shows it as relayed, and takes a bas
     offlineRows<{ created_by: string }>(offline, "SELECT created_by FROM roadmap_lots WHERE project_key = ?", project)[0]!.created_by;
   expect(stored()).toBe("deck");
   const listed = await post<{ lots: RoadmapLot[] }>(`${offline.url}/roadmap/lot/list`, { project_key: project });
-  const pulled = (await pull(offline, 0, 1)).body.lots!.filter((entry) => entry.project_key === project);
+  const pulled = (await pullPastCards(offline)).body.lots!.filter((entry) => entry.project_key === project);
   expect([listed.body.lots[0]!.created_by, pulled[0]!.created_by]).toEqual([shown, shown]);
 
   for (const [name, base] of [
@@ -6320,20 +6328,107 @@ test("a pull refuses a malformed lot cursor, and reads none without the capabili
       expect([name, value, (await pullLots({ since_rev: 0, [name]: value })).status]).toEqual([name, value, 400]);
     }
   }
-  const plain = await post<Record<string, unknown>>(`${offline.url}/roadmap/sync/pull`, {
-    replica_id: R1,
-    since_rev: 0,
-    conflicts_since: -1,
-  });
+  const malformedAfter: unknown[] = ["x", null, [], [PK], [1, "id"], [PK, 2], ["Upper/Case", "id"], [PK, "bad id"], [PK, "a", "b"]];
+  for (const value of malformedAfter) {
+    const asked = { since_rev: 0, lots_after: value };
+    expect([value, (await pullLots({ ...asked, lot_pages: 1 })).status, (await pullLots(asked)).status]).toEqual([value, 400, 200]);
+  }
+  expect((await pullLots({ since_rev: 0, lot_pages: 1, lots_after: [PK, "a"] })).status).toBe(200);
+  for (const b of [shared, offline]) {
+    const ignored = await pullPastCards(b, { ...(b === shared ? { lot_offline_protocol: 1 } : {}), lot_pages: 1, lots_after: "x" });
+    expect([b === shared, ignored.status, "lots_next" in ignored.body]).toEqual([b === shared, 200, false]);
+  }
+  const plain = await pullPastCards(offline, { conflicts_since: -1 });
   expect([plain.status, "lot_conflicts" in plain.body, "snapshot_complete" in plain.body]).toEqual([200, false, false]);
-  const off = await post<Record<string, unknown>>(`${shared.url}/roadmap/sync/pull`, {
-    replica_id: R1,
-    since_rev: 0,
-    lot_offline_protocol: 1,
-  });
+  const off = await pullPastCards(shared, { lot_offline_protocol: 1 });
   const keys = ["items", "next_rev", "queue_revs", "lot_protocol", "lot_queue_revs", "lots"];
   expect([Object.keys(off.body), Object.keys(plain.body)]).toEqual([keys, [...keys, "lot_offline_protocol"]]);
 }, 30_000);
+
+type LotKey = [string, string];
+const lotKeysOf = (lots: RoadmapLot[] | undefined): LotKey[] => (lots ?? []).map((lot) => [lot.project_key, lot.id]);
+
+test("the lots of an offline pull come in pages of 500 behind lots_after, and the snapshot waits for the last", async () => {
+  try {
+    seedPagedLots("lp", 501);
+    const stored = offlineRows<{ project_key: string; id: string }>(
+      offline,
+      "SELECT project_key, id FROM roadmap_lots ORDER BY project_key, id"
+    ).map((lot): LotKey => [lot.project_key, lot.id]);
+    expect(stored.length, "non-vacuity: more than a page of lots").toBeGreaterThan(500);
+
+    const cursors = brokerCursors();
+    const pages: RoadmapSyncPullResponse[] = [];
+    let after: LotKey | undefined;
+    for (let i = 0; i < 12; i += 1) {
+      const { body } = await pullLots({ ...cursors, lot_pages: 1, ...(after ? { lots_after: after } : {}) });
+      pages.push(body);
+      if (body.snapshot_complete) break;
+      after = body.lots_next;
+    }
+
+    const sizes = pages.map((page) => page.lots!.length);
+    const expectedSizes = Array.from({ length: Math.floor(stored.length / 500) + 1 }, (_, i) =>
+      Math.min(500, stored.length - i * 500)
+    );
+    expect(sizes).toEqual(expectedSizes);
+    expect(pages.map((page) => page.snapshot_complete)).toEqual(pages.map((_, i) => i === pages.length - 1));
+    expect(
+      JSON.stringify(pages.flatMap((page) => lotKeysOf(page.lots))) === JSON.stringify(stored),
+      "the pages list every lot once, by project then id"
+    ).toBe(true);
+    for (const page of pages.slice(0, -1)) {
+      expect(page.lots_next, "a page is resumed from its last lot").toEqual(lotKeysOf(page.lots).at(-1));
+    }
+
+    const last = stored.at(-1)!;
+    const past = (await pullLots({ ...cursors, lot_pages: 1, lots_after: last })).body;
+    expect([past.lots, past.lots_next, past.snapshot_complete], "a continuation with no lot lists none").toEqual([
+      undefined,
+      undefined,
+      true,
+    ]);
+  } finally {
+    dropPagedLots();
+  }
+}, 60_000);
+
+test("lots wait for the last page of cards, and an asker without the capability gets them whole on that page alone", async () => {
+  try {
+    seedPagedLots("lw", 501);
+    const stored = offlineRows<{ n: number }>(offline, "SELECT COUNT(*) AS n FROM roadmap_lots")[0]!.n;
+    const cardsRemain = { ...brokerCursors(), since_rev: 0, limit: 1, lots_after: [PAGED_LOTS, "lw-001"] };
+
+    for (const [what, body] of [
+      ["with the paging capability", (await pullLots({ ...cardsRemain, lot_pages: 1 })).body],
+      ["with the offline capability alone", (await pullLots(cardsRemain)).body],
+      ["without it", (await pull(offline, 0, 1)).body],
+    ] as const) {
+      expect([what, Object.keys(body).filter((key) => key.startsWith("lots"))]).toEqual([what, []]);
+    }
+    expect((await pullLots(cardsRemain)).body.snapshot_complete).toBe(false);
+
+    // An offline replica of the first version, which knows no paging: the whole list, as its parser reads it.
+    const v1 = (await pullLots({ ...brokerCursors(), lots_after: [PAGED_LOTS, "lw-001"] })).body;
+    expect([v1.lots!.length, "lots_next" in v1, v1.snapshot_complete]).toEqual([stored, false, true]);
+    expect(Object.keys(v1).sort()).toEqual(
+      [
+        "items", "next_rev", "queue_revs", "lot_protocol", "lot_queue_revs", "lots", "lot_offline_protocol", "broker_id",
+        "lot_states", "lot_states_next", "lot_states_high_water", "facts", "facts_next", "lot_conflicts", "conflicts_next",
+        "tombstones", "tombstones_next", "snapshot_complete", "lot_states_latest",
+      ].sort()
+    );
+    const v2 = (await pullLots({ ...brokerCursors(), lot_pages: 1 })).body;
+    expect([v2.lots!.length, "lots_next" in v2, v2.snapshot_complete]).toEqual([500, true, false]);
+
+    const whole = (await pullPastCards(offline)).body;
+    expect([whole.lots!.length, "lots_next" in whole, "snapshot_complete" in whole]).toEqual([stored, false, false]);
+    const unlisted = (await pullPastCards(shared, { lot_offline_protocol: 1 })).body;
+    expect("lots_next" in unlisted, "an upstream without the flag pages nothing").toBe(false);
+  } finally {
+    dropPagedLots();
+  }
+}, 60_000);
 
 const readConflicts = (b: TestBroker, body: Record<string, unknown>) =>
   post<RoadmapSyncConflictsResponse & { error?: string }>(`${b.url}/roadmap/sync/conflicts`, body);

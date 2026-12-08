@@ -14,7 +14,10 @@ import {
   LOT_EFFECT_FACTS_MAX,
   LOT_UNSHARED_MAX,
   LOT_FACT_PAGE,
+  LOT_LIST_PAGE,
   LOT_READING_ITEMS_MAX,
+  LOT_READING_LOTS_MAX,
+  LOT_READING_PAGES_MAX,
   LOT_STATE_PAGE,
   LOT_TOMBSTONE_PAGE,
   canonicalAutonomousDelta,
@@ -769,6 +772,8 @@ test(
     rewrite = (answer) => {
       answer.lot_states = [];
       answer.lots = [];
+      // A paged list is never empty: an upstream holding no lot names no cursor.
+      delete answer.lots_next;
     };
     await furtherPulls(1);
     const card = await upstreamCard("after the lot left the answers");
@@ -1642,6 +1647,162 @@ test(
     expect(tombstoneOf(replica, gone)).toEqual(tombstoneOf(upstream, gone));
     expect(tombstoneOf(replica, gone)).toMatchObject({ final_queue_rev: 77 });
     rewrite = null;
+  },
+  SLOW
+);
+
+test(
+  "a replica reads the lots of its upstream in pages and judges its purges on the whole list, not on the page it has",
+  async () => {
+    const keep = `0000-keep-${randomUUID()}`;
+    upstreamLot(keep);
+    await caughtUp(keep);
+    const before = stateOf(keep);
+    const sizes: number[] = [];
+    rewrite = (answer) => {
+      if (Array.isArray(answer.lots)) sizes.push(answer.lots.length);
+      // A tombstone of an earlier closing, still served beside the lot that is listed: only the whole list tells it from a purge.
+      if (Array.isArray(answer.tombstones) && !answer.tombstones.some((entry) => entry.lot_id === keep)) {
+        answer.tombstones.push({ project_key: PK, lot_id: keep, closed_at: CLOSED_AT, final_queue_rev: 0 });
+      }
+    };
+    const bulk = (broker: TestBroker) =>
+      rows<{ n: number }>(broker, "SELECT COUNT(*) AS n FROM roadmap_lots WHERE id LIKE 'zzzz-%'")[0]!.n;
+    try {
+      sql(
+        upstream,
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+         INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at)
+         SELECT ?, printf('zzzz-%04d', i), 'bulk', 'deck', '2026-01-01T00:00:00.000Z' FROM n`,
+        LOT_LIST_PAGE + 1,
+        PK
+      );
+      await until("the replica lists every lot", () => bulk(replica) === LOT_LIST_PAGE + 1);
+      await until("a replica without the capability lists them from the whole list", () => bulk(plain) === LOT_LIST_PAGE + 1);
+      await replicaPasses(2);
+
+      expect([Math.max(...sizes), sizes.length > 1], "the lots came in pages").toEqual([LOT_LIST_PAGE, true]);
+      expect([replicaHasLot(keep), stateOf(keep)], "a listed lot is no purged one").toEqual([true, before]);
+    } finally {
+      rewrite = null;
+      for (const broker of [upstream, replica, plain]) {
+        for (const table of ["roadmap_lot_tombstones", "roadmap_lot_sync_state"]) {
+          sql(broker, `DELETE FROM ${table} WHERE lot_id LIKE 'zzzz-%' OR lot_id = ?`, keep);
+        }
+        sql(broker, "DELETE FROM roadmap_lots WHERE id LIKE 'zzzz-%' OR id = ?", keep);
+      }
+    }
+    await replicaPasses(2);
+  },
+  SLOW
+);
+
+test(
+  "a replica reads an upstream that does not page the lots: the whole list beside no cursor, whatever it asks",
+  async () => {
+    const readLots = () =>
+      rows(
+        upstream,
+        "SELECT project_key, id, name, created_by, created_at, closed_at, color FROM roadmap_lots ORDER BY project_key, created_at, id"
+      );
+    const bulk = () => rows<{ n: number }>(replica, "SELECT COUNT(*) AS n FROM roadmap_lots WHERE id LIKE 'zzzy-%'")[0]!.n;
+    const answers: unknown[] = [];
+    // What an upstream of the first version writes: every lot on the page that completes, no cursor beside them.
+    rewrite = (answer) => {
+      if (!Array.isArray(answer.lots)) return;
+      answers.push(answer);
+      answer.lots = readLots();
+      delete answer.lots_next;
+      answer.snapshot_complete = true;
+      answer.lot_states_latest = answer.lot_states_high_water;
+    };
+    try {
+      sql(
+        upstream,
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+         INSERT INTO roadmap_lots (project_key, id, name, created_by, created_at)
+         SELECT ?, printf('zzzy-%04d', i), 'bulk', 'deck', '2026-01-01T00:00:00.000Z' FROM n`,
+        LOT_LIST_PAGE + 1,
+        PK
+      );
+      await until("the replica lists the whole list", () => bulk() === LOT_LIST_PAGE + 1);
+      await replicaPasses(2);
+
+      expect(answers.length, "non-vacuity: the rewritten pages were read").toBeGreaterThan(1);
+      const requests = exchanges.slice(-answers.length).map((exchange) => exchange.request);
+      expect([requests.every((request) => request.lot_pages === 1), requests.some((request) => "lots_after" in request)]).toEqual([
+        true,
+        false,
+      ]);
+    } finally {
+      rewrite = null;
+      for (const table of ["roadmap_lot_tombstones", "roadmap_lot_sync_state"]) {
+        for (const broker of [upstream, replica]) sql(broker, `DELETE FROM ${table} WHERE lot_id LIKE 'zzzy-%'`);
+      }
+      for (const broker of [upstream, replica]) sql(broker, "DELETE FROM roadmap_lots WHERE id LIKE 'zzzy-%'");
+    }
+    await replicaPasses(2);
+  },
+  SLOW
+);
+
+test(
+  "a reading that lists more lots than its budget stops with a trace naming the count, not by looping",
+  async () => {
+    const log = join(replica.env.CLAUDE_PEERS_LOG_DIR!, "broker.log");
+    const said = () => readFileSync(log, "utf8").split("\n").filter((line) => line.includes(`lots, ${LOT_READING_LOTS_MAX} at most`));
+    const before = said().length;
+    let listed = 0;
+    // Pages of lots that never end: no card, 500 lots after the last one served, the snapshot never complete.
+    rewrite = (answer) => {
+      const lots = Array.from({ length: LOT_LIST_PAGE }, () => {
+        listed += 1;
+        return {
+          project_key: PK,
+          id: `syn-${String(listed).padStart(8, "0")}`,
+          name: "synthetic",
+          created_by: "deck",
+          created_at: "2026-01-01T00:00:00.000Z",
+          closed_at: null,
+          color: null,
+        };
+      });
+      Object.assign(answer, { items: [], next_rev: 0, snapshot_complete: false, lots, lots_next: [PK, lots.at(-1)!.id] });
+      delete answer.lot_states_latest;
+    };
+    try {
+      await until("the reading is refused for its lots", () => said().length > before);
+      expect(said().at(-1), "the line names the count").toMatch(/would list \d+ lots/);
+      expect(Number(/would list (\d+) lots/.exec(said().at(-1)!)![1]), "one page past the budget").toBe(
+        LOT_READING_LOTS_MAX + LOT_LIST_PAGE
+      );
+    } finally {
+      rewrite = null;
+    }
+    expect(rows(replica, "SELECT 1 FROM roadmap_lots WHERE id LIKE 'syn-%'"), "no lot of the refused reading is adopted").toEqual([]);
+    await replicaPasses(2);
+  },
+  SLOW
+);
+
+test(
+  "a pass reads the pages of the pass cap at most, though its reading never completes",
+  async () => {
+    const pulls = new Map<string | null, number>();
+    await atPassStart();
+    beforePull = async () => {
+      const pass = await lastSync(replica);
+      pulls.set(pass, (pulls.get(pass) ?? 0) + 1);
+    };
+    rewrite = endlessReading();
+    try {
+      await until("two passes are read whole", () => pulls.size >= 3);
+    } finally {
+      rewrite = null;
+      beforePull = null;
+    }
+    expect([...pulls.values()].slice(0, 2)).toEqual([LOT_READING_PAGES_MAX, LOT_READING_PAGES_MAX]);
+    await replicaPasses(2);
   },
   SLOW
 );
