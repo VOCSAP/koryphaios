@@ -843,6 +843,47 @@ test("card ad6aa6ed: a reserved name survives case-folding, and a name that only
   expect(cliForm.body.item.created_by).toBe("cli:some-peer");
 });
 
+describe("an author longer than the bound", () => {
+  const lotCreate = (by: string, name: string) =>
+    post<{ lot?: { created_by: string }; error?: string }>(`${broker.url}/roadmap/lot/create`, {
+      project_key: PK,
+      by,
+      name,
+    });
+
+  test("is refused 400 on a card and on a lot, without echoing the value", async () => {
+    const tooLong = "x".repeat(129);
+    const card = await upsert({ by: tooLong, title: "author over the bound" });
+    expect(card.status).toBe(400);
+    expect(card.body.error ?? "").toContain("longer than 128 characters");
+    expect(card.body.error ?? "").not.toContain("xxxxx");
+
+    const lot = await lotCreate(tooLong, "author over the bound");
+    expect(lot.status).toBe(400);
+    expect(lot.body.error ?? "").toContain("longer than 128 characters");
+    expect(lot.body.error ?? "").not.toContain("xxxxx");
+  });
+
+  test("is refused before the charset is read: a hostile 5000-character claim names no character", async () => {
+    const res = await upsert({ by: "!".repeat(5000), title: "author far over the bound" });
+    expect(res.status).toBe(400);
+    expect(res.body.error ?? "").toContain("longer than 128 characters");
+    expect(res.body.error ?? "").not.toContain("disallowed");
+  });
+
+  test("an author of exactly the bound is stored whole, never shortened", async () => {
+    const atBound = "Y".repeat(128);
+    const card = await upsert({ by: atBound, title: "author at the bound" });
+    expect(card.status).toBe(200);
+    expect(card.body.item.created_by).toBe("y".repeat(128));
+    expect(card.body.item.updated_by).toBe("y".repeat(128));
+
+    const lot = await lotCreate(atBound, "author at the bound");
+    expect(lot.status).toBe(200);
+    expect(lot.body.lot?.created_by).toBe("y".repeat(128));
+  });
+});
+
 test("layer 2 bypass: suffixing a reserved name does not break session resume", async () => {
   // deriveDefaultId sits on the /register path, so renaming what it mints is
   // exactly where a silent regression would land: a peer that reconnects must

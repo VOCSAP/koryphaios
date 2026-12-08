@@ -218,6 +218,7 @@ import {
   allocateLotColor,
   closedLotExpired,
   ROADMAP_FILE_FORMAT,
+  ROADMAP_AUTHOR_MAX,
   ROADMAP_ID_REGEX,
   ROADMAP_LOT_COLOR_COUNT,
   ROADMAP_LOT_NAME_MAX,
@@ -7499,11 +7500,18 @@ interface RoadmapAuthor {
  * Refuses the empty string explicitly: the regex this replaced already did via
  * `+`, but a plain disallowed-character search over '' would silently return
  * ok:true.
+ * Refuses a name over ROADMAP_AUTHOR_MAX on its raw length, before any scan of
+ * its characters.
  */
 function normalizeAuthorIdentity(
   raw: string
-): { ok: true; value: string } | { ok: false; code: "empty" } | { ok: false; code: "bad_char"; badChar: string } {
+):
+  | { ok: true; value: string }
+  | { ok: false; code: "empty" }
+  | { ok: false; code: "too_long" }
+  | { ok: false; code: "bad_char"; badChar: string } {
   if (raw.length === 0) return { ok: false, code: "empty" };
+  if (raw.length > ROADMAP_AUTHOR_MAX) return { ok: false, code: "too_long" };
   const value = raw.toLowerCase();
   const badCharMatch = value.match(/[^a-z0-9:_-]/);
   if (badCharMatch) return { ok: false, code: "bad_char", badChar: badCharMatch[0]! };
@@ -7546,8 +7554,8 @@ function resolveRoadmapAuthor(
   // case-only check.
   const normalizedBy = normalizeAuthorIdentity(rawBy);
   if (!normalizedBy.ok) {
-    log.warn(`${route}: refused an author claim with a character outside [a-z0-9:_-]`, {
-      claimed_by: rawBy,
+    log.warn(`${route}: refused an author claim (${normalizedBy.code})`, {
+      claimed_by: rawBy.slice(0, ROADMAP_AUTHOR_MAX),
     });
     return {
       // Names the offending CHARACTER, not the value (reviewer NIT, card
@@ -7558,7 +7566,9 @@ function resolveRoadmapAuthor(
       error:
         normalizedBy.code === "empty"
           ? "author is empty"
-          : `author contains a disallowed character '${normalizedBy.badChar}' -- only [a-z0-9:_-] allowed`,
+          : normalizedBy.code === "too_long"
+            ? `author is longer than ${ROADMAP_AUTHOR_MAX} characters`
+            : `author contains a disallowed character '${normalizedBy.badChar}' -- only [a-z0-9:_-] allowed`,
       status: 400,
     };
   }
@@ -10206,7 +10216,24 @@ function handleRoadmapImport(
           error:
             normalizedLockedBy.code === "empty"
               ? `invalid item at index ${i}: locked_by is an empty string -- omit the field instead`
-              : `invalid item at index ${i}: locked_by contains a disallowed character '${normalizedLockedBy.badChar}' -- only [a-z0-9:_-] allowed`,
+              : normalizedLockedBy.code === "too_long"
+                ? `invalid item at index ${i}: locked_by is longer than ${ROADMAP_AUTHOR_MAX} characters`
+                : `invalid item at index ${i}: locked_by contains a disallowed character '${normalizedLockedBy.badChar}' -- only [a-z0-9:_-] allowed`,
+          status: 400,
+        };
+      }
+    }
+    // lock_parked_by is file content too, and the "parked by" refusals repeat the stored value whole.
+    if (typeof it.lock_parked_by === "string") {
+      const normalizedParkedBy = normalizeAuthorIdentity(it.lock_parked_by);
+      if (!normalizedParkedBy.ok) {
+        return {
+          error:
+            normalizedParkedBy.code === "empty"
+              ? `invalid item at index ${i}: lock_parked_by is an empty string -- omit the field instead`
+              : normalizedParkedBy.code === "too_long"
+                ? `invalid item at index ${i}: lock_parked_by is longer than ${ROADMAP_AUTHOR_MAX} characters`
+                : `invalid item at index ${i}: lock_parked_by contains a disallowed character '${normalizedParkedBy.badChar}' -- only [a-z0-9:_-] allowed`,
           status: 400,
         };
       }
@@ -12456,12 +12483,14 @@ function validatePushItem(
     const claimed = typeof it[field] === "string" ? (it[field] as string) : "";
     const normalized = normalizeAuthorIdentity(claimed);
     if (!normalized.ok) {
-      log.warn(`/roadmap/sync/push: refused an author claim outside [a-z0-9:_-]`, { field });
+      log.warn(`/roadmap/sync/push: refused an author claim (${normalized.code})`, { field });
       return {
         error:
           normalized.code === "empty"
             ? `item.${field} is empty`
-            : `item.${field} contains a disallowed character '${normalized.badChar}' -- only [a-z0-9:_-] allowed`,
+            : normalized.code === "too_long"
+              ? `item.${field} is longer than ${ROADMAP_AUTHOR_MAX} characters`
+              : `item.${field} contains a disallowed character '${normalized.badChar}' -- only [a-z0-9:_-] allowed`,
         status: 400,
       };
     }

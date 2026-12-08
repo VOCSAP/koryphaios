@@ -12,8 +12,9 @@ export const ROADMAP_LOT_COLOR_COUNT = 8;
 export const ROADMAP_LOT_NAME_MAX = 120;
 /** A card or lot id: what randomUUID produces, plus the dashed-hex tolerance. */
 export const ROADMAP_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+export const ROADMAP_AUTHOR_MAX = 128;
 /** Who created a lot: a peer id, a relayed or command line author, never free text. */
-export const ROADMAP_LOT_AUTHOR_REGEX = /^[a-z0-9:_-]{1,128}$/;
+export const ROADMAP_LOT_AUTHOR_REGEX = new RegExp(`^[a-z0-9:_-]{1,${ROADMAP_AUTHOR_MAX}}$`);
 /** `format` of an export carrying its lots; /roadmap/import-lots takes no other. */
 export const ROADMAP_FILE_FORMAT = "koryphaios-roadmap/2";
 

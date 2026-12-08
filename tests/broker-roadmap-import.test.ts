@@ -282,6 +282,47 @@ test("locked_by as an empty string is refused (review delta: an empty owner defe
   expect((await listAll()).find((i) => i.id === id)).toBeUndefined();
 });
 
+const parkedItem = (id: string, lockParkedBy: string) => ({
+  id, kind: "feature", title: "parked import", priority: "could",
+  value: "medium", effort: "medium", status: "idea",
+  locked: true, locked_by: "some-peer", locked_at: new Date().toISOString(),
+  lock_parked_at: new Date().toISOString(), lock_parked_by: lockParkedBy,
+});
+
+test("a lock_parked_by past 128 characters, empty or outside the charset refuses the WHOLE import without echoing it", async () => {
+  for (const [what, value, expected] of [
+    ["129 characters", "x".repeat(129), "longer than 128 characters"],
+    ["5000 characters", "x".repeat(5000), "longer than 128 characters"],
+    ["an empty string", "", "empty string"],
+    ["a disallowed character", "bad!SENSITIVELEAK", "disallowed character"],
+  ] as const) {
+    const id = crypto.randomUUID();
+    const res = await post<ImportErr>(`${broker.url}/roadmap/import`, {
+      project_key: PK,
+      by: "trusted-importer",
+      items: [parkedItem(id, value)],
+    });
+    expect([what, res.status], what).toEqual([what, 400]);
+    expect(res.body.error, what).toContain("lock_parked_by");
+    expect(res.body.error, what).toContain(expected);
+    expect(res.body.error, `${what}: the value is not echoed`).not.toContain("xxxxx");
+    expect(res.body.error.toLowerCase(), `${what}: no part of the value is echoed`).not.toContain("sensitiveleak");
+    expect((await listAll()).find((i) => i.id === id), `${what}: nothing landed`).toBeUndefined();
+  }
+});
+
+test("a lock_parked_by of exactly 128 characters is stored whole, lowercased", async () => {
+  const id = crypto.randomUUID();
+  const res = await post<ImportRes>(`${broker.url}/roadmap/import`, {
+    project_key: PK,
+    by: "trusted-importer",
+    items: [parkedItem(id, "Y".repeat(128))],
+  });
+  expect(res.status).toBe(200);
+  expect(res.body.imported).toBe(1);
+  expect((await listAll()).find((i) => i.id === id)!.lock_parked_by).toBe("y".repeat(128));
+});
+
 test("an unparsable locked_at refuses the whole import -- a lock the sweep could never release", async () => {
   // SQLite datetime() on an unparsable string returns NULL, which never
   // satisfies releaseStaleLocks's WHERE comparison: without this check an
