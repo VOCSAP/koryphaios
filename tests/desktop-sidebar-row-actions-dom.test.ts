@@ -897,6 +897,8 @@ async function clickRole(label: string, times = 1): Promise<void> {
   });
 }
 
+const DONE = { status: "done" } as const;
+
 test("Edit role opens a dialog that warns the tile restarts, and Relaunch sends the chosen role for THIS tile once", async () => {
   const calls: Array<[string, string]> = [];
   let settle: () => void = () => {};
@@ -904,8 +906,8 @@ test("Edit role opens a dialog that warns the tile restarts, and Relaunch sends 
     {
       setSessionRole: (id: string, role: string) => {
         calls.push([id, role]);
-        return new Promise<void>((resolve) => {
-          settle = resolve;
+        return new Promise<typeof DONE>((resolve) => {
+          settle = () => resolve(DONE);
         });
       },
       reportError: () => {}
@@ -933,7 +935,10 @@ test("Relaunch stays disabled until the chosen role differs, and No role is a ch
   const calls: Array<[string, string]> = [];
   await withApi(
     {
-      setSessionRole: async (id: string, role: string) => void calls.push([id, role]),
+      setSessionRole: async (id: string, role: string) => {
+        calls.push([id, role]);
+        return DONE;
+      },
       reportError: () => {}
     },
     async () => {
@@ -982,7 +987,10 @@ test("Escape, Cancel and the backdrop close the role dialog without relaunching"
   const calls: string[] = [];
   await withApi(
     {
-      setSessionRole: async (id: string) => void calls.push(id),
+      setSessionRole: async (id: string) => {
+        calls.push(id);
+        return DONE;
+      },
       reportError: () => {}
     },
     async () => {
@@ -1028,7 +1036,10 @@ test("on an exited tile the dialog announces the role for the next launch and sa
   const calls: Array<[string, string]> = [];
   await withApi(
     {
-      setSessionRole: async (id: string, role: string) => void calls.push([id, role]),
+      setSessionRole: async (id: string, role: string) => {
+        calls.push([id, role]);
+        return DONE;
+      },
       reportError: () => {}
     },
     async () => {
@@ -1078,4 +1089,92 @@ test("a refused laurel is traced and toasted with the error text, never swallowe
   expect(calls, "the laurel goes to THIS tile").toEqual(["tile-a"]);
   expect(reported.join("\n"), "the refusal must reach the Deck journal").toContain(reason);
   expect(toasts, "and the operator").toEqual([["toast.setLeadFailed", "error", { params: { reason } }]]);
+});
+
+const ASK_TILES = [
+  { id: "tile-a", name: "Alpha", reason: "busy" },
+  { id: "old", name: "Omega", reason: "unknown" }
+];
+
+test("a laurel that would cut a turn opens a neutral confirmation naming each tile, and Relaunch anyway asks again with those ids", async () => {
+  const calls: Array<[string, string[] | undefined]> = [];
+  const toasts: unknown[][] = [];
+  fakeUseDeck.setState({ showToast: (...args: unknown[]) => void toasts.push(args) } as never);
+  await withApi(
+    {
+      setLead: async (id: string, confirmed?: string[]) => {
+        calls.push([id, confirmed]);
+        return confirmed ? DONE : { status: "needs-confirmation", tiles: ASK_TILES };
+      },
+      reportError: () => {}
+    },
+    async () => {
+      renderRow(session());
+      await pickFromMenu("sidebar.setLead");
+      expect(roleDialog() !== null, "the refusal opens a confirmation").toBe(true);
+      expect(
+        [...roleDialog()!.querySelectorAll(".confirm-details li")].map((li) => li.textContent),
+        "each tile is named with its reason"
+      ).toEqual(["Alpha: confirm.relaunchReasonBusy", "Omega: confirm.relaunchReasonUnknown"]);
+      expect(roleButton("confirm.relaunchConfirm").className, "a reversible action takes the neutral tone").toBe("primary");
+      expect(calls, "nothing is relaunched before the operator answers").toEqual([["tile-a", undefined]]);
+      await clickRole("confirm.relaunchConfirm");
+      expect(calls, "the second call carries the ids the operator saw").toEqual([
+        ["tile-a", undefined],
+        ["tile-a", ["tile-a", "old"]]
+      ]);
+      expect(roleDialog() === null, "the dialog closes on the answer").toBe(true);
+    }
+  );
+  expect(toasts, "a confirmed move is not an error").toEqual([]);
+});
+
+test("Cancel on the relaunch confirmation sends nothing more and shows no error", async () => {
+  const calls: Array<[string, string[] | undefined]> = [];
+  const toasts: unknown[][] = [];
+  fakeUseDeck.setState({ showToast: (...args: unknown[]) => void toasts.push(args) } as never);
+  await withApi(
+    {
+      setLead: async (id: string, confirmed?: string[]) => {
+        calls.push([id, confirmed]);
+        return { status: "needs-confirmation", tiles: ASK_TILES };
+      },
+      reportError: () => {}
+    },
+    async () => {
+      renderRow(session());
+      await pickFromMenu("sidebar.setLead");
+      await clickRole("common.cancel");
+      expect(roleDialog() === null, "Cancel closes the confirmation").toBe(true);
+    }
+  );
+  expect(calls, "a refusal by the operator relaunches nothing").toEqual([["tile-a", undefined]]);
+  expect(toasts).toEqual([]);
+});
+
+test("a role change that would cut a turn closes the role dialog, asks, and re-sends the same role with the confirmed ids", async () => {
+  const calls: Array<[string, string, string[] | undefined]> = [];
+  await withApi(
+    {
+      setSessionRole: async (id: string, role: string, confirmed?: string[]) => {
+        calls.push([id, role, confirmed]);
+        return confirmed ? DONE : { status: "needs-confirmation", tiles: [ASK_TILES[0]] };
+      },
+      reportError: () => {}
+    },
+    async () => {
+      renderRow(session());
+      await pickFromMenu("sidebar.editRole");
+      await chooseRole("reviewer");
+      await clickRole("role.confirm");
+      expect(roleButton("confirm.relaunchConfirm") !== null, "the confirmation replaces the role dialog").toBe(true);
+      expect(calls).toEqual([["tile-a", "reviewer", undefined]]);
+      await clickRole("confirm.relaunchConfirm");
+      expect(calls, "the same role, now with the confirmed tile").toEqual([
+        ["tile-a", "reviewer", undefined],
+        ["tile-a", "reviewer", ["tile-a"]]
+      ]);
+      expect(roleDialog() === null).toBe(true);
+    }
+  );
 });

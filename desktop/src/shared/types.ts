@@ -2838,6 +2838,20 @@ export type ServeChannelStartResult =
 
 export type NotificationSoundKind = 'permission' | 'question' | 'attention'
 
+/** Why relaunching a tile needs the operator's word: mid-turn, activity unreadable, or an answer awaited. */
+export type LaunchConfirmReason = 'busy' | 'unknown' | 'attention'
+
+export interface LaunchConfirmTile {
+  id: string
+  name: string
+  reason: LaunchConfirmReason
+}
+
+/** The answer of a relaunch that may cut a turn: done, or nothing changed and these tiles need confirming. */
+export type SessionRelaunchOutcome =
+  | { status: 'done'; session: SessionRuntime }
+  | { status: 'needs-confirmation'; tiles: LaunchConfirmTile[] }
+
 export interface DeckApi {
   // sessions
   listSessions(): Promise<SessionRuntime[]>
@@ -2851,9 +2865,13 @@ export interface DeckApi {
    * registers with it; a role empty once sanitized clears it. Rejects on an
    * unknown id, the supervisor, a tile that does not run Claude Code, a role
    * change already in progress on the tile, or a refused relaunch; resolves
-   * untouched when the role is already this one.
+   * untouched when the role is already this one. A live tile is waited on to
+   * finish its turn; when it is still mid-turn at the deadline, or its
+   * activity is unreadable, or it awaits an answer, nothing is changed and the
+   * answer is `needs-confirmation`: call again with those tile ids in
+   * `confirmedTiles` to relaunch anyway.
    */
-  setSessionRole(id: string, role: string): Promise<SessionRuntime>
+  setSessionRole(id: string, role: string, confirmedTiles?: string[]): Promise<SessionRelaunchOutcome>
   /** Per-session quota auto-resume override (true/false); see SessionDef.autoResume. */
   setSessionAutoResume(id: string, enabled: boolean): Promise<void>
   /**
@@ -2870,9 +2888,11 @@ export interface DeckApi {
    * config, a lead move or role change in progress, a bridge that cannot be
    * minted, or a refused relaunch of the winner (nothing changed). A refused
    * relaunch of the previous lead rejects after the crown has moved. Resolves
-   * untouched when the tile already is the lead.
+   * untouched when the tile already is the lead. Both tiles are waited on to
+   * finish their turn, with the same `needs-confirmation` answer and
+   * `confirmedTiles` as `setSessionRole`; nothing moves before it is settled.
    */
-  setLead(id: string): Promise<SessionRuntime>
+  setLead(id: string, confirmedTiles?: string[]): Promise<SessionRelaunchOutcome>
   /** Runs the Skills sequence of one moment in a team-lead tile; says whether it started or why it was refused. `mode` is required for `stop`. */
   runSessionSkill(id: string, moment: SessionSkillMoment, mode?: SessionSkillStopMode): Promise<SessionSkillRunResult>
   /** Cancels the tile's running sequence; false when none runs. */

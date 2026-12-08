@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { SessionRuntime, SkillIneligibility } from '@shared/types'
+import type { LaunchConfirmReason, LaunchConfirmTile, SessionRuntime, SkillIneligibility } from '@shared/types'
 import { moveBeside } from '@shared/reorder'
 import { shortModelLabel } from '@shared/models'
 import { GLYPH_ACTIONS, GLYPH_BADGES, GLYPHS, PithosGlyph, roleGlyph } from './icons'
@@ -30,6 +30,12 @@ export const SKILL_BLOCK_KEY = {
   'no-lead-plugin': 'sidebar.skillBlocked.no-lead-plugin',
   'no-signals': 'sidebar.skillBlocked.no-signals'
 } as const satisfies Record<Exclude<SkillIneligibility, 'not-claude'>, string>
+
+const RELAUNCH_REASON_KEY = {
+  busy: 'confirm.relaunchReasonBusy',
+  unknown: 'confirm.relaunchReasonUnknown',
+  attention: 'confirm.relaunchReasonAttention'
+} as const satisfies Record<LaunchConfirmReason, string>
 
 // Exported rather than file-local so a single row can be mounted directly with
 // a minimal store surface, instead of dragging in the whole Sidebar tree's
@@ -85,6 +91,10 @@ export function SessionRow({
   // Right-click menu anchor (viewport coords), or null when closed.
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null)
   const [editingRole, setEditingRole] = useState(false)
+  const [relaunchAsk, setRelaunchAsk] = useState<{
+    tiles: LaunchConfirmTile[]
+    confirm: (ids: string[]) => void
+  } | null>(null)
 
   const copyPeerId = (): void => {
     if (!session.peerId) return
@@ -117,9 +127,12 @@ export function SessionRow({
     })
   }
 
-  const changeRole = async (role: string): Promise<void> => {
+  const changeRole = async (role: string, confirmed?: string[]): Promise<void> => {
     try {
-      await window.api.setSessionRole(session.id, role)
+      const outcome = await window.api.setSessionRole(session.id, role, confirmed)
+      if (outcome.status === 'needs-confirmation') {
+        setRelaunchAsk({ tiles: outcome.tiles, confirm: (ids) => void changeRole(role, ids) })
+      }
     } catch (e) {
       const msg = errorText(e)
       try {
@@ -136,16 +149,23 @@ export function SessionRow({
   const roleBlockedHint =
     remoteHint ?? (!session.claudeLaunch ? t('sidebar.editRoleNotClaudeHint') : null)
 
-  const setLead = (): void => {
-    window.api.setLead(session.id).catch((e: unknown) => {
-      const msg = errorText(e)
-      try {
-        window.api.reportError('sidebar', `set lead failed: ${msg}`)
-      } catch {
-        // Reporting must never mask the toast.
+  const setLead = (confirmed?: string[]): void => {
+    window.api.setLead(session.id, confirmed).then(
+      (outcome) => {
+        if (outcome.status === 'needs-confirmation') {
+          setRelaunchAsk({ tiles: outcome.tiles, confirm: (ids) => setLead(ids) })
+        }
+      },
+      (e: unknown) => {
+        const msg = errorText(e)
+        try {
+          window.api.reportError('sidebar', `set lead failed: ${msg}`)
+        } catch {
+          // Reporting must never mask the toast.
+        }
+        showToast('toast.setLeadFailed', 'error', { params: { reason: msg } })
       }
-      showToast('toast.setLeadFailed', 'error', { params: { reason: msg } })
-    })
+    )
   }
 
   const interrupt = (): void => {
@@ -565,8 +585,23 @@ export function SessionRow({
           name={session.name}
           role={session.role ?? ''}
           exited={session.status === 'exited'}
-          onConfirm={changeRole}
+          onConfirm={(role) => changeRole(role)}
           onCancel={() => setEditingRole(false)}
+        />
+      )}
+      {relaunchAsk && (
+        <ConfirmDialog
+          title={t('confirm.relaunchTitle')}
+          message={t('confirm.relaunchMessage')}
+          confirmLabel={t('confirm.relaunchConfirm')}
+          tone="neutral"
+          details={relaunchAsk.tiles.map((tile) => `${tile.name}: ${t(RELAUNCH_REASON_KEY[tile.reason])}`)}
+          onCancel={() => setRelaunchAsk(null)}
+          onConfirm={() => {
+            const ask = relaunchAsk
+            setRelaunchAsk(null)
+            ask.confirm(ask.tiles.map((tile) => tile.id))
+          }}
         />
       )}
       {menuPos && (
@@ -607,7 +642,7 @@ export function SessionRow({
                   {GLYPH_BADGES.laurel} {t('sidebar.setLead')}
                 </>
               ),
-              onSelect: setLead,
+              onSelect: () => setLead(),
               disabled: !!session.lead || remoteHint !== null,
               hint: remoteHint ?? undefined
             },

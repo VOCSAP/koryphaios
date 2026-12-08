@@ -7,12 +7,20 @@ import {
   createSessionWithWorktree,
   gateSandboxForCwds,
   restartSessionGated,
+  confirmedTileIds,
   SESSION_FIELDS,
   setLeadGated,
   setSessionRoleGated,
   stripMainOnlySessionFields,
   type CreateSessionDeps
 } from "../desktop/src/main/create-session";
+import { ACTIVITY_IDLE_MS } from "../desktop/src/main/detect/activity";
+import {
+  classifyTile,
+  LAUNCH_TURN_WAIT_MS,
+  type LaunchGateClock,
+  type TileTurnState
+} from "../desktop/src/main/launch-turn-gate";
 import type { SessionService } from "../desktop/src/main/session-service";
 import { LaunchAttemptRegistry, prepareLaunchModPlan, type LaunchModPlan } from "../desktop/src/main/mod-launch-plan";
 import { reachedWithin } from "./_bounded-await";
@@ -387,26 +395,87 @@ test("restartSessionGated restarts the supervisor without the sandbox gate", asy
   expect(log).toEqual(["restart:sup"]);
 });
 
-function optionsRecordingService(sessions: Partial<SessionRuntime>[], log: string[]) {
+function tilesAsListed(sessions: Partial<SessionRuntime>[]): SessionRuntime[] {
+  return sessions.map((s) => ({
+    name: s.id,
+    status: "running",
+    activity: "idle",
+    needsAttention: false,
+    ...s
+  })) as SessionRuntime[];
+}
+
+function optionsRecordingService(
+  sessions: Partial<SessionRuntime>[],
+  log: string[],
+  outputAt: Record<string, number | null> = {}
+) {
   const restartOptions: unknown[] = [];
   const service = {
-    list: () => sessions as SessionRuntime[],
-    restart(id: string, _plan?: LaunchModPlan, options?: unknown) {
+    list: () => tilesAsListed(sessions),
+    lastOutputAt: (id: string) => outputAt[id] ?? null,
+    restart(id: string, _plan?: LaunchModPlan, options?: { guard?: () => void }) {
+      try {
+        options?.guard?.();
+      } catch (error) {
+        return Promise.reject(error);
+      }
       log.push(`restart:${id}`);
       restartOptions.push(options);
       return Promise.resolve({} as SessionRuntime);
     },
-    setRole(id: string, role: string, relaunch: () => Promise<SessionRuntime>) {
+    async setRole(id: string, role: string, relaunch: () => Promise<SessionRuntime>, preflight?: () => Promise<void>) {
+      await preflight?.();
       log.push(`setRole:${id}:${role}`);
       return relaunch();
     },
-    async setLead(id: string, hooks: { relaunch: (tile: string) => Promise<SessionRuntime> }) {
+    async setLead(
+      id: string,
+      hooks: { preflight?: (ids: string[]) => Promise<void>; relaunch: (tile: string) => Promise<SessionRuntime> }
+    ) {
+      await hooks.preflight?.([id, "previous"]);
       log.push(`setLead:${id}`);
       await hooks.relaunch(id);
       return hooks.relaunch("previous");
     }
   } as unknown as SessionService;
   return { service, restartOptions };
+}
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 40; i += 1) await Promise.resolve();
+}
+
+function fakeLaunchClock(start = 1_000_000) {
+  let now = start;
+  const timers: Array<{ at: number; fire: () => void }> = [];
+  const clock: LaunchGateClock = {
+    now: () => now,
+    setTimeout: (fire, delay) => {
+      timers.push({ at: now + delay, fire });
+      return timers.length;
+    }
+  };
+  const advance = async (ms: number): Promise<void> => {
+    await settle();
+    const target = now + ms;
+    for (;;) {
+      timers.sort((a, b) => a.at - b.at);
+      const next = timers[0];
+      if (!next || next.at > target) break;
+      timers.shift();
+      now = next.at;
+      next.fire();
+      await settle();
+    }
+    now = target;
+    await settle();
+  };
+  return { clock, advance, timers: () => timers.length };
+}
+
+function waitingDeps(clock: LaunchGateClock): CreateSessionDeps {
+  return { ...NO_SANDBOX, launchWait: { clock } };
 }
 
 test("restartSessionGated passes the replacement option on, and passes none when it is given none", async () => {
@@ -430,7 +499,7 @@ test("setSessionRoleGated relaunches through the sandbox gate with the replaceme
   await setSessionRoleGated(service, "t1", "reviewer", copyModeDeps(log));
 
   expect(log).toEqual(["setRole:t1:reviewer", "gate", "warm:/wt/t1", "restart:t1"]);
-  expect(restartOptions).toEqual([{ replaceLive: true }]);
+  expect(restartOptions).toEqual([{ replaceLive: true, guard: expect.any(Function) }]);
 });
 
 test("setSessionRoleGated rejects with the gate's refusal and starts nothing", async () => {
@@ -461,7 +530,10 @@ test("setLeadGated relaunches each tile of the move through the sandbox gate wit
   await setLeadGated(service, "t1", copyModeDeps(log));
 
   expect(log).toEqual(["setLead:t1", "gate", "warm:/wt/t1", "restart:t1", "gate", "warm:/wt/previous", "restart:previous"]);
-  expect(restartOptions).toEqual([{ replaceLive: true }, { replaceLive: true }]);
+  expect(restartOptions).toEqual([
+    { replaceLive: true, guard: expect.any(Function) },
+    { replaceLive: true, guard: expect.any(Function) }
+  ]);
 });
 
 test("setLeadGated rejects with the gate's refusal and starts nothing", async () => {
@@ -477,6 +549,302 @@ test("setLeadGated rejects with the gate's refusal and starts nothing", async ()
 
   expect(await rejection(run)).toBe("sandbox: container not ready");
   expect(log).toEqual(["setLead:t1"]);
+});
+
+const CLOCK_START = 1_000_000;
+const LEAD_MOVE_TILES = (t1: Partial<SessionRuntime>, previous: Partial<SessionRuntime>): Partial<SessionRuntime>[] => [
+  { id: "t1", ...t1 },
+  { id: "previous", ...previous }
+];
+
+test("a tile is busy while it works or wrote less than ACTIVITY_IDLE_MS ago, and a tile without a process never blocks a relaunch", () => {
+  const idle: TileTurnState = { name: "t", alive: true, activity: "idle", needsAttention: false, outputAgeMs: null };
+  const table: Array<[string, Partial<TileTurnState>, string | null]> = [
+    ["idle with no output yet", {}, null],
+    ["idle and quiet for exactly the idle threshold", { outputAgeMs: ACTIVITY_IDLE_MS }, null],
+    ["idle with output just under the threshold", { outputAgeMs: ACTIVITY_IDLE_MS - 1 }, "busy"],
+    ["working", { activity: "working" }, "busy"],
+    ["working with old output", { activity: "working", outputAgeMs: 60_000 }, "busy"],
+    ["activity unreadable", { activity: "unknown" }, "unknown"],
+    ["awaiting an answer", { needsAttention: true }, "attention"],
+    ["awaiting an answer while working", { needsAttention: true, activity: "working" }, "attention"],
+    ["awaiting an answer with unreadable activity", { needsAttention: true, activity: "unknown" }, "attention"],
+    ["exited while working", { alive: false, activity: "working" }, null],
+    ["exited awaiting an answer", { alive: false, needsAttention: true }, null]
+  ];
+  for (const [label, patch, expected] of table) expect(classifyTile({ ...idle, ...patch }), label).toBe(expected);
+});
+
+test("a role change on an idle tile relaunches at once and schedules no wait", async () => {
+  const log: string[] = [];
+  const { service } = optionsRecordingService([{ id: "t1" }], log);
+  const { clock, timers } = fakeLaunchClock(CLOCK_START);
+
+  const out = await reachedWithin(setSessionRoleGated(service, "t1", "reviewer", waitingDeps(clock)), "the role change");
+
+  expect(out.status).toBe("done");
+  expect(log).toEqual(["setRole:t1:reviewer", "restart:t1"]);
+  expect(timers(), "an idle tile costs no delay").toBe(0);
+});
+
+test("a role change on a tile mid-turn relaunches only once the turn is over", async () => {
+  const log: string[] = [];
+  const sessions: Partial<SessionRuntime>[] = [{ id: "t1", activity: "working" }];
+  const { service } = optionsRecordingService(sessions, log);
+  const { clock, advance } = fakeLaunchClock(CLOCK_START);
+
+  const run = setSessionRoleGated(service, "t1", "reviewer", waitingDeps(clock));
+  await advance(10_000);
+  expect(log, "a turn still running relaunches nothing").toEqual([]);
+  sessions[0]!.activity = "idle";
+  await advance(500);
+
+  const out = await reachedWithin(run, "the role change");
+  expect(out.status).toBe("done");
+  expect(log).toEqual(["setRole:t1:reviewer", "restart:t1"]);
+});
+
+test("a tile that wrote less than ACTIVITY_IDLE_MS ago is still mid-turn even when its activity reads idle", async () => {
+  const log: string[] = [];
+  const { service } = optionsRecordingService([{ id: "t1", activity: "idle" }], log, { t1: CLOCK_START - 1000 });
+  const { clock, advance } = fakeLaunchClock(CLOCK_START);
+
+  const run = setSessionRoleGated(service, "t1", "reviewer", waitingDeps(clock));
+  await advance(ACTIVITY_IDLE_MS - 1000 - 500);
+  expect(log, "the output is still younger than the idle threshold").toEqual([]);
+  await advance(500);
+
+  expect((await reachedWithin(run, "the role change")).status).toBe("done");
+  expect(log).toEqual(["setRole:t1:reviewer", "restart:t1"]);
+});
+
+test("a role change still waiting at the deadline asks for confirmation and writes nothing", async () => {
+  const log: string[] = [];
+  const { service } = optionsRecordingService([{ id: "t1", name: "Writer", activity: "working" }], log);
+  const { clock, advance } = fakeLaunchClock(CLOCK_START);
+
+  const run = setSessionRoleGated(service, "t1", "reviewer", waitingDeps(clock));
+  let settled = false;
+  void run.then(() => {
+    settled = true;
+  });
+  await advance(LAUNCH_TURN_WAIT_MS - 1);
+  expect(settled, "the wait lasts the whole deadline").toBe(false);
+  await advance(1);
+
+  expect(await reachedWithin(run, "the role change")).toEqual({
+    status: "needs-confirmation",
+    tiles: [{ id: "t1", name: "Writer", reason: "busy" }]
+  });
+  expect(log, "a refusal writes and relaunches nothing").toEqual([]);
+});
+
+test("a tile whose activity is unreadable or that awaits an answer asks for confirmation at once, without waiting", async () => {
+  for (const [label, tile, reason] of [
+    ["unreadable activity", { activity: "unknown" }, "unknown"],
+    ["an approval is open", { activity: "idle", needsAttention: true }, "attention"],
+    ["an approval is open on a working tile", { activity: "working", needsAttention: true }, "attention"]
+  ] as const) {
+    const log: string[] = [];
+    const { service } = optionsRecordingService([{ id: "t1", name: "Writer", ...tile }], log);
+    const { clock, timers } = fakeLaunchClock(CLOCK_START);
+
+    const out = await reachedWithin(setSessionRoleGated(service, "t1", "reviewer", waitingDeps(clock)), label);
+
+    expect(out, label).toEqual({ status: "needs-confirmation", tiles: [{ id: "t1", name: "Writer", reason }] });
+    expect(timers(), `${label}: nothing to wait for`).toBe(0);
+    expect(log, `${label}: nothing written`).toEqual([]);
+  }
+});
+
+test("a tile that exits during the wait stops blocking the role change", async () => {
+  const log: string[] = [];
+  const sessions: Partial<SessionRuntime>[] = [{ id: "t1", activity: "working" }];
+  const { service } = optionsRecordingService(sessions, log);
+  const { clock, advance } = fakeLaunchClock(CLOCK_START);
+
+  const run = setSessionRoleGated(service, "t1", "reviewer", waitingDeps(clock));
+  await advance(1000);
+  sessions[0]!.status = "exited";
+  await advance(500);
+
+  expect((await reachedWithin(run, "the role change")).status).toBe("done");
+});
+
+test("a confirmed tile is relaunched without waiting, and an unconfirmed busy tile is refused again", async () => {
+  const confirmedLog: string[] = [];
+  const confirmed = optionsRecordingService([{ id: "t1", activity: "working" }], confirmedLog);
+  const clockA = fakeLaunchClock(CLOCK_START);
+  const done = await reachedWithin(
+    setSessionRoleGated(confirmed.service, "t1", "reviewer", waitingDeps(clockA.clock), ["t1"]),
+    "the confirmed role change"
+  );
+  expect(done.status).toBe("done");
+  expect(clockA.timers(), "a confirmed tile is not waited on").toBe(0);
+
+  for (const activity of ["working", "unknown"] as const) {
+    const log: string[] = [];
+    const { service } = optionsRecordingService([{ id: "t1", name: "Writer", activity }], log);
+    const { clock, advance } = fakeLaunchClock(CLOCK_START);
+    const run = setSessionRoleGated(service, "t1", "reviewer", waitingDeps(clock), ["another-tile", "t1x"]);
+    await advance(LAUNCH_TURN_WAIT_MS);
+    const out = await reachedWithin(run, `${activity} tile not in the confirmed list`);
+    expect(out.status, activity).toBe("needs-confirmation");
+    expect(log, activity).toEqual([]);
+  }
+});
+
+test("a role change relaunches nothing when its tile turned busy while the sandbox or the mod preparation ran", async () => {
+  const prepared = ["sandbox gate", "mod preparation"] as const;
+  for (const step of prepared) {
+    const log: string[] = [];
+    const sessions: Partial<SessionRuntime>[] = [{ id: "t1", name: "Writer", cwd: "/wt/t1" }];
+    const { service } = optionsRecordingService(sessions, log);
+    const { clock } = fakeLaunchClock(CLOCK_START);
+    const becomeBusy = (): void => {
+      sessions[0]!.activity = "working";
+    };
+    const deps: CreateSessionDeps = {
+      ...waitingDeps(clock),
+      sandboxGate: async () => {
+        if (step === "sandbox gate") becomeBusy();
+        return null;
+      },
+      modLaunch: {
+        registry: new LaunchAttemptRegistry(),
+        prepare: async (attempt: { attemptId: string }) => {
+          if (step === "mod preparation") becomeBusy();
+          return plan(attempt.attemptId);
+        }
+      }
+    };
+
+    const out = await reachedWithin(setSessionRoleGated(service, "t1", "reviewer", deps), step);
+
+    expect(out, step).toEqual({ status: "needs-confirmation", tiles: [{ id: "t1", name: "Writer", reason: "busy" }] });
+    expect(log.filter((call) => call.startsWith("restart:")), `${step}: nothing was killed`).toEqual([]);
+  }
+});
+
+test("a laurel move relaunches neither tile when the old lead turned busy while the winner's relaunch was prepared", async () => {
+  const log: string[] = [];
+  const sessions = LEAD_MOVE_TILES({ name: "Winner", cwd: "/wt/t1" }, { name: "Loser", cwd: "/wt/previous" });
+  const { service } = optionsRecordingService(sessions, log);
+  const { clock } = fakeLaunchClock(CLOCK_START);
+  const deps: CreateSessionDeps = {
+    ...waitingDeps(clock),
+    sandboxGate: async () => {
+      sessions[1]!.activity = "working";
+      return null;
+    }
+  };
+
+  const out = await reachedWithin(setLeadGated(service, "t1", deps), "the laurel move");
+
+  expect(out).toEqual({ status: "needs-confirmation", tiles: [{ id: "previous", name: "Loser", reason: "busy" }] });
+  expect(log.filter((call) => call.startsWith("restart:")), "the winner is not killed before the loser is known quiet").toEqual([]);
+});
+
+test("a laurel move does not relaunch the old lead once it turned busy while the winner was being relaunched", async () => {
+  const log: string[] = [];
+  const sessions = LEAD_MOVE_TILES({ name: "Winner", cwd: "/wt/t1" }, { name: "Loser", cwd: "/wt/previous" });
+  const { service } = optionsRecordingService(sessions, log);
+  const { clock } = fakeLaunchClock(CLOCK_START);
+  let gates = 0;
+  const deps: CreateSessionDeps = {
+    ...waitingDeps(clock),
+    sandboxGate: async () => {
+      gates += 1;
+      if (gates === 2) sessions[1]!.activity = "working";
+      return null;
+    }
+  };
+
+  await reachedWithin(setLeadGated(service, "t1", deps).catch((error: unknown) => error), "the laurel move");
+
+  expect(log.filter((call) => call.startsWith("restart:")), "the winner moved, the busy loser was left alone").toEqual(["restart:t1"]);
+});
+
+test("a laurel move waits for the winner and the old lead to finish their turn before it relaunches either", async () => {
+  const log: string[] = [];
+  const sessions = LEAD_MOVE_TILES({ activity: "working" }, { activity: "working" });
+  const { service } = optionsRecordingService(sessions, log);
+  const { clock, advance } = fakeLaunchClock(CLOCK_START);
+
+  const run = setLeadGated(service, "t1", waitingDeps(clock));
+  await advance(5000);
+  expect(log, "nothing moves while both are mid-turn").toEqual([]);
+  sessions[0]!.activity = "idle";
+  await advance(500);
+  expect(log, "the old lead is still mid-turn: the loser is covered too").toEqual([]);
+  sessions[1]!.activity = "idle";
+  await advance(500);
+
+  expect((await reachedWithin(run, "the laurel move")).status).toBe("done");
+  expect(log).toEqual(["setLead:t1", "restart:t1", "restart:previous"]);
+});
+
+test("a laurel move still waiting at the deadline names every tile that is mid-turn and moves nothing", async () => {
+  const log: string[] = [];
+  const sessions = LEAD_MOVE_TILES({ name: "Winner", activity: "working" }, { name: "Loser", activity: "working" });
+  const { service } = optionsRecordingService(sessions, log);
+  const { clock, advance } = fakeLaunchClock(CLOCK_START);
+
+  const run = setLeadGated(service, "t1", waitingDeps(clock));
+  await advance(LAUNCH_TURN_WAIT_MS);
+
+  expect(await reachedWithin(run, "the laurel move")).toEqual({
+    status: "needs-confirmation",
+    tiles: [
+      { id: "t1", name: "Winner", reason: "busy" },
+      { id: "previous", name: "Loser", reason: "busy" }
+    ]
+  });
+  expect(log, "a refusal moves nothing").toEqual([]);
+});
+
+test("a laurel move lists the mid-turn tile together with the one whose activity is unreadable, at once", async () => {
+  const log: string[] = [];
+  const sessions = LEAD_MOVE_TILES({ name: "Winner", activity: "unknown" }, { name: "Loser", activity: "working" });
+  const { service } = optionsRecordingService(sessions, log);
+  const { clock, timers } = fakeLaunchClock(CLOCK_START);
+
+  const out = await reachedWithin(setLeadGated(service, "t1", waitingDeps(clock)), "the laurel move");
+
+  expect(out).toEqual({
+    status: "needs-confirmation",
+    tiles: [
+      { id: "t1", name: "Winner", reason: "unknown" },
+      { id: "previous", name: "Loser", reason: "busy" }
+    ]
+  });
+  expect(timers()).toBe(0);
+});
+
+test("a laurel move confirmed for one tile is refused again for the other one that is still mid-turn", async () => {
+  const log: string[] = [];
+  const sessions = LEAD_MOVE_TILES({ name: "Winner", activity: "working" }, { name: "Loser", activity: "working" });
+  const { service } = optionsRecordingService(sessions, log);
+  const { clock, advance } = fakeLaunchClock(CLOCK_START);
+
+  const run = setLeadGated(service, "t1", waitingDeps(clock), ["t1"]);
+  await advance(LAUNCH_TURN_WAIT_MS);
+
+  expect(await reachedWithin(run, "the laurel move")).toEqual({
+    status: "needs-confirmation",
+    tiles: [{ id: "previous", name: "Loser", reason: "busy" }]
+  });
+  expect(log).toEqual([]);
+
+  const all = await reachedWithin(setLeadGated(service, "t1", waitingDeps(clock), ["t1", "previous"]), "the confirmed move");
+  expect(all.status).toBe("done");
+  expect(log).toEqual(["setLead:t1", "restart:t1", "restart:previous"]);
+});
+
+test("the confirmed ids a renderer sends are kept only when they are strings in a list", () => {
+  expect(confirmedTileIds(["a", "b"])).toEqual(["a", "b"]);
+  expect(confirmedTileIds(["a", 3, null, { id: "b" }])).toEqual(["a"]);
+  for (const hostile of [undefined, null, "a", 7, { 0: "a", length: 1 }]) expect(confirmedTileIds(hostile)).toEqual([]);
 });
 
 test("gateSandboxForCwds warms every cwd it is given, in order", async () => {
@@ -558,12 +926,14 @@ test("sessions:restart never allows replacing a live tile, and sessions:set-role
   const body = ipcHandler("sessions:set-role");
   expect(body.includes("setSessionRoleGated("), "sessions:set-role must relaunch through the sandbox gate").toBe(true);
   expect(body.includes("service.setRole("), "sessions:set-role bypasses the sandbox gate").toBe(false);
+  expect(body.includes("confirmedTileIds(confirmedTiles)"), "the confirmed ids reach the gate, sanitised").toBe(true);
 });
 
 test("sessions:set-lead starts the deck-control endpoint, then moves the crown through the gate", () => {
   const body = ipcHandler("sessions:set-lead");
   expect(body.includes("setLeadGated("), "sessions:set-lead must relaunch through the sandbox gate").toBe(true);
   expect(body.includes("service.setLead("), "sessions:set-lead bypasses the sandbox gate").toBe(false);
+  expect(body.includes("confirmedTileIds(confirmedTiles)"), "the confirmed ids reach the gate, sanitised").toBe(true);
   expect(body.indexOf("ensureControlServer()"), "the bridge cannot be minted before the endpoint runs").toBeGreaterThanOrEqual(0);
   expect(body.indexOf("ensureControlServer()")).toBeLessThan(body.indexOf("setLeadGated("));
 });
@@ -696,7 +1066,10 @@ test("sessions:create spawns from the stripped input", () => {
   ).toBe(true);
 });
 
-function leadCreateService(previous: { id: string; status: string } | null, options: { restartFails?: boolean; stillLead?: boolean } = {}) {
+function leadCreateService(
+  previous: { id: string; status: string; activity?: string; needsAttention?: boolean; lead?: boolean; pid?: number; spawnGeneration?: number } | null,
+  options: { restartFails?: boolean; stillLead?: boolean; pendingChange?: boolean } = {}
+) {
   const calls: string[] = [];
   const service = {
     getLead: () => {
@@ -707,8 +1080,18 @@ function leadCreateService(previous: { id: string; status: string } | null, opti
       calls.push(`create:${input.lead === true}`);
       return { id: "new-tile" } as SessionRuntime;
     },
-    list: () => (previous ? ([{ ...previous, lead: options.stillLead === true }] as unknown as SessionRuntime[]) : []),
-    restart(id: string, _plan: unknown, restartOptions?: { replaceLive?: boolean }) {
+    lastOutputAt: () => null,
+    hasPendingChange: () => options.pendingChange === true,
+    list: () =>
+      previous
+        ? ([{ name: previous.id, activity: "idle", needsAttention: false, lead: options.stillLead === true, ...previous }] as unknown as SessionRuntime[])
+        : [],
+    restart(id: string, _plan: unknown, restartOptions?: { replaceLive?: boolean; guard?: () => void }) {
+      try {
+        restartOptions?.guard?.();
+      } catch (error) {
+        return Promise.reject(error);
+      }
       calls.push(`restart:${id}:${restartOptions?.replaceLive === true}`);
       return options.restartFails ? Promise.reject(new Error("pty gone")) : Promise.resolve({} as SessionRuntime);
     }
@@ -761,4 +1144,119 @@ test("a failed relaunch of the previous holder is reported and the created tile 
   } finally {
     onDeckError(() => {});
   }
+});
+
+async function withDeckErrors<T>(run: (reports: string[]) => Promise<T>): Promise<T> {
+  const { onDeckError } = await import("../desktop/src/main/log");
+  const reports: string[] = [];
+  onDeckError((_scope, text) => reports.push(text));
+  try {
+    return await run(reports);
+  } finally {
+    onDeckError(() => {});
+  }
+}
+
+test("a create that takes the crown waits for the previous holder's turn to end before relaunching it, with no confirmation", async () => {
+  await withDeckErrors(async (reports) => {
+    const previous = { id: "old", status: "running", activity: "working" };
+    const { service, calls } = leadCreateService(previous);
+    const { clock, advance } = fakeLaunchClock(CLOCK_START);
+
+    const run = createSessionWithWorktree(service, PROJECT, { lead: true }, waitingDeps(clock));
+    await advance(5000);
+    expect(calls, "the new tile exists, the holder is not relaunched mid-turn").toEqual(["getLead", "create:true"]);
+    previous.activity = "idle";
+    await advance(500);
+
+    expect((await reachedWithin(run, "the lead create")).id).toBe("new-tile");
+    expect(calls).toEqual(["getLead", "create:true", "restart:old:true"]);
+    expect(reports, "a turn that ended on its own leaves no trace").toEqual([]);
+  });
+});
+
+test("a create that takes the crown relaunches the previous holder at the deadline and traces which tile was cut", async () => {
+  await withDeckErrors(async (reports) => {
+    const { service, calls } = leadCreateService({ id: "old", status: "running", activity: "working" });
+    const { clock, advance } = fakeLaunchClock(CLOCK_START);
+
+    const run = createSessionWithWorktree(service, PROJECT, { lead: true }, waitingDeps(clock));
+    await advance(LAUNCH_TURN_WAIT_MS - 1);
+    expect(calls.filter((call) => call.startsWith("restart")), "the wait lasts the whole deadline").toEqual([]);
+    await advance(1);
+
+    expect((await reachedWithin(run, "the lead create")).id).toBe("new-tile");
+    expect(calls).toContain("restart:old:true");
+    expect(reports.some((text) => text.includes("old") && text.includes("busy")), "the cut turn is named").toBe(true);
+  });
+});
+
+test("a create that takes the crown does not wait for a previous holder whose activity is unreadable or that awaits an answer, and traces it", async () => {
+  await withDeckErrors(async (reports) => {
+    for (const [label, previous, reason] of [
+      ["unreadable", { id: "old", status: "running", activity: "unknown" }, "unknown"],
+      ["awaiting", { id: "old", status: "running", activity: "idle", needsAttention: true }, "attention"]
+    ] as const) {
+      reports.length = 0;
+      const { service, calls } = leadCreateService(previous);
+      const { clock, timers } = fakeLaunchClock(CLOCK_START);
+
+      await reachedWithin(createSessionWithWorktree(service, PROJECT, { lead: true }, waitingDeps(clock)), label);
+
+      expect(calls, label).toContain("restart:old:true");
+      expect(timers(), `${label}: no wait`).toBe(0);
+      expect(reports.some((text) => text.includes(reason)), `${label}: traced`).toBe(true);
+    }
+  });
+});
+
+test("a create that takes the crown does not relaunch the previous holder when something changed it during the wait, and traces it", async () => {
+  type Previous = { id: string; status: string; activity: string; lead?: boolean; pid: number; spawnGeneration: number };
+  const changes: Array<[string, (previous: Previous, options: { pendingChange?: boolean }) => void]> = [
+    ["crowned again", (previous) => void (previous.lead = true)],
+    [
+      "relaunched by someone else",
+      (previous) => {
+        previous.pid = 200;
+        previous.spawnGeneration = 2;
+      }
+    ],
+    ["relaunched by someone else into a process that got the same pid", (previous) => void (previous.spawnGeneration = 2)],
+    ["closed", (previous) => void (previous.status = "exited")],
+    ["a role change or a lead move started on it", (_previous, options) => void (options.pendingChange = true)]
+  ];
+  await withDeckErrors(async (reports) => {
+    for (const [label, change] of changes) {
+      reports.length = 0;
+      const previous: Previous = { id: "old", status: "running", activity: "working", pid: 100, spawnGeneration: 1 };
+      const options: { pendingChange?: boolean } = {};
+      const { service, calls } = leadCreateService(previous, options);
+      const { clock, advance } = fakeLaunchClock(CLOCK_START);
+
+      const run = createSessionWithWorktree(service, PROJECT, { lead: true }, waitingDeps(clock));
+      await advance(5000);
+      change(previous, options);
+      previous.activity = "idle";
+      await advance(500);
+
+      expect((await reachedWithin(run, label)).id, label).toBe("new-tile");
+      expect(calls.filter((call) => call.startsWith("restart")), `${label}: the stale relaunch is not made`).toEqual([]);
+      expect(reports.some((text) => text.includes("was not relaunched")), `${label}: traced`).toBe(true);
+    }
+  });
+});
+
+test("a relaunch of the previous holder that fails after its turn was cut leaves one trace that carries the cut", async () => {
+  await withDeckErrors(async (reports) => {
+    const { service } = leadCreateService({ id: "old", status: "running", activity: "working" }, { restartFails: true });
+    const { clock, advance } = fakeLaunchClock(CLOCK_START);
+
+    const run = createSessionWithWorktree(service, PROJECT, { lead: true }, waitingDeps(clock));
+    await advance(LAUNCH_TURN_WAIT_MS);
+    await reachedWithin(run, "the lead create");
+
+    expect(reports, "one fact, not a cut announced and a failure").toHaveLength(1);
+    expect(reports[0]).toContain("was not relaunched");
+    expect(reports[0], "the failure names the turn that was still running").toContain("busy");
+  });
 });

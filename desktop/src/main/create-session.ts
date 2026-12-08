@@ -4,8 +4,17 @@
 
 import { randomUUID } from 'node:crypto'
 import { resolve, sep } from 'node:path'
-import type { CreateSessionInput, SessionRuntime } from '@shared/types'
+import type { CreateSessionInput, LaunchConfirmTile, SessionRelaunchOutcome, SessionRuntime } from '@shared/types'
 import { assertClodexContextInput } from '../shared/clodex-context'
+import {
+  awaitTurnEnd,
+  classifyTile,
+  REAL_LAUNCH_CLOCK,
+  type LaunchGateClock,
+  type LaunchWaitOptions,
+  type TileTurnState,
+  type TurnGateResult
+} from './launch-turn-gate'
 import { reportError } from './log'
 import type { SessionService } from './session-service'
 import { createWorktree, runWorktreeInit } from './worktree-service'
@@ -62,9 +71,10 @@ export interface CreateSessionDeps {
    * that exact dir and would otherwise silently work on another tree.
    */
   cwdOutsideRoot?: 'remap' | 'refuse'
+  launchWait?: LaunchWaitOptions
 }
 
-type SandboxSpawnDeps = Pick<CreateSessionDeps, 'sandboxGate' | 'warmSandboxTranscripts' | 'modLaunch'>
+type SandboxSpawnDeps = Pick<CreateSessionDeps, 'sandboxGate' | 'warmSandboxTranscripts' | 'modLaunch' | 'launchWait'>
 
 /** Gate, then warm each cwd, for spawn paths that respawn stored defs (restore, restart). */
 export async function gateSandboxForCwds(
@@ -85,7 +95,7 @@ export async function restartSessionGated(
   service: SessionService,
   id: string,
   deps: SandboxSpawnDeps,
-  options?: { replaceLive?: boolean }
+  options?: { replaceLive?: boolean; guard?: () => void }
 ): Promise<SessionRuntime> {
   const session = service.list().find((s) => s.id === id)
   const modLaunch = deps.modLaunch
@@ -109,17 +119,129 @@ export async function restartSessionGated(
   })
 }
 
+/** The tile ids a renderer asks to relaunch anyway; anything but a list of strings confirms nothing. */
+export function confirmedTileIds(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : []
+}
+
+class LaunchNeedsConfirmation extends Error {
+  constructor(readonly tiles: LaunchConfirmTile[]) {
+    super('the relaunch needs the operator to confirm')
+  }
+}
+
+function tileStateReader(service: SessionService, clock: LaunchGateClock): (id: string) => TileTurnState | undefined {
+  return (id) => {
+    const tile = service.list().find((s) => s.id === id)
+    if (!tile) return undefined
+    const last = service.lastOutputAt(id)
+    return {
+      name: tile.name,
+      alive: tile.status !== 'exited',
+      activity: tile.activity,
+      needsAttention: tile.needsAttention,
+      outputAgeMs: last === null ? null : clock.now() - last
+    }
+  }
+}
+
+function awaitTurns(
+  service: SessionService,
+  ids: readonly string[],
+  deps: SandboxSpawnDeps,
+  confirmed: readonly string[] = []
+): Promise<TurnGateResult> {
+  const clock = deps.launchWait?.clock ?? REAL_LAUNCH_CLOCK
+  return awaitTurnEnd({ ...deps.launchWait, clock, ids, stateOf: tileStateReader(service, clock), confirmed })
+}
+
+/** Throws before the caller writes anything when a tile of `ids` is mid-turn or needs a word from the operator. */
+async function settleTurns(
+  service: SessionService,
+  ids: readonly string[],
+  deps: SandboxSpawnDeps,
+  confirmed: readonly string[]
+): Promise<void> {
+  const result = await awaitTurns(service, ids, deps, confirmed)
+  if (result.outcome === 'needs-confirmation') throw new LaunchNeedsConfirmation(result.tiles)
+}
+
+/** Runs inside service.restart with no await before the kill: the wait ended before the sandbox and mod preparation. */
+function assertTilesQuiet(
+  service: SessionService,
+  ids: readonly string[],
+  deps: SandboxSpawnDeps,
+  confirmed: readonly string[]
+): void {
+  const stateOf = tileStateReader(service, deps.launchWait?.clock ?? REAL_LAUNCH_CLOCK)
+  const tiles: LaunchConfirmTile[] = []
+  for (const id of ids) {
+    if (confirmed.includes(id)) continue
+    const state = stateOf(id)
+    if (!state) continue
+    const reason = classifyTile(state)
+    if (reason !== null) tiles.push({ id, name: state.name, reason })
+  }
+  if (tiles.length > 0) throw new LaunchNeedsConfirmation(tiles)
+}
+
+async function relaunchOutcome(run: () => Promise<SessionRuntime>): Promise<SessionRelaunchOutcome> {
+  try {
+    return { status: 'done', session: await run() }
+  } catch (error) {
+    if (error instanceof LaunchNeedsConfirmation) return { status: 'needs-confirmation', tiles: error.tiles }
+    throw error
+  }
+}
+
 export function setSessionRoleGated(
   service: SessionService,
   id: string,
   role: string,
-  deps: SandboxSpawnDeps
-): Promise<SessionRuntime> {
-  return service.setRole(id, role, () => restartSessionGated(service, id, deps, { replaceLive: true }))
+  deps: SandboxSpawnDeps,
+  confirmedTiles: readonly string[] = []
+): Promise<SessionRelaunchOutcome> {
+  return relaunchOutcome(() =>
+    service.setRole(
+      id,
+      role,
+      () =>
+        restartSessionGated(service, id, deps, {
+          replaceLive: true,
+          guard: () => assertTilesQuiet(service, [id], deps, confirmedTiles)
+        }),
+      () => settleTurns(service, [id], deps, confirmedTiles)
+    )
+  )
 }
 
-export function setLeadGated(service: SessionService, id: string, deps: SandboxSpawnDeps): Promise<SessionRuntime> {
-  return service.setLead(id, { relaunch: (tile) => restartSessionGated(service, tile, deps, { replaceLive: true }) })
+export function setLeadGated(
+  service: SessionService,
+  id: string,
+  deps: SandboxSpawnDeps,
+  confirmedTiles: readonly string[] = []
+): Promise<SessionRelaunchOutcome> {
+  let moving: readonly string[] = [id]
+  return relaunchOutcome(() =>
+    service.setLead(id, {
+      preflight: (ids) => {
+        moving = ids
+        return settleTurns(service, ids, deps, confirmedTiles)
+      },
+      relaunch: (tile) =>
+        restartSessionGated(service, tile, deps, {
+          replaceLive: true,
+          guard: () => assertTilesQuiet(service, tile === id ? moving : [tile], deps, confirmedTiles)
+        })
+    })
+  )
+}
+
+function assertDemotedLeadUnchanged(service: SessionService, demoted: SessionRuntime): void {
+  const now = service.list().find((s) => s.id === demoted.id)
+  if (!now || now.lead || now.status === 'exited' || now.spawnGeneration !== demoted.spawnGeneration || service.hasPendingChange(demoted.id)) {
+    throw new Error(`session "${demoted.name}" changed while the create waited: it is not relaunched`)
+  }
 }
 
 /**
@@ -138,10 +260,21 @@ async function createAndRelaunchDemotedLead(
   if (!previous) return created
   const demoted = service.list().find((s) => s.id === previous.id)
   if (!demoted || demoted.lead || demoted.status === 'exited') return created
+  let cut = ''
   try {
-    await restartSessionGated(service, previous.id, deps, { replaceLive: true })
+    const wait = await awaitTurns(service, [previous.id], deps)
+    if (wait.outcome === 'needs-confirmation') cut = wait.tiles.map((tile) => `${tile.name}: ${tile.reason}`).join(', ')
+    await restartSessionGated(service, previous.id, deps, {
+      replaceLive: true,
+      guard: () => assertDemotedLeadUnchanged(service, demoted)
+    })
+    if (cut) reportError('session', 'the demoted lead was relaunched in the middle of its turn', new Error(cut))
   } catch (error) {
-    reportError('session', 'the demoted lead was not relaunched after a lead create', error)
+    const failure =
+      cut && error instanceof Error
+        ? new Error(`${error.message}; its turn was still running: ${cut}`, { cause: error })
+        : error
+    reportError('session', 'the demoted lead was not relaunched after a lead create', failure)
   }
   return created
 }

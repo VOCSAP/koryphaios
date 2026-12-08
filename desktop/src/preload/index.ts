@@ -90,11 +90,12 @@ const api: DeckApi = {
   setSessionColor: (id: string, color: string) =>
     ipcRenderer.invoke('sessions:set-color', id, color),
   restartSession: (id: string) => ipcRenderer.invoke('sessions:restart', id),
-  setSessionRole: (id: string, role: string) => ipcRenderer.invoke('sessions:set-role', id, role),
+  setSessionRole: (id: string, role: string, confirmedTiles?: string[]) =>
+    ipcRenderer.invoke('sessions:set-role', id, role, confirmedTiles),
   setSessionAutoResume: (id: string, enabled: boolean) =>
     ipcRenderer.invoke('sessions:set-auto-resume', id, enabled),
   clearAttention: (id: string) => ipcRenderer.invoke('sessions:clear-attention', id),
-  setLead: (id: string) => ipcRenderer.invoke('sessions:set-lead', id),
+  setLead: (id: string, confirmedTiles?: string[]) => ipcRenderer.invoke('sessions:set-lead', id, confirmedTiles),
   ...skillSequenceBridge(ipcRenderer),
   setSessionLocked: (id: string, locked: boolean) =>
     ipcRenderer.invoke('sessions:set-locked', id, locked),

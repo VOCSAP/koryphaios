@@ -124,6 +124,13 @@ export const EN_DEFAULTS: Record<string, string> = {
   'confirm.closeTitle': 'Close session?',
   'confirm.closeMessage':
     'Close "{name}"? Its terminal stops; the underlying Claude session can still be resumed later from history.',
+  'confirm.relaunchTitle': 'Interrupt the turn in progress?',
+  'confirm.relaunchMessage':
+    'Relaunching stops the process of the tiles below and resumes it with --resume: the conversation is kept, the turn in progress is lost.',
+  'confirm.relaunchConfirm': 'Relaunch anyway',
+  'confirm.relaunchReasonBusy': 'still working',
+  'confirm.relaunchReasonUnknown': 'activity cannot be read',
+  'confirm.relaunchReasonAttention': 'waiting for your answer',
   'confirm.newClearTitle': 'Close all sessions?',
   'confirm.newClearMessage':
     'Close all peer terminals and return to an empty window? They are auto-saved and can be reopened later from Workspaces.',

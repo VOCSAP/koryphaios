@@ -2761,6 +2761,169 @@ test("a role equal to the current one resolves without relaunching", async () =>
   expect(out.role).toBe("developer");
 });
 
+test("a role change settles its preflight under the lock before it writes the role, and a refused preflight changes nothing", async () => {
+  const w = leadWorld();
+  const { svc, next } = w;
+  const roleOf = () => svc.list().find((s) => s.id === next.id)!.role;
+  const persisted: Array<string | undefined> = [];
+  (svc as unknown as { persist: () => void }).persist = () => {
+    persisted.push(roleOf());
+  };
+  let refuse!: (error: Error) => void;
+  const waiting = new Promise<void>((_resolve, reject) => {
+    refuse = reject;
+  });
+  const spawnsBefore = spawned.length;
+  const roleBefore = roleOf();
+
+  const run = svc.setRole(next.id, "reviewer", () => Promise.reject(new Error("must not run")), () => waiting);
+  const outcome = run.then(
+    () => "resolved",
+    (e: Error) => e.message
+  );
+  await settle();
+
+  expect(roleOf(), "the role is not written while the preflight waits").toBe(roleBefore);
+  expect(persisted, "nothing is persisted either").toEqual([]);
+  await expect(svc.setRole(next.id, "architect", () => Promise.reject(new Error("must not run")))).rejects.toThrow(
+    "role change is already in progress"
+  );
+  await expect(svc.setLead(next.id, w.hooks), "the wait holds the tile against a lead move").rejects.toThrow(
+    "a role change is in progress"
+  );
+
+  refuse(new Error("tile is busy"));
+  expect(await outcome).toBe("tile is busy");
+  expect(roleOf(), "a refusal leaves the role as it was").toBe(roleBefore);
+  expect(persisted, "and persists nothing").toEqual([]);
+  expect(spawned, "no process was touched").toHaveLength(spawnsBefore);
+  expect(w.relaunched).toEqual([]);
+
+  const retried = await svc.setRole(next.id, "architect", () => Promise.resolve(svc.list().find((s) => s.id === next.id)!));
+  expect(retried.role, "a refused preflight leaves no change in progress behind").toBe("architect");
+});
+
+test("a role change whose tile is removed while its preflight waits writes nothing", async () => {
+  const { svc, tile } = roleTile();
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  const run = svc.setRole(tile.id, "reviewer", () => Promise.reject(new Error("must not run")), () => waiting);
+  const outcome = run.then(
+    () => "resolved",
+    (e: Error) => e.message
+  );
+  await settle();
+  svc.remove(tile.id);
+  release();
+
+  expect(await outcome).toContain("was removed");
+  expect(svc.list(), "the removed tile is not brought back by the write").toEqual([]);
+});
+
+test("a respawn resets the activity to unknown until the new process proves otherwise", async () => {
+  const { svc, tile, first } = roleTile();
+  first.output(`${String.fromCharCode(27)}]0;working title${String.fromCharCode(7)}`);
+  expect(svc.list()[0]!.activity, "precondition: a title emission reads as working").toBe("working");
+
+  await svc.restart(tile.id, undefined, REPLACE);
+
+  expect(svc.list()[0]!.activity, "a stale reading would answer for a process that has not run yet").toBe("unknown");
+});
+
+test("a restart runs its guard synchronously, before anything is killed or written, and a refusing guard changes nothing", async () => {
+  const { svc, tile, first } = roleTile();
+  const stops: string[] = [];
+  svc.setPeerTelemetryPublisher({
+    start: () => {},
+    stop: async (id: string) => void stops.push(id)
+  } as unknown as Parameters<typeof svc.setPeerTelemetryPublisher>[0]);
+  const spawnsBefore = spawned.length;
+  let sawKills: number | null = null;
+
+  const refused = svc.restart(tile.id, undefined, {
+    ...REPLACE,
+    guard: () => {
+      sawKills = first.kills;
+      throw new Error("tile is busy");
+    }
+  });
+
+  expect(sawKills, "the guard has already run when restart() returns").toBe(0);
+  await expect(refused).rejects.toThrow("tile is busy");
+  expect(first.kills, "the process is not killed").toBe(0);
+  expect(stops, "nothing is torn down").toEqual([]);
+  expect(spawned).toHaveLength(spawnsBefore);
+
+  await svc.restart(tile.id, undefined, { ...REPLACE, guard: () => {} });
+  expect(first.kills, "a refused guard leaves no restart in flight behind").toBe(1);
+});
+
+test("a guard also refuses the restart of a tile that is no longer running", async () => {
+  const { svc, tile, first } = roleTile();
+  first.exit(1);
+  await settle();
+  const spawnsBefore = spawned.length;
+
+  await expect(
+    svc.restart(tile.id, undefined, {
+      ...REPLACE,
+      guard: () => {
+        throw new Error("tile was closed");
+      }
+    })
+  ).rejects.toThrow("tile was closed");
+
+  expect(spawned, "a closed tile is not brought back").toHaveLength(spawnsBefore);
+});
+
+function heldGate(): { held: Promise<void>; release: () => void } {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { held, release };
+}
+
+test("a tile reports a change in progress while a role change or a lead move holds it", async () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+  expect(svc.hasPendingChange(next.id), "precondition: idle tile").toBe(false);
+
+  const roleGate = heldGate();
+  const role = svc.setRole(next.id, "reviewer", () => Promise.resolve(svc.list().find((s) => s.id === next.id)!), () => roleGate.held);
+  await settle();
+  expect(svc.hasPendingChange(next.id), "a role change").toBe(true);
+  expect(svc.hasPendingChange(old.id), "another tile is not held").toBe(false);
+  roleGate.release();
+  await role;
+  expect(svc.hasPendingChange(next.id), "released with the role change").toBe(false);
+
+  const moveGate = heldGate();
+  const move = svc.setLead(next.id, { ...w.hooks, preflight: () => moveGate.held });
+  await settle();
+  expect(svc.hasPendingChange(next.id), "a lead move holds the winner").toBe(true);
+  expect(svc.hasPendingChange(old.id), "and the old lead").toBe(true);
+  moveGate.release();
+  await move;
+  expect(svc.hasPendingChange(old.id), "released with the move").toBe(false);
+});
+
+test("a tile reports a change in progress while its restart is under way", async () => {
+  const { svc, tile, first } = liveResumable();
+  holdKills = true;
+
+  const replacing = svc.restart(tile.id, undefined, REPLACE);
+  await settle();
+  expect(svc.hasPendingChange(tile.id), "the kill is not acknowledged yet").toBe(true);
+
+  first.exit(0);
+  await reachedWithin(replacing, "the replacement");
+  expect(svc.hasPendingChange(tile.id), "released once the replacement runs").toBe(false);
+});
+
 test("a role change is refused before any write for an unknown tile, the supervisor, a non-Claude tile and a non-string role", async () => {
   const { svc, tile } = roleTile();
   const supervisor = svc.create({ supervisor: true });

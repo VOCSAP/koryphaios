@@ -87,6 +87,7 @@ import { validateReorderWaves } from './roadmap-reorder-validate'
 import { registerLotChannels, type LotGestures } from './lot-gestures'
 import { registerAssignChannel, type Assigner } from './dispatch'
 import {
+  confirmedTileIds,
   createSessionWithWorktree,
   gateSandboxForCwds,
   restartSessionGated,
@@ -396,20 +397,31 @@ export function registerIpc({
   regHandle('sessions:restart', (_e, id: string) =>
     restartSessionGated(service, id, { sandboxGate, warmSandboxTranscripts: sandboxWarmTranscripts, modLaunch })
   )
-  regHandle('sessions:set-role', (_e, id: string, role: string) =>
-    setSessionRoleGated(service, id, role, { sandboxGate, warmSandboxTranscripts: sandboxWarmTranscripts, modLaunch })
+  regHandle('sessions:set-role', (_e, id: string, role: string, confirmedTiles?: unknown) =>
+    setSessionRoleGated(
+      service,
+      id,
+      role,
+      { sandboxGate, warmSandboxTranscripts: sandboxWarmTranscripts, modLaunch },
+      confirmedTileIds(confirmedTiles)
+    )
   )
   regHandle('sessions:set-auto-resume', (_e, id: string, enabled: boolean) =>
     service.setAutoResume(id, !!enabled)
   )
   regHandle('sessions:clear-attention', (_e, id: string) => service.clearAttention(id))
-  regHandle('sessions:set-lead', async (_e, id: string) => {
+  regHandle('sessions:set-lead', async (_e, id: string, confirmedTiles?: unknown) => {
     try {
       await ensureControlServer()
     } catch (e) {
       reportError('session', 'failed to start the deck-control endpoint for a lead move', e)
     }
-    return setLeadGated(service, id, { sandboxGate, warmSandboxTranscripts: sandboxWarmTranscripts, modLaunch })
+    return setLeadGated(
+      service,
+      id,
+      { sandboxGate, warmSandboxTranscripts: sandboxWarmTranscripts, modLaunch },
+      confirmedTileIds(confirmedTiles)
+    )
   })
   registerSkillSequenceChannels(regHandle, service)
   regHandle('sessions:set-locked', (_e, id: string, locked: boolean) =>

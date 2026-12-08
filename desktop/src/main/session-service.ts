@@ -1657,7 +1657,13 @@ export class SessionService extends EventEmitter {
     if (runtime) runtime.mintedCallerId = null
   }
 
-  async setRole(id: string, role: string, relaunch: () => Promise<SessionRuntime>): Promise<SessionRuntime> {
+  /** `preflight` runs under the role lock before any write; a rejection from it changes nothing. */
+  async setRole(
+    id: string,
+    role: string,
+    relaunch: () => Promise<SessionRuntime>,
+    preflight?: () => Promise<void>
+  ): Promise<SessionRuntime> {
     const def = this.defs.find((d) => d.id === id)
     if (!def) throw new Error(`unknown session ${id}`)
     if (def.supervisor) throw new Error(`session "${def.name}" is the supervisor: its role cannot be changed`)
@@ -1671,23 +1677,32 @@ export class SessionService extends EventEmitter {
     const next = sanitizeRole(role)
     if (next === (def.role ?? '')) return this.toRuntime(def)
 
-    const previous = def.role
     this.roleChanges.add(id)
-    def.role = next || undefined
-    this.persist()
-    this.broadcast()
     try {
-      // An exited tile keeps the value for its next restart: relaunching it would start a process the operator closed.
-      if (!this.pty.isAlive(id)) return this.toRuntime(def)
-      return await relaunch()
-    } catch (error) {
-      def.role = previous
+      await preflight?.()
+      if (!this.defs.includes(def)) throw new Error(`session "${def.name}" was removed`)
+      const previous = def.role
+      def.role = next || undefined
       this.persist()
       this.broadcast()
-      throw error
+      try {
+        // An exited tile keeps the value for its next restart: relaunching it would start a process the operator closed.
+        if (!this.pty.isAlive(id)) return this.toRuntime(def)
+        return await relaunch()
+      } catch (error) {
+        def.role = previous
+        this.persist()
+        this.broadcast()
+        throw error
+      }
     } finally {
       this.roleChanges.delete(id)
     }
+  }
+
+  /** True while a role change, a lead move or a restart holds the tile. */
+  hasPendingChange(id: string): boolean {
+    return this.roleChanges.has(id) || this.leadMove?.has(id) === true || this.restartInFlight.has(id)
   }
 
   /** The current team-lead runtime, if any. */
@@ -1843,14 +1858,24 @@ export class SessionService extends EventEmitter {
   /**
    * Restart a session. A normal session fork-resumes its last id; an EXPIRED one
    * (no transcript) starts fresh with the stored args (the "start new" action of
-   * the expired overlay) by clearing its dead id first.
+   * the expired overlay) by clearing its dead id first. `guard` runs with no
+   * await before the kill; a throw rejects the restart and nothing is touched.
    */
-  restart(id: string, modPlan?: LaunchModPlan, options: { replaceLive?: boolean } = {}): Promise<SessionRuntime> {
+  restart(
+    id: string,
+    modPlan?: LaunchModPlan,
+    options: { replaceLive?: boolean; guard?: () => void } = {}
+  ): Promise<SessionRuntime> {
     const inFlight = this.restartInFlight.get(id)
     if (inFlight) return inFlight
 
     const def = this.defs.find((d) => d.id === id)
     if (!def) return Promise.reject(new Error(`unknown session ${id}`))
+    try {
+      options.guard?.()
+    } catch (error) {
+      return Promise.reject(error)
+    }
 
     const live = this.pty.isAlive(id)
     if (live && options.replaceLive !== true) {
@@ -2241,6 +2266,7 @@ export class SessionService extends EventEmitter {
       r.ptyAttentionSource = null
       r.unknownDialog = null
       r.hookAttention = false
+      r.activity = 'unknown'
       // Freeze the launch classification for the process actually spawned.
       r.claudeLaunch = isClaudeLaunch(base)
     }
