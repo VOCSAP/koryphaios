@@ -566,13 +566,15 @@ test('logPath names serve.log inside the directory the run log is opened in', as
 })
 
 test('reports an error when the session serve log cannot be written', async () => {
+  const main = initDeckLog(mkdtempSync(join(approvals, 'deck-log-')))
   const h = harness()
   const failure = new Error('disk is read-only')
   await h.service.start(await action())
 
   h.triggerLogWriteFailure('C:/state/sessions/run/serve.log', failure)
 
-  expect(h.errors).toEqual(['could not write serve log C:/state/sessions/run/serve.log'])
+  expect(h.errors).toEqual(['could not write serve log, detail in the Deck log file'])
+  expect(readFileSync(main.file, 'utf-8'), 'the log path is kept for the Deck log file').toContain('C:/state/sessions/run/serve.log')
 })
 
 test('stops the process group after an unexpected child error', async () => {
@@ -991,14 +993,16 @@ test('keeps the Deck environment as the Windows base without a login capture', a
 })
 
 test('captures with /bin/sh and traces it when the operator shell is not listed in /etc/shells', async () => {
+  const main = initDeckLog(mkdtempSync(join(approvals, 'deck-log-')))
   const h = harness({ shell: '/opt/odd/fish', etcShells: '/bin/sh\n/bin/bash\n' })
 
   await h.service.start(await action())
 
   expect(h.captures.map((request) => request.shell)).toEqual(['/bin/sh'])
-  expect(h.errors).toEqual([
-    'login shell /opt/odd/fish is not an absolute path listed in /etc/shells; capturing the login environment with /bin/sh'
-  ])
+  expect(h.errors).toEqual(['the login shell is not an absolute path listed in /etc/shells, capturing the login environment with the default shell'])
+  const log = readFileSync(main.file, 'utf-8')
+  expect(log, 'the operator shell is kept for the Deck log file').toContain('/opt/odd/fish')
+  expect(log, 'the shell used instead is kept for the Deck log file').toContain('capturing the login environment with /bin/sh')
 })
 
 test('captures with /bin/sh when the operator shell is a relative name, even one /etc/shells lists', async () => {

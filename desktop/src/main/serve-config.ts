@@ -1,7 +1,7 @@
 import { lstat } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { approve, commandHash, isApproved } from './launch-approval'
-import { reportError } from './log'
+import { logWarn, reportError } from './log'
 import { resolveWithin } from './explorer-service'
 import { electProjectEntry } from '../shared/project-dirs'
 import { fileIdentity, readBounded } from '../shared/ttsr-fs'
@@ -202,7 +202,10 @@ async function parseAction(value: unknown, projectDir: string): Promise<ServeAct
   try {
     cwd = await resolveWithin(projectDir, declaredCwd)
   } catch (error) {
-    reject('cwd', error instanceof Error ? error.message : String(error))
+    // The journal is readable by a paired phone and an fs error quotes the resolved path: only the errno code leaves this function.
+    logWarn('serve-config', `serve.json cwd ${declaredCwd} could not be resolved`, error)
+    const code = (error as NodeJS.ErrnoException).code
+    reject('cwd', code ? `${declaredCwd} cannot be resolved (${code})` : error instanceof Error ? error.message : String(error))
   }
   const command = requireText(action.command, 'command')
   assertVisibleText(command, 'command', 'the command')
@@ -255,7 +258,8 @@ export async function readServeConfig(projectDir: string): Promise<ServeConfigRe
   try {
     const leaf = await lstat(elected.path, { bigint: true })
     if (leaf.isSymbolicLink()) {
-      reportError('serve-config', `refusing serve.json: ${elected.path} is a link`)
+      logWarn('serve-config', `refusing serve.json: ${elected.path} is a link`)
+      reportError('serve-config', 'refusing serve.json: it is a link, detail in the Deck log file')
       return { error: 'read' }
     }
     path = await resolveWithin(projectDir, elected.rel)
@@ -274,7 +278,8 @@ export async function readServeConfig(projectDir: string): Promise<ServeConfigRe
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       return { error: 'missing' }
     }
-    reportError('serve-config', 'could not read serve.json', error)
+    logWarn('serve-config', 'could not read serve.json', error)
+    reportError('serve-config', 'could not read serve.json, detail in the Deck log file')
     return { error: 'read' }
   }
 

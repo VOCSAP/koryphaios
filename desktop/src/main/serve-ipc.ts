@@ -45,7 +45,12 @@ export function createServeIpc(deps: ServeIpcDeps) {
   const refused = (reason: ServeStartRefusal, message: string): ServeChannelStartResult => ({ ok: false, reason, message, state: status() })
 
   const refuse = (reason: ServeStartRefusal, message: string, error?: unknown): ServeChannelStartResult => {
-    deps.reportError('serve', `serve start refused (${reason}): ${message}`, error)
+    if (error === undefined) {
+      deps.reportError('serve', `serve start refused (${reason}): ${message}`)
+    } else {
+      deps.traceError('serve', `serve start refused (${reason}): ${message}`, error)
+      deps.reportError('serve', `serve start refused (${reason}): ${message}, detail in the Deck log file`)
+    }
     return refused(reason, message)
   }
 

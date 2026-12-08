@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CHANNEL_TIERS, REMOTE_BLOCKED_CHANNELS, shouldForwardEvent } from '../desktop/src/shared/companion.ts'
-import { initDeckLog } from '../desktop/src/main/log.ts'
+import { initDeckLog, onDeckError } from '../desktop/src/main/log.ts'
+import { stripComments } from './_state-scope-audit.ts'
 import { isMintedServeAction, readServeConfig, type ServeAction, type ServeApprovalPrompt } from '../desktop/src/main/serve-config.ts'
 import { createServeIpc, type ServeIpcDeps } from '../desktop/src/main/serve-ipc.ts'
 import type { ServeStartOutcome, ServeState } from '../desktop/src/main/serve-service.ts'
@@ -40,6 +41,7 @@ interface Init {
   stateAfter?: ServeState
   readPath?: string
   logPath?: string
+  workDirError?: (path: string) => Error
 }
 
 function harness(init: Init = {}) {
@@ -57,7 +59,7 @@ function harness(init: Init = {}) {
     requireWorkDir: async (dir) => {
       const path = typeof dir === 'string' ? dir : ''
       if ((init.allowed ?? []).includes(path)) return path
-      throw new Error('dir not allowed')
+      throw init.workDirError?.(path) ?? new Error('dir not allowed')
     },
     sandboxEnabled: () => (typeof init.sandbox === 'function' ? init.sandbox() : (init.sandbox ?? false)),
     readServeConfig: async (dir) => {
@@ -313,6 +315,76 @@ function expectNoHostPath(journal: string[], paths: string[]): void {
   }
 }
 
+/** serve-config reports through the Deck log directly, never through the harness deps: this listens on the real journal feed. */
+async function journaledWhile<T>(run: () => Promise<T>): Promise<{ value: T; journal: string[] }> {
+  const journal: string[] = []
+  onDeckError((_scope, text) => journal.push(text))
+  try {
+    return { value: await run(), journal }
+  } finally {
+    onDeckError(() => {})
+  }
+}
+
+function expectInDeckLog(path: string): void {
+  const log = readFileSync(join(logsDir, 'main.log'), 'utf-8')
+  const kept = [path, path.replace(/\\/g, '\\\\')].some((form) => log.includes(form))
+  expect(kept, `main.log keeps ${path}`).toBe(true)
+}
+
+test('a serve.json that is a link refuses without its path in the journal, which main.log keeps', async () => {
+  const dir = project()
+  rmSync(join(dir, '.claude'), { recursive: true, force: true })
+  mkdirSync(join(dir, '.claude', 'koryphaios'), { recursive: true })
+  const link = join(dir, '.claude', 'koryphaios', 'serve.json')
+  symlinkSync(join(dir, 'web'), link, 'junction')
+  const h = harness({ allowed: [dir] })
+
+  const { value, journal } = await journaledWhile(() => h.ipc.start(dir))
+
+  expect(value).toMatchObject({ ok: false, reason: 'config' })
+  expect(journal.some((line) => line.includes('refusing serve.json'))).toBe(true)
+  expectNoHostPath([...journal, ...h.journal], [dir])
+  expectInDeckLog(link)
+})
+
+test('a cwd that cannot be resolved is refused by its declared name, not by the resolved path', async () => {
+  const dir = project()
+  rmSync(join(dir, 'web'), { recursive: true, force: true })
+  const h = harness({ allowed: [dir] })
+
+  const { value, journal } = await journaledWhile(() => h.ipc.start(dir))
+
+  expect(value).toMatchObject({ ok: false, reason: 'config', message: 'serve.json: cwd: web cannot be resolved (ENOENT)' })
+  expect(journal.some((line) => line.includes('rejected serve.json'))).toBe(true)
+  expectNoHostPath([...journal, ...h.journal], [dir])
+  expectInDeckLog(join(dir, 'web'))
+})
+
+test('an fs error while reading serve.json keeps the project path out of the journal', async () => {
+  const base = project()
+  const dir = `${base}\0x`
+  const h = harness({ allowed: [dir] })
+
+  const { value, journal } = await journaledWhile(() => h.ipc.start(dir))
+
+  expect(value).toMatchObject({ ok: false, reason: 'config', message: 'serve.json: read' })
+  expect(journal.some((line) => line.includes('could not read serve.json'))).toBe(true)
+  expectNoHostPath([...journal, ...h.journal], [base])
+  expectInDeckLog(base)
+})
+
+test('a work-dir refusal that quotes the requested path keeps it out of the journal and in the Deck log file', async () => {
+  const dir = project()
+  const h = harness({ workDirError: (path) => new Error(`ENOENT: no such file or directory, lstat '${path}'`) })
+
+  expect(await h.ipc.start(dir)).toMatchObject({ ok: false, reason: 'dir' })
+
+  expect(h.errors).toHaveLength(1)
+  expectNoHostPath(h.journal, [dir])
+  expect(h.logged.join('\n'), 'the detail, path included, is kept for the Deck log file').toContain(dir)
+})
+
 test('a serve log that cannot be read for another reason keeps its path in the Deck log file, out of the journal', async () => {
   const session = mkdtempSync(join(tmpdir(), 'cp-serve-ipc-session-'))
   dirs.push(session)
@@ -414,4 +486,9 @@ test('no agent control surface reaches the dev server', () => {
   expect(controlDeps).toContain('spawnSession')
   expect(/\bserve(?:Ipc)?\b/.test(controlDeps), 'the deck-control dependencies hand over the serve service').toBe(false)
   expect(IPC_TRANSIT.test(controlDeps), 'the deck-control dependencies call the IPC handlers').toBe(false)
+})
+
+test('ipc.ts hands the detail of a serve refusal to the Deck log file', () => {
+  const deps = stripComments(objectLiteral(readFileSync(join(REPO, 'desktop', 'src', 'main', 'ipc.ts'), 'utf8'), 'serveIpc'))
+  expect(/\btraceError:\s*logWarn\b/.test(deps), 'createServeIpc gets traceError: logWarn, so the detail of a serve refusal reaches main.log').toBe(true)
 })

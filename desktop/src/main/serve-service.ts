@@ -442,7 +442,8 @@ export class ServeService extends EventEmitter {
   private captureLoginBase(): Promise<ServeEnv> {
     const shell = loginShell(this.shell, this.etcShells())
     if (shell !== this.shell) {
-      this.reportError('serve', `login shell ${this.shell ?? '(unset)'} is not an absolute path listed in /etc/shells; capturing the login environment with ${shell}`)
+      logWarn('serve', `login shell ${this.shell ?? '(unset)'} is not an absolute path listed in /etc/shells; capturing the login environment with ${shell}`)
+      this.reportError('serve', 'the login shell is not an absolute path listed in /etc/shells, capturing the login environment with the default shell')
     }
     return this.captureLoginEnv({ shell, cwd: this.homeDir, seed: loginEnvSeed(this.env), timeoutMs: LOGIN_ENV_CAPTURE_TIMEOUT_MS })
   }
@@ -521,7 +522,10 @@ export class ServeService extends EventEmitter {
   private openLog(op: number): void {
     try {
       const log = this.createLog(this.deps.sessionDir(), {
-        onWriteFailure: (file, error) => this.reportError('serve', `could not write serve log ${file}`, error)
+        onWriteFailure: (file, error) => {
+          logWarn('serve', `could not write serve log ${file}`, error)
+          this.reportError('serve', 'could not write serve log, detail in the Deck log file')
+        }
       })
       this.log = { op, log }
     } catch (error) {
