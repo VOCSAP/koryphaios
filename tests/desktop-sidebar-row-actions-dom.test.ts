@@ -470,8 +470,7 @@ test("a lead tile's menu ends with the sequence group, then Interrupt alone and 
   expect(menuShape().slice(-6)).toEqual(["sep", ...SEQUENCE_LABELS, "sep", "sidebar.interrupt"]);
   expect(menuItem("sidebar.interrupt")!.classList.contains("context-menu-item-danger")).toBe(true);
   for (const label of SEQUENCE_LABELS) expect(menuItem(label)!.disabled, label).toBe(false);
-  expect(hints(), "an eligible lead tile describes its locked role, the gentle stop and the interrupt").toEqual([
-    "sidebar.editRoleLeadHint",
+  expect(hints(), "an eligible lead tile describes the gentle stop and the interrupt, and says nothing about its role").toEqual([
     "sidebar.skillStopSoftHint",
     "sidebar.interruptHint"
   ]);
@@ -650,7 +649,7 @@ test("a running or waiting sequence greys the three entries and names the step o
     renderRow(session(ELIGIBLE_LEAD));
     openMenu();
     for (const label of SEQUENCE_LABELS) expect(menuItem(label)?.disabled, `${phase}: ${label}`).toBe(true);
-    expect(hints().slice(0, 2), phase).toEqual(["sidebar.editRoleLeadHint", "step 2 of 4"]);
+    expect(hints()[0], phase).toBe("step 2 of 4");
     closeMenu();
   }
 });
@@ -1007,19 +1006,19 @@ test("Escape, Cancel and the backdrop close the role dialog without relaunching"
   );
 });
 
-test("the lead tile and a non-Claude tile grey Edit role with the line that says why", () => {
-  const cases: Array<[Record<string, unknown>, string]> = [
-    [{ lead: true }, "sidebar.editRoleLeadHint"],
-    [{ claudeLaunch: false, liveStatus: undefined }, "sidebar.editRoleNotClaudeHint"]
-  ];
-  for (const [overrides, hint] of cases) {
-    renderRow(session(overrides));
-    openMenu();
-    const item = menuItem("sidebar.editRole");
-    expect(item?.disabled, hint).toBe(true);
-    expect(item?.querySelector(".context-menu-hint")?.textContent, hint).toBe(hint);
-    closeMenu();
-  }
+test("the lead tile keeps Edit role active and a non-Claude tile greys it with the line that says why", () => {
+  renderRow(session({ lead: true }));
+  openMenu();
+  const lead = menuItem("sidebar.editRole");
+  expect(lead?.disabled, "the tile that carries the laurel changes role like any other").toBe(false);
+  expect(lead?.querySelector(".context-menu-hint"), "and carries no hint").toBeNull();
+  closeMenu();
+  renderRow(session({ claudeLaunch: false, liveStatus: undefined }));
+  openMenu();
+  const notClaude = menuItem("sidebar.editRole");
+  expect(notClaude?.disabled).toBe(true);
+  expect(notClaude?.querySelector(".context-menu-hint")?.textContent).toBe("sidebar.editRoleNotClaudeHint");
+  closeMenu();
   renderRow(session());
   openMenu();
   expect(menuItem("sidebar.editRole")?.disabled, "an ordinary Claude tile may change its role").toBe(false);

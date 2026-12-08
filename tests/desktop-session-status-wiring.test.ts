@@ -2893,6 +2893,27 @@ test("a lead move relaunches the winner with a fresh bridge while the crown is s
   expect(w.revoked, "the old lead's caller is revoked while the runtime still names it").toEqual(["caller-1"]);
 });
 
+test("a role change on the lead tile relaunches it and keeps the laurel and its bridge", async () => {
+  const w = leadWorld();
+  const { svc, old } = w;
+  const first = spawned[0]!;
+  expect(spawned, "precondition: both tiles run").toHaveLength(2);
+
+  const out = await svc.setRole(old.id, "Reviewer", () => svc.restart(old.id, undefined, REPLACE));
+
+  expect(first.kills, "the old process is replaced once").toBe(1);
+  expect(spawned, "one new process, for the lead only").toHaveLength(3);
+  expect(spawned[2]!.env.CLAUDE_PEERS_ROLE, "the new process registers with the new role").toBe("reviewer");
+  expect(spawned[2]!.args.join(" "), "the new process carries the same bridge").toContain("/state/bridge-1.json");
+  expect(out.role).toBe("reviewer");
+  expect(svc.getLead()!.id, "the crown stays on the tile").toBe(old.id);
+  expect(svc.hasDeckLeadTools(old.id)).toBe(true);
+  expect(svc.mintedCallerOf(old.id), "the minted caller is the one the bridge was minted for").toBe("caller-1");
+  expect(w.bridgeOf(old.id)).toBe("/state/bridge-1.json");
+  expect(w.mints(), "no second bridge was minted").toBe(1);
+  expect(w.revoked, "no caller was revoked").toEqual([]);
+});
+
 test("a winner whose relaunch is refused leaves the crown, the old lead's bridge and the lock as they were", async () => {
   const w = leadWorld();
   const { svc, old, next } = w;

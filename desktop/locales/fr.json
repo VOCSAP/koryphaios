@@ -919,7 +919,6 @@
   "sidebar.interruptHint": "Échap maintenant. La carte reste verrouillée.",
   "toast.interruptRefused": "Interruption non envoyée : {reason}",
   "sidebar.editRole": "Modifier le rôle…",
-  "sidebar.editRoleLeadHint": "Le laurier fixe le rôle de cette tuile.",
   "sidebar.editRoleNotClaudeHint": "Seule une tuile Claude peut être relancée avec un autre rôle.",
   "sidebar.remoteBlockedHint": "Indisponible depuis le téléphone.",
   "role.dialogTitle": "Rôle de {name}",

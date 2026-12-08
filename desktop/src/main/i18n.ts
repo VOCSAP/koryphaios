@@ -1127,7 +1127,6 @@ export const EN_DEFAULTS: Record<string, string> = {
   'sidebar.interruptHint': 'Escape now. The card stays locked.',
   'toast.interruptRefused': 'Interrupt not sent: {reason}',
   'sidebar.editRole': 'Edit role…',
-  'sidebar.editRoleLeadHint': "The laurel sets this tile's role.",
   'sidebar.editRoleNotClaudeHint': 'Only a Claude tile can be relaunched with another role.',
   'sidebar.remoteBlockedHint': 'Unavailable from the phone.',
   'role.dialogTitle': 'Role of {name}',

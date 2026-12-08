@@ -491,7 +491,7 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   'sessions:set-color': 1,
   'sessions:set-auto-resume': 1,
   'sessions:clear-attention': 1,
-  // Moving the laurel or a role moves authority over the Deck's lead tools: host only (ticket 303f8f91).
+  // Lead and role changes are local operator gestures; a paired companion invokes neither (ticket 303f8f91).
   'sessions:set-lead': 3,
   'sessions:set-role': 3,
   'sessions:sequence-cancel': 1,

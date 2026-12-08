@@ -134,12 +134,7 @@ export function SessionRow({
   }
   const remoteHint = remote ? t('sidebar.remoteBlockedHint') : null
   const roleBlockedHint =
-    remoteHint ??
-    (session.lead
-      ? t('sidebar.editRoleLeadHint')
-      : !session.claudeLaunch
-        ? t('sidebar.editRoleNotClaudeHint')
-        : null)
+    remoteHint ?? (!session.claudeLaunch ? t('sidebar.editRoleNotClaudeHint') : null)
 
   const setLead = (): void => {
     window.api.setLead(session.id).catch((e: unknown) => {
