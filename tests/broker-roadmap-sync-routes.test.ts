@@ -6393,6 +6393,49 @@ test("the lots of an offline pull come in pages of 500 behind lots_after, and th
   }
 }, 60_000);
 
+test("a lot made after a reading of lots began comes in the next reading, and the current one ends", async () => {
+  const start = { ...brokerCursors(), lot_pages: 1 };
+  try {
+    seedPagedLots("hw", 501);
+    lotSql(offline, "DELETE FROM roadmap_lot_sync_state WHERE project_key = ? AND lot_id = ?", PAGED_LOTS, "hw-002");
+    const stored = offlineRows<{ project_key: string; id: string }>(
+      offline,
+      "SELECT project_key, id FROM roadmap_lots ORDER BY project_key, id"
+    ).map((lot): LotKey => [lot.project_key, lot.id]);
+    expect(stored.length, "non-vacuity: more than a page of lots").toBeGreaterThan(500);
+
+    const first = (await pullLots(start)).body;
+    seedPagedLots("hz", 1);
+    const second = (
+      await pullLots({
+        ...start,
+        lots_after: first.lots_next,
+        lot_states_since: first.lot_states_next,
+        lot_states_high_water: first.lot_states_high_water,
+      })
+    ).body;
+
+    expect(lotKeysOf(first.lots)).toEqual(stored.slice(0, 500));
+    expect(lotKeysOf(second.lots), "the reading lists the lots it began with, the mark included").toEqual(stored.slice(500));
+    expect([first.snapshot_complete, second.snapshot_complete]).toEqual([false, true]);
+
+    const listed: LotKey[] = [];
+    let after: LotKey | undefined;
+    for (let i = 0; i < 4; i += 1) {
+      const { body } = await pullLots({ ...start, ...(after ? { lots_after: after } : {}) });
+      listed.push(...lotKeysOf(body.lots));
+      if (body.snapshot_complete) break;
+      after = body.lots_next;
+    }
+    expect(
+      listed.some(([project, id]) => project === PAGED_LOTS && id === "hz-001"),
+      "the next reading lists the lot made meanwhile"
+    ).toBe(true);
+  } finally {
+    dropPagedLots();
+  }
+}, 60_000);
+
 test("lots wait for the last page of cards, and an asker without the capability gets them whole on that page alone", async () => {
   try {
     seedPagedLots("lw", 501);

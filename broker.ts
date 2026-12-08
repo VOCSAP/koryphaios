@@ -9321,14 +9321,19 @@ function shownRoadmapLots(projectKey?: string): RoadmapLot[] {
     .all(...(projectKey === undefined ? [] : [projectKey])) as RoadmapLot[];
 }
 
-/** One page of the lots of every project, by project then id, those after `after` and at most LOT_LIST_PAGE. */
-function shownRoadmapLotsPage(after?: readonly [string, string]): RoadmapLot[] {
+/**
+ * One page of the lots of every project, by project then id, those after `after` and at most LOT_LIST_PAGE.
+ * A lot whose state moved past `highWater` is left for the next reading; one with no state row counts as 0.
+ */
+function shownRoadmapLotsPage(highWater: number, after?: readonly [string, string]): RoadmapLot[] {
   return db
     .query(
       `SELECT project_key, id, name, ${SHOWN_LOT_CREATOR} AS created_by, created_at, closed_at, color FROM roadmap_lots
-        ${after === undefined ? "" : "WHERE (project_key, id) > (?, ?)"} ORDER BY project_key, id LIMIT ?`
+        WHERE COALESCE((SELECT s.change_seq FROM roadmap_lot_sync_state s
+                         WHERE s.project_key = roadmap_lots.project_key AND s.lot_id = roadmap_lots.id), 0) <= ?
+        ${after === undefined ? "" : "AND (project_key, id) > (?, ?)"} ORDER BY project_key, id LIMIT ?`
     )
-    .all(...(after ?? []), LOT_LIST_PAGE) as RoadmapLot[];
+    .all(highWater, ...(after ?? []), LOT_LIST_PAGE) as RoadmapLot[];
 }
 
 /** Whether this replica refuses a lot write: it takes one only with offline lots, which journal it. */
@@ -11391,9 +11396,10 @@ type LotPageCursors = Required<Pick<RoadmapSyncPullRequest, Exclude<(typeof LOT_
 /**
  * What a pull adds for lots processed offline. A caller adopts bases and ranks
  * only from a pull whose `snapshot_complete` is true: until then a lot revision
- * may name cards, facts or conflicts it has not received. Lot states stop at the
- * change number current when their reading started, so that writes cannot keep
- * it open: a lot moved past it comes in the next reading.
+ * may name cards, facts or conflicts it has not received. Lot states and the
+ * paged list of lots stop at the change number current when their reading
+ * started, so that writes cannot keep it open: a lot moved past it comes in the
+ * next reading.
  */
 function offlineLotPage(cursors: LotPageCursors, itemsFinal: boolean, pagesLots: boolean) {
   const facts = lotFactsAfter(cursors.facts_since);
@@ -11418,7 +11424,7 @@ function offlineLotPage(cursors: LotPageCursors, itemsFinal: boolean, pagesLots:
   const statesFinal = states.length < LOT_STATE_PAGE;
   // Listed once the cards are the last: a lot read with an earlier page of them would be read again with each.
   // A replica that does not page them is answered as before, with the whole list.
-  const lots = !itemsFinal ? null : pagesLots ? shownRoadmapLotsPage(cursors.lots_after) : shownRoadmapLots();
+  const lots = !itemsFinal ? null : pagesLots ? shownRoadmapLotsPage(highWater, cursors.lots_after) : shownRoadmapLots();
   const complete =
     itemsFinal &&
     facts.final &&
