@@ -1144,6 +1144,10 @@ wireTileDisappearance(service, {
   revokeCallerForSession: (id) => controlServer?.revokeCallerForSession(id) ?? null,
   cleanupMcpFile: (callerId) => cleanupTeamLeadMcpFile(callerId)
 })
+service.setLeadBridgeRevoker((id) => {
+  const callerId = controlServer?.revokeCallerForSession(id)
+  if (callerId) cleanupTeamLeadMcpFile(callerId)
+})
 service.on('exit', ({ id, exitCode, name }: { id: string; exitCode: number; name?: string }) => {
   const label = name ?? id.slice(0, 8)
   journal.add(

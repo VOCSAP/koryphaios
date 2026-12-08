@@ -90,6 +90,7 @@ import {
   createSessionWithWorktree,
   gateSandboxForCwds,
   restartSessionGated,
+  setLeadGated,
   setSessionRoleGated,
   stripMainOnlySessionFields,
   type ModLaunchDeps
@@ -402,7 +403,14 @@ export function registerIpc({
     service.setAutoResume(id, !!enabled)
   )
   regHandle('sessions:clear-attention', (_e, id: string) => service.clearAttention(id))
-  regHandle('sessions:set-lead', (_e, id: string) => service.setLead(id))
+  regHandle('sessions:set-lead', async (_e, id: string) => {
+    try {
+      await ensureControlServer()
+    } catch (e) {
+      reportError('session', 'failed to start the deck-control endpoint for a lead move', e)
+    }
+    return setLeadGated(service, id, { sandboxGate, warmSandboxTranscripts: sandboxWarmTranscripts, modLaunch })
+  })
   registerSkillSequenceChannels(regHandle, service)
   regHandle('sessions:set-locked', (_e, id: string, locked: boolean) =>
     service.setLocked(id, locked)

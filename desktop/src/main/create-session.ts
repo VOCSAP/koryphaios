@@ -117,6 +117,10 @@ export function setSessionRoleGated(
   return service.setRole(id, role, () => restartSessionGated(service, id, deps, { replaceLive: true }))
 }
 
+export function setLeadGated(service: SessionService, id: string, deps: SandboxSpawnDeps): Promise<SessionRuntime> {
+  return service.setLead(id, { relaunch: (tile) => restartSessionGated(service, tile, deps, { replaceLive: true }) })
+}
+
 /**
  * Who decides each field of a new session. sessions:create is an operator
  * channel (the paired companion is the operator on the move), so dropping the

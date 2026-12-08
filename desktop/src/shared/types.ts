@@ -2856,8 +2856,17 @@ export interface DeckApi {
    * per-session buffer. No-op if the session is not currently flagged.
    */
   clearAttention(id: string): Promise<void>
-  /** Designate a session as the window's team-lead (unique, PLAN C10). */
-  setLead(id: string): Promise<void>
+  /**
+   * Designate a session as the window's team-lead (unique, PLAN C10): it gets
+   * the lead bridge and is relaunched, the previous lead loses its bridge and
+   * is relaunched; an exited tile is not relaunched. Rejects on an unknown id,
+   * the supervisor, a sandboxed or non-Claude tile, a tile with its own MCP
+   * config, a lead move or role change in progress, a bridge that cannot be
+   * minted, or a refused relaunch of the winner (nothing changed). A refused
+   * relaunch of the previous lead rejects after the crown has moved. Resolves
+   * untouched when the tile already is the lead.
+   */
+  setLead(id: string): Promise<SessionRuntime>
   /** Runs the Skills sequence of one moment in a team-lead tile; says whether it started or why it was refused. `mode` is required for `stop`. */
   runSessionSkill(id: string, moment: SessionSkillMoment, mode?: SessionSkillStopMode): Promise<SessionSkillRunResult>
   /** Cancels the tile's running sequence; false when none runs. */

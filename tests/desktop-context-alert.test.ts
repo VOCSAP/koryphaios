@@ -263,6 +263,15 @@ describe("when it is told", () => {
     expect(w.sent).toHaveLength(2);
   });
 
+  test("the alert follows the plugin when the lead moves to another tile", async () => {
+    const w = world(lead("lead"), lead("lead2"), dev(412_000));
+    await w.watcher.tick();
+    expect(w.sent.map((s) => s.toPeerId)).toEqual(["peer-lead", "peer-lead2"]);
+    w.state.tools = new Set(["lead2"]);
+    const crossing = await w.measure(720_000);
+    expect(crossing.map((s) => s.toPeerId), "the tile that lost the plugin is no longer told").toEqual(["peer-lead2"]);
+  });
+
   test("leads that come and go leave nothing behind them", async () => {
     const w = world(dev(412_000));
     for (let i = 0; i < 20; i++) {

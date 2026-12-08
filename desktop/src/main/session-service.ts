@@ -631,6 +631,8 @@ export class SessionService extends EventEmitter {
   /** Tile id -> session id kept reserved for a killed process that has not exited yet. */
   private retiredHolds = new Map<string, string>()
   private roleChanges = new Set<string>()
+  private leadMove: ReadonlySet<string> | null = null
+  private revokeLeadBridge: (id: string) => void = () => {}
 
   /** Container-side transcript lookup; default = "sandbox off, use the host". */
   private sandboxTranscripts: SandboxTranscriptLookup = () => null
@@ -1505,17 +1507,93 @@ export class SessionService extends EventEmitter {
     this.broadcast()
   }
 
+  setLeadBridgeRevoker(revoke: (id: string) => void): void {
+    this.revokeLeadBridge = revoke
+  }
+
   /**
-   * Designate `id` as the window's team-lead (PLAN C10). Explicit and unique:
-   * the previous lead is demoted; the supervisor can never be the lead.
+   * Designate `id` as the window's team-lead (PLAN C10). Explicit and unique;
+   * the supervisor, a sandboxed tile and a non-Claude tile can never be it.
+   * The winner is prepared and relaunched first, so a failure there leaves the
+   * crown where it was; then the crown moves and the previous lead is stripped
+   * of its bridge and relaunched, a failure there leaving the crown on the
+   * winner. An exited tile gets its state written and is not relaunched.
+   * `preflight` runs before any write.
    */
-  setLead(id: string): void {
-    const def = this.defs.find((d) => d.id === id)
-    if (!def || def.supervisor) return
-    for (const d of this.defs) delete d.lead
-    def.lead = true
-    this.persist()
-    this.broadcast()
+  async setLead(
+    id: string,
+    hooks: { preflight?: (ids: string[]) => Promise<void>; relaunch: (id: string) => Promise<SessionRuntime> }
+  ): Promise<SessionRuntime> {
+    const winner = this.defs.find((d) => d.id === id)
+    if (!winner) throw new Error(`unknown session ${id}`)
+    if (winner.supervisor) throw new Error(`session "${winner.name}" is the supervisor: it cannot be the lead`)
+    if (this.runsInSandbox(winner)) throw new Error(`session "${winner.name}" runs in the sandbox: it cannot be the lead`)
+    if (this.runtime.get(id)?.claudeLaunch === false) {
+      throw new Error(`session "${winner.name}" does not run Claude Code: it cannot be the lead`)
+    }
+    if (winner.lead) return this.toRuntime(winner)
+    const holdsBridge = this.deckLeadPluginTiles.has(id)
+    if (winner.mcpConfig && !holdsBridge) {
+      throw new Error(`session "${winner.name}" has its own MCP config: the lead bridge cannot replace it`)
+    }
+    const current = this.defs.find((d) => d.lead)
+    if (this.leadMove) throw new Error('a lead move is already in progress')
+    for (const tile of [winner, current]) {
+      if (tile && this.roleChanges.has(tile.id)) throw new Error(`session "${tile.name}": a role change is in progress`)
+      if (tile && this.restartInFlight.has(tile.id)) throw new Error(`session "${tile.name}": a restart is in progress`)
+    }
+    this.leadMove = new Set(current ? [id, current.id] : [id])
+    let minted = false
+    try {
+      await hooks.preflight?.(current ? [id, current.id] : [id])
+      if (!this.defs.includes(winner)) throw new Error(`session "${winner.name}" was removed`)
+      if (!holdsBridge) {
+        const bridge = this.mintTeamLeadBridge()
+        if (!bridge) throw new Error('the deck-control endpoint is not started: the lead bridge cannot be minted')
+        winner.mcpConfig = bridge.mcpConfig
+        this.deckLeadPluginTiles.add(id)
+        this.runtime.get(id)!.mintedCallerId = bridge.callerId
+        minted = true
+      }
+      if (this.pty.isAlive(id)) await hooks.relaunch(id)
+      if (!this.defs.includes(winner)) throw new Error(`session "${winner.name}" was removed`)
+    } catch (error) {
+      if (minted) this.stripLeadBridge(winner)
+      this.leadMove = null
+      throw error
+    }
+    try {
+      const loser = this.defs.find((d) => d.lead && d !== winner)
+      for (const d of this.defs) delete d.lead
+      winner.lead = true
+      if (loser) this.stripLeadBridge(loser)
+      this.persist()
+      this.broadcast()
+      if (loser && this.pty.isAlive(loser.id)) {
+        try {
+          await hooks.relaunch(loser.id)
+        } catch (error) {
+          const cause = error instanceof Error ? error.message : String(error)
+          throw new Error(`the lead moved to "${winner.name}" but "${loser.name}" was not relaunched: ${cause}`)
+        }
+      }
+      return this.toRuntime(winner)
+    } finally {
+      this.leadMove = null
+    }
+  }
+
+  private stripLeadBridge(def: SessionDef): void {
+    if (!this.deckLeadPluginTiles.has(def.id)) return
+    try {
+      this.revokeLeadBridge(def.id)
+    } catch (error) {
+      reportError('session', 'could not revoke the lead bridge of a demoted tile', error)
+    }
+    this.deckLeadPluginTiles.delete(def.id)
+    delete def.mcpConfig
+    const runtime = this.runtime.get(def.id)
+    if (runtime) runtime.mintedCallerId = null
   }
 
   async setRole(id: string, role: string, relaunch: () => Promise<SessionRuntime>): Promise<SessionRuntime> {
@@ -1526,6 +1604,8 @@ export class SessionService extends EventEmitter {
       throw new Error(`session "${def.name}" does not run Claude Code: --resume cannot relaunch it with another role`)
     }
     if (this.roleChanges.has(id)) throw new Error(`session "${def.name}": a role change is already in progress`)
+    if (this.leadMove?.has(id)) throw new Error(`session "${def.name}": a lead move is in progress`)
+    if (this.restartInFlight.has(id)) throw new Error(`session "${def.name}": a restart is in progress`)
     if (typeof role !== 'string') throw new Error('role must be a string')
     const next = sanitizeRole(role)
     if (next === (def.role ?? '')) return this.toRuntime(def)

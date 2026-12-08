@@ -48,6 +48,7 @@ import {
 import { renderSpawnApprovalQuestion } from "../desktop/src/main/serve-approval-dialog.ts";
 import { workspaceApproval } from "../desktop/src/main/workspace-store.ts";
 import type { DeckControlSession as SessionRuntime } from "../desktop/src/main/deck-control.ts";
+import { request as httpRequest } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1518,6 +1519,109 @@ test("revokeCallerForSession finds a caller minted by the operator or template p
 
   const after = await call(srv, "deck_spawn_session", { name: "after" }, minted.token);
   expect(after.status).toBe(401);
+});
+
+test("a demoted lead's revocation leaves no caller for its tile, whether the caller was minted at spawn or in runtime state, and spares the new lead", async () => {
+  const state = { sessions: [] as SessionRuntime[] };
+  const deps = makeDeps(state);
+  const srv = await startDeckControl(deps);
+  servers.push(srv);
+  const spawned = await call(srv, "deck_spawn_session", { embedded_agent: "team-lead" });
+  const spawnTimeToken = deps.leadMcpCalls[0]!.token;
+  const spawnTimeId = (spawned.body.result as { session: { id: string } }).session.id;
+  const runtimeCaller = srv.mintCaller("team-lead", TEAM_LEAD_DECK_TOOLS);
+  state.sessions.push(fakeSession("runtime-lead", { mintedCallerId: runtimeCaller.callerId }));
+  const winner = srv.mintCaller("team-lead", TEAM_LEAD_DECK_TOOLS);
+  state.sessions.push(fakeSession("new-lead", { mintedCallerId: winner.callerId }));
+
+  expect(srv.revokeCallerForSession(spawnTimeId), "the spawn-time map names the caller").not.toBe(null);
+  expect(srv.revokeCallerForSession("runtime-lead"), "the runtime state names the caller").toBe(runtimeCaller.callerId);
+  Object.assign(state.sessions.find((s) => s.id === "runtime-lead")!, { mintedCallerId: null });
+
+  expect(srv.revokeCallerForSession(spawnTimeId), "nothing is left in the spawn-time map").toBe(null);
+  expect(srv.revokeCallerForSession("runtime-lead"), "nothing is left in the runtime state").toBe(null);
+  expect((await call(srv, "deck_spawn_session", { name: "a" }, spawnTimeToken)).status).toBe(401);
+  expect((await call(srv, "deck_spawn_session", { name: "b" }, runtimeCaller.token)).status).toBe(401);
+  expect((await call(srv, "deck_spawn_session", { name: "c" }, winner.token)).status, "the new lead keeps its token").toBe(200);
+});
+
+/** Opens a POST whose headers authenticate, runs `revoke`, then ends the body: the status the server answers. */
+function bodyEndsAfterRevocation(srv: DeckControlServer, path: string, token: string, payload: string, revoke: () => void): Promise<number> {
+  const url = new URL(srv.url);
+  return new Promise<number>((resolve, reject) => {
+    const req = httpRequest({
+      host: url.hostname,
+      port: url.port,
+      path,
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "content-length": Buffer.byteLength(payload) }
+    });
+    req.on("response", (res) => {
+      res.resume();
+      res.on("end", () => resolve(res.statusCode ?? 0));
+    });
+    req.on("error", reject);
+    req.write(payload.slice(0, 5), () => {
+      // A full request answered by the same server proves it has read the headers above.
+      void fetch(`${srv.url}/health`, { headers: { authorization: `Bearer ${token}` } }).then(() => {
+        revoke();
+        req.end(payload.slice(5));
+      }, reject);
+    });
+  });
+}
+
+test("a tile holding a caller id in the runtime state and a different one in the spawn-time map has both revoked", async () => {
+  const state = { sessions: [] as SessionRuntime[] };
+  const deps = makeDeps(state);
+  const srv = await startDeckControl(deps);
+  servers.push(srv);
+  const spawned = await call(srv, "deck_spawn_session", { embedded_agent: "team-lead" });
+  const spawnTimeToken = deps.leadMcpCalls[0]!.token;
+  const tileId = (spawned.body.result as { session: { id: string } }).session.id;
+  const runtimeCaller = srv.mintCaller("team-lead", TEAM_LEAD_DECK_TOOLS);
+  Object.assign(state.sessions.find((s) => s.id === tileId)!, { mintedCallerId: runtimeCaller.callerId });
+  expect((await call(srv, "deck_spawn_session", { name: "before-a" }, spawnTimeToken)).status).toBe(200);
+  expect((await call(srv, "deck_spawn_session", { name: "before-b" }, runtimeCaller.token)).status).toBe(200);
+
+  expect(srv.revokeCallerForSession(tileId), "the runtime id is the one reported").toBe(runtimeCaller.callerId);
+
+  expect((await call(srv, "deck_spawn_session", { name: "after-a" }, spawnTimeToken)).status, "the spawn-time token is refused").toBe(401);
+  expect((await call(srv, "deck_spawn_session", { name: "after-b" }, runtimeCaller.token)).status, "the runtime token is refused").toBe(401);
+  Object.assign(state.sessions.find((s) => s.id === tileId)!, { mintedCallerId: null });
+  expect(srv.revokeCallerForSession(tileId), "the spawn-time map is emptied").toBe(null);
+});
+
+test("a call authenticated by its headers before the token was revoked is refused when its body ends and dispatches nothing", async () => {
+  const state = { sessions: [] as SessionRuntime[] };
+  const deps = makeDeps(state);
+  const srv = await startDeckControl(deps);
+  servers.push(srv);
+  const minted = srv.mintCaller("team-lead", TEAM_LEAD_DECK_TOOLS);
+  state.sessions.push(fakeSession("lead-tile", { mintedCallerId: minted.callerId }));
+  const payload = JSON.stringify({ tool: "deck_spawn_session", args: { name: "late" } });
+
+  const status = await reachedWithin(bodyEndsAfterRevocation(srv, "/call", minted.token, payload, () => srv.revokeCallerForSession("lead-tile")), "the late call");
+
+  expect(status).toBe(401);
+  expect(deps.spawnInputs, "the revoked caller reached no dispatch").toEqual([]);
+});
+
+test("an inbox request authenticated by its headers before the token was revoked is refused when its body ends and runs nothing", async () => {
+  const state = { sessions: [] as SessionRuntime[] };
+  const deps = makeDeps(state);
+  const srv = await startDeckControl(deps);
+  servers.push(srv);
+  const minted = srv.mintCaller("team-lead", TEAM_LEAD_DECK_TOOLS, "lead");
+  state.sessions.push(fakeSession("lead-tile", { mintedCallerId: minted.callerId }));
+
+  const status = await reachedWithin(
+    bodyEndsAfterRevocation(srv, "/inbox", minted.token, JSON.stringify(closeBody()), () => srv.revokeCallerForSession("lead-tile")),
+    "the late inbox request"
+  );
+
+  expect(status).toBe(401);
+  expect(deps.inboxRuns, "the revoked caller reached no inbox action").toEqual([]);
 });
 
 // The mint and the --mcp-config write both happen BEFORE deps.spawnSession, so

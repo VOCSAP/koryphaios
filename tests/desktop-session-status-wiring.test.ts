@@ -2837,6 +2837,328 @@ test("a second role change on a tile whose change is still relaunching is refuse
   expect(next.role, "a finished change leaves no change in progress behind").toBe("architect");
 });
 
+function leadWorld(options: { sandboxPeersDir?: string } = {}) {
+  let minted = 0;
+  let mintable = true;
+  const created = setup({
+    ...options,
+    mintTeamLeadBridge: () => {
+      if (!mintable) return null;
+      minted += 1;
+      return { mcpConfig: `/state/bridge-${minted}.json`, callerId: `caller-${minted}` };
+    },
+  });
+  const { svc } = created;
+  const revoked: string[] = [];
+  svc.setLeadBridgeRevoker((id) => {
+    revoked.push(svc.mintedCallerOf(id) ?? "none");
+  });
+  const old = svc.create({ name: "old", agent: "team-lead", lead: true }, { teamLeadDeckBridge: true });
+  const next = svc.create({ name: "next" });
+  const relaunched: Array<{ tile: string; leadThen: string | undefined }> = [];
+  const hooks = {
+    relaunch: (tile: string) => {
+      relaunched.push({ tile, leadThen: svc.getLead()?.id });
+      return svc.restart(tile, undefined, REPLACE);
+    },
+  };
+  const bridgeOf = (id: string) => svc.captureSessions().find((d) => d.id === id)!.mcpConfig;
+  return { ...created, old, next, hooks, relaunched, revoked, bridgeOf, mints: () => minted, stopMinting: () => (mintable = false) };
+}
+
+test("a lead move relaunches the winner with a fresh bridge while the crown is still on the old lead, then strips and relaunches the old lead", async () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+  expect(spawned, "precondition: both tiles run").toHaveLength(2);
+
+  const out = await svc.setLead(next.id, w.hooks);
+
+  expect(out.id).toBe(next.id);
+  expect(svc.getLead()!.id).toBe(next.id);
+  expect(w.relaunched, "the winner is relaunched before the crown moves, the old lead after").toEqual([
+    { tile: next.id, leadThen: old.id },
+    { tile: old.id, leadThen: next.id },
+  ]);
+  expect(spawned, "each tile was replaced once").toHaveLength(4);
+  expect(spawned[2]!.args.join(" "), "the winner's new process carries its new bridge").toContain("/state/bridge-2.json");
+  expect(spawned[3]!.args.join(" "), "the old lead's new process carries no bridge").not.toContain("--mcp-config");
+  expect(svc.hasDeckLeadTools(next.id)).toBe(true);
+  expect(svc.mintedCallerOf(next.id)).toBe("caller-2");
+  expect(w.bridgeOf(next.id)).toBe("/state/bridge-2.json");
+  expect(svc.hasDeckLeadTools(old.id), "the old lead loses the plugin").toBe(false);
+  expect(svc.mintedCallerOf(old.id), "the old lead keeps no caller id").toBeNull();
+  expect(w.bridgeOf(old.id), "the old lead keeps no bridge config").toBeUndefined();
+  expect(w.revoked, "the old lead's caller is revoked while the runtime still names it").toEqual(["caller-1"]);
+});
+
+test("a winner whose relaunch is refused leaves the crown, the old lead's bridge and the lock as they were", async () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+
+  await expect(svc.setLead(next.id, { relaunch: () => Promise.reject(new Error("relaunch refused")) })).rejects.toThrow("relaunch refused");
+
+  expect(svc.getLead()!.id).toBe(old.id);
+  expect(svc.hasDeckLeadTools(old.id)).toBe(true);
+  expect(svc.mintedCallerOf(old.id)).toBe("caller-1");
+  expect(w.bridgeOf(old.id)).toBe("/state/bridge-1.json");
+  expect(svc.hasDeckLeadTools(next.id), "the winner's preparation is undone").toBe(false);
+  expect(svc.mintedCallerOf(next.id)).toBeNull();
+  expect(w.bridgeOf(next.id)).toBeUndefined();
+  expect(w.revoked, "the caller minted for the winner is revoked").toEqual(["caller-2"]);
+  expect(spawned, "the old lead was not touched").toHaveLength(2);
+
+  await svc.setLead(next.id, w.hooks);
+  expect(svc.getLead()!.id, "a failed move leaves no move in progress behind").toBe(next.id);
+});
+
+test("a winner closed during its relaunch is not crowned and the old lead keeps the crown", async () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+
+  await expect(
+    svc.setLead(next.id, {
+      relaunch: async () => {
+        await svc.remove(next.id);
+        return svc.list()[0]!;
+      },
+    })
+  ).rejects.toThrow('session "next" was removed');
+
+  expect(svc.getLead()!.id).toBe(old.id);
+  expect(svc.hasDeckLeadTools(old.id)).toBe(true);
+  expect(svc.mintedCallerOf(old.id)).toBe("caller-1");
+});
+
+test("an old lead whose relaunch is refused stays stripped and the crown stays on the winner", async () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+  const hooks = {
+    relaunch: (tile: string) => (tile === old.id ? Promise.reject(new Error("boom")) : svc.restart(tile, undefined, REPLACE)),
+  };
+
+  await expect(svc.setLead(next.id, hooks)).rejects.toThrow('the lead moved to "next" but "old" was not relaunched: boom');
+
+  expect(svc.getLead()!.id).toBe(next.id);
+  expect(svc.hasDeckLeadTools(next.id)).toBe(true);
+  expect(svc.hasDeckLeadTools(old.id)).toBe(false);
+  expect(svc.mintedCallerOf(old.id)).toBeNull();
+  expect(w.bridgeOf(old.id)).toBeUndefined();
+  expect(w.revoked).toEqual(["caller-1"]);
+
+  await svc.setLead(old.id, w.hooks);
+  expect(svc.getLead()!.id, "a move whose second relaunch failed leaves no move in progress behind").toBe(old.id);
+});
+
+test("an exited winner gets the crown and the bridge without a relaunch and its next restart carries the bridge", async () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+  spawned[1]!.exit(1);
+  await settle();
+
+  await svc.setLead(next.id, w.hooks);
+
+  expect(w.relaunched.map((r) => r.tile), "only the live old lead is relaunched").toEqual([old.id]);
+  expect(svc.getLead()!.id).toBe(next.id);
+  expect(svc.mintedCallerOf(next.id)).toBe("caller-2");
+  expect(svc.hasDeckLeadTools(next.id)).toBe(true);
+
+  await svc.restart(next.id);
+  expect(spawned.at(-1)!.args.join(" ")).toContain("/state/bridge-2.json");
+});
+
+test("an exited old lead is stripped and its caller revoked without a relaunch", async () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+  spawned[0]!.exit(1);
+  await settle();
+
+  await svc.setLead(next.id, w.hooks);
+
+  expect(w.relaunched.map((r) => r.tile)).toEqual([next.id]);
+  expect(svc.getLead()!.id).toBe(next.id);
+  expect(svc.hasDeckLeadTools(old.id)).toBe(false);
+  expect(w.bridgeOf(old.id)).toBeUndefined();
+  expect(w.revoked).toEqual(["caller-1"]);
+});
+
+test("a lead move onto a tile that already holds the bridge mints nothing and undoes nothing on failure", async () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+  await svc.setLead(next.id, w.hooks);
+  expect(w.mints()).toBe(2);
+  w.revoked.length = 0;
+
+  await expect(svc.setLead(old.id, { relaunch: () => Promise.reject(new Error("refused")) })).rejects.toThrow("refused");
+
+  expect(svc.getLead()!.id).toBe(next.id);
+  expect(w.mints()).toBe(3);
+  expect(w.revoked, "only the preparation of the winner just minted is undone").toEqual(["caller-3"]);
+  expect(svc.mintedCallerOf(next.id)).toBe("caller-2");
+  expect(svc.hasDeckLeadTools(next.id)).toBe(true);
+});
+
+test("a lead move is refused before any write for an unknown tile, the supervisor, a non-Claude tile, a tile with its own MCP config and an unmintable bridge", async () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+  const supervisor = svc.create({ supervisor: true });
+  const shell = svc.create({ name: "shell", command: "bash" });
+  const own = svc.create({ name: "own", mcpConfig: "/own.json" });
+  const before = spawned.length;
+
+  await expect(svc.setLead("no-such-tile", w.hooks)).rejects.toThrow("unknown session");
+  await expect(svc.setLead(supervisor.id, w.hooks)).rejects.toThrow("supervisor");
+  await expect(svc.setLead(shell.id, w.hooks)).rejects.toThrow("does not run Claude Code");
+  await expect(svc.setLead(own.id, w.hooks)).rejects.toThrow("own MCP config");
+  w.stopMinting();
+  await expect(svc.setLead(next.id, w.hooks)).rejects.toThrow("cannot be minted");
+
+  expect(w.relaunched).toEqual([]);
+  expect(w.mints()).toBe(1);
+  expect(svc.getLead()!.id).toBe(old.id);
+  expect(w.bridgeOf(own.id), "the operator's own config is untouched").toBe("/own.json");
+  expect(w.bridgeOf(next.id)).toBeUndefined();
+  expect(spawned).toHaveLength(before);
+});
+
+test("a tile that runs in the sandbox never receives the crown", async () => {
+  const sbx = mkdtempSync(join(tmpdir(), "kory-sbx-peers-"));
+  tmpDirs.push(sbx);
+  const w = leadWorld({ sandboxPeersDir: sbx });
+  const sandboxed = w.svc.create({ name: "boxed" });
+
+  await expect(w.svc.setLead(sandboxed.id, w.hooks)).rejects.toThrow("sandbox");
+
+  expect(w.relaunched).toEqual([]);
+  expect(w.svc.getLead()?.id).not.toBe(sandboxed.id);
+  expect(w.svc.hasDeckLeadTools(sandboxed.id)).toBe(false);
+});
+
+test("the tile that already is the lead resolves untouched", async () => {
+  const w = leadWorld();
+
+  const out = await w.svc.setLead(w.old.id, w.hooks);
+
+  expect(out.id).toBe(w.old.id);
+  expect(w.relaunched).toEqual([]);
+  expect(w.mints()).toBe(1);
+  expect(spawned).toHaveLength(2);
+});
+
+test("with no current lead only the winner is prepared, relaunched and crowned", async () => {
+  const solo = setup({ mintTeamLeadBridge: () => ({ mcpConfig: "/state/solo.json", callerId: "solo-1" }) });
+  const a = solo.svc.create({ name: "a" });
+  const relaunched: string[] = [];
+
+  const out = await solo.svc.setLead(a.id, {
+    relaunch: (tile) => {
+      relaunched.push(tile);
+      return solo.svc.restart(tile, undefined, REPLACE);
+    },
+  });
+
+  expect(out.id).toBe(a.id);
+  expect(relaunched).toEqual([a.id]);
+  expect(solo.svc.getLead()!.id).toBe(a.id);
+  expect(solo.svc.mintedCallerOf(a.id)).toBe("solo-1");
+});
+
+test("the preflight sees the winner and the old lead before anything is written and can refuse the move", async () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+  const seen: Array<{ ids: string[]; lead: string | undefined; mints: number; spawns: number }> = [];
+
+  await expect(
+    svc.setLead(next.id, {
+      ...w.hooks,
+      preflight: (ids) => {
+        seen.push({ ids, lead: svc.getLead()?.id, mints: w.mints(), spawns: spawned.length });
+        return Promise.reject(new Error("tile is busy"));
+      },
+    })
+  ).rejects.toThrow("tile is busy");
+
+  expect(seen).toEqual([{ ids: [next.id, old.id], lead: old.id, mints: 1, spawns: 2 }]);
+  expect(w.relaunched).toEqual([]);
+  expect(svc.hasDeckLeadTools(next.id)).toBe(false);
+
+  await svc.setLead(next.id, w.hooks);
+  expect(svc.getLead()!.id, "a refused preflight leaves no move in progress behind").toBe(next.id);
+});
+
+test("a lead move and a role change on one of its tiles exclude each other", async () => {
+  const w = leadWorld();
+  const { svc, old, next } = w;
+  const third = svc.create({ name: "third" });
+  holdKills = true;
+
+  const moving = svc.setLead(next.id, w.hooks);
+  await settle();
+  await expect(svc.setLead(third.id, w.hooks)).rejects.toThrow("already in progress");
+  await expect(svc.setRole(old.id, "reviewer", () => Promise.reject(new Error("must not run")))).rejects.toThrow("lead move is in progress");
+  await expect(svc.setRole(next.id, "reviewer", () => Promise.reject(new Error("must not run")))).rejects.toThrow("lead move is in progress");
+
+  spawned[1]!.exit(0);
+  await settle();
+  spawned[0]!.exit(0);
+  const out = await reachedWithin(moving, "the lead move");
+  expect(out.id).toBe(next.id);
+
+  const role = await svc.setRole(old.id, "reviewer", () => Promise.resolve(svc.list()[0]!));
+  expect(role.role, "a finished move leaves no move in progress behind").toBe("reviewer");
+});
+
+test("a lead move is refused on a tile whose role change is still relaunching", async () => {
+  const w = leadWorld();
+  const { svc, next } = w;
+  holdKills = true;
+
+  const changing = svc.setRole(next.id, "reviewer", () => svc.restart(next.id, undefined, REPLACE));
+  await settle();
+  await expect(svc.setLead(next.id, w.hooks)).rejects.toThrow("role change is in progress");
+
+  spawned[1]!.exit(0);
+  await reachedWithin(changing, "the role change");
+  expect(w.mints()).toBe(1);
+});
+
+test("a lead move is refused before any write while a restart is in flight on the winner or on the old lead", async () => {
+  for (const [label, busy] of [["winner", 1], ["old lead", 0]] as const) {
+    const w = leadWorld();
+    const { svc, old, next } = w;
+    const [oldProc, nextProc] = spawned.slice(-2);
+    holdKills = true;
+
+    const restarting = svc.restart(busy === 1 ? next.id : old.id, undefined, REPLACE);
+    await settle();
+    await expect(svc.setLead(next.id, w.hooks), label).rejects.toThrow("a restart is in progress");
+
+    expect(w.mints(), label).toBe(1);
+    expect(w.relaunched, label).toEqual([]);
+    expect(svc.getLead()!.id, label).toBe(old.id);
+
+    (busy === 1 ? nextProc : oldProc)!.exit(0);
+    await reachedWithin(restarting, `the restart of the ${label}`);
+    holdKills = false;
+    await svc.setLead(next.id, w.hooks);
+    expect(svc.getLead()!.id, `${label}: a finished restart no longer blocks the move`).toBe(next.id);
+  }
+});
+
+test("a role change is refused before any write while a restart is in flight on the tile", async () => {
+  const { svc, tile, first } = roleTile();
+  holdKills = true;
+
+  const restarting = svc.restart(tile.id, undefined, REPLACE);
+  await settle();
+  await expect(svc.setRole(tile.id, "reviewer", () => Promise.reject(new Error("must not run")))).rejects.toThrow("a restart is in progress");
+  expect(svc.list()[0]!.role).toBe("developer");
+
+  first.exit(0);
+  await reachedWithin(restarting, "the restart");
+  const out = await svc.setRole(tile.id, "reviewer", () => Promise.resolve(svc.list()[0]!));
+  expect(out.role, "a finished restart no longer blocks the role change").toBe("reviewer");
+});
+
 function leaseWorld() {
   const events: string[] = [];
   let issued = 0;

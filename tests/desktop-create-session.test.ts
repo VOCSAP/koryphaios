@@ -8,6 +8,7 @@ import {
   gateSandboxForCwds,
   restartSessionGated,
   SESSION_FIELDS,
+  setLeadGated,
   setSessionRoleGated,
   stripMainOnlySessionFields,
   type CreateSessionDeps
@@ -398,6 +399,11 @@ function optionsRecordingService(sessions: Partial<SessionRuntime>[], log: strin
     setRole(id: string, role: string, relaunch: () => Promise<SessionRuntime>) {
       log.push(`setRole:${id}:${role}`);
       return relaunch();
+    },
+    async setLead(id: string, hooks: { relaunch: (tile: string) => Promise<SessionRuntime> }) {
+      log.push(`setLead:${id}`);
+      await hooks.relaunch(id);
+      return hooks.relaunch("previous");
     }
   } as unknown as SessionService;
   return { service, restartOptions };
@@ -440,6 +446,37 @@ test("setSessionRoleGated rejects with the gate's refusal and starts nothing", a
 
   expect(await rejection(run)).toBe("sandbox: container not ready");
   expect(log).toEqual(["setRole:t1:reviewer"]);
+});
+
+test("setLeadGated relaunches each tile of the move through the sandbox gate with the replacement allowed", async () => {
+  const log: string[] = [];
+  const { service, restartOptions } = optionsRecordingService(
+    [
+      { id: "t1", cwd: "/wt/t1" },
+      { id: "previous", cwd: "/wt/previous" }
+    ],
+    log
+  );
+
+  await setLeadGated(service, "t1", copyModeDeps(log));
+
+  expect(log).toEqual(["setLead:t1", "gate", "warm:/wt/t1", "restart:t1", "gate", "warm:/wt/previous", "restart:previous"]);
+  expect(restartOptions).toEqual([{ replaceLive: true }, { replaceLive: true }]);
+});
+
+test("setLeadGated rejects with the gate's refusal and starts nothing", async () => {
+  const log: string[] = [];
+  const { service } = optionsRecordingService([{ id: "t1", cwd: "/wt/t1" }], log);
+
+  const run = setLeadGated(service, "t1", {
+    sandboxGate: async () => {
+      throw new Error("sandbox: container not ready");
+    },
+    warmSandboxTranscripts: async () => {}
+  });
+
+  expect(await rejection(run)).toBe("sandbox: container not ready");
+  expect(log).toEqual(["setLead:t1"]);
 });
 
 test("gateSandboxForCwds warms every cwd it is given, in order", async () => {
@@ -521,6 +558,18 @@ test("sessions:restart never allows replacing a live tile, and sessions:set-role
   const body = ipcHandler("sessions:set-role");
   expect(body.includes("setSessionRoleGated("), "sessions:set-role must relaunch through the sandbox gate").toBe(true);
   expect(body.includes("service.setRole("), "sessions:set-role bypasses the sandbox gate").toBe(false);
+});
+
+test("sessions:set-lead starts the deck-control endpoint, then moves the crown through the gate", () => {
+  const body = ipcHandler("sessions:set-lead");
+  expect(body.includes("setLeadGated("), "sessions:set-lead must relaunch through the sandbox gate").toBe(true);
+  expect(body.includes("service.setLead("), "sessions:set-lead bypasses the sandbox gate").toBe(false);
+  expect(body.indexOf("ensureControlServer()"), "the bridge cannot be minted before the endpoint runs").toBeGreaterThanOrEqual(0);
+  expect(body.indexOf("ensureControlServer()")).toBeLessThan(body.indexOf("setLeadGated("));
+});
+
+test("the Deck process hands the lead bridge revocation to the service", () => {
+  expect(INDEX_SRC.includes("service.setLeadBridgeRevoker("), "a demoted lead's token would stay valid").toBe(true);
 });
 
 test("deck-control's restartSession respawns through restartSessionGated", () => {

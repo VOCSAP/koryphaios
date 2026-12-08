@@ -458,11 +458,13 @@ export function startDeckControl(
 
   /** The caller id minted for this tile's own calls: runtime state first, then the spawn-time map. */
   function callerForSession(sessionId: string): string | null {
-    return (
-      deps.listSessions().find((session) => session.id === sessionId)?.mintedCallerId ??
-      sessionMintedCallerId.get(sessionId) ??
-      null
-    )
+    return callersOfSession(sessionId)[0] ?? null
+  }
+
+  /** Both sources, runtime state first: one tile may hold a distinct id in each. */
+  function callersOfSession(sessionId: string): string[] {
+    const ids = [deps.listSessions().find((session) => session.id === sessionId)?.mintedCallerId, sessionMintedCallerId.get(sessionId)]
+    return [...new Set(ids.filter((id): id is string => typeof id === 'string' && id !== ''))]
   }
 
   /**
@@ -516,11 +518,11 @@ export function startDeckControl(
     // The supervisor's Bearer outlives its tile (the next supervisor tile reuses
     // it), so its mandate is released by tile, not by caller.
     deps.inboxMandates.releaseTile(sessionId)
-    const callerId = callerForSession(sessionId)
-    if (!callerId) return null
-    revokeCaller(callerId)
+    const callerIds = callersOfSession(sessionId)
+    if (callerIds.length === 0) return null
+    for (const callerId of callerIds) revokeCaller(callerId)
     sessionMintedCallerId.delete(sessionId)
-    return callerId
+    return callerIds[0]!
   }
 
   // Objects created THROUGH this endpoint, keyed by which CALLER created them
@@ -1032,6 +1034,7 @@ export function startDeckControl(
     req: IncomingMessage,
     res: ServerResponse,
     caller: CallerEntry,
+    bearerToken: string,
     deny: (code: number, msg: string) => void
   ): void {
     let body = ''
@@ -1060,6 +1063,7 @@ export function startDeckControl(
           // Answered as a 400: the tile reports it, and the body is agent text, not logged.
           return deny(400, 'invalid JSON')
         }
+        if (callerTable.get(bearerToken) !== caller) return deny(401, 'unauthorized')
         const request = parseInboxRequest(parsed)
         if ('invalid' in request) return reply({ outcome: 'invalid', message: request.invalid })
         const tile = tileOfCaller(caller.callerId)
@@ -1091,7 +1095,7 @@ export function startDeckControl(
       return res.end(JSON.stringify({ ok: true }))
     }
     // Outside /call on purpose: allowedTools also caps the kory-deck mount, which the inbox tools must not join.
-    if (req.method === 'POST' && req.url === '/inbox') return serveInbox(req, res, caller, deny)
+    if (req.method === 'POST' && req.url === '/inbox') return serveInbox(req, res, caller, bearerToken, deny)
     if (req.method !== 'POST' || req.url !== '/call') return deny(404, 'not found')
 
     let body = ''
@@ -1104,6 +1108,8 @@ export function startDeckControl(
         try {
           const parsed = JSON.parse(body) as { tool?: string; args?: ToolArgs }
           if (!parsed.tool) return deny(400, 'tool is required')
+          // The body may finish long after the headers resolved the caller: a token revoked meanwhile must not reach dispatch.
+          if (callerTable.get(bearerToken) !== caller) return deny(401, 'unauthorized')
           // Card 6c380073: the allow-list now bites HERE, server-side, before
           // dispatch ever runs -- not only in deck-control-mcp.ts's tools/list
           // filter, which a caller could always bypass by POSTing /call
