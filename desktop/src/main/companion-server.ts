@@ -10,7 +10,6 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { extname, join, normalize, sep } from 'node:path'
-import { networkInterfaces } from 'node:os'
 import { WebSocketServer, WebSocket } from 'ws'
 import type { Duplex } from 'node:stream'
 import {
@@ -29,6 +28,7 @@ import { invokeRemote, sendRemote, addEventSink } from './api-registry'
 import { reportError } from './log'
 import { generate as generateCert } from 'selfsigned'
 import { buildCertRequest, COMPANION_CERT_VERSION, loadOrCreateCert } from './companion-cert'
+import { detectLan, type LanDeps } from './companion-lan'
 
 export interface CompanionDeps {
   /** Directory of the built renderer bundle (index.html + assets). */
@@ -41,6 +41,8 @@ export interface CompanionDeps {
   onStatus: (info: CompanionInfo) => void
   /** A device authenticated (paired or resumed) — surface it to the operator. */
   onDeviceConnected?: (addr: string, kind: 'paired' | 'resumed') => void
+  /** Replaces the OS default-route probe and the interface enumeration. */
+  lan?: Pick<LanDeps, 'probe' | 'interfaces'>
 }
 
 interface ClientCtx {
@@ -74,19 +76,6 @@ const CONTENT_TYPES: Record<string, string> = {
 /** Backpressure cap per client: beyond this, pty:data frames are dropped. */
 const MAX_BUFFERED = 4 * 1024 * 1024
 
-/** First non-internal private IPv4 of the host (the LAN address to bind). */
-export function detectLanAddress(): string | null {
-  const nets = networkInterfaces()
-  for (const name of Object.keys(nets)) {
-    for (const net of nets[name] ?? []) {
-      if (net.family === 'IPv4' && !net.internal && isPrivateAddress(net.address)) {
-        return net.address
-      }
-    }
-  }
-  return null
-}
-
 /**
  * SHA-256 of the certificate, in the form a pinning TrustManager compares
  * against: the digest of the DER bytes, lowercase hex.
@@ -118,6 +107,7 @@ export class CompanionServer {
   private auth = new CompanionAuth()
   private hbTimer: NodeJS.Timeout | null = null
   private url: string | null = null
+  private lanInterface: string | null = null
   private pairingToken: string | null = null
   private fingerprint = ''
 
@@ -127,6 +117,7 @@ export class CompanionServer {
     return {
       running: this.server !== null,
       url: this.url,
+      lanInterface: this.lanInterface,
       pairingToken: this.pairingToken,
       certFingerprint: this.fingerprint,
       clients: [...this.clients].filter((c) => c.authed).length
@@ -173,8 +164,15 @@ export class CompanionServer {
     if (!existsSync(join(this.deps.staticDir, 'index.html'))) {
       throw new Error(`renderer bundle not found (${this.deps.staticDir}) — run a build first`)
     }
-    const lanAddr = detectLanAddress()
-    if (!lanAddr) throw new Error('no private LAN interface detected')
+    const lan = await detectLan({
+      ...this.deps.lan,
+      report: (reason, err) =>
+        reason === 'probe-failed'
+          ? reportError('companion', 'default-route probe failed, falling back to the first interface by name', err)
+          : reportError('companion', 'default-route address is not a usable LAN address, falling back to the first interface by name')
+    })
+    if (!lan) throw new Error('no private LAN interface detected')
+    const lanAddr = lan.address
     const { attrs, options } = buildCertRequest(lanAddr)
     const { key, cert } = await loadOrCreateCert(
       join(this.deps.stateDir, 'companion-cert.json'),
@@ -218,6 +216,7 @@ export class CompanionServer {
     this.server = server
     this.wss = wss
     this.url = `https://${lanAddr}:${port}`
+    this.lanInterface = lan.iface
     this.pairingToken = randomBytes(32).toString('base64url')
     this.auth.arm(this.pairingToken)
     this.hbTimer = setInterval(() => this.heartbeat(), COMPANION_HEARTBEAT_MS)
@@ -246,6 +245,7 @@ export class CompanionServer {
     this.server = null
     this.wss = null
     this.url = null
+    this.lanInterface = null
     this.pairingToken = null
     // Not a secret, but a stopped server serves no certificate: reporting one
     // would let the dialog build a QR for a host that is not listening.

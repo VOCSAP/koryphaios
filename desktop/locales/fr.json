@@ -1647,6 +1647,7 @@
   "companion.start": "Démarrer l'accès mobile",
   "companion.stop": "Arrêter",
   "companion.scanHint": "Scanne ce QR code avec l'appareil photo du téléphone (même réseau Wi-Fi).",
+  "companion.interface": "Servi sur l'interface réseau « {iface} ». Si le téléphone n'atteint pas l'adresse ci-dessus, il n'est pas sur ce réseau.",
   "companion.certWarn": "Le navigateur affichera un avertissement de certificat à la première visite (certificat auto-signé local) : accepte-le, il est généré par cette app.",
   "companion.paired": "Appareil connecté ({count} client(s)). Le QR a été consommé — redémarre l'accès pour appairer un autre appareil.",
   "companion.devices": "Appareils appairés",

@@ -1,0 +1,113 @@
+// Which LAN address the companion server binds to and pins in its certificate.
+// No electron import, so bun can collect it. The OS routing table decides: a UDP
+// socket connected toward a reserved address reports the source address the OS
+// would use, without sending a packet.
+
+import { createSocket } from 'node:dgram'
+import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os'
+import { isPrivateAddress } from '../shared/companion'
+
+/** RFC 5737 TEST-NET-1: never routed, so no host can answer. */
+export const ROUTE_PROBE_TARGET = '192.0.2.1'
+const ROUTE_PROBE_PORT = 9
+const ROUTE_PROBE_TIMEOUT_MS = 2000
+
+export interface ProbeSocket {
+  on(event: 'error', listener: (err: Error) => void): unknown
+  connect(port: number, address: string, callback: () => void): void
+  address(): { address: string }
+  close(): void
+}
+
+export interface ProbeDeps {
+  createSocket?: () => ProbeSocket
+  timeoutMs?: number
+}
+
+export interface LanChoice {
+  address: string
+  iface: string
+  /** False when the address came from the deterministic fallback. */
+  viaRoute: boolean
+}
+
+export type LanFallbackReason = 'probe-failed' | 'probe-unusable'
+
+export interface LanDeps {
+  report: (reason: LanFallbackReason, err?: unknown) => void
+  probe?: () => Promise<string>
+  interfaces?: () => NodeJS.Dict<NetworkInterfaceInfo[]>
+}
+
+/** Rejects on a socket error, a synchronous throw or the timeout; always closes the socket. */
+export function probeDefaultRouteAddress(deps: ProbeDeps = {}): Promise<string> {
+  const timeoutMs = deps.timeoutMs ?? ROUTE_PROBE_TIMEOUT_MS
+  return new Promise<string>((resolve, reject) => {
+    const socket = (deps.createSocket ?? (() => createSocket('udp4')))()
+    let settled = false
+    const settle = (finish: () => void): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      socket.close()
+      finish()
+    }
+    const timer = setTimeout(
+      () => settle(() => reject(new Error(`default-route probe timed out after ${timeoutMs} ms`))),
+      timeoutMs
+    )
+    socket.on('error', (err) => settle(() => reject(err)))
+    try {
+      socket.connect(ROUTE_PROBE_PORT, ROUTE_PROBE_TARGET, () => {
+        try {
+          const { address } = socket.address()
+          settle(() => resolve(address))
+        } catch (err) {
+          settle(() => reject(err))
+        }
+      })
+    } catch (err) {
+      settle(() => reject(err))
+    }
+  })
+}
+
+const compare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
+
+/**
+ * The route address wins when a non-internal private IPv4 carries it. Otherwise
+ * the first candidate by interface name then address: arbitrary, but it never
+ * depends on the enumeration order.
+ */
+export function pickLanChoice(
+  nets: NodeJS.Dict<NetworkInterfaceInfo[]>,
+  routeAddr: string | null
+): LanChoice | null {
+  const candidates: Array<{ iface: string; address: string }> = []
+  for (const [iface, entries] of Object.entries(nets)) {
+    for (const net of entries ?? []) {
+      if (net.family === 'IPv4' && !net.internal && isPrivateAddress(net.address)) {
+        candidates.push({ iface, address: net.address })
+      }
+    }
+  }
+  candidates.sort((a, b) => compare(a.iface, b.iface) || compare(a.address, b.address))
+  const viaRoute = routeAddr === null ? undefined : candidates.find((c) => c.address === routeAddr)
+  if (viaRoute) return { ...viaRoute, viaRoute: true }
+  const first = candidates[0]
+  return first ? { ...first, viaRoute: false } : null
+}
+
+export async function detectLan(deps: LanDeps): Promise<LanChoice | null> {
+  let routeAddr: string | null = null
+  try {
+    routeAddr = await (deps.probe ?? probeDefaultRouteAddress)()
+  } catch (err) {
+    deps.report('probe-failed', err)
+  }
+  const choice = pickLanChoice((deps.interfaces ?? networkInterfaces)(), routeAddr)
+  if (routeAddr !== null && choice && !choice.viaRoute) {
+    deps.report('probe-unusable')
+  }
+  return choice
+}

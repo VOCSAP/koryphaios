@@ -126,6 +126,9 @@ export function CompanionDialog(): React.JSX.Element {
                   beyond our own URL+token goes through it. */}
               <div className="companion-qr" dangerouslySetInnerHTML={{ __html: qrSvg(pairUrl) }} />
               <code className="companion-url">{pairUrl}</code>
+              {info.lanInterface && (
+                <p className="companion-hint">{t('companion.interface', { iface: info.lanInterface })}</p>
+              )}
               <p className="companion-hint companion-warn">{t('companion.certWarn')}</p>
             </>
           )}

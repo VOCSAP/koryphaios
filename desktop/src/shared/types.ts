@@ -2622,6 +2622,8 @@ export interface CompanionInfo {
   running: boolean
   /** https URL of the served UI (no token — the QR appends `#t=`). */
   url: string | null
+  /** Name of the network interface the server is bound to; null when stopped. */
+  lanInterface: string | null
   /** Pairing token to embed in the QR; null once consumed or stopped. */
   pairingToken: string | null
   /**
