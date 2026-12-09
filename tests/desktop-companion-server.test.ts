@@ -1,9 +1,15 @@
 // CompanionServer.start(): the address it binds comes from detectLan.
 
 import { test, expect, mock, beforeAll, afterAll, beforeEach } from 'bun:test'
+import { createHash, X509Certificate } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { request as httpsRequest } from 'node:https'
+import { connect as tlsConnect } from 'node:tls'
 import { tmpdir, type NetworkInterfaceInfo } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { generate as generateCert } from 'selfsigned'
+import WebSocket from 'ws'
 import { reachedWithin } from './_bounded-await'
 
 // bun freezes a mocked specifier's export list for the whole process: this
@@ -14,6 +20,8 @@ mock.module('electron', () => ({
 
 const { CompanionServer } = await import('../desktop/src/main/companion-server.ts')
 const { onDeckError } = await import('../desktop/src/main/log.ts')
+const { broadcast, regHandle } = await import('../desktop/src/main/api-registry.ts')
+const { parseCompanionQrV2Json } = await import('../desktop/src/shared/companion-pairing.ts')
 
 const nic = (address: string): NetworkInterfaceInfo =>
   ({
@@ -112,3 +120,426 @@ test('start() refuses to start when no interface qualifies and leaves no interfa
   expect(server.info.running).toBe(false)
   expect(server.info.lanInterface).toBeNull()
 })
+
+// ----- the device-key listener: who is served, and what a revoked session still gets -----
+
+const KEY_A = 'a'.repeat(64)
+const KEY_B = 'b'.repeat(64)
+const idOf = (key: string) => ({ clientKeyFingerprint: key, addr: '127.0.0.1' })
+
+// bun's server socket carries no peer certificate: the test chooses the identity
+// the next request or upgrade is read as. The real read is proved in a node child below.
+let who: ReturnType<typeof idOf> | null = null
+let minted = 0
+let journal: string[] = []
+
+interface Started {
+  server: InstanceType<typeof CompanionServer>
+  info: Awaited<ReturnType<InstanceType<typeof CompanionServer>['start']>>
+  wsUrl: string
+}
+
+async function withServer<T>(fn: (s: Started) => Promise<T>, extra: { httpTimeoutMs?: number } = {}): Promise<T> {
+  journal = []
+  const server = new CompanionServer({
+    staticDir: join(root, 'static'),
+    stateDir: join(root, 'state'),
+    journal: (m) => journal.push(m),
+    onStatus: () => undefined,
+    lan: { probe: async () => '127.0.0.1', interfaces: loopbackOnly },
+    identityOf: () => who,
+    mintCredential: () => `credential-${++minted}-0123456789`,
+    ...extra
+  })
+  const info = await reachedWithin(server.start(), 'start()')
+  try {
+    return await fn({ server, info, wsUrl: `${info.url!.replace('https', 'wss')}/ws` })
+  } finally {
+    who = null
+    await reachedWithin(server.stop(true), 'stop()')
+  }
+}
+
+/** Admits `key` through the machine, as the operator's local confirmation would, and returns its credential. */
+function admitKey(server: InstanceType<typeof CompanionServer>, token: string, key: string): string {
+  const proposal = server.auth.proposeCandidate(token, idOf(key))
+  if (!proposal.ok) throw new Error(`proposal refused: ${proposal.reason}`)
+  expect(server.auth.confirm(proposal.ref)).toEqual({ ok: true })
+  const status = server.auth.status(proposal.ref, idOf(key))
+  if (status.state !== 'admitted') throw new Error(`not admitted: ${status.state}`)
+  return status.credential
+}
+
+interface Session {
+  ws: WebSocket
+  frames: Array<Record<string, unknown>>
+  closed: Promise<number>
+  send: (frame: unknown) => void
+}
+
+function connect(wsUrl: string, key: string | null): Promise<Session> {
+  who = key ? idOf(key) : null
+  const ws = new WebSocket(wsUrl, { rejectUnauthorized: false })
+  const frames: Session['frames'] = []
+  ws.on('message', (data) => frames.push(JSON.parse(String(data))))
+  ws.on('error', () => undefined)
+  const closed = new Promise<number>((resolve) => ws.on('close', (code) => resolve(code)))
+  return reachedWithin(
+    new Promise<Session>((resolve, reject) => {
+      ws.once('open', () => resolve({ ws, frames, closed, send: (frame) => ws.send(JSON.stringify(frame)) }))
+      ws.once('close', () => reject(new Error('closed before open')))
+    }),
+    'websocket open',
+    1500
+  )
+}
+
+async function until(cond: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 1500
+  while (!cond()) {
+    if (Date.now() > deadline) throw new Error(`${what}: not reached within 1500 ms`)
+    await Bun.sleep(5)
+  }
+}
+
+async function resumedSession(s: Started, key: string, credential: string): Promise<Session> {
+  const session = await connect(s.wsUrl, key)
+  session.send({ t: 'hello', cred: credential })
+  await until(() => session.frames.some((f) => f.t === 'welcome'), 'welcome')
+  return session
+}
+
+let counted = 0
+regHandle('test:companion-count', () => {
+  counted += 1
+  return 'counted'
+})
+
+function httpsCall(url: string, method: string, path: string, body?: unknown): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }> {
+  return reachedWithin(
+    new Promise((resolve, reject) => {
+      const req = httpsRequest(`${url}${path}`, { method, rejectUnauthorized: false, agent: false }, (res) => {
+        let text = ''
+        res.on('data', (c) => (text += c))
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: text }))
+      })
+      req.on('error', reject)
+      req.end(body === undefined ? undefined : JSON.stringify(body))
+    }),
+    `${method} ${path}`,
+    1500
+  )
+}
+
+test('a socket from a key that is not admitted never opens, nor one without a readable certificate', async () => {
+  await withServer(async (s) => {
+    await expect(connect(s.wsUrl, KEY_A)).rejects.toThrow('closed before open')
+    await expect(connect(s.wsUrl, null)).rejects.toThrow('closed before open')
+    expect(s.info.clients).toBe(0)
+  })
+})
+
+test('a hello carrying the pairing token pairs nothing; the credential of the admitted key resumes', async () => {
+  await withServer(async (s) => {
+    const credential = admitKey(s.server, s.info.pairingToken!, KEY_A)
+    const withToken = await connect(s.wsUrl, KEY_A)
+    withToken.send({ t: 'hello', token: s.info.pairingToken })
+    expect(await reachedWithin(withToken.closed, 'close', 1500)).toBe(4401)
+    const wrong = await connect(s.wsUrl, KEY_A)
+    wrong.send({ t: 'hello', cred: 'credential-0-wrongwrongwrong' })
+    expect(await reachedWithin(wrong.closed, 'close', 1500)).toBe(4401)
+    const ok = await resumedSession(s, KEY_A, credential)
+    expect(ok.frames.find((f) => f.t === 'welcome')).toEqual({ t: 'welcome', cred: '' })
+    expect(s.server.info.clients).toBe(1)
+  })
+})
+
+test('a resumed remote client is refused the candidate list and the local decisions', async () => {
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    for (const [id, ch] of [[1, 'companion:candidates'], [2, 'companion:confirm'], [3, 'companion:reject']] as const) {
+      session.send({ t: 'req', id, ch, args: [] })
+      await until(() => session.frames.some((f) => f.t === 'res' && f.id === id), ch)
+      expect(session.frames.find((f) => f.t === 'res' && f.id === id)).toEqual({ t: 'res', id, ok: false, error: 'remote-blocked' })
+    }
+  })
+})
+
+test('once the admission ends, a broadcast event and a late async result are not sent and the socket closes', async () => {
+  let release!: (v: string) => void
+  const gate = new Promise<string>((resolve) => (release = resolve))
+  regHandle('test:companion-slow', () => gate)
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    session.send({ t: 'req', id: 1, ch: 'companion:candidates', args: [] })
+    session.send({ t: 'req', id: 7, ch: 'test:companion-slow', args: [] })
+    await until(() => session.frames.some((f) => f.t === 'res' && f.id === 1), 'ordered round trip')
+    s.server.auth.revoke(KEY_A)
+    broadcast('sessions:changed', { n: 1 })
+    release('late')
+    expect(await reachedWithin(session.closed, 'close', 1500)).toBe(4403)
+    expect(session.frames.filter((f) => f.t === 'ev' || (f.t === 'res' && f.id === 7))).toEqual([])
+  })
+})
+
+test('a heartbeat sends a live session its ping and hb, and a revoked one no frame at all', async () => {
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    let pings = 0
+    session.ws.on('ping', () => (pings += 1))
+    const beat = () => (s.server as unknown as { heartbeat(): void }).heartbeat()
+    beat()
+    await until(() => pings === 1 && session.frames.some((f) => f.t === 'hb'), 'ping and hb of a live session')
+    s.server.auth.revoke(KEY_A)
+    beat()
+    expect(await reachedWithin(session.closed, 'close', 1500)).toBe(4403)
+    expect(pings, 'the revoked session is not even pinged').toBe(1)
+    expect(session.frames.filter((f) => f.t === 'hb')).toHaveLength(1)
+  })
+})
+
+test('a POST body or a header block that never ends is cut within the HTTP timeout, and the cut is traced', async () => {
+  await withServer(async (s) => {
+    who = idOf(KEY_B)
+    const port = Number(new URL(s.info.url!).port)
+    for (const partial of [
+      'POST /companion/v2/propose HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nhello',
+      'POST /companion/v2/propose HTTP/1.1\r\nHost: x\r\n'
+    ]) {
+      const socket = tlsConnect({ host: '127.0.0.1', port, rejectUnauthorized: false }, () => socket.write(partial))
+      socket.on('error', () => undefined)
+      socket.resume()
+      await reachedWithin(new Promise<void>((resolve) => socket.on('close', () => resolve())), 'the request being cut', 3000)
+    }
+    expect(events.some((e) => e.scope === 'companion' && e.text.includes('enrolment request failed'))).toBe(true)
+  }, { httpTimeoutMs: 300 })
+})
+
+test('an oversized body is a 413 the client reads, an invalid one a 400', async () => {
+  await withServer(async (s) => {
+    who = idOf(KEY_B)
+    const big = await httpsCall(s.info.url!, 'POST', '/companion/v2/propose', { token: 'x'.repeat(8192) })
+    expect(big.status).toBe(413)
+    const bad = await httpsCall(s.info.url!, 'POST', '/companion/v2/propose', '{')
+    expect(bad.status).toBe(400)
+  })
+})
+
+test('the frame after a revoke is not dispatched and closes the socket', async () => {
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    const before = counted
+    s.server.auth.revoke(KEY_A)
+    session.send({ t: 'req', id: 1, ch: 'test:companion-count', args: [] })
+    expect(await reachedWithin(session.closed, 'close', 1500)).toBe(4403)
+    expect(counted).toBe(before)
+  })
+})
+
+test('a new admission of the same key does not bring the old session back to life', async () => {
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    const before = counted
+    const token2 = 'N'.repeat(43)
+    s.server.auth.arm(token2)
+    admitKey(s.server, token2, KEY_A)
+    expect(s.server.auth.isCurrentlyAdmitted(idOf(KEY_A))).toBe(true)
+    session.send({ t: 'req', id: 1, ch: 'test:companion-count', args: [] })
+    expect(await reachedWithin(session.closed, 'close', 1500)).toBe(4403)
+    expect(counted).toBe(before)
+  })
+})
+
+test('a heartbeat does not bring the old session back to life when the same key is admitted again', async () => {
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    let pings = 0
+    session.ws.on('ping', () => (pings += 1))
+    const token2 = 'N'.repeat(43)
+    s.server.auth.arm(token2)
+    admitKey(s.server, token2, KEY_A)
+    expect(s.server.auth.isCurrentlyAdmitted(idOf(KEY_A))).toBe(true)
+    ;(s.server as unknown as { heartbeat(): void }).heartbeat()
+    expect(await reachedWithin(session.closed, 'close', 1500)).toBe(4403)
+    expect(pings, 'the old session is not pinged although its key is admitted again').toBe(0)
+    expect(session.frames.filter((f) => f.t === 'hb')).toEqual([])
+  })
+})
+
+test('revoking one device, or all of them, closes its sockets and empties the list', async () => {
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    const [device] = s.server.listDevices()
+    expect(device).toMatchObject({ addr: '127.0.0.1' })
+    expect(s.server.revokeDevice('nope')).toBe(false)
+    expect(s.server.revokeDevice(device!.id)).toBe(true)
+    expect(await reachedWithin(session.closed, 'close', 1500)).toBe(4403)
+    expect(s.server.listDevices()).toEqual([])
+  })
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    expect(s.server.revokeAllDevices()).toBe(1)
+    expect(await reachedWithin(session.closed, 'close', 1500)).toBe(4403)
+    expect(s.server.revokeAllDevices()).toBe(0)
+  })
+})
+
+test('the QR names this Deck, this arming, this address and this certificate until the token is consumed', async () => {
+  let deckId = ''
+  await withServer(async (s) => {
+    const parsed = parseCompanionQrV2Json(s.info.qr!)
+    if (!parsed.ok) throw new Error(`QR refused: ${parsed.reason}`)
+    expect(s.info.qr!.includes('\\')).toBe(false)
+    expect(parsed.qr.token).toBe(s.info.pairingToken!)
+    expect(parsed.qr.armEpoch).toBe(s.server.auth.currentEpoch!)
+    expect(parsed.qr.endpoints).toEqual([{ origin: s.info.url!, serverCertFingerprint: s.info.certFingerprint }])
+    deckId = parsed.qr.deckId
+    admitKey(s.server, s.info.pairingToken!, KEY_A)
+    expect(s.server.info.qr).toBeNull()
+    expect(s.server.info.pairingToken).toBeNull()
+  })
+  const server = serverWith({ probe: async () => '127.0.0.1', interfaces: loopbackOnly })
+  const qrOfNextStart = async () => {
+    const info = await reachedWithin(server.start(), 'start()')
+    const parsed = parseCompanionQrV2Json(info.qr!)
+    if (!parsed.ok) throw new Error(`QR refused: ${parsed.reason}`)
+    return parsed.qr
+  }
+  try {
+    const first = await qrOfNextStart()
+    const second = await qrOfNextStart()
+    expect(second.deckId, 'one Deck keeps its identity across a companion restart').toBe(first.deckId)
+    expect(second.token).not.toBe(first.token)
+    expect(second.armEpoch).not.toBe(first.armEpoch)
+    expect(first.deckId, 'another Deck instance is another deckId').not.toBe(deckId)
+  } finally {
+    await reachedWithin(server.stop(true), 'stop()')
+  }
+})
+
+test('a stopped server publishes no QR', async () => {
+  const server = serverWith({ probe: async () => '127.0.0.1', interfaces: loopbackOnly })
+  expect(server.info.qr).toBeNull()
+  await reachedWithin(server.start(), 'start()')
+  expect(server.info.qr).not.toBeNull()
+  await reachedWithin(server.stop(true), 'stop()')
+  expect(server.info.qr).toBeNull()
+})
+
+test('the credential reaches neither the status, the device list nor the journal', async () => {
+  await withServer(async (s) => {
+    const credential = admitKey(s.server, s.info.pairingToken!, KEY_A)
+    const session = await resumedSession(s, KEY_A, credential)
+    session.ws.close()
+    await reachedWithin(session.closed, 'close', 1500)
+    expect(JSON.stringify([s.server.info, s.server.listDevices(), journal])).not.toContain(credential)
+  })
+})
+
+test('over the real listener, a browser reads the explainer, an admitted key the bundle, and a candidate key enrols', async () => {
+  await withServer(async (s) => {
+    who = null
+    const browser = await httpsCall(s.info.url!, 'GET', '/')
+    expect(browser.body).toContain('Parastatès')
+    expect(browser.headers['cache-control']).toBe('no-store')
+
+    who = idOf(KEY_B)
+    const proposed = await httpsCall(s.info.url!, 'POST', '/companion/v2/propose', { token: s.info.pairingToken })
+    expect(proposed.status).toBe(200)
+    expect(s.server.auth.pendingCandidates().map((c) => c.ref.clientKeyFingerprint)).toEqual([KEY_B])
+    expect((await httpsCall(s.info.url!, 'GET', '/')).body, 'a candidate is not an admitted key').toContain('Parastatès')
+
+    const ref = JSON.parse(proposed.body).ref
+    expect(s.server.auth.confirm(ref)).toEqual({ ok: true })
+    const status = await httpsCall(s.info.url!, 'POST', '/companion/v2/status', { ref })
+    expect(JSON.parse(status.body).credential).toMatch(/^credential-/)
+    expect(status.headers['cache-control']).toBe('no-store')
+    const bundle = await httpsCall(s.info.url!, 'GET', '/')
+    expect(bundle.body).toBe('<!doctype html>')
+  })
+})
+
+// A real handshake needs node: bun's server socket has no getPeerCertificate.
+const nodeBin = Bun.which('node')
+
+test.skipIf(!nodeBin)('a node listener reads the device key from a real mTLS handshake, and a resumed session still presents it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'companion-mtls-'))
+  try {
+    const device = await generateCert([{ name: 'commonName', value: 'device' }], { keySize: 2048, algorithm: 'sha256' })
+    const host = await generateCert([{ name: 'commonName', value: 'host' }], { keySize: 2048, algorithm: 'sha256' })
+    writeFileSync(join(dir, 'client.key'), device.private)
+    writeFileSync(join(dir, 'client.crt'), device.cert)
+    writeFileSync(join(dir, 'server.key'), host.private)
+    writeFileSync(join(dir, 'server.crt'), host.cert)
+    writeFileSync(join(dir, 'child.mjs'), NODE_CHILD)
+    const spki = new X509Certificate(device.cert).publicKey.export({ type: 'spki', format: 'der' })
+    const expected = createHash('sha256').update(spki).digest('hex')
+    const tlsModule = pathToFileURL(join(import.meta.dir, '..', 'desktop', 'src', 'main', 'companion-tls.ts')).href
+    const run = Bun.spawnSync([nodeBin!, join(dir, 'child.mjs'), dir, tlsModule], { stdout: 'pipe', stderr: 'pipe' })
+    expect(run.exitCode, run.stderr.toString()).toBe(0)
+    const out = JSON.parse(run.stdout.toString())
+    expect(out.withCert.identity).toEqual({ clientKeyFingerprint: expected, addr: '127.0.0.1' })
+    expect(out.withoutCert.identity).toBeNull()
+    expect(out.first.identity.clientKeyFingerprint).toBe(expected)
+    expect(out.second.reused, 'the second request resumed the first TLS session').toBe(true)
+    expect(out.second.identity.clientKeyFingerprint, 'a resumed session still presents the key: the live check decides').toBe(expected)
+    expect(out.errors).toEqual([])
+    expect(out.slowClosedMs, 'node cut a body that never ends within the injected timeout (-1: still open after 3 s)').toBeGreaterThan(0)
+    expect(out.slowClosedMs).toBeLessThan(3000)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+const NODE_CHILD = `
+import https from 'node:https'
+import tls from 'node:tls'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+const [dir, tlsModule] = process.argv.slice(2)
+const { companionTlsOptions, identityFromSocket } = await import(tlsModule)
+const read = (f) => readFileSync(join(dir, f), 'utf8')
+const errors = []
+const server = https.createServer(companionTlsOptions(read('server.key'), read('server.crt'), 300), (req, res) => {
+  if (req.url === '/slow') {
+    req.on('data', () => {})
+    req.on('error', () => {})
+    return
+  }
+  const identity = identityFromSocket(req.socket, (e) => errors.push(String(e)))
+  res.end(JSON.stringify({ identity, reused: req.socket.isSessionReused() }))
+})
+await new Promise((ok) => server.listen(0, '127.0.0.1', ok))
+const port = server.address().port
+const get = (extra) => new Promise((ok) => {
+  const q = https.get({ host: '127.0.0.1', port, path: '/', rejectUnauthorized: false, ...extra }, (res) => {
+    let b = ''
+    res.on('data', (c) => (b += c))
+    res.on('end', () => ok(JSON.parse(b)))
+  })
+  q.on('error', (e) => ok({ error: String(e.code || e) }))
+})
+const mine = { key: read('client.key'), cert: read('client.crt') }
+const agent = new https.Agent({ keepAlive: false, maxCachedSessions: 4, ...mine })
+const slowClosedMs = await new Promise((ok) => {
+  const t0 = Date.now()
+  const s = tls.connect({ host: '127.0.0.1', port, rejectUnauthorized: false }, () => {
+    s.write('POST /slow HTTP/1.1\\r\\nHost: x\\r\\nContent-Length: 100\\r\\n\\r\\nhello')
+  })
+  s.on('error', () => {})
+  s.resume()
+  s.on('close', () => ok(Date.now() - t0))
+  setTimeout(() => ok(-1), 3000)
+})
+const out = {
+  slowClosedMs,
+  withCert: await get({ ...mine, agent: false }),
+  withoutCert: await get({ agent: false }),
+  first: await get({ agent }),
+  second: await get({ agent }),
+  errors
+}
+console.log(JSON.stringify(out))
+server.close()
+process.exit(0)
+`

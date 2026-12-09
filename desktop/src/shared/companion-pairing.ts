@@ -126,6 +126,18 @@ export function parseCompanionQrV2Json(text: string): CompanionQrParse {
   return parsed
 }
 
+/**
+ * The text a QR carries. It must survive its own parser, so a value the parser
+ * would refuse (a backslash-needing character, a repeated key, an oversized
+ * code) throws here instead of printing a code no phone can read.
+ */
+export function buildCompanionQrV2(qr: CompanionQrV2): string {
+  const text = JSON.stringify(qr)
+  const parsed = parseCompanionQrV2Json(text)
+  if (!parsed.ok) throw new RangeError(`companion QR refused by its own parser: ${parsed.reason}`)
+  return text
+}
+
 export interface CompanionDeckDescriptor {
   deckId: string
   armEpoch: string
@@ -278,8 +290,19 @@ interface Candidate {
 interface Admission {
   credential: string
   candidateId: string
+  addr: string
+  admittedAtEpochMs: number
+  lastSeenAtEpochMs: number
   failures: number
   lockedUntil: number
+}
+
+/** Non-secret view of one admission: no credential and no key, safe for the operator UI. */
+export interface CompanionAdmissionView {
+  id: string
+  addr: string
+  pairedAt: number
+  lastSeenAt: number
 }
 
 interface FailureRecord {
@@ -316,6 +339,10 @@ export class CompanionPairingAuth {
 
   get currentEpoch(): string | null {
     return this.epoch
+  }
+
+  get tokenArmed(): boolean {
+    return this.token !== null
   }
 
   /**
@@ -388,9 +415,13 @@ export class CompanionPairingAuth {
     if (!TOKEN_PATTERN.test(credential)) return { ok: false, reason: 'bad-credential' }
     this.token = null
     this.candidates = new Map()
+    const admittedAt = this.deps.nowEpochMs()
     this.admitted.set(found.key, {
       credential,
       candidateId: found.id,
+      addr: found.addr,
+      admittedAtEpochMs: admittedAt,
+      lastSeenAtEpochMs: admittedAt,
       failures: 0,
       lockedUntil: 0
     })
@@ -434,6 +465,8 @@ export class CompanionPairingAuth {
       return { ok: false, reason: 'bad-credential' }
     }
     admission.failures = 0
+    admission.addr = identity.addr
+    admission.lastSeenAtEpochMs = now
     return {
       ok: true,
       admission: Object.freeze({
@@ -473,6 +506,28 @@ export class CompanionPairingAuth {
       }
     }
     return removed
+  }
+
+  listAdmissions(): CompanionAdmissionView[] {
+    return [...this.admitted.values()]
+      .sort((a, b) => b.admittedAtEpochMs - a.admittedAtEpochMs)
+      .map((a) => ({ id: a.candidateId, addr: a.addr, pairedAt: a.admittedAtEpochMs, lastSeenAt: a.lastSeenAtEpochMs }))
+  }
+
+  revokeById(id: string): string | null {
+    for (const [key, admission] of this.admitted) {
+      if (admission.candidateId === id) {
+        this.admitted.delete(key)
+        return key
+      }
+    }
+    return null
+  }
+
+  revokeAllAdmissions(): string[] {
+    const keys = [...this.admitted.keys()]
+    this.admitted = new Map()
+    return keys
   }
 
   private matchCandidate(t: CompanionCandidateRef): Candidate | ConfirmRefusal {

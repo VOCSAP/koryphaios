@@ -3,11 +3,10 @@
 // builds the SAME window.api surface over the companion WebSocket, generated
 // from the shared manifest so it can never drift from the preload.
 //
-// Lifecycle (EXPLORATION §5.5, ephemeral session): the pairing token arrives
-// in the URL fragment (#t=…, never sent to the server by HTTP), is exchanged
-// once for a per-run credential kept in sessionStorage for reconnects, and
-// the host closing means a terminal "host disconnected" state — the operator
-// re-scans a fresh QR after relaunching the desktop app.
+// Lifecycle (EXPLORATION §5.5, ephemeral session): the paired app seeds the
+// per-run credential in sessionStorage before loading the page, the hello
+// presents it, and the host closing means a terminal "host disconnected" state
+// — the operator re-scans a fresh QR after relaunching the desktop app.
 
 import {
   COMPANION_CLIENT_TIMEOUT_MS,
@@ -79,18 +78,16 @@ function emitRefresh(): void {
 let deepLinkApproval: string | null = null
 
 /**
- * Takes the pairing token and the `#a=` approval out of the address bar and
- * returns the token. Cleared before any connection attempt, so a failed one
- * leaves neither in the address bar nor in the browser history.
+ * Takes the `#a=` approval out of the address bar. Cleared before any
+ * connection attempt, so a failed one leaves nothing in the address bar nor in
+ * the browser history. A `#t=` token is dropped too: it pairs nothing.
  */
-export function captureUrlFragment(): string | null {
+export function captureUrlFragment(): void {
   const hash = window.location.hash
-  const token = /[#&]t=([A-Za-z0-9_-]+)/.exec(hash)?.[1] ?? null
   deepLinkApproval = parseDeepLinkApproval(hash)
-  if (token || /[#&]a=/.test(hash)) {
+  if (/[#&][ta]=/.test(hash)) {
     history.replaceState(null, '', window.location.pathname + window.location.search)
   }
-  return token
 }
 
 /** The `#a=` approval this page was opened on, handed out once. */
@@ -100,7 +97,7 @@ export function takeDeepLinkApproval(): string | null {
   return id
 }
 
-function openSocket(auth: { token?: string; cred?: string }): Promise<void> {
+function openSocket(auth: { cred: string }): Promise<void> {
   return new Promise((resolve, reject) => {
     const url = `wss://${window.location.host}/ws`
     const sock = new WebSocket(url)
@@ -257,18 +254,18 @@ function buildApi(): DeckApi {
 }
 
 /**
- * Connect and install window.api. Resolves once paired/resumed; rejects when
- * no pairing token nor stored credential can open the bridge.
+ * Connect and install window.api. Resolves once resumed; rejects when no
+ * stored credential can open the bridge.
  */
 export async function connectRemoteApi(): Promise<void> {
-  const token = captureUrlFragment()
+  captureUrlFragment()
   const cred = sessionStorage.getItem(CRED_KEY)
-  if (!token && !cred) throw new Error('no-pairing-token')
+  if (!cred) throw new Error('no-credential')
   try {
-    await openSocket(token ? { token } : { cred: cred ?? undefined })
+    await openSocket({ cred })
   } catch (e) {
-    // A stale hash token (already consumed) with no cred is a dead end: the
-    // operator must re-scan. Surface a distinct error for the boot screen.
+    // A dead credential is a dead end: the operator must re-scan. Surface a
+    // distinct error for the boot screen.
     throw e instanceof Error ? e : new Error(String(e))
   }
   window.api = buildApi()

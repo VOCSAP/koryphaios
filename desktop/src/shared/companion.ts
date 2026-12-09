@@ -4,7 +4,7 @@
 // channel uniqueness and the remote-security tables (EXPLORATION-mobile-lan
 // §5.4: sensitivity is DECLARED, never detected at runtime).
 
-import type { CompanionDevice, DeckApi } from './types'
+import type { DeckApi } from './types'
 
 export type CompanionMethodKind = 'invoke' | 'send' | 'event'
 
@@ -207,6 +207,9 @@ export const COMPANION_MANIFEST = {
   companionDevices: { kind: 'invoke', channel: 'companion:devices' },
   companionRevoke: { kind: 'invoke', channel: 'companion:revoke' },
   companionRevokeAll: { kind: 'invoke', channel: 'companion:revoke-all' },
+  companionCandidates: { kind: 'invoke', channel: 'companion:candidates' },
+  companionConfirm: { kind: 'invoke', channel: 'companion:confirm' },
+  companionReject: { kind: 'invoke', channel: 'companion:reject' },
 
   // sandbox mode (PLAN-SANDBOX SBX2–SBX5, M2/M3)
   serveStatus: { kind: 'invoke', channel: 'serve:status' },
@@ -298,7 +301,7 @@ export type CompanionMethodName = keyof typeof COMPANION_MANIFEST
  * not the whole answer -- REMOTE_BLOCKED_CHANNELS unions it with every tier>=3
  * channel, so a new trust-changing channel is blocked the moment it's tiered 3.
  */
-const EXPLICIT_REMOTE_BLOCKED_CHANNELS: readonly string[] = [
+export const EXPLICIT_REMOTE_BLOCKED_CHANNELS: readonly string[] = [
   'sessions:set-locked',
   'notify:sound-ready',
   'dialog:pickDirectory',
@@ -334,6 +337,11 @@ const EXPLICIT_REMOTE_BLOCKED_CHANNELS: readonly string[] = [
   'companion:devices',
   'companion:revoke',
   'companion:revoke-all',
+  // Confirming a candidate key IS the trust decision of the pairing: a remote
+  // client must never read the candidates or confirm its own key.
+  'companion:candidates',
+  'companion:confirm',
+  'companion:reject',
   // Sandbox trust flips, container lifecycle and the login terminal are
   // host-presence actions (the OAuth URL opens on the PC's browser anyway).
   'sandbox:patch-settings',
@@ -638,7 +646,10 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   'companion:stop': 3,
   'companion:devices': 3,
   'companion:revoke': 3,
-  'companion:revoke-all': 3
+  'companion:revoke-all': 3,
+  'companion:candidates': 3,
+  'companion:confirm': 3,
+  'companion:reject': 3
 }
 
 /**
@@ -659,7 +670,7 @@ export const REMOTE_BLOCKED_CHANNELS: ReadonlySet<string> = new Set([
 
 /** Client → server frames. */
 export type CompanionClientFrame =
-  | { t: 'hello'; token?: string; cred?: string }
+  | { t: 'hello'; cred?: string }
   | { t: 'req'; id: number; ch: string; args: unknown[] }
   | { t: 'send'; ch: string; args: unknown[] }
   | { t: 'mode'; mode: 'full' | 'light' }
@@ -684,11 +695,7 @@ export function parseClientFrame(raw: unknown): CompanionClientFrame | null {
   const f = obj as Record<string, unknown>
   switch (f.t) {
     case 'hello':
-      return {
-        t: 'hello',
-        token: typeof f.token === 'string' ? f.token : undefined,
-        cred: typeof f.cred === 'string' ? f.cred : undefined
-      }
+      return { t: 'hello', cred: typeof f.cred === 'string' ? f.cred : undefined }
     case 'req':
       if (typeof f.id !== 'number' || typeof f.ch !== 'string' || !Array.isArray(f.args)) {
         return null
@@ -745,10 +752,6 @@ export function parseDeepLinkApproval(hash: string): string | null {
 export const COMPANION_HEARTBEAT_MS = 5_000
 /** Client declares the host gone after this silence (hb, ev or res). */
 export const COMPANION_CLIENT_TIMEOUT_MS = 12_000
-/** Failed auth attempts per address before lockout. */
-export const COMPANION_LOCKOUT_THRESHOLD = 10
-/** Lockout duration once the threshold is hit. */
-export const COMPANION_LOCKOUT_MS = 10 * 60_000
 /** Cap on INBOUND (client -> server) WS frame size (card 45c1999e: ws
  * defaults to 100 MiB with no cap otherwise). Most client->server frames are
  * small RPC invocation args (ids/strings/config -- see CompanionClientFrame
@@ -776,8 +779,15 @@ export const LIGHT_MODE_BLOCKED_EVENTS: ReadonlySet<string> = new Set([
  * for -- blocking the read and leaving the push open would hand the host's
  * broker URL and token marker to the paired phone the moment the operator
  * ticks the checkbox on the PC.
+ * 'companion:changed' carries the pairing token and 'companion:device-connected'
+ * the address of another device: both stay on the Deck window.
  */
-export const REMOTE_BLOCKED_EVENTS: ReadonlySet<string> = new Set(['peersConfig:summary', 'serve:changed'])
+export const REMOTE_BLOCKED_EVENTS: ReadonlySet<string> = new Set([
+  'peersConfig:summary',
+  'serve:changed',
+  'companion:changed',
+  'companion:device-connected'
+])
 
 /**
  * The single decision for the two reasons an event frame is withheld, so the
@@ -819,131 +829,6 @@ export function isPrivateAddress(addr: string | undefined | null): boolean {
   if (o1 === 169 && o2 === 254) return true
   if (o1 === 100 && o2 >= 64 && o2 <= 127) return true
   return false
-}
-
-// ----- pairing / credential lifecycle (pure, injectable clock for tests) -----
-
-export interface CompanionAuthState {
-  /** One-shot pairing token (QR); consumed by the first successful hello. */
-  pairingToken: string | null
-  /** Per-run session credentials -> device metadata (reconnects + revoke). */
-  creds: Map<string, CompanionDevice>
-}
-
-export class CompanionAuth {
-  private state: CompanionAuthState = { pairingToken: null, creds: new Map() }
-  private failures = new Map<string, { count: number; lockedUntil: number }>()
-  private seq = 0
-
-  constructor(private readonly now: () => number = () => Date.now()) {}
-
-  /** Arm a new pairing token; invalidates the previous one AND all creds. */
-  arm(token: string): void {
-    this.state = { pairingToken: token, creds: new Map() }
-  }
-
-  /** Disarm everything (server stop). */
-  disarm(): void {
-    this.state = { pairingToken: null, creds: new Map() }
-  }
-
-  isLocked(addr: string): boolean {
-    const f = this.failures.get(addr)
-    return !!f && f.lockedUntil > this.now()
-  }
-
-  /** Count one failed attempt from `addr` toward the shared lockout
-   * threshold/window (COMPANION_LOCKOUT_THRESHOLD/_MS). Called by `hello`'s
-   * denied branch AND directly by callers for frames that never reach
-   * `hello` at all (e.g. unparsable ones) -- both must count against the
-   * same budget, or an attacker who only ever sends garbage never trips
-   * the lockout. */
-  recordFailure(addr: string): void {
-    const f = this.failures.get(addr) ?? { count: 0, lockedUntil: 0 }
-    f.count += 1
-    if (f.count >= COMPANION_LOCKOUT_THRESHOLD) {
-      f.lockedUntil = this.now() + COMPANION_LOCKOUT_MS
-      f.count = 0
-    }
-    this.failures.set(addr, f)
-  }
-
-  /**
-   * Validate a hello frame from `addr`. On pairing success the token is
-   * CONSUMED and a fresh credential (minted by the caller) is registered.
-   * Returns 'paired' | 'resumed' | 'denied'.
-   */
-  hello(
-    addr: string,
-    frame: { token?: string; cred?: string },
-    mintCred: () => string
-  ): { result: 'paired'; cred: string } | { result: 'resumed' } | { result: 'denied' } {
-    if (this.isLocked(addr)) return { result: 'denied' }
-    if (frame.cred && this.state.creds.has(frame.cred)) {
-      const dev = this.state.creds.get(frame.cred)!
-      dev.lastSeenAt = this.now()
-      dev.addr = addr
-      this.failures.delete(addr)
-      return { result: 'resumed' }
-    }
-    if (
-      frame.token &&
-      this.state.pairingToken &&
-      timingSafeEqualStr(frame.token, this.state.pairingToken)
-    ) {
-      this.state.pairingToken = null // single use
-      const cred = mintCred()
-      const t = this.now()
-      this.state.creds.set(cred, { id: `d${++this.seq}`, addr, pairedAt: t, lastSeenAt: t })
-      this.failures.delete(addr)
-      return { result: 'paired', cred }
-    }
-    this.recordFailure(addr)
-    return { result: 'denied' }
-  }
-
-  /** Snapshot of the currently-paired devices (non-secret), newest first. */
-  listDevices(): CompanionDevice[] {
-    return [...this.state.creds.values()].sort((a, b) => b.pairedAt - a.pairedAt)
-  }
-
-  /**
-   * Revoke one device by its (non-secret) id. Returns the revoked credential so
-   * the server can close that device's live socket, or null if unknown.
-   */
-  revoke(id: string): string | null {
-    for (const [cred, dev] of this.state.creds) {
-      if (dev.id === id) {
-        this.state.creds.delete(cred)
-        return cred
-      }
-    }
-    return null
-  }
-
-  /** Revoke every device; returns all revoked credentials. */
-  revokeAll(): string[] {
-    const creds = [...this.state.creds.keys()]
-    this.state.creds.clear()
-    return creds
-  }
-
-  /** Whether a pairing token is still waiting to be consumed. */
-  get pairingArmed(): boolean {
-    return this.state.pairingToken !== null
-  }
-
-  get credCount(): number {
-    return this.state.creds.size
-  }
-}
-
-/** Constant-time-ish string compare (both operands are short random tokens). */
-function timingSafeEqualStr(a: string, b: string): boolean {
-  if (a.length !== b.length) return false
-  let diff = 0
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
-  return diff === 0
 }
 
 // ----- shared status shape (main ⇄ renderer) -----

@@ -5,16 +5,30 @@
 // deps are installed, see the source-scan test near the bottom for why).
 
 import { test, expect } from 'bun:test'
+import { createHash, randomBytes, X509Certificate } from 'node:crypto'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import { generate as generateCert } from 'selfsigned'
 import { extractBracedBody } from './_braced-body'
+import { reachedWithin } from './_bounded-await'
+import { COMPANION_LOCAL_FAILURE_BOUND, createCompanionIpc } from '../desktop/src/main/companion-ipc.ts'
+import {
+  COMPANION_HTTP_TIMEOUT_MS,
+  COMPANION_PROPOSE_PATH,
+  companionHttpTimeouts,
+  companionTlsOptions,
+  COMPANION_STATUS_PATH,
+  handleCompanionRequest,
+  identityFromSocket,
+  type CompanionRouteDeps
+} from '../desktop/src/main/companion-tls.ts'
 import {
   CHANNEL_TIERS,
-  COMPANION_LOCKOUT_THRESHOLD,
   COMPANION_MANIFEST,
   COMPANION_MAX_PAYLOAD_BYTES,
-  CompanionAuth,
   DEEP_LINK_APPROVAL_ID_MAX,
+  EXPLICIT_REMOTE_BLOCKED_CHANNELS,
   isPrivateAddress,
   LIGHT_MODE_BLOCKED_EVENTS,
   parseClientFrame,
@@ -27,6 +41,7 @@ import {
   COMPANION_PAIRING_BUDGET,
   COMPANION_QR_MAX_CHARS,
   COMPANION_QR_MAX_ENDPOINTS,
+  buildCompanionQrV2,
   CompanionPairingAuth,
   normalizeCompanionOrigin,
   parseCompanionQrV2,
@@ -414,7 +429,8 @@ test('IPv4-mapped IPv6 is unwrapped before the check', () => {
 })
 
 test('parseClientFrame validates shapes', () => {
-  expect(parseClientFrame('{"t":"hello","token":"x"}')).toEqual({ t: 'hello', token: 'x', cred: undefined })
+  expect(parseClientFrame('{"t":"hello","cred":"c"}')).toEqual({ t: 'hello', cred: 'c' })
+  expect(parseClientFrame('{"t":"hello","token":"x"}'), 'a hello token pairs nothing and is not carried').toEqual({ t: 'hello', cred: undefined })
   expect(parseClientFrame('{"t":"req","id":1,"ch":"a","args":[]}')).toEqual({
     t: 'req',
     id: 1,
@@ -427,90 +443,17 @@ test('parseClientFrame validates shapes', () => {
   expect(parseClientFrame('{"t":"unknown"}')).toBeNull()
 })
 
-test('pairing token is single-use and mints a credential', () => {
-  let n = 0
-  const auth = new CompanionAuth(() => 0)
-  auth.arm('secret-token')
-  const first = auth.hello('10.0.0.2', { token: 'secret-token' }, () => `cred-${++n}`)
-  expect(first.result).toBe('paired')
-  const cred = first.result === 'paired' ? first.cred : ''
-  // Token now dead.
-  expect(auth.hello('10.0.0.2', { token: 'secret-token' }, () => 'x').result).toBe('denied')
-  // But the minted credential resumes.
-  expect(auth.hello('10.0.0.2', { cred }, () => 'x').result).toBe('resumed')
-})
-
-test('re-arming invalidates prior credentials', () => {
-  const auth = new CompanionAuth(() => 0)
-  auth.arm('t1')
-  const v = auth.hello('10.0.0.2', { token: 't1' }, () => 'cred-1')
-  const cred = v.result === 'paired' ? v.cred : ''
-  auth.arm('t2') // new app-run token
-  expect(auth.hello('10.0.0.2', { cred }, () => 'x').result).toBe('denied')
-})
-
-test('lockout after repeated failures', () => {
-  let now = 0
-  const auth = new CompanionAuth(() => now)
-  auth.arm('good')
-  for (let i = 0; i < COMPANION_LOCKOUT_THRESHOLD; i++) {
-    expect(auth.hello('10.0.0.9', { token: 'bad' }, () => 'x').result).toBe('denied')
-  }
-  expect(auth.isLocked('10.0.0.9')).toBe(true)
-  // Even the correct token is refused while locked.
-  expect(auth.hello('10.0.0.9', { token: 'good' }, () => 'x').result).toBe('denied')
-  now += 11 * 60_000
-  expect(auth.isLocked('10.0.0.9')).toBe(false)
-})
-
-// Card 45c1999e: an unauthenticated attacker who NEVER sends a well-formed
-// hello (only garbage the server can't parse) must still trip the same
-// lockout — recordFailure() is the counter companion-server.ts's message
-// handler calls on an unparsable frame from an unauthenticated socket. If
-// this test only asserted CompanionAuth's shape, it would miss a parallel
-// counter; asserting it shares the budget with hello()'s denied path is
-// what proves there is no separate, unbounded path.
-test('unparsable frames alone (never a hello) trip the same lockout as bad hellos', () => {
-  const auth = new CompanionAuth(() => 0)
-  for (let i = 0; i < COMPANION_LOCKOUT_THRESHOLD - 1; i++) {
-    auth.recordFailure('10.0.0.7')
-  }
-  expect(auth.isLocked('10.0.0.7')).toBe(false) // one short of the threshold
-  auth.recordFailure('10.0.0.7')
-  expect(auth.isLocked('10.0.0.7')).toBe(true)
-})
-
-test('recordFailure and a bad hello share one counter, not two', () => {
-  const auth = new CompanionAuth(() => 0)
-  auth.arm('good')
-  for (let i = 0; i < COMPANION_LOCKOUT_THRESHOLD - 1; i++) {
-    auth.recordFailure('10.0.0.8')
-  }
-  expect(auth.isLocked('10.0.0.8')).toBe(false)
-  // The threshold-th failure via the OTHER path (a rejected hello) still
-  // locks — proving both paths increment the same budget.
-  expect(auth.hello('10.0.0.8', { token: 'bad' }, () => 'x').result).toBe('denied')
-  expect(auth.isLocked('10.0.0.8')).toBe(true)
-})
-
 test('COMPANION_MAX_PAYLOAD_BYTES is pinned to 1 MiB', () => {
   expect(COMPANION_MAX_PAYLOAD_BYTES).toBe(1024 * 1024)
 })
 
-// Card 45c1999e review round: neither the maxPayload option value nor the
-// recordFailure() call live in a module this suite can import (companion-
-// server.ts pulls in electron transitively via api-registry.ts), so nothing
-// here proves those CALL SITES exist — only that CompanionAuth/the exported
-// constant behave correctly in isolation, which the tests above already
-// cover. This is the weakest guard tier (CLAUDE.md's "source scan" case):
-// it bites pure deletion and constant-renaming, NOTHING ELSE — it does not
-// prove the option's value is actually consumed by the WebSocketServer
-// instance, nor that recordFailure's return value or side effect is used
-// correctly. Do not read a pass here as proof of wiring.
-test('companion-server.ts source still wires maxPayload and recordFailure (weak guard, see comment)', () => {
-  const src = readFileSync(join(import.meta.dir, '..', 'desktop', 'src', 'main', 'companion-server.ts'), 'utf8')
-  expect(src).toContain('maxPayload: COMPANION_MAX_PAYLOAD_BYTES')
-  expect(src).toContain('this.auth.recordFailure(addr)')
+test('companion sources still wire maxPayload and the local-caller predicate (weak guard)', () => {
+  const main = join(import.meta.dir, '..', 'desktop', 'src', 'main')
+  expect(readFileSync(join(main, 'companion-server.ts'), 'utf8')).toContain('maxPayload: COMPANION_MAX_PAYLOAD_BYTES')
+  expect(
+    readFileSync(join(main, 'index.ts'), 'utf8'),
+    'index.ts must hand isLocalIpcEvent to createCompanionIpc: it is the local-caller guard of the companion confirm/reject handlers'
+  ).toContain('isLocal: isLocalIpcEvent')
 })
 
 // Same weak tier, same warning: shouldForwardEvent is pure and tested above,
@@ -523,60 +466,6 @@ test('companion-server.ts source still routes every outbound event through shoul
   expect(src).toContain('shouldForwardEvent(channel, ctx.mode)')
   expect(src).not.toContain('LIGHT_MODE_BLOCKED_EVENTS.has(')
   expect(src).not.toContain('REMOTE_BLOCKED_EVENTS.has(')
-})
-
-// ----- Lot 2: device list + revoke -----
-
-// Pairing is single-use per arm and re-arming wipes prior creds, so at most one
-// device is paired at a time in the current model — the list/revoke API stays
-// general (supports N) but is exercised here against that reality.
-test('listDevices exposes the paired device with a non-secret id; resume updates lastSeen', () => {
-  let now = 100
-  const auth = new CompanionAuth(() => now)
-  auth.arm('tok-a')
-  const a = auth.hello('10.0.0.2', { token: 'tok-a' }, () => 'cred-1')
-  const credA = a.result === 'paired' ? a.cred : ''
-
-  const devices = auth.listDevices()
-  expect(devices).toHaveLength(1)
-  // The id is non-secret and never equal to the credential.
-  expect(devices[0].id).not.toBe(credA)
-  expect(/^d\d+$/.test(devices[0].id)).toBe(true)
-  expect(devices[0].addr).toBe('10.0.0.2')
-  expect(devices[0].pairedAt).toBe(100)
-
-  // Resume bumps lastSeenAt and updates the address without adding a device.
-  now = 300
-  expect(auth.hello('10.0.0.9', { cred: credA }, () => 'x').result).toBe('resumed')
-  const again = auth.listDevices()
-  expect(again).toHaveLength(1)
-  expect(again[0].lastSeenAt).toBe(300)
-  expect(again[0].addr).toBe('10.0.0.9')
-})
-
-test('revoke removes the device and returns its credential; the cred then fails to resume', () => {
-  const auth = new CompanionAuth(() => 0)
-  auth.arm('tok')
-  const v = auth.hello('10.0.0.2', { token: 'tok' }, () => 'cred-1')
-  const cred = v.result === 'paired' ? v.cred : ''
-  const id = auth.listDevices()[0].id
-
-  expect(auth.revoke(id)).toBe(cred)
-  expect(auth.credCount).toBe(0)
-  // The revoked credential cannot resume — this is the lost-phone kill switch.
-  expect(auth.hello('10.0.0.2', { cred }, () => 'x').result).toBe('denied')
-  // Revoking an unknown id is a no-op.
-  expect(auth.revoke('nope')).toBeNull()
-})
-
-test('revokeAll clears the device set and returns the revoked credentials', () => {
-  const auth = new CompanionAuth(() => 0)
-  auth.arm('t1')
-  const a = auth.hello('10.0.0.2', { token: 't1' }, () => 'cred-1')
-  const cred = a.result === 'paired' ? a.cred : ''
-  expect(auth.revokeAll()).toEqual([cred])
-  expect(auth.credCount).toBe(0)
-  expect(auth.listDevices()).toEqual([])
 })
 
 // Guard rules: every rules:* write changes what the agents are allowed to do
@@ -1282,4 +1171,414 @@ test('no budget field can make pairing impossible: the token bound is the QR con
 
 test('the machine needs a valid deckId', () => {
   expect(() => new CompanionPairingAuth({ deckId: 'bad id', nowEpochMs: () => 0, mintId: () => 'x', mintCredential: () => 'y' })).toThrow(RangeError)
+})
+
+// ----- the mTLS edge, the local decisions, the admission projection, the QR producer -----
+
+const PEER_ADDR = '192.168.99.77'
+const sha256Hex = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
+
+const clientCert = await generateCert([{ name: 'commonName', value: 'device' }], { keySize: 2048, algorithm: 'sha256' })
+const clientDer = Buffer.from(clientCert.cert.replace(/-----[^-]+-----/g, '').replace(/\s+/g, ''), 'base64')
+const CLIENT_SPKI_HASH = sha256Hex(new X509Certificate(clientDer).publicKey.export({ type: 'spki', format: 'der' }))
+
+const peerSocket = (raw: Buffer | undefined, remoteAddress: string | undefined = PEER_ADDR) => ({
+  remoteAddress,
+  getPeerCertificate: () => (raw === undefined ? {} : { raw })
+})
+
+test('the transport identity is the SPKI digest of the client certificate plus the socket address', () => {
+  const errors: unknown[] = []
+  expect(identityFromSocket(peerSocket(clientDer), (e) => errors.push(e))).toEqual({
+    clientKeyFingerprint: CLIENT_SPKI_HASH,
+    addr: PEER_ADDR
+  })
+  expect(CLIENT_SPKI_HASH, 'the phone digests the SPKI of its Keystore key, not the certificate').not.toBe(sha256Hex(clientDer))
+  expect(errors).toEqual([])
+})
+
+test('no usable client certificate is no identity, and only a broken one is traced', () => {
+  const errors: unknown[] = []
+  const ask = (socket: Parameters<typeof identityFromSocket>[0]) => identityFromSocket(socket, (e) => errors.push(e))
+  expect(ask(peerSocket(undefined))).toBeNull()
+  expect(ask(peerSocket(Buffer.alloc(0)))).toBeNull()
+  expect(ask({ getPeerCertificate: () => ({ raw: clientDer }) })).toBeNull()
+  expect(ask(peerSocket(clientDer, ''))).toBeNull()
+  expect(errors, 'a browser without a certificate is not an error').toEqual([])
+  expect(ask(peerSocket(Buffer.from('not a certificate')))).toBeNull()
+  expect(
+    ask({
+      remoteAddress: PEER_ADDR,
+      getPeerCertificate: () => {
+        throw new Error('boom')
+      }
+    })
+  ).toBeNull()
+  expect(errors).toHaveLength(2)
+})
+
+interface Wire {
+  status: number
+  headers: Record<string, string>
+  body: string
+  requestDestroyed: boolean
+}
+
+/** The route handler against a real pairing machine, with a socket whose identity the test chooses. */
+function edge() {
+  const rig = pairingRig()
+  const journal: string[] = []
+  const errors: unknown[] = []
+  const state = { served: 0, changes: 0 }
+  const deps: CompanionRouteDeps = {
+    auth: rig.auth,
+    identityOf: (socket) => (socket as unknown as { identity: CompanionTransportIdentity | null }).identity,
+    isPrivateAddress,
+    serveBundle: (_req, res) => {
+      state.served += 1
+      res.writeHead(200).end('BUNDLE')
+    },
+    journal: (m) => journal.push(m),
+    onCandidate: () => {
+      state.changes += 1
+    },
+    onError: (e) => errors.push(e)
+  }
+  function call(
+    method: string,
+    url: string,
+    who: { key?: string | null; addr?: string } = {},
+    body?: unknown,
+    neverEnds = false,
+    afterAttach?: (req: Readable) => void
+  ): Promise<Wire> {
+    const addr = who.addr ?? PEER_ADDR
+    const identity = who.key ? { clientKeyFingerprint: who.key, addr } : null
+    const payload = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
+    const source = neverEnds ? new Readable({ read() {} }) : Readable.from(payload)
+    if (neverEnds) for (const piece of payload) source.push(piece)
+    const req = Object.assign(source, { method, url, socket: { remoteAddress: addr, identity } })
+    return reachedWithin(
+      new Promise<Wire>((resolve) => {
+        const headers: Record<string, string> = {}
+        let status = 0
+        const res = {
+          headersSent: false,
+          writeHead(code: number, h: Record<string, string> = {}) {
+            status = code
+            Object.assign(headers, h)
+            res.headersSent = true
+            return res
+          },
+          end(chunk: string | Buffer = '', done?: () => void) {
+            done?.()
+            resolve({ status, headers, body: String(chunk), requestDestroyed: req.destroyed })
+            return res
+          }
+        }
+        handleCompanionRequest(req as never, res as never, deps)
+        afterAttach?.(req)
+      }),
+      `${method} ${url}`,
+      1500
+    )
+  }
+  return { rig, journal, errors, state, call }
+}
+
+test('a client without an admitted key reads only the explainer, on every path, and never the bundle', async () => {
+  const e = edge()
+  admit(e.rig, KEY_B)
+  for (const who of [{ key: null }, { key: KEY_A }]) {
+    for (const url of ['/', '/assets/app.js', '/ws', '/companion/v2/unknown']) {
+      const r = await e.call('GET', url, who)
+      expect(r.status, `${url} as ${who.key}`).toBe(200)
+      expect(r.headers['content-type']).toContain('text/html')
+      expect(r.headers['cache-control']).toBe('no-store')
+      expect(r.body).toContain('Parastatès')
+      expect(r.body).not.toContain('BUNDLE')
+      expect(r.body).not.toContain(QR_TOKEN)
+    }
+  }
+  expect(e.state.served).toBe(0)
+})
+
+test('an admitted key is served the bundle and loses it the moment its admission ends', async () => {
+  const e = edge()
+  admit(e.rig, KEY_A)
+  expect((await e.call('GET', '/', { key: KEY_A })).body).toBe('BUNDLE')
+  expect(e.state.served).toBe(1)
+  e.rig.auth.revoke(KEY_A)
+  const after = await e.call('GET', '/', { key: KEY_A })
+  expect(after.body, 'a resumed TLS session still presents the certificate: the admission decides').toContain('Parastatès')
+  expect(e.state.served).toBe(1)
+})
+
+test('a peer outside the private ranges is refused before any other decision', async () => {
+  const e = edge()
+  admit(e.rig, KEY_A)
+  const r = await e.call('GET', '/', { key: KEY_A, addr: '8.8.8.8' })
+  expect(r.status).toBe(403)
+  expect(e.state.served).toBe(0)
+})
+
+test('propose takes the key from the socket whatever the body claims', async () => {
+  const e = edge()
+  const r = await e.call('POST', COMPANION_PROPOSE_PATH, { key: KEY_A }, { token: QR_TOKEN, clientKeyFingerprint: KEY_B, key: KEY_B })
+  expect(r.status).toBe(200)
+  expect(r.headers['cache-control']).toBe('no-store')
+  expect(JSON.parse(r.body).ref.clientKeyFingerprint).toBe(KEY_A)
+  expect(e.rig.auth.pendingCandidates().map((c) => c.ref.clientKeyFingerprint)).toEqual([KEY_A])
+  expect(e.state.changes).toBe(1)
+})
+
+test('an enrolment route needs a presented key; a malformed body is a 400 that touches no budget', async () => {
+  const e = edge()
+  expect((await e.call('POST', COMPANION_PROPOSE_PATH, { key: null }, { token: QR_TOKEN })).status).toBe(401)
+  expect((await e.call('POST', COMPANION_STATUS_PATH, { key: null }, { ref: {} })).status).toBe(401)
+  expect(e.rig.auth.pendingCandidates()).toEqual([])
+  const bad: unknown[] = ['{', '[]', '"x"', { token: 5 }, {}, { token: null }]
+  for (let i = 0; i < COMPANION_PAIRING_BUDGET.bootstrapMaxFailures + 2; i++) {
+    for (const body of bad) {
+      expect((await e.call('POST', COMPANION_PROPOSE_PATH, { key: KEY_A }, body)).status).toBe(400)
+    }
+  }
+  const tooBig = await e.call('POST', COMPANION_PROPOSE_PATH, { key: KEY_A }, 'x'.repeat(8192), true)
+  expect(tooBig.status, 'an oversized body is 413, an invalid one 400').toBe(413)
+  expect(tooBig.headers.connection).toBe('close')
+  expect(tooBig.requestDestroyed, 'a body that keeps coming is destroyed once the refusal is out').toBe(true)
+  const tooBigStatus = await e.call('POST', COMPANION_STATUS_PATH, { key: KEY_A }, 'x'.repeat(8192), true)
+  expect(tooBigStatus.status).toBe(413)
+  expect(tooBigStatus.requestDestroyed).toBe(true)
+  const ok = await e.call('POST', COMPANION_PROPOSE_PATH, { key: KEY_A }, { token: QR_TOKEN })
+  expect(ok.status, 'malformed requests never count as token failures').toBe(200)
+})
+
+test('the body bound is exact: 4096 bytes take the JSON path (400 here), 4097 are a 413, on propose and on status', async () => {
+  for (const path of [COMPANION_PROPOSE_PATH, COMPANION_STATUS_PATH]) {
+    const e = edge()
+    const atBound = await e.call('POST', path, { key: KEY_A }, 'x'.repeat(4096))
+    expect(atBound.status, `4096 bytes on ${path}`).toBe(400)
+    const pastBound = await e.call('POST', path, { key: KEY_A }, 'x'.repeat(4097), true)
+    expect(pastBound.status, `4097 bytes on ${path}`).toBe(413)
+  }
+})
+
+test('a request cut before its body ended is one traced failure and no success, whether it reports close or error', async () => {
+  const cuts: [string, (req: Readable) => void][] = [
+    ['close alone', (req) => void req.emit('close')],
+    ['error alone', (req) => void req.emit('error', new Error('cut'))]
+  ]
+  for (const path of [COMPANION_PROPOSE_PATH, COMPANION_STATUS_PATH]) {
+    for (const [what, cut] of cuts) {
+      const e = edge()
+      const r = await e.call('POST', path, { key: KEY_A }, undefined, true, cut)
+      expect(e.errors, `${what} on ${path}`).toHaveLength(1)
+      expect(r.status, `${what} on ${path} must not answer 200`).toBe(500)
+      expect(e.rig.auth.pendingCandidates()).toEqual([])
+    }
+  }
+})
+
+test('the HTTP timeouts are the named ones, and the checking interval never exceeds the timeout or one second', () => {
+  expect(companionHttpTimeouts(10_000)).toEqual({ requestTimeout: 10_000, headersTimeout: 10_000, connectionsCheckingInterval: 1_000 })
+  expect(companionHttpTimeouts(300)).toEqual({ requestTimeout: 300, headersTimeout: 300, connectionsCheckingInterval: 300 })
+  expect(COMPANION_HTTP_TIMEOUT_MS).toBe(10_000)
+  expect(companionTlsOptions('k', 'c')).toMatchObject({ requestCert: true, rejectUnauthorized: false, ...companionHttpTimeouts(10_000) })
+  expect(companionTlsOptions('k', 'c', 300)).toMatchObject(companionHttpTimeouts(300))
+})
+
+test('wrong tokens are refused 403 and lock the address out at the budget, even for the right token', async () => {
+  const e = edge()
+  for (let i = 0; i < COMPANION_PAIRING_BUDGET.bootstrapMaxFailures; i++) {
+    expect((await e.call('POST', COMPANION_PROPOSE_PATH, { key: KEY_A }, { token: 'W'.repeat(43) })).status).toBe(403)
+  }
+  expect((await e.call('POST', COMPANION_PROPOSE_PATH, { key: KEY_A }, { token: QR_TOKEN })).status).toBe(429)
+  expect(e.rig.auth.pendingCandidates()).toEqual([])
+})
+
+test('status serves the credential to the admitted key only, uncached, and it reaches no journal or error sink', async () => {
+  const e = edge()
+  const proposed = JSON.parse((await e.call('POST', COMPANION_PROPOSE_PATH, { key: KEY_A }, { token: QR_TOKEN })).body)
+  const pending = await e.call('POST', COMPANION_STATUS_PATH, { key: KEY_A }, { ref: proposed.ref })
+  expect(JSON.parse(pending.body)).toMatchObject({ state: 'pending' })
+  expect(pending.body).not.toContain('credential')
+  expect(e.rig.auth.confirm(proposed.ref)).toEqual({ ok: true })
+  const admitted = await e.call('POST', COMPANION_STATUS_PATH, { key: KEY_A }, { ref: proposed.ref })
+  const { credential } = JSON.parse(admitted.body)
+  expect(credential).toMatch(/^credential-1-/)
+  expect(admitted.headers['cache-control']).toBe('no-store')
+  const stranger = await e.call('POST', COMPANION_STATUS_PATH, { key: KEY_B }, { ref: proposed.ref })
+  expect(JSON.parse(stranger.body)).toEqual({ state: 'gone' })
+  expect((await e.call('POST', COMPANION_STATUS_PATH, { key: KEY_A }, { ref: { deckId: 1 } })).status).toBe(400)
+  const observable = JSON.stringify([e.journal, e.errors.map(String), e.rig.auth.listAdmissions(), pending.body, stranger.body])
+  expect(observable).not.toContain(credential)
+})
+
+test('the operator device list is the machine projection: no secret, updated by resume, emptied by a new arm', () => {
+  const rig = pairingRig()
+  const { credential } = admit(rig, KEY_A, '10.0.0.2')
+  expect(rig.auth.listAdmissions()).toEqual([{ id: expect.any(String), addr: '10.0.0.2', pairedAt: 1_000, lastSeenAt: 1_000 }])
+  expect(JSON.stringify(rig.auth.listAdmissions())).not.toContain(credential)
+  expect(JSON.stringify(rig.auth.listAdmissions())).not.toContain(KEY_A)
+  rig.tick(500)
+  expectResumed(rig, rig.auth.resume(credential, rig.who(KEY_A, '10.0.0.9')), KEY_A)
+  expect(rig.auth.listAdmissions()).toEqual([{ id: expect.any(String), addr: '10.0.0.9', pairedAt: 1_000, lastSeenAt: 1_500 }])
+  rig.auth.arm(QR_TOKEN)
+  expect(rig.auth.listAdmissions()).toEqual([])
+})
+
+test('revokeById ends exactly that admission and names its key; revokeAllAdmissions keeps the arming', () => {
+  const rig = pairingRig()
+  const { credential } = admit(rig, KEY_A)
+  const [device] = rig.auth.listAdmissions()
+  expect(rig.auth.revokeById('nope')).toBeNull()
+  expect(rig.auth.revokeById(device!.id)).toBe(KEY_A)
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_A))).toBe(false)
+  expect(rig.auth.resume(credential, rig.who(KEY_A))).toEqual({ ok: false, reason: 'not-admitted' })
+
+  const again = pairingRig()
+  admit(again, KEY_B)
+  const epoch = again.auth.currentEpoch
+  expect(again.auth.revokeAllAdmissions()).toEqual([KEY_B])
+  expect(again.auth.currentEpoch, 'revoking every device does not disarm').toBe(epoch)
+  expect(again.auth.revokeAllAdmissions()).toEqual([])
+})
+
+test('the token stays armed until a confirmation consumes it', () => {
+  const rig = pairingRig()
+  expect(rig.auth.tokenArmed).toBe(true)
+  const ref = propose(rig, KEY_A)
+  expect(rig.auth.tokenArmed).toBe(true)
+  rig.auth.confirm(ref)
+  expect(rig.auth.tokenArmed).toBe(false)
+  rig.auth.arm(QR_TOKEN)
+  expect(rig.auth.tokenArmed).toBe(true)
+  rig.auth.disarm()
+  expect(rig.auth.tokenArmed).toBe(false)
+})
+
+const QR_ENDPOINT_1 = { origin: 'https://192.168.1.20:51234', serverCertFingerprint: sha256Hex(Buffer.from('server-1')) }
+const QR_ENDPOINT_2 = { origin: 'https://100.64.0.9:51234', serverCertFingerprint: sha256Hex(Buffer.from('server-2')) }
+
+test('the QR producer emits a code its parser accepts and no backslash, for freshly minted values', () => {
+  for (const endpoints of [[QR_ENDPOINT_1], [QR_ENDPOINT_1, QR_ENDPOINT_2]]) {
+    for (let i = 0; i < 20; i++) {
+      const qr: CompanionQrV2 = {
+        mode: 'companion',
+        v: 2,
+        deckId: randomBytes(16).toString('base64url'),
+        armEpoch: randomBytes(12).toString('base64url'),
+        endpoints,
+        token: randomBytes(32).toString('base64url')
+      }
+      const text = buildCompanionQrV2(qr)
+      expect(text.includes('\\')).toBe(false)
+      expect(parseCompanionQrV2Json(text)).toEqual({ ok: true, qr })
+    }
+  }
+})
+
+test('the QR producer refuses to print a code its own parser would refuse', () => {
+  const qr: CompanionQrV2 = { mode: 'companion', v: 2, deckId: 'deck-1', armEpoch: 'epoch-1', endpoints: [QR_ENDPOINT_1], token: QR_TOKEN }
+  expect(buildCompanionQrV2(qr)).toContain('"deckId":"deck-1"')
+  expect(() => buildCompanionQrV2({ ...qr, token: 'ab+/'.repeat(10) })).toThrow(RangeError)
+  expect(() => buildCompanionQrV2({ ...qr, deckId: 'a"b' })).toThrow(RangeError)
+  expect(() => buildCompanionQrV2({ ...qr, endpoints: [{ ...QR_ENDPOINT_1, origin: 'https://h:1/\\x' }] })).toThrow(RangeError)
+})
+
+test('listing the candidates and deciding on one are trust decisions no remote client can reach', () => {
+  for (const [method, channel] of [
+    ['companionCandidates', 'companion:candidates'],
+    ['companionConfirm', 'companion:confirm'],
+    ['companionReject', 'companion:reject']
+  ] as const) {
+    expect(COMPANION_MANIFEST[method]).toEqual({ kind: 'invoke', channel })
+    expect(CHANNEL_TIERS[channel], `${channel} is tier 3`).toBe(3)
+    expect(EXPLICIT_REMOTE_BLOCKED_CHANNELS, `${channel} is on the explicit floor, not only derived from its tier`).toContain(channel)
+    expect(REMOTE_BLOCKED_CHANNELS.has(channel)).toBe(true)
+  }
+})
+
+test('every companion:* event is withheld from a remote client in both modes', () => {
+  const events = Object.values(COMPANION_MANIFEST)
+    .filter((s) => s.kind === 'event' && s.channel.startsWith('companion:'))
+    .map((s) => s.channel)
+  expect(events.sort()).toEqual(['companion:changed', 'companion:device-connected'])
+  for (const channel of events) {
+    expect(REMOTE_BLOCKED_EVENTS.has(channel), `${channel} carries the pairing token or another device's address`).toBe(true)
+    for (const mode of ['full', 'light'] as const) expect(shouldForwardEvent(channel, mode)).toBe(false)
+  }
+})
+
+function ipcRig(maxFailures?: number) {
+  const rig = pairingRig()
+  const changes: number[] = []
+  const journal: string[] = []
+  const LOCAL = { sender: {} }
+  const REMOTE = { remote: true }
+  const ipc = createCompanionIpc({
+    auth: rig.auth,
+    isLocal: (e) => e === LOCAL,
+    onChange: () => changes.push(1),
+    journal: (m) => journal.push(m),
+    maxFailures
+  })
+  return { rig, ipc, LOCAL, REMOTE, changes, journal }
+}
+
+test('a call relayed from a companion client lists and decides nothing', () => {
+  const r = ipcRig()
+  const ref = propose(r.rig, KEY_A)
+  expect(() => r.ipc.candidates(r.REMOTE)).toThrow()
+  expect(() => r.ipc.confirm(r.REMOTE, ref)).toThrow()
+  expect(() => r.ipc.reject(r.REMOTE, ref)).toThrow()
+  expect(r.rig.auth.pendingCandidates()).toHaveLength(1)
+  expect(r.rig.auth.isCurrentlyAdmitted(r.rig.who(KEY_A))).toBe(false)
+  expect(r.changes).toEqual([])
+  expect(r.ipc.candidates(r.LOCAL).map((c) => c.ref)).toEqual([ref])
+})
+
+test('a local confirm admits that candidate and a local reject drops it, each announced once', () => {
+  const r = ipcRig()
+  const a = propose(r.rig, KEY_A)
+  expect(r.ipc.reject(r.LOCAL, a)).toEqual({ ok: true })
+  expect(r.rig.auth.pendingCandidates()).toEqual([])
+  const b = propose(r.rig, KEY_B)
+  expect(r.ipc.confirm(r.LOCAL, b)).toEqual({ ok: true })
+  expect(r.rig.auth.isCurrentlyAdmitted(r.rig.who(KEY_B))).toBe(true)
+  expect(r.changes).toHaveLength(2)
+})
+
+test('failed local decisions are bounded per arming: past the bound even the right tuple is refused until the next arm', () => {
+  const r = ipcRig()
+  const ref = propose(r.rig, KEY_A)
+  const stale = { ...ref, armEpoch: 'epoch-old' }
+  for (let i = 0; i < COMPANION_LOCAL_FAILURE_BOUND - 1; i++) {
+    expect(r.ipc.confirm(r.LOCAL, stale)).toEqual({ ok: false, reason: 'stale-epoch' })
+  }
+  expect(r.ipc.reject(r.LOCAL, stale)).toEqual({ ok: false, reason: 'stale-epoch' })
+  expect(r.ipc.confirm(r.LOCAL, ref)).toEqual({ ok: false, reason: 'locked' })
+  expect(r.ipc.reject(r.LOCAL, ref)).toEqual({ ok: false, reason: 'locked' })
+  expect(r.rig.auth.pendingCandidates()).toHaveLength(1)
+  expect(r.journal.length).toBeGreaterThan(0)
+  r.rig.auth.arm(QR_TOKEN)
+  const next = r.rig.auth.proposeCandidate(QR_TOKEN, r.rig.who(KEY_A))
+  if (!next.ok) throw new Error(`proposal refused: ${next.reason}`)
+  expect(r.ipc.confirm(r.LOCAL, next.ref)).toEqual({ ok: true })
+})
+
+test('one failure short of the bound still lets the right tuple through', () => {
+  const r = ipcRig()
+  const ref = propose(r.rig, KEY_A)
+  for (let i = 0; i < COMPANION_LOCAL_FAILURE_BOUND - 1; i++) r.ipc.confirm(r.LOCAL, { ...ref, candidateId: 'nope' })
+  expect(r.ipc.confirm(r.LOCAL, ref)).toEqual({ ok: true })
+})
+
+test('a decision with a malformed reference is a counted mismatch, not an exception', () => {
+  const r = ipcRig(2)
+  const ref = propose(r.rig, KEY_A)
+  expect(r.ipc.confirm(r.LOCAL, null as never)).toEqual({ ok: false, reason: 'mismatch' })
+  expect(r.ipc.reject(r.LOCAL, { ...ref, deckId: 7 } as never)).toEqual({ ok: false, reason: 'mismatch' })
+  expect(r.ipc.confirm(r.LOCAL, ref)).toEqual({ ok: false, reason: 'locked' })
 })

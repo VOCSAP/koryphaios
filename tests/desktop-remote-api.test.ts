@@ -6,6 +6,7 @@ GlobalRegistrator.register({ url: "https://10.0.0.20:8443/" });
 
 import { afterAll, beforeEach, expect, mock, test } from "bun:test";
 import * as sharedCompanion from "../desktop/src/shared/companion.ts";
+import { reachedWithin } from "./_bounded-await";
 
 afterAll(async () => {
   await GlobalRegistrator.unregister();
@@ -52,15 +53,17 @@ beforeEach(() => {
   FakeSocket.last = null;
 });
 
-test("a page opened on #t=&a= hands the approval out once and leaves an empty fragment", async () => {
+test("a page opened on #t=&a= ignores the token, hellos with its stored credential, hands the approval out once and leaves an empty fragment", async () => {
   const shim = await freshShim("welcome");
+  sessionStorage.setItem(sharedCompanion.COMPANION_CRED_STORAGE_KEY, "cred-1");
   window.location.hash = `#t=tok_1&a=${ID}`;
   const connected = shim.connectRemoteApi();
   const sock = FakeSocket.last!;
   sock.readyState = FakeSocket.OPEN;
   sock.onopen?.();
-  expect(JSON.parse(sock.sent[0]!)).toEqual({ t: "hello", token: "tok_1" });
-  sock.onmessage?.({ data: JSON.stringify({ t: "welcome", cred: "cred-1" }) });
+  expect(JSON.parse(sock.sent[0]!)).toEqual({ t: "hello", cred: "cred-1" });
+  expect(sock.sent.join(""), "a fragment token pairs nothing and is never sent").not.toContain("tok_1");
+  sock.onmessage?.({ data: JSON.stringify({ t: "welcome", cred: "" }) });
   await connected;
   sock.readyState = FakeSocket.CLOSED;
   expect(shim.takeDeepLinkApproval()).toBe(ID);
@@ -82,8 +85,17 @@ test("a resumed page opened on #a= alone also clears its fragment before connect
   expect(shim.takeDeepLinkApproval()).toBe(ID);
 });
 
+test("a page opened on a token alone has no credential: it opens no socket and clears the fragment", async () => {
+  const shim = await freshShim("tokenonly");
+  window.location.hash = "#t=tok_3";
+  await expect(reachedWithin(shim.connectRemoteApi(), "connectRemoteApi()", 1500)).rejects.toThrow("no-credential");
+  expect(FakeSocket.last, "no socket without a credential").toBeNull();
+  expect(window.location.hash).toBe("");
+});
+
 test("a connection refused before welcome leaves neither the token nor the approval in the URL", async () => {
   const shim = await freshShim("refused");
+  sessionStorage.setItem(sharedCompanion.COMPANION_CRED_STORAGE_KEY, "cred-3");
   window.location.hash = `#t=tok_2&a=${ID}`;
   const connected = shim.connectRemoteApi();
   expect(window.location.hash, "cleared before the socket is even answered").toBe("");

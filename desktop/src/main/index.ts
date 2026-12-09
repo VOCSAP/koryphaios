@@ -307,8 +307,9 @@ import { applyEnrolment, ensureOperatorIdentity, exportEnrolment } from './opera
 import { buildAuthProof, type Approval } from './approval-auth'
 import { INBOX_GATES } from '../../../shared/approval'
 import { revealFormatChars } from '../../../shared/text'
-import { addEventSink, broadcast, regHandle, regOn } from './api-registry'
+import { addEventSink, broadcast, isLocalIpcEvent, regHandle, regOn } from './api-registry'
 import { CompanionServer } from './companion-server'
+import { createCompanionIpc } from './companion-ipc'
 import {
   SUPERVISOR_BRIEFING,
   SUPERVISOR_NAME,
@@ -3542,6 +3543,15 @@ app.whenReady().then(async () => {
   regHandle('companion:devices', () => companionServer!.listDevices())
   regHandle('companion:revoke', (_e, id: string) => companionServer!.revokeDevice(id))
   regHandle('companion:revoke-all', () => companionServer!.revokeAllDevices())
+  const companionIpc = createCompanionIpc({
+    auth: companionServer.auth,
+    isLocal: isLocalIpcEvent,
+    onChange: () => broadcast('companion:changed', companionServer!.info),
+    journal: (msg) => journal.add('session', msg)
+  })
+  regHandle('companion:candidates', (e) => companionIpc.candidates(e))
+  regHandle('companion:confirm', (e, ref) => companionIpc.confirm(e, ref))
+  regHandle('companion:reject', (e, ref) => companionIpc.reject(e, ref))
 
   // ----- Remote-approval channels (PLAN N3/N4) -----
   // The bot token is handed to the BROKER, which seals it and runs the single

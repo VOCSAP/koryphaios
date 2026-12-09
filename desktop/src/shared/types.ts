@@ -2,6 +2,7 @@
 
 import type { LotAdoptRefusal, LotConflictInput, LotConflictSnapshot, LotEffectsReading, LotOwnEffectsReading } from './roadmap-lot-conflict'
 import type { WindowsPtyInfo } from './windows-pty'
+import type { CompanionCandidateRef, CompanionCandidateView, ConfirmResult } from './companion-pairing'
 
 export type SessionStatus = 'starting' | 'running' | 'exited'
 
@@ -2632,8 +2633,13 @@ export interface CompanionInfo {
    * the public cert's digest, and the cert is presented to every visitor.
    */
   certFingerprint: string
+  /** The v2 QR text; null once the token is consumed or when stopped. */
+  qr: string | null
   clients: number
 }
+
+/** `locked`: too many failed local decisions since the last arming. */
+export type CompanionDecisionResult = ConfirmResult | { ok: false; reason: 'locked' }
 
 /** Non-secret metadata for a paired companion device (Lot 2: list + revoke). */
 export interface CompanionDevice {
@@ -3371,6 +3377,10 @@ export interface DeckApi {
   companionRevoke(id: string): Promise<boolean>
   /** Revoke every paired device; returns the count — desktop only. */
   companionRevokeAll(): Promise<number>
+  /** Keys asking to be enrolled, for the local confirmation — desktop only. */
+  companionCandidates(): Promise<CompanionCandidateView[]>
+  companionConfirm(ref: CompanionCandidateRef): Promise<CompanionDecisionResult>
+  companionReject(ref: CompanionCandidateRef): Promise<CompanionDecisionResult>
   onCompanionChanged(cb: (info: CompanionInfo) => void): () => void
   /** A device authenticated (paired/resumed) — for an operator toast. */
   onCompanionDeviceConnected(cb: (e: { addr: string; kind: 'paired' | 'resumed' }) => void): () => void

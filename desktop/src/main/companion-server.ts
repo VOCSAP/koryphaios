@@ -1,9 +1,11 @@
 // Off by default; nothing survives the process. LAN only: bound to the detected
 // private interface, and every peer address is checked against
 // isPrivateAddress.
+// The listener asks every client for a certificate. A client IS its device key,
+// read from the TLS socket (companion-tls.ts): only an admitted key is served
+// the bundle or a WebSocket, anyone else gets an explanatory page.
 // TLS uses a stable self-signed cert persisted under app state and versioned,
-// so a build change regenerates it rather than serving a stale one forever;
-// unpinned clients still see trust-on-first-use.
+// so a build change regenerates it rather than serving a stale one forever.
 
 import { createServer, type Server } from 'node:https'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -13,7 +15,6 @@ import { extname, join, normalize, sep } from 'node:path'
 import { WebSocketServer, WebSocket } from 'ws'
 import type { Duplex } from 'node:stream'
 import {
-  CompanionAuth,
   COMPANION_HEARTBEAT_MS,
   COMPANION_MAX_PAYLOAD_BYTES,
   REMOTE_BLOCKED_CHANNELS,
@@ -24,11 +25,18 @@ import {
   type CompanionInfo,
   type CompanionServerFrame
 } from '../shared/companion'
+import {
+  buildCompanionQrV2,
+  CompanionPairingAuth,
+  type CompanionAdmissionRef,
+  type CompanionTransportIdentity
+} from '../shared/companion-pairing'
 import { invokeRemote, sendRemote, addEventSink } from './api-registry'
 import { reportError } from './log'
 import { generate as generateCert } from 'selfsigned'
 import { buildCertRequest, COMPANION_CERT_VERSION, loadOrCreateCert } from './companion-cert'
 import { detectLan, type LanDeps } from './companion-lan'
+import { companionTlsOptions, handleCompanionRequest, identityFromSocket, type CompanionRouteDeps, type PeerSocket } from './companion-tls'
 
 export interface CompanionDeps {
   /** Directory of the built renderer bundle (index.html + assets). */
@@ -39,18 +47,23 @@ export interface CompanionDeps {
   journal: (msg: string) => void
   /** Called whenever the public status changes (start/stop/clients). */
   onStatus: (info: CompanionInfo) => void
-  /** A device authenticated (paired or resumed) — surface it to the operator. */
+  /** An admitted device opened a session — surface it to the operator. */
   onDeviceConnected?: (addr: string, kind: 'paired' | 'resumed') => void
   /** Replaces the OS default-route probe and the interface enumeration. */
   lan?: Pick<LanDeps, 'probe' | 'interfaces'>
+  /** Replaces the TLS-socket identity read (bun's server socket carries no peer certificate). */
+  identityOf?: (socket: PeerSocket) => CompanionTransportIdentity | null
+  mintCredential?: () => string
+  nowEpochMs?: () => number
+  httpTimeoutMs?: number
 }
 
 interface ClientCtx {
   ws: WebSocket
   addr: string
-  authed: boolean
-  /** The device credential this socket authed with (Lot 2: targeted revoke). */
-  cred: string | null
+  identity: CompanionTransportIdentity
+  /** Set by the hello that resumed this socket; null until then. */
+  admission: CompanionAdmissionRef | null
   mode: 'full' | 'light'
   removeSink: (() => void) | null
   alive: boolean
@@ -80,8 +93,8 @@ const MAX_BUFFERED = 4 * 1024 * 1024
  * SHA-256 of the certificate, in the form a pinning TrustManager compares
  * against: the digest of the DER bytes, lowercase hex.
  *
- * It travels in the QR (`&f=`) so the Android shell can pin this host on first
- * pair (MB6). Publishing it costs nothing — the same certificate is handed to
+ * It travels in the QR so the Android shell can pin this host on first pair
+ * (MB6). Publishing it costs nothing — the same certificate is handed to
  * every visitor of the companion server — and it is what turns "accept any
  * self-signed cert" into "accept exactly this one".
  */
@@ -93,8 +106,7 @@ export function certFingerprint(certPem: string): string {
   try {
     return createHash('sha256').update(Buffer.from(body, 'base64')).digest('hex')
   } catch (err) {
-    // Non-fatal: without a fingerprint the shell simply cannot pin, and falls
-    // back to trust-on-first-use. Traced rather than swallowed.
+    // A missing fingerprint suppresses the QR.
     reportError('companion', 'certificate fingerprint could not be computed', err)
     return ''
   }
@@ -104,57 +116,80 @@ export class CompanionServer {
   private server: Server | null = null
   private wss: WebSocketServer | null = null
   private clients = new Set<ClientCtx>()
-  private auth = new CompanionAuth()
+  private readonly deckId = randomBytes(16).toString('base64url')
+  readonly auth: CompanionPairingAuth
   private hbTimer: NodeJS.Timeout | null = null
   private url: string | null = null
   private lanInterface: string | null = null
   private pairingToken: string | null = null
   private fingerprint = ''
 
-  constructor(private readonly deps: CompanionDeps) {}
+  constructor(private readonly deps: CompanionDeps) {
+    this.auth = new CompanionPairingAuth({
+      deckId: this.deckId,
+      nowEpochMs: deps.nowEpochMs ?? (() => Date.now()),
+      mintId: () => randomBytes(12).toString('base64url'),
+      mintCredential: deps.mintCredential ?? (() => randomBytes(32).toString('base64url'))
+    })
+  }
 
   get info(): CompanionInfo {
+    const token = this.auth.tokenArmed ? this.pairingToken : null
+    const epoch = this.auth.currentEpoch
     return {
       running: this.server !== null,
       url: this.url,
       lanInterface: this.lanInterface,
-      pairingToken: this.pairingToken,
+      pairingToken: token,
       certFingerprint: this.fingerprint,
-      clients: [...this.clients].filter((c) => c.authed).length
+      qr:
+        token && epoch && this.url && this.fingerprint
+          ? buildCompanionQrV2({
+              mode: 'companion',
+              v: 2,
+              deckId: this.deckId,
+              armEpoch: epoch,
+              endpoints: [{ origin: this.url, serverCertFingerprint: this.fingerprint }],
+              token
+            })
+          : null,
+      clients: [...this.clients].filter((c) => c.admission).length
     }
   }
 
-  /** Currently-paired devices (non-secret metadata) for the operator UI. */
+  /** Admitted devices (non-secret metadata) for the operator UI. */
   listDevices(): CompanionDevice[] {
-    return this.auth.listDevices()
+    return this.auth.listAdmissions()
   }
 
   /**
    * Revoke one device by its non-secret id (Lot 2, lost-phone kill switch):
-   * invalidate its credential AND close its live socket so it cannot keep
-   * driving the app. Returns true when a device matched.
+   * end its admission AND close its live sockets so it cannot keep driving the
+   * app. Returns true when a device matched.
    */
   revokeDevice(id: string): boolean {
-    const cred = this.auth.revoke(id)
-    if (!cred) return false
-    for (const c of this.clients) {
-      if (c.authed && c.cred === cred) c.ws.close(4403, 'revoked')
-    }
+    const key = this.auth.revokeById(id)
+    if (!key) return false
+    this.closeSocketsOf(new Set([key]))
     this.deps.journal(`companion: device revoked (${id})`)
     this.deps.onStatus(this.info)
     return true
   }
 
-  /** Revoke every paired device and drop their sockets. Returns the count. */
+  /** Revoke every admitted device and drop their sockets. Returns the count. */
   revokeAllDevices(): number {
-    const creds = new Set(this.auth.revokeAll())
-    if (creds.size === 0) return 0
-    for (const c of this.clients) {
-      if (c.authed && c.cred && creds.has(c.cred)) c.ws.close(4403, 'revoked')
-    }
-    this.deps.journal(`companion: all devices revoked (${creds.size})`)
+    const keys = new Set(this.auth.revokeAllAdmissions())
+    if (keys.size === 0) return 0
+    this.closeSocketsOf(keys)
+    this.deps.journal(`companion: all devices revoked (${keys.size})`)
     this.deps.onStatus(this.info)
-    return creds.size
+    return keys.size
+  }
+
+  private closeSocketsOf(keys: ReadonlySet<string>): void {
+    for (const c of this.clients) {
+      if (c.admission && keys.has(c.identity.clientKeyFingerprint)) c.ws.close(4403, 'revoked')
+    }
   }
 
   /** Start (or restart with a fresh token). Throws with an operator-readable
@@ -187,21 +222,31 @@ export class CompanionServer {
     )
     this.fingerprint = certFingerprint(cert)
 
-    const server = createServer({ key, cert }, (req, res) => this.serveStatic(req, res))
-    // maxPayload bounds INBOUND (client -> server) frames only; ws defaults
-    // to 100 MiB with no cap otherwise (card 45c1999e). The value's own
-    // rationale (largest real inbound carrier is graph:save's whole
-    // GraphDoc) lives on COMPANION_MAX_PAYLOAD_BYTES in ../shared/companion,
-    // not repeated here.
+    const identityOf =
+      this.deps.identityOf ??
+      ((socket: PeerSocket) =>
+        identityFromSocket(socket, (err) => reportError('companion', 'client certificate could not be read', err)))
+    const routes: CompanionRouteDeps = {
+      auth: this.auth,
+      identityOf,
+      isPrivateAddress,
+      serveBundle: (req, res) => this.serveStatic(req, res),
+      journal: this.deps.journal,
+      onCandidate: () => this.deps.onStatus(this.info),
+      onError: (err) => reportError('companion', 'enrolment request failed', err)
+    }
+    const server = createServer(companionTlsOptions(key, cert, this.deps.httpTimeoutMs), (req, res) => handleCompanionRequest(req, res, routes))
+    // ws accepts 100 MiB inbound by default; 1 MiB still holds the largest real frame, a graph:save document.
     const wss = new WebSocketServer({ noServer: true, maxPayload: COMPANION_MAX_PAYLOAD_BYTES })
     server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
       const addr = req.socket.remoteAddress ?? ''
-      if (!isPrivateAddress(addr) || this.auth.isLocked(addr)) {
+      const identity = isPrivateAddress(addr) ? identityOf(req.socket as unknown as PeerSocket) : null
+      if (!identity || !this.auth.isCurrentlyAdmitted(identity)) {
         this.deps.journal(`companion: upgrade refused from ${addr || '?'}`)
         socket.destroy()
         return
       }
-      wss.handleUpgrade(req, socket, head, (ws) => this.attach(ws, addr))
+      wss.handleUpgrade(req, socket, head, (ws) => this.attach(ws, identity))
     })
 
     await new Promise<void>((resolve, reject) => {
@@ -263,70 +308,52 @@ export class CompanionServer {
 
   // ----- websocket lifecycle -----
 
-  private attach(ws: WebSocket, addr: string): void {
+  private attach(ws: WebSocket, identity: CompanionTransportIdentity): void {
+    const addr = identity.addr
     const ctx: ClientCtx = {
       ws,
       addr,
-      authed: false,
-      cred: null,
+      identity,
+      admission: null,
       mode: 'full',
       removeSink: null,
       alive: true,
       overflowing: false
     }
     this.clients.add(ctx)
-    // Unauthenticated sockets get 5 s to present a hello.
+    // A socket gets 5 s to present its hello.
     const authDeadline = setTimeout(() => {
-      if (!ctx.authed) ws.close(4401, 'auth timeout')
+      if (!ctx.admission) ws.close(4401, 'auth timeout')
     }, 5_000)
     ws.on('pong', () => {
       ctx.alive = true
     })
     ws.on('message', (data) => {
-      const frame = parseClientFrame(typeof data === 'string' ? data : data.toString('utf8'))
-      if (!frame) {
-        // Unparsable frame on an unauthenticated socket: count it against
-        // the SAME lockout counter `hello` denials use (card 45c1999e),
-        // instead of a parallel mechanism, or an attacker who never sends a
-        // valid hello could stream garbage forever without ever tripping
-        // the lockout. Authenticated sockets already passed a hello and are
-        // left alone here.
-        if (!ctx.authed) {
-          this.auth.recordFailure(addr)
-          if (this.auth.isLocked(addr)) {
-            this.deps.journal(`companion: locked out ${addr} (garbage frames)`)
-            ws.close(4401, 'too many invalid frames')
-          }
-        }
+      if (ctx.admission && !this.auth.isSessionLive(ctx.admission, ctx.identity)) {
+        ws.close(4403, 'revoked')
         return
       }
-      if (!ctx.authed) {
+      const frame = parseClientFrame(typeof data === 'string' ? data : data.toString('utf8'))
+      if (!frame) {
+        if (!ctx.admission) ws.close(4401, 'invalid frame')
+        return
+      }
+      if (!ctx.admission) {
         if (frame.t !== 'hello') {
           ws.close(4401, 'hello required')
           return
         }
-        const verdict = this.auth.hello(addr, frame, () => randomBytes(32).toString('base64url'))
-        if (verdict.result === 'denied') {
-          this.deps.journal(`companion: auth denied for ${addr}`)
+        const resumed = this.auth.resume(frame.cred ?? '', ctx.identity)
+        if (!resumed.ok) {
+          this.deps.journal(`companion: auth denied (${resumed.reason}) for ${addr}`)
           ws.close(4401, 'denied')
           return
         }
         clearTimeout(authDeadline)
-        ctx.authed = true
-        if (verdict.result === 'paired') {
-          // Single-use token consumed — the QR is now dead.
-          this.pairingToken = null
-          ctx.cred = verdict.cred
-          this.send(ctx, { t: 'welcome', cred: verdict.cred })
-          this.deps.journal(`companion: device paired from ${addr}`)
-        } else {
-          ctx.cred = frame.cred ?? null
-          this.send(ctx, { t: 'welcome', cred: '' })
-          this.deps.journal(`companion: device resumed from ${addr}`)
-        }
-        // Lot 2: surface the connection to the operator (toast/attention), not
-        // just the activity journal — an unexpected reconnect should be visible.
-        this.deps.onDeviceConnected?.(addr, verdict.result)
+        ctx.admission = resumed.admission
+        this.send(ctx, { t: 'welcome', cred: '' })
+        this.deps.journal(`companion: device resumed from ${addr}`)
+        this.deps.onDeviceConnected?.(addr, 'resumed')
         ctx.removeSink = addEventSink((channel, payload) => this.forward(ctx, channel, payload))
         this.deps.onStatus(this.info)
         return
@@ -337,7 +364,7 @@ export class CompanionServer {
       clearTimeout(authDeadline)
       ctx.removeSink?.()
       this.clients.delete(ctx)
-      if (ctx.authed) {
+      if (ctx.admission) {
         this.deps.journal(`companion: device disconnected (${addr})`)
         this.deps.onStatus(this.info)
       }
@@ -374,7 +401,7 @@ export class CompanionServer {
         ctx.mode = frame.mode
         return
       case 'hello':
-        return // already authed; ignore
+        return // already admitted; ignore
     }
   }
 
@@ -396,6 +423,10 @@ export class CompanionServer {
 
   private send(ctx: ClientCtx, frame: CompanionServerFrame): void {
     if (ctx.ws.readyState !== WebSocket.OPEN) return
+    if (ctx.admission && !this.auth.isSessionLive(ctx.admission, ctx.identity)) {
+      ctx.ws.close(4403, 'revoked')
+      return
+    }
     try {
       ctx.ws.send(JSON.stringify(frame))
     } catch (err) {
@@ -405,6 +436,10 @@ export class CompanionServer {
 
   private heartbeat(): void {
     for (const c of this.clients) {
+      if (c.admission && !this.auth.isSessionLive(c.admission, c.identity)) {
+        c.ws.close(4403, 'revoked')
+        continue
+      }
       if (!c.alive) {
         c.ws.terminate()
         continue
@@ -415,18 +450,13 @@ export class CompanionServer {
       } catch {
         c.ws.terminate()
       }
-      if (c.authed) this.send(c, { t: 'hb' })
+      if (c.admission) this.send(c, { t: 'hb' })
     }
   }
 
   // ----- static bundle -----
 
   private serveStatic(req: IncomingMessage, res: ServerResponse): void {
-    const addr = req.socket.remoteAddress ?? ''
-    if (!isPrivateAddress(addr)) {
-      res.writeHead(403).end()
-      return
-    }
     const urlPath = (req.url ?? '/').split('?')[0] ?? '/'
     const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '')
     const root = normalize(this.deps.staticDir)

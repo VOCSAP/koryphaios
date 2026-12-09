@@ -690,10 +690,22 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
   `renderer/src/remote-api.ts` shim). Web-remoting, NOT pixel streaming: the
   phone runs the same renderer, flipped to a mobile layout (`.is-mobile`, only
   ever for a remote coarse-pointer client — the desktop window is untouched).
-  Ephemeral session model: one-shot QR token → per-run credential, closing the
-  app revokes; the operator can also list + revoke paired devices (lost-phone
-  kill switch: `companion:devices`/`revoke`/`revoke-all`, `CompanionAuth`
-  device map). When adding a DeckApi method, touch ALL of: the `DeckApi` type
+  Ephemeral session model: a phone is its device key (mTLS). The listener asks
+  every client for a certificate (`main/companion-tls.ts`); the key is read from
+  the TLS socket only (`identityFromSocket`), the one producer of a
+  `CompanionTransportIdentity`. A one-shot QR token (`CompanionInfo.qr`, QR v2)
+  only creates a CANDIDATE key over `POST /companion/v2/propose`; the operator
+  confirms that exact key at the Deck (`companion:candidates|confirm|reject`,
+  tier 3 and on the explicit remote-blocked floor, `main/companion-ipc.ts`,
+  failed attempts bounded per arming), then the key's credential is read with
+  `POST /companion/v2/status`. Closing the app revokes. `CompanionPairingAuth` (`shared/companion-pairing.ts`) is the single
+  state: the operator's device list and revoke (`companion:devices`/`revoke`/
+  `revoke-all`) read its admissions. A client without an admitted key gets an
+  explanatory page and nothing else; `isCurrentlyAdmitted` runs on every GET and
+  upgrade, `isSessionLive` on every frame sent or received after the hello.
+  Revocation blocks the next message; it does not undo an effect already inside
+  `invokeRemote`. `companion:changed` and `companion:device-connected` are
+  host-only events. When adding a DeckApi method, touch ALL of: the `DeckApi` type
   (`shared/types.ts`), `COMPANION_MANIFEST` (a `satisfies` clause makes a miss a
   compile error), `CHANNEL_TIERS` (every invoke/send channel needs a tier), the
   `preload/index.ts` bridge — and add it to `REMOTE_BLOCKED_CHANNELS` if it is
@@ -702,7 +714,41 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
   `broadcast()` (not `mainWindow.webContents.send`); window-only events
   (menu:*, design:pick, session:focus, inbox:open) stay on the window.
   `CompanionInfo.certFingerprint` (SHA-256 of the served certificate) rides in
-  the QR as `&f=` so the Android shell can PIN this host; a browser ignores it.
+  the QR beside the endpoint origin so the Android shell can PIN this host.
+- **Companion v2 wire contract** (normative; the reference of the native
+  client). The clients delivered before it (the dialog's v1 QR, the mobile
+  shell) have no usable pairing path; a compatible mTLS client confirmed
+  locally works by design, and no token-only fallback exists.
+  - Transport: HTTPS, a client certificate requested, TLS 1.2 or later. The
+    identity is the SHA-256 of the client certificate's SPKI (DER) plus the
+    socket address, never a header or a JSON field. The native client checks the
+    server pin carried by the QR. Every JSON response is `no-store`.
+  - `POST /companion/v2/propose`, body `{token}`. 200
+    `{ref:{deckId, armEpoch, candidateId, clientKeyFingerprint},
+    expiresAtEpochMs}` (a Unix date in ms, not a delay); a repeat from the same
+    key returns the same `ref`. Errors: 400 `{error:'bad-request'}` (JSON, body
+    or token malformed), 400 `{error:'bad-identity'}`, 403
+    `{error:'bad-token'}`, 409 `{error:'not-armed'}`, 429
+    `{error:'locked'|'busy'|'full'}`.
+  - `POST /companion/v2/status`, body `{ref}` (four strings). 200
+    `{state:'pending', expiresAtEpochMs}`, `{state:'admitted', credential}` or
+    `{state:'gone'}`. `admitted` returns the SAME credential for as long as that
+    key's admission lives. `gone` covers a wrong ref, key or epoch, an
+    expiry, a rejection and a revocation. 400 `{error:'bad-request'}`.
+  - Common to both POST routes: an address outside the allow-set gets 403 with
+    no body, checked before anything else; no TLS identity gets 401
+    `{error:'no-client-certificate'}`; a body over 4096 bytes gets 413
+    `{error:'bad-request'}` with `Connection: close`; an internal error gets 500
+    `{error:'internal'}`; a timeout or a cut connection may produce no JSON.
+    The POST paths are exact: any other request goes to the bundle (admitted
+    key) or to the explanatory page.
+  - WSS `/ws`: the upgrade is refused (socket closed) for an absent or
+    non-admitted key. The client sends `{t:'hello', cred}` and receives
+    `{t:'welcome', cred:''}`; the credential is never born of the hello. Close
+    4401: hello timeout, wrong sequence or invalid frame, resume refused. Close
+    4403: the admission is lost.
+  - The native client must check `deckId`, `armEpoch` and `ref` against the QR
+    and against the fingerprint it computes locally from its own Keystore key.
 - **The Android shell (`mobile-shell/`, N5)** carries TWO features that must
   not be merged: *companion* (this LAN mirror, now a LIST of paired Decks with
   a selector — nothing changes here, each Deck keeps its own server) and

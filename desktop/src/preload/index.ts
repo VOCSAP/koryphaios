@@ -310,6 +310,9 @@ const api: DeckApi = {
   companionDevices: () => ipcRenderer.invoke('companion:devices'),
   companionRevoke: (id: string) => ipcRenderer.invoke('companion:revoke', id),
   companionRevokeAll: () => ipcRenderer.invoke('companion:revoke-all'),
+  companionCandidates: () => ipcRenderer.invoke('companion:candidates'),
+  companionConfirm: (ref) => ipcRenderer.invoke('companion:confirm', ref),
+  companionReject: (ref) => ipcRenderer.invoke('companion:reject', ref),
   onCompanionChanged: (cb) => subscribe('companion:changed', cb),
   onCompanionDeviceConnected: (cb) => subscribe('companion:device-connected', cb),
 
