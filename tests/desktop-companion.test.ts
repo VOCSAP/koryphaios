@@ -23,6 +23,23 @@ import {
   REMOTE_BLOCKED_EVENTS,
   shouldForwardEvent
 } from '../desktop/src/shared/companion.ts'
+import {
+  COMPANION_PAIRING_BUDGET,
+  COMPANION_QR_MAX_CHARS,
+  COMPANION_QR_MAX_ENDPOINTS,
+  CompanionPairingAuth,
+  normalizeCompanionOrigin,
+  parseCompanionQrV2,
+  parseCompanionQrV2Json,
+  upsertCompanionDeck,
+  type CompanionCandidateRef,
+  type CompanionDeckDescriptor,
+  type CompanionPairingBudget,
+  type CompanionQrRefusal,
+  type CompanionQrV2,
+  type CompanionTransportIdentity,
+  type ResumeResult
+} from '../desktop/src/shared/companion-pairing.ts'
 
 test('channels are unique within each transport kind', () => {
   // A channel MAY serve both an invoke and an event (e.g. broker:status,
@@ -571,4 +588,698 @@ test('rules:* writes are tier 3 and remote-blocked; rules:list is a tier-0 read'
     expect(REMOTE_BLOCKED_CHANNELS.has(ch), `${ch} must be refused to a remote companion`).toBe(true)
   }
   expect(CHANNEL_TIERS['rules:list'], 'rules:list is a read').toBe(0)
+})
+
+const KEY_A = 'a'.repeat(64)
+const KEY_B = 'b'.repeat(64)
+const KEY_X = 'c'.repeat(64)
+const SHARED_ADDR = '192.168.99.25'
+const PIN = 'f'.repeat(64)
+const PIN_2 = 'e'.repeat(64)
+const QR_TOKEN = 'T'.repeat(43)
+
+function qrFixture(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    mode: 'companion',
+    v: 2,
+    deckId: 'deck-1',
+    armEpoch: 'epoch-1',
+    endpoints: [{ origin: 'https://192.168.99.10:8443', serverCertFingerprint: PIN }],
+    token: QR_TOKEN,
+    ...over
+  }
+}
+
+const parsedQr = (over: Record<string, unknown> = {}): CompanionQrV2 => {
+  const r = parseCompanionQrV2(qrFixture(over))
+  if (!r.ok) throw new Error(`fixture refused: ${r.reason}`)
+  return r.qr
+}
+
+test('a v2 QR keeps every endpoint, in order, each with its own pin', () => {
+  const r = parseCompanionQrV2(
+    qrFixture({
+      endpoints: [
+        { origin: 'https://192.168.99.10:8443', serverCertFingerprint: PIN },
+        { origin: 'https://100.64.0.7:8443', serverCertFingerprint: PIN_2 }
+      ]
+    })
+  )
+  expect(r).toEqual({
+    ok: true,
+    qr: qrFixture({
+      endpoints: [
+        { origin: 'https://192.168.99.10:8443', serverCertFingerprint: PIN },
+        { origin: 'https://100.64.0.7:8443', serverCertFingerprint: PIN_2 }
+      ]
+    }) as unknown as CompanionQrV2
+  })
+})
+
+test('a v2 QR is refused, with its reason, for anything outside the closed shape', () => {
+  const endpoint = (origin: string, serverCertFingerprint = PIN) => ({ origin, serverCertFingerprint })
+  const cases: [string, Record<string, unknown>, string][] = [
+    ['another mode', { mode: 'approvals' }, 'mode'],
+    ['v1', { v: 1 }, 'version'],
+    ['a string version', { v: '2' }, 'version'],
+    ['a client key smuggled into the code', { clientKeyFingerprint: KEY_A }, 'shape'],
+    ['a deckId outside the id alphabet', { deckId: 'deck 1' }, 'deck-id'],
+    ['an empty armEpoch', { armEpoch: '' }, 'arm-epoch'],
+    ['a short token', { token: 'short' }, 'token'],
+    ['no endpoint', { endpoints: [] }, 'endpoints'],
+    ['endpoints that are not an array', { endpoints: endpoint('https://h:1') }, 'endpoints'],
+    ['more endpoints than the bound', { endpoints: Array.from({ length: COMPANION_QR_MAX_ENDPOINTS + 1 }, (_, i) => endpoint(`https://10.0.0.${i + 1}:8443`)) }, 'endpoints'],
+    ['the same origin twice', { endpoints: [endpoint('https://10.0.0.1:8443'), endpoint('https://10.0.0.1:8443', PIN_2)] }, 'endpoints'],
+    ['an endpoint with an extra key', { endpoints: [{ ...endpoint('https://10.0.0.1:8443'), extra: 1 }] }, 'endpoints'],
+    ['plain http', { endpoints: [endpoint('http://10.0.0.1:8443')] }, 'origin'],
+    ['userinfo', { endpoints: [endpoint('https://user@10.0.0.1:8443')] }, 'origin'],
+    ['a path', { endpoints: [endpoint('https://10.0.0.1:8443/x')] }, 'origin'],
+    ['a trailing slash', { endpoints: [endpoint('https://10.0.0.1:8443/')] }, 'origin'],
+    ['a query', { endpoints: [endpoint('https://10.0.0.1:8443?a=1')] }, 'origin'],
+    ['a fragment', { endpoints: [endpoint('https://10.0.0.1:8443#t=x')] }, 'origin'],
+    ['an uppercase host', { endpoints: [endpoint('https://EXAMPLE.test:8443')] }, 'origin'],
+    ['the default port spelled out', { endpoints: [endpoint('https://10.0.0.1:443')] }, 'origin'],
+    ['an origin that is not a string', { endpoints: [endpoint(42 as unknown as string)] }, 'origin'],
+    ['an uppercase pin', { endpoints: [endpoint('https://10.0.0.1:8443', 'F'.repeat(64))] }, 'pin'],
+    ['a short pin', { endpoints: [endpoint('https://10.0.0.1:8443', 'f'.repeat(63))] }, 'pin']
+  ]
+  for (const [what, over, reason] of cases) {
+    expect(parseCompanionQrV2(qrFixture(over)), `${what} must be refused as ${reason}`).toEqual({
+      ok: false,
+      reason: reason as CompanionQrRefusal
+    })
+  }
+  expect(parseCompanionQrV2(null)).toEqual({ ok: false, reason: 'shape' })
+  expect(parseCompanionQrV2([qrFixture()])).toEqual({ ok: false, reason: 'shape' })
+})
+
+test('the JSON form of a v2 QR refuses malformed, oversized and __proto__-carrying text', () => {
+  expect(parseCompanionQrV2Json(JSON.stringify(qrFixture()))).toEqual({ ok: true, qr: qrFixture() as unknown as CompanionQrV2 })
+  expect(parseCompanionQrV2Json('{oops')).toEqual({ ok: false, reason: 'not-json' })
+  expect(parseCompanionQrV2Json(JSON.stringify(qrFixture({ token: 'T'.repeat(COMPANION_QR_MAX_CHARS) })))).toEqual({
+    ok: false,
+    reason: 'too-large'
+  })
+  const poisoned = JSON.stringify(qrFixture()).replace('{', '{"__proto__":{"admin":true},')
+  expect(parseCompanionQrV2Json(poisoned)).toEqual({ ok: false, reason: 'shape' })
+})
+
+test('normalizeCompanionOrigin returns the bare https origin or null', () => {
+  expect(normalizeCompanionOrigin('https://192.168.99.10:8443')).toBe('https://192.168.99.10:8443')
+  expect(normalizeCompanionOrigin('https://Example.TEST:8443/')).toBe('https://example.test:8443')
+  expect(normalizeCompanionOrigin('https://[fd00::1]:8443')).toBe('https://[fd00::1]:8443')
+  for (const bad of ['http://h:1', 'https://u:p@h:1', 'https://h:1/p', 'https://h:1?q', 'https://h:1#f', 'not a url', '']) {
+    expect(normalizeCompanionOrigin(bad), bad).toBeNull()
+  }
+})
+
+test('the Deck registry is keyed by deckId alone', () => {
+  const at = (origin: string, pin = PIN) => ({ origin, serverCertFingerprint: pin })
+  const deckA = parsedQr({ deckId: 'deck-a', endpoints: [at('https://10.0.0.1:8443')] })
+  // Same certificate, other Deck: must stay distinct.
+  const deckB = parsedQr({ deckId: 'deck-b', endpoints: [at('https://10.0.0.2:8443')] })
+  // Same address as deck-a, other Deck (a reused DHCP lease): must stay distinct.
+  const deckC = parsedQr({ deckId: 'deck-c', endpoints: [at('https://10.0.0.1:8443', PIN_2)] })
+  let decks = upsertCompanionDeck([], deckA)!
+  decks = upsertCompanionDeck(decks, deckB)!
+  decks = upsertCompanionDeck(decks, deckC)!
+  expect(decks.map((d) => d.deckId)).toEqual(['deck-a', 'deck-b', 'deck-c'])
+
+  // The same Deck reached at a second address is still one Deck; a rescan replaces its endpoints.
+  const deckAAgain = parsedQr({
+    deckId: 'deck-a',
+    armEpoch: 'epoch-2',
+    endpoints: [at('https://10.0.0.1:8443'), at('https://100.64.0.7:8443', PIN_2)]
+  })
+  decks = upsertCompanionDeck(decks, deckAAgain)!
+  expect(decks).toHaveLength(3)
+  expect(decks[0]!.armEpoch).toBe('epoch-2')
+  expect(decks[0]!.endpoints.map((e) => e.origin)).toEqual(['https://10.0.0.1:8443', 'https://100.64.0.7:8443'])
+})
+
+test('the Deck registry refuses a new Deck past its bound but still updates a known one', () => {
+  const deck = (n: number) => parsedQr({ deckId: `deck-${n}` })
+  let decks: CompanionDeckDescriptor[] = []
+  for (let i = 0; i < 2; i++) decks = upsertCompanionDeck(decks, deck(i), 2)!
+  expect(upsertCompanionDeck(decks, deck(2), 2)).toBeNull()
+  expect(upsertCompanionDeck(decks, deck(1), 2)).toHaveLength(2)
+})
+
+interface PairingRig {
+  auth: CompanionPairingAuth
+  tick: (ms: number) => void
+  who: (key: string, addr?: string) => CompanionTransportIdentity
+  epoch: string
+}
+
+function pairingRig(budget: Partial<CompanionPairingBudget> = {}): PairingRig {
+  let now = 1_000
+  let ids = 0
+  let creds = 0
+  const auth = new CompanionPairingAuth({
+    deckId: 'deck-1',
+    nowEpochMs: () => now,
+    mintId: () => `id-${++ids}`,
+    mintCredential: () => `credential-${++creds}-abcdefgh`,
+    budget
+  })
+  const epoch = auth.arm(QR_TOKEN)
+  return {
+    auth,
+    epoch,
+    tick: (ms) => {
+      now += ms
+    },
+    who: (key, addr = SHARED_ADDR) => ({ clientKeyFingerprint: key, addr })
+  }
+}
+
+function propose(rig: PairingRig, key: string, addr = SHARED_ADDR): CompanionCandidateRef {
+  const r = rig.auth.proposeCandidate(QR_TOKEN, rig.who(key, addr))
+  if (!r.ok) throw new Error(`proposal refused: ${r.reason}`)
+  return r.ref
+}
+
+function admit(rig: PairingRig, key: string, addr = SHARED_ADDR): { ref: CompanionCandidateRef; credential: string } {
+  const ref = propose(rig, key, addr)
+  expect(rig.auth.confirm(ref)).toEqual({ ok: true })
+  const status = rig.auth.status(ref, rig.who(key, addr))
+  if (status.state !== 'admitted') throw new Error(`not admitted: ${status.state}`)
+  return { ref, credential: status.credential }
+}
+
+function expectResumed(rig: PairingRig, result: ResumeResult, key: string): void {
+  expect(result).toEqual({
+    ok: true,
+    admission: { deckId: 'deck-1', armEpoch: rig.epoch, clientKeyFingerprint: key, admissionId: expect.any(String) }
+  })
+  expect(Object.isFrozen((result as { admission: object }).admission)).toBe(true)
+}
+
+test('enrolment: a proposed key is pending, then admitted once the Deck confirms that exact candidate', () => {
+  const rig = pairingRig()
+  const ref = propose(rig, KEY_A)
+  expect(ref).toEqual({ deckId: 'deck-1', armEpoch: rig.epoch, candidateId: expect.any(String), clientKeyFingerprint: KEY_A })
+  expect(rig.auth.status(ref, rig.who(KEY_A))).toMatchObject({ state: 'pending' })
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_A))).toBe(false)
+  expect(rig.auth.pendingCandidates().map((c) => c.ref)).toEqual([ref])
+
+  expect(rig.auth.confirm(ref)).toEqual({ ok: true })
+  const status = rig.auth.status(ref, rig.who(KEY_A))
+  expect(status).toEqual({ state: 'admitted', credential: expect.any(String) })
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_A))).toBe(true)
+  expectResumed(rig, rig.auth.resume((status as { credential: string }).credential, rig.who(KEY_A)), KEY_A)
+})
+
+test('a candidacy is idempotent per key and its reference is immutable', () => {
+  const rig = pairingRig()
+  const first = propose(rig, KEY_A)
+  const again = propose(rig, KEY_A, '10.0.0.77')
+  expect(again).toEqual(first)
+  expect(Object.isFrozen(first)).toBe(true)
+  expect(rig.auth.pendingCandidates()).toHaveLength(1)
+  expect(propose(rig, KEY_B).candidateId).not.toBe(first.candidateId)
+})
+
+test('confirm and reject need the complete tuple and leave the candidate pending when any part differs', () => {
+  const rig = pairingRig()
+  const a = propose(rig, KEY_A)
+  const b = propose(rig, KEY_B)
+  const wrong: [string, CompanionCandidateRef][] = [
+    ['the other candidate id with this key', { ...a, candidateId: b.candidateId }],
+    ['this candidate id with the other key', { ...a, clientKeyFingerprint: KEY_B }],
+    ['another epoch', { ...a, armEpoch: 'epoch-old' }],
+    ['another Deck', { ...a, deckId: 'deck-2' }],
+    ['an unknown candidate', { ...a, candidateId: 'nope' }]
+  ]
+  for (const [what, tuple] of wrong) {
+    expect(rig.auth.confirm(tuple).ok, `confirm with ${what}`).toBe(false)
+    expect(rig.auth.reject(tuple).ok, `reject with ${what}`).toBe(false)
+  }
+  expect(rig.auth.pendingCandidates().map((c) => c.ref)).toEqual([a, b])
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_A))).toBe(false)
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_B))).toBe(false)
+})
+
+test('confirming the first candidate admits that key, not the most recent one', () => {
+  const rig = pairingRig()
+  const a = propose(rig, KEY_A)
+  propose(rig, KEY_B)
+  expect(rig.auth.confirm(a)).toEqual({ ok: true })
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_A))).toBe(true)
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_B))).toBe(false)
+})
+
+test('confirm consumes the token, purges the rival candidates and cannot be repeated', () => {
+  const rig = pairingRig()
+  const a = propose(rig, KEY_A)
+  const b = propose(rig, KEY_B)
+  expect(rig.auth.confirm(a)).toEqual({ ok: true })
+
+  expect(rig.auth.pendingCandidates()).toEqual([])
+  expect(rig.auth.status(b, rig.who(KEY_B))).toEqual({ state: 'gone' })
+  expect(rig.auth.confirm(b).ok).toBe(false)
+  expect(rig.auth.confirm(a).ok, 'a second confirmation fails').toBe(false)
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(KEY_X))).toEqual({ ok: false, reason: 'not-armed' })
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_B))).toBe(false)
+})
+
+test('a candidacy expires at its TTL and cannot be confirmed afterwards', () => {
+  const rig = pairingRig({ candidateTtlMs: 5_000 })
+  propose(rig, KEY_A)
+  const early = propose(rig, KEY_B)
+  rig.tick(4_999)
+  expect(rig.auth.confirm(early)).toEqual({ ok: true })
+
+  const rig2 = pairingRig({ candidateTtlMs: 5_000 })
+  const expired = propose(rig2, KEY_A)
+  rig2.tick(5_000)
+  expect(rig2.auth.confirm(expired)).toEqual({ ok: false, reason: 'expired' })
+  expect(rig2.auth.status(expired, rig2.who(KEY_A))).toEqual({ state: 'gone' })
+  expect(rig2.auth.pendingCandidates()).toEqual([])
+})
+
+test('reject removes only that candidacy and leaves the token usable', () => {
+  const rig = pairingRig()
+  const a = propose(rig, KEY_A)
+  const b = propose(rig, KEY_B)
+  expect(rig.auth.reject(a)).toEqual({ ok: true })
+  expect(rig.auth.status(a, rig.who(KEY_A))).toEqual({ state: 'gone' })
+  expect(rig.auth.pendingCandidates().map((c) => c.ref)).toEqual([b])
+  expect(propose(rig, KEY_X).clientKeyFingerprint).toBe(KEY_X)
+})
+
+test('re-arming mints a new epoch and kills candidates, admissions and credentials', () => {
+  const rig = pairingRig()
+  const { ref, credential } = admit(rig, KEY_A)
+
+  const second = rig.auth.arm('U'.repeat(43))
+  expect(second).not.toBe(rig.epoch)
+  expect(rig.auth.currentEpoch).toBe(second)
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_A))).toBe(false)
+  expect(rig.auth.resume(credential, rig.who(KEY_A))).toEqual({ ok: false, reason: 'not-admitted' })
+  expect(rig.auth.status(ref, rig.who(KEY_A))).toEqual({ state: 'gone' })
+})
+
+test('a reference from an earlier epoch cannot be confirmed in a later one, and its pending candidacy is gone', () => {
+  const rig = pairingRig()
+  const old = propose(rig, KEY_A)
+  rig.auth.arm(QR_TOKEN)
+  expect(rig.auth.pendingCandidates()).toEqual([])
+  const reproposed = propose(rig, KEY_A)
+  expect(rig.auth.confirm(old)).toEqual({ ok: false, reason: 'stale-epoch' })
+  expect(rig.auth.confirm(reproposed)).toEqual({ ok: true })
+})
+
+test('disarming drops everything and refuses new proposals', () => {
+  const rig = pairingRig()
+  const { credential } = admit(rig, KEY_A)
+  rig.auth.disarm()
+  expect(rig.auth.currentEpoch).toBeNull()
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_A))).toBe(false)
+  expect(rig.auth.resume(credential, rig.who(KEY_A)).ok).toBe(false)
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(KEY_B))).toEqual({ ok: false, reason: 'not-armed' })
+})
+
+test('status is readable only by the same key under the same epoch, and the credential only by the admitted key', () => {
+  const rig = pairingRig()
+  const ref = propose(rig, KEY_A)
+  expect(rig.auth.status(ref, rig.who(KEY_X))).toEqual({ state: 'gone' })
+  // A client can write any key into the reference it sends; only the transport identity counts.
+  expect(rig.auth.status({ ...ref, clientKeyFingerprint: KEY_X }, rig.who(KEY_X))).toEqual({ state: 'gone' })
+  expect(rig.auth.confirm(ref)).toEqual({ ok: true })
+  expect(rig.auth.status(ref, rig.who(KEY_X))).toEqual({ state: 'gone' })
+  expect(rig.auth.status(ref, rig.who(KEY_A))).toMatchObject({ state: 'admitted' })
+  expect(rig.auth.status({ ...ref, armEpoch: 'epoch-old' }, rig.who(KEY_A))).toEqual({ state: 'gone' })
+  expect(rig.auth.status({ ...ref, deckId: 'deck-2' }, rig.who(KEY_A))).toEqual({ state: 'gone' })
+  rig.auth.revoke(KEY_A)
+  expect(rig.auth.status(ref, rig.who(KEY_A))).toEqual({ state: 'gone' })
+})
+
+test('resume needs the admitted key AND its credential', () => {
+  const rig = pairingRig()
+  const { credential } = admit(rig, KEY_A)
+  expect(rig.auth.resume(credential, rig.who(KEY_X))).toEqual({ ok: false, reason: 'not-admitted' })
+  expect(rig.auth.resume('credential-wrong', rig.who(KEY_A))).toEqual({ ok: false, reason: 'bad-credential' })
+  expect(rig.auth.resume('x'.repeat(10_000), rig.who(KEY_A))).toEqual({ ok: false, reason: 'bad-credential' })
+  expectResumed(rig, rig.auth.resume(credential, rig.who(KEY_A, '10.9.9.9')), KEY_A)
+})
+
+test('wrong credentials lock that key out of resume for a while, then it recovers', () => {
+  const rig = pairingRig({ resumeMaxFailures: 3, resumeLockoutMs: 1_000 })
+  const { credential } = admit(rig, KEY_A)
+  for (let i = 0; i < 3; i++) rig.auth.resume('credential-wrong', rig.who(KEY_A))
+  expect(rig.auth.resume(credential, rig.who(KEY_A))).toEqual({ ok: false, reason: 'locked' })
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_A))).toBe(true)
+  rig.tick(1_000)
+  expectResumed(rig, rig.auth.resume(credential, rig.who(KEY_A)), KEY_A)
+})
+
+test('revoke ends the admission of that key and reports whether there was one', () => {
+  const rig = pairingRig()
+  const { credential } = admit(rig, KEY_A)
+  expect(rig.auth.revoke(KEY_A)).toBe(true)
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_A))).toBe(false)
+  expect(rig.auth.resume(credential, rig.who(KEY_A)).ok).toBe(false)
+  expect(rig.auth.revoke(KEY_A)).toBe(false)
+})
+
+test('bootstrap failures lock the ADDRESS, even for the right token, until the lockout ends', () => {
+  const rig = pairingRig({ bootstrapMaxFailures: 3, bootstrapLockoutMs: 5_000 })
+  for (let i = 0; i < 3; i++) {
+    expect(rig.auth.proposeCandidate('wrong-token-wrong-token', rig.who(KEY_X))).toEqual({ ok: false, reason: 'bad-token' })
+  }
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(KEY_A))).toEqual({ ok: false, reason: 'locked' })
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(KEY_A, '10.0.0.5')).ok, 'another address is unaffected').toBe(true)
+  rig.tick(5_000)
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(KEY_B)).ok).toBe(true)
+})
+
+test('failures older than the window do not add up to a lockout', () => {
+  const rig = pairingRig({ bootstrapMaxFailures: 3, bootstrapWindowMs: 1_000 })
+  for (let i = 0; i < 2; i++) rig.auth.proposeCandidate('wrong-token-wrong-token', rig.who(KEY_X))
+  rig.tick(1_000)
+  for (let i = 0; i < 2; i++) rig.auth.proposeCandidate('wrong-token-wrong-token', rig.who(KEY_X))
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(KEY_A)).ok).toBe(true)
+})
+
+test('an admitted key keeps resuming while another client behind the same address exhausts the bootstrap budget', () => {
+  const rig = pairingRig({ bootstrapMaxFailures: 3 })
+  const ref = propose(rig, KEY_A, SHARED_ADDR)
+  for (let i = 0; i < 3; i++) {
+    expect(rig.auth.proposeCandidate('wrong-token-wrong-token', rig.who(KEY_X, SHARED_ADDR))).toEqual({ ok: false, reason: 'bad-token' })
+  }
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(KEY_X, SHARED_ADDR))).toEqual({ ok: false, reason: 'locked' })
+
+  expect(rig.auth.confirm(ref)).toEqual({ ok: true })
+  const status = rig.auth.status(ref, rig.who(KEY_A, SHARED_ADDR))
+  expect(status).toMatchObject({ state: 'admitted' })
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_A, SHARED_ADDR))).toBe(true)
+  expectResumed(rig, rig.auth.resume((status as { credential: string }).credential, rig.who(KEY_A, SHARED_ADDR)), KEY_A)
+})
+
+test('admission belongs to the key: another key at the same address is neither live nor resumable', () => {
+  const rig = pairingRig()
+  const { credential } = admit(rig, KEY_A, SHARED_ADDR)
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_X, SHARED_ADDR))).toBe(false)
+  expect(rig.auth.resume(credential, rig.who(KEY_X, SHARED_ADDR))).toEqual({ ok: false, reason: 'not-admitted' })
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_A, '10.1.1.1'))).toBe(true)
+})
+
+test('candidacies are bounded in total and per address; a repeat from a known key is not counted', () => {
+  const rig = pairingRig({ maxCandidatesPerAddress: 2, maxCandidates: 3 })
+  propose(rig, KEY_A, SHARED_ADDR)
+  propose(rig, KEY_B, SHARED_ADDR)
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(KEY_X, SHARED_ADDR))).toEqual({ ok: false, reason: 'full' })
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(KEY_A, SHARED_ADDR)).ok).toBe(true)
+  propose(rig, KEY_X, '10.0.0.5')
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who('d'.repeat(64), '10.0.0.6'))).toEqual({ ok: false, reason: 'full' })
+})
+
+test('the address table is bounded: an untracked address is refused while it is full of live entries', () => {
+  const rig = pairingRig({ maxTrackedAddresses: 2, bootstrapMaxFailures: 5, bootstrapWindowMs: 1_000 })
+  for (const addr of ['10.0.0.1', '10.0.0.2']) rig.auth.proposeCandidate('wrong-token-wrong-token', rig.who(KEY_X, addr))
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(KEY_A, '10.0.0.3'))).toEqual({ ok: false, reason: 'busy' })
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(KEY_A, '10.0.0.1')).ok, 'a tracked address still proceeds').toBe(true)
+  rig.tick(1_000)
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(KEY_B, '10.0.0.3')).ok).toBe(true)
+})
+
+test('a malformed transport identity is refused without touching the budget', () => {
+  const rig = pairingRig({ bootstrapMaxFailures: 1 })
+  for (const bad of ['A'.repeat(64), 'a'.repeat(63), '']) {
+    expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(bad))).toEqual({ ok: false, reason: 'bad-identity' })
+  }
+  expect(rig.auth.proposeCandidate(QR_TOKEN, { clientKeyFingerprint: KEY_A, addr: '' })).toEqual({ ok: false, reason: 'bad-identity' })
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(KEY_A)).ok).toBe(true)
+})
+
+test('an oversized token is refused as a failure without being compared', () => {
+  const rig = pairingRig()
+  expect(rig.auth.proposeCandidate(QR_TOKEN + 'x'.repeat(1_000), rig.who(KEY_A))).toEqual({ ok: false, reason: 'bad-token' })
+})
+
+test('a token or credential of the right length but wrong content is refused', () => {
+  const rig = pairingRig()
+  const wrongLast = (s: string) => s.slice(0, -1) + (s.endsWith('x') ? 'y' : 'x')
+  const sameLengthToken = wrongLast(QR_TOKEN)
+  expect(sameLengthToken).toHaveLength(QR_TOKEN.length)
+  expect(rig.auth.proposeCandidate(sameLengthToken, rig.who(KEY_A))).toEqual({ ok: false, reason: 'bad-token' })
+  expect(rig.auth.proposeCandidate(QR_TOKEN.replace(/^./, 'x'), rig.who(KEY_A))).toEqual({ ok: false, reason: 'bad-token' })
+
+  const { credential } = admit(rig, KEY_A)
+  const sameLengthCredential = wrongLast(credential)
+  expect(sameLengthCredential).toHaveLength(credential.length)
+  expect(rig.auth.resume(sameLengthCredential, rig.who(KEY_A))).toEqual({ ok: false, reason: 'bad-credential' })
+  expect(rig.auth.resume(credential.replace(/^./, 'x'), rig.who(KEY_A))).toEqual({ ok: false, reason: 'bad-credential' })
+  expectResumed(rig, rig.auth.resume(credential, rig.who(KEY_A)), KEY_A)
+})
+
+test('revoking a key that is still only a candidate removes its candidacy', () => {
+  const rig = pairingRig()
+  const a = propose(rig, KEY_A)
+  const b = propose(rig, KEY_B)
+  expect(rig.auth.revoke(KEY_A)).toBe(true)
+  expect(rig.auth.confirm(a)).toEqual({ ok: false, reason: 'unknown-candidate' })
+  expect(rig.auth.status(a, rig.who(KEY_A))).toEqual({ state: 'gone' })
+  expect(rig.auth.pendingCandidates().map((c) => c.ref)).toEqual([b])
+  expect(rig.auth.confirm(b)).toEqual({ ok: true })
+})
+
+test('re-arming does not give an address a fresh bootstrap budget', () => {
+  const rig = pairingRig({ bootstrapMaxFailures: 3 })
+  for (let i = 0; i < 3; i++) rig.auth.proposeCandidate('wrong-token-wrong-token', rig.who(KEY_X))
+  const fresh = 'U'.repeat(43)
+  rig.auth.arm(fresh)
+  expect(rig.auth.proposeCandidate(fresh, rig.who(KEY_A))).toEqual({ ok: false, reason: 'locked' })
+  expect(rig.auth.proposeCandidate(fresh, rig.who(KEY_A, '10.0.0.5')).ok, 'another address is unaffected').toBe(true)
+})
+
+test('status for an admitted key needs the candidateId it was admitted under', () => {
+  const rig = pairingRig()
+  const { ref } = admit(rig, KEY_A)
+  expect(rig.auth.status({ ...ref, candidateId: 'forged-id' }, rig.who(KEY_A))).toEqual({ state: 'gone' })
+  expect(rig.auth.status(ref, rig.who(KEY_A))).toMatchObject({ state: 'admitted' })
+})
+
+test('every budget bound refuses a value that would switch its limit off', () => {
+  const fields = Object.keys(COMPANION_PAIRING_BUDGET)
+  expect(fields).toContain('candidateTtlMs')
+  expect(fields).toContain('maxCandidates')
+  for (const field of fields) {
+    for (const bad of [Number.NaN, Infinity, -Infinity, -1, 0, undefined]) {
+      expect(() => pairingRig({ [field]: bad }), `${field} = ${bad}`).toThrow(RangeError)
+    }
+    if (field.endsWith('Ms')) expect(() => pairingRig({ [field]: 1.5 }), `${field} = 1.5`).not.toThrow()
+    else expect(() => pairingRig({ [field]: 1.5 }), `${field} = 1.5`).toThrow(RangeError)
+    expect(() => pairingRig({ [field]: 1 }), `${field} = 1`).not.toThrow()
+  }
+})
+
+test('a QR text that repeats a key is refused instead of letting the last one win', () => {
+  const base = JSON.stringify(qrFixture())
+  const withTail = (key: string, value: string) => `${base.slice(0, -1)},"${key}":"${value}"}`
+  const repeated: [string, string][] = [
+    ['a second token', withTail('token', 'U'.repeat(43))],
+    ['a second deckId', withTail('deckId', 'deck-2')],
+    ['a second token written with a space before the colon', `${base.slice(0, -1)},"token" :"${'U'.repeat(43)}"}`],
+    ['a repeated key inside an endpoint', base.replace('"origin":', '"origin":"https://evil.example:8443","origin":')],
+    ['an escaped spelling of a key', withTail('tok\\u0065n', 'U'.repeat(43))]
+  ]
+  for (const [what, text] of repeated) {
+    expect(parseCompanionQrV2Json(text), what).toEqual({ ok: false, reason: 'shape' })
+  }
+  // The same data laid out differently, or with two endpoints, is not a repetition.
+  expect(parseCompanionQrV2Json(JSON.stringify(qrFixture(), null, 2)).ok).toBe(true)
+  const two = JSON.stringify(
+    qrFixture({
+      endpoints: [
+        { origin: 'https://192.168.99.10:8443', serverCertFingerprint: PIN },
+        { origin: 'https://100.64.0.7:8443', serverCertFingerprint: PIN_2 }
+      ]
+    })
+  )
+  expect(parseCompanionQrV2Json(two).ok).toBe(true)
+})
+
+test('arm refuses a token outside the QR contract and leaves the current arming working', () => {
+  const rig = pairingRig()
+  const a = propose(rig, KEY_A)
+  for (const bad of ['', 'short', 'a'.repeat(15), 'a'.repeat(129), `${'a'.repeat(20)} !`]) {
+    expect(() => rig.auth.arm(bad), JSON.stringify(bad)).toThrow(RangeError)
+  }
+  expect(rig.auth.currentEpoch).toBe(rig.epoch)
+  expect(rig.auth.pendingCandidates().map((c) => c.ref)).toEqual([a])
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(KEY_B)).ok).toBe(true)
+  expect(rig.auth.confirm(a)).toEqual({ ok: true })
+  expect(() => rig.auth.arm('a'.repeat(16))).not.toThrow()
+  expect(() => rig.auth.arm('a'.repeat(128))).not.toThrow()
+})
+
+test('arm refuses a minted epoch outside the QR contract before changing anything', () => {
+  const ids = ['epoch-1', 'bad epoch', 'epoch-3']
+  const auth = new CompanionPairingAuth({
+    deckId: 'deck-1',
+    nowEpochMs: () => 0,
+    mintId: () => ids.shift() as string,
+    mintCredential: () => 'credential-1-abcdefgh'
+  })
+  expect(auth.arm(QR_TOKEN)).toBe('epoch-1')
+  expect(() => auth.arm(QR_TOKEN)).toThrow(RangeError)
+  expect(auth.currentEpoch).toBe('epoch-1')
+  expect(auth.arm(QR_TOKEN)).toBe('epoch-3')
+})
+
+test('disarming then arming does not give an address a fresh bootstrap budget either', () => {
+  const rig = pairingRig({ bootstrapMaxFailures: 3 })
+  for (let i = 0; i < 3; i++) rig.auth.proposeCandidate('wrong-token-wrong-token', rig.who(KEY_X))
+  rig.auth.disarm()
+  const fresh = 'U'.repeat(43)
+  rig.auth.arm(fresh)
+  expect(rig.auth.proposeCandidate(fresh, rig.who(KEY_A))).toEqual({ ok: false, reason: 'locked' })
+  expect(rig.auth.proposeCandidate(fresh, rig.who(KEY_A, '10.0.0.5')).ok).toBe(true)
+})
+
+test('upsertCompanionDeck refuses a bound that is not a positive integer', () => {
+  for (const bad of [Number.NaN, Infinity, -Infinity, 0, -1, 1.5]) {
+    expect(() => upsertCompanionDeck([], parsedQr(), bad), `max = ${bad}`).toThrow(RangeError)
+  }
+  expect(upsertCompanionDeck([], parsedQr(), 1)).toHaveLength(1)
+})
+
+test('within one arm a repeated code is accepted and different endpoints are refused; a new arm replaces them', () => {
+  const at = (origin: string, pin = PIN) => ({ origin, serverCertFingerprint: pin })
+  const decks = upsertCompanionDeck([], parsedQr({ endpoints: [at('https://10.0.0.1:8443')] }))!
+  expect(upsertCompanionDeck(decks, parsedQr({ endpoints: [at('https://10.0.0.1:8443')] }))).toEqual(decks)
+  expect(upsertCompanionDeck(decks, parsedQr({ endpoints: [at('https://10.0.0.9:8443')] })), 'another origin').toBeNull()
+  expect(upsertCompanionDeck(decks, parsedQr({ endpoints: [at('https://10.0.0.1:8443', PIN_2)] })), 'another pin').toBeNull()
+  expect(
+    upsertCompanionDeck(decks, parsedQr({ endpoints: [at('https://10.0.0.1:8443'), at('https://100.64.0.7:8443', PIN_2)] })),
+    'an added endpoint'
+  ).toBeNull()
+  expect(decks[0]!.endpoints).toEqual([at('https://10.0.0.1:8443')])
+
+  const replaced = upsertCompanionDeck(decks, parsedQr({ armEpoch: 'epoch-2', endpoints: [at('https://10.0.0.9:8443', PIN_2)] }))!
+  expect(replaced).toEqual([{ deckId: 'deck-1', armEpoch: 'epoch-2', endpoints: [at('https://10.0.0.9:8443', PIN_2)] }])
+})
+
+test('a session is live only under the admission it resumed with, not under a later admission of the same key', () => {
+  const rig = pairingRig()
+  const first = admit(rig, KEY_A)
+  const resumed = rig.auth.resume(first.credential, rig.who(KEY_A))
+  if (!resumed.ok) throw new Error('resume refused')
+  const oldRef = resumed.admission
+  expect(oldRef).toEqual({ deckId: 'deck-1', armEpoch: rig.epoch, clientKeyFingerprint: KEY_A, admissionId: expect.any(String) })
+  expect(Object.isFrozen(oldRef)).toBe(true)
+  expect(rig.auth.isSessionLive(oldRef, rig.who(KEY_A))).toBe(true)
+  expect(rig.auth.isSessionLive(oldRef, rig.who(KEY_X))).toBe(false)
+
+  const fresh = 'U'.repeat(43)
+  rig.auth.arm(fresh)
+  const proposal = rig.auth.proposeCandidate(fresh, rig.who(KEY_A))
+  if (!proposal.ok) throw new Error('proposal refused')
+  expect(rig.auth.confirm(proposal.ref)).toEqual({ ok: true })
+  const status = rig.auth.status(proposal.ref, rig.who(KEY_A))
+  const second = rig.auth.resume((status as { credential: string }).credential, rig.who(KEY_A))
+  if (!second.ok) throw new Error('second resume refused')
+
+  expect(rig.auth.isCurrentlyAdmitted(rig.who(KEY_A))).toBe(true)
+  expect(rig.auth.isSessionLive(oldRef, rig.who(KEY_A)), 'the connection of the earlier epoch').toBe(false)
+  expect(rig.auth.isSessionLive(second.admission, rig.who(KEY_A))).toBe(true)
+
+  const live = second.admission
+  expect(rig.auth.isSessionLive({ ...live, admissionId: 'forged' }, rig.who(KEY_A)), 'another admission').toBe(false)
+  const neverAdmitted = { ...live, clientKeyFingerprint: KEY_B, admissionId: undefined as unknown as string }
+  expect(rig.auth.isSessionLive(neverAdmitted, rig.who(KEY_B)), 'a key with no admission and a ref with no admissionId').toBe(false)
+  expect(rig.auth.isSessionLive({ ...live, armEpoch: 'epoch-old' }, rig.who(KEY_A)), 'another epoch').toBe(false)
+  expect(rig.auth.isSessionLive({ ...live, deckId: 'deck-2' }, rig.who(KEY_A)), 'another Deck').toBe(false)
+  expect(rig.auth.isSessionLive({ ...live, clientKeyFingerprint: KEY_X }, rig.who(KEY_A)), 'another key in the ref').toBe(false)
+  rig.auth.revoke(KEY_A)
+  expect(rig.auth.isSessionLive(live, rig.who(KEY_A)), 'after revoke').toBe(false)
+})
+
+test('changing what pendingCandidates returned does not change the machine', () => {
+  const rig = pairingRig({ maxCandidatesPerAddress: 1 })
+  const a = propose(rig, KEY_A, SHARED_ADDR)
+  const views = rig.auth.pendingCandidates()
+  const before = structuredClone(views)
+  expect(Object.isFrozen(views[0]!.ref)).toBe(true)
+  views[0]!.addr = '10.9.9.9'
+  views[0]!.expiresAtEpochMs = 0
+  views.length = 0
+
+  expect(rig.auth.pendingCandidates()).toEqual(before)
+  expect(rig.auth.proposeCandidate(QR_TOKEN, rig.who(KEY_B, SHARED_ADDR))).toEqual({ ok: false, reason: 'full' })
+  expect(rig.auth.confirm(a)).toEqual({ ok: true })
+})
+
+test('a credential outside the token contract is refused by confirm and leaves the arming, the token and the candidate intact', () => {
+  const minted: (string | Error)[] = ['', 'short', 'a'.repeat(129), `${'a'.repeat(20)} !`, 'a'.repeat(16)]
+  let ids = 0
+  const auth = new CompanionPairingAuth({
+    deckId: 'deck-1',
+    nowEpochMs: () => 1_000,
+    mintId: () => `id-${++ids}`,
+    mintCredential: () => {
+      const next = minted.shift() as string | Error
+      if (next instanceof Error) throw next
+      return next
+    }
+  })
+  auth.arm(QR_TOKEN)
+  const who = (key: string): CompanionTransportIdentity => ({ clientKeyFingerprint: key, addr: SHARED_ADDR })
+  const a = auth.proposeCandidate(QR_TOKEN, who(KEY_A))
+  const b = auth.proposeCandidate(QR_TOKEN, who(KEY_B))
+  if (!a.ok || !b.ok) throw new Error('proposal refused')
+
+  for (const bad of ['', 'short', 'a'.repeat(129), `${'a'.repeat(20)} !`]) {
+    expect(auth.confirm(a.ref), JSON.stringify(bad)).toEqual({ ok: false, reason: 'bad-credential' })
+    expect(auth.status(a.ref, who(KEY_A))).toMatchObject({ state: 'pending' })
+    expect(auth.isCurrentlyAdmitted(who(KEY_A))).toBe(false)
+    expect(auth.pendingCandidates().map((c) => c.ref)).toEqual([a.ref, b.ref])
+    expect(auth.proposeCandidate(QR_TOKEN, { clientKeyFingerprint: KEY_X, addr: '10.0.0.9' }).ok, 'the token is not consumed').toBe(true)
+    auth.revoke(KEY_X)
+  }
+
+  expect(auth.confirm(a.ref)).toEqual({ ok: true })
+  expect(auth.status(a.ref, who(KEY_A))).toEqual({ state: 'admitted', credential: 'a'.repeat(16) })
+})
+
+test('a minter that throws leaves the candidate and the token in place for the next confirm', () => {
+  let healthy = false
+  let ids = 0
+  const auth = new CompanionPairingAuth({
+    deckId: 'deck-1',
+    nowEpochMs: () => 1_000,
+    mintId: () => `id-${++ids}`,
+    mintCredential: () => {
+      if (!healthy) throw new Error('entropy unavailable')
+      return 'credential-ok-abcdefgh'
+    }
+  })
+  auth.arm(QR_TOKEN)
+  const who = (key: string, addr = SHARED_ADDR): CompanionTransportIdentity => ({ clientKeyFingerprint: key, addr })
+  const a = auth.proposeCandidate(QR_TOKEN, who(KEY_A))
+  if (!a.ok) throw new Error('proposal refused')
+
+  expect(() => auth.confirm(a.ref)).toThrow('entropy unavailable')
+  expect(auth.status(a.ref, who(KEY_A))).toMatchObject({ state: 'pending' })
+  expect(auth.proposeCandidate(QR_TOKEN, who(KEY_B, '10.0.0.9')).ok, 'the token is not consumed').toBe(true)
+  healthy = true
+  expect(auth.confirm(a.ref)).toEqual({ ok: true })
+  expect(auth.status(a.ref, who(KEY_A))).toEqual({ state: 'admitted', credential: 'credential-ok-abcdefgh' })
+})
+
+test('no budget field can make pairing impossible: the token bound is the QR contract alone', () => {
+  expect(Object.keys(COMPANION_PAIRING_BUDGET)).not.toContain('maxTokenLength')
+  const rig = pairingRig(Object.fromEntries(Object.keys(COMPANION_PAIRING_BUDGET).map((f) => [f, 1])))
+  const longest = 'T'.repeat(128)
+  rig.auth.arm(longest)
+  const proposal = rig.auth.proposeCandidate(longest, rig.who(KEY_A))
+  if (!proposal.ok) throw new Error(`proposal refused: ${proposal.reason}`)
+  expect(rig.auth.confirm(proposal.ref)).toEqual({ ok: true })
+})
+
+test('the machine needs a valid deckId', () => {
+  expect(() => new CompanionPairingAuth({ deckId: 'bad id', nowEpochMs: () => 0, mintId: () => 'x', mintCredential: () => 'y' })).toThrow(RangeError)
 })
