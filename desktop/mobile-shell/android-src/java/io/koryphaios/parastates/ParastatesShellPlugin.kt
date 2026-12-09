@@ -1,13 +1,6 @@
 package io.koryphaios.parastates
 
-// The bridge `platform.ts` calls (PLAN N5).
-//
-// Copy to android/app/src/main/java/io/koryphaios/parastates/ after `cap add android`.
-//
-// The methods match the `ParastatesShell` interface declared in
-// `../src/platform.ts`. Each one is a capability a WebView cannot have; every
-// one of them degrades to a documented no-op when the plugin is absent, which
-// is what keeps the app runnable in a plain browser for development.
+// Native capabilities a WebView cannot have; the shell degrades to a no-op when this plugin is absent.
 
 import android.content.Intent
 import android.net.Uri
@@ -22,6 +15,14 @@ import com.getcapacitor.annotation.CapacitorPlugin
 
 @CapacitorPlugin(name = "ParastatesShell")
 class ParastatesShellPlugin : Plugin() {
+
+    override fun load() {
+        ApprovalService.onForegroundRefused = { bridge.triggerWindowJSEvent("parastatesServiceRefused") }
+    }
+
+    override fun handleOnDestroy() {
+        ApprovalService.onForegroundRefused = null
+    }
 
     @PluginMethod
     fun startApprovalService(call: PluginCall) {

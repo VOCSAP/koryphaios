@@ -219,13 +219,18 @@ export function onApprovalTap(listener: () => void): void {
   window.addEventListener("parastatesApproval", listener);
 }
 
+/** Called when Android refused to start the listening service after `startApprovalService` returned. */
+export function onApprovalServiceRefused(listener: () => void): void {
+  window.addEventListener("parastatesServiceRefused", listener);
+}
+
 /**
  * Ask the native side to keep listening while the screen is off.
  *
  * This is the piece a browser cannot have: Doze suspends network access and
  * ignores wakelocks, so passive listening needs a foreground service with a
  * declared type. `dataSync` is capped at 6 h/24 h since Android 15, hence the
- * service declares `connectedDevice` (see android-src/). When the plugin is
+ * service declares `connectedDevice`. When the plugin is
  * absent the app still works — in the foreground only, which is the honest
  * degradation rather than a silent one.
  */

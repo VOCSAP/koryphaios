@@ -1,26 +1,6 @@
 package io.koryphaios.parastates
 
-// Foreground service holding the ntfy subscription open (PLAN N5).
-//
-// Copy to android/app/src/main/java/io/koryphaios/parastates/ after `cap add android`.
-//
-// WHY A SERVICE AT ALL. In Doze, Android suspends network access and ignores
-// wakelocks, so the WebView's subscription dies within minutes of the screen
-// going off. Approvals are precisely the thing you need while the phone is in
-// a pocket, so this leg cannot live in the WebView.
-//
-// WHY `connectedDevice` AND NOT `dataSync`. Since Android 15, `dataSync` is
-// capped at 6 hours per 24 — a cap that expires silently and would take the
-// channel down overnight, when a long agent run is exactly what you left
-// going. `connectedDevice` carries no such cap and is the honest description:
-// the service maintains a link to the operator's own broker on their behalf.
-// (`specialUse` is the fallback if a review ever objects; it requires a
-// justification string in the manifest.)
-//
-// WHAT IT DOES NOT DO: it never decides anything. It reads bytes, matches the
-// `parastates://` deep link, and posts a notification. Every rule about which
-// messages count lives in the TypeScript modules under ../src/, which are
-// under test; duplicating them here would be duplicating them wrong.
+// Holds the ntfy subscription open with the screen off: Doze suspends a WebView's network access.
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -29,6 +9,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -40,6 +21,11 @@ class ApprovalService : android.app.Service() {
 
     companion object {
         const val CHANNEL_ID = "parastates-approvals"
+        private const val TAG = "ParastatesApproval"
+
+        /** Set by the plugin while its WebView is alive; tells the shell the service could not start. */
+        @Volatile var onForegroundRefused: (() -> Unit)? = null
+
         const val EXTRA_SERVER = "server"
         const val EXTRA_TOPIC = "topic"
         const val EXTRA_TOKEN = "token"
@@ -74,15 +60,29 @@ class ApprovalService : android.app.Service() {
         val token = intent.getStringExtra(EXTRA_TOKEN).orEmpty()
 
         ensureChannel()
-        startForeground(1, ongoingNotification())
+        try {
+            startForeground(1, ongoingNotification())
+        } catch (e: SecurityException) {
+            return refuseForeground(e)
+        } catch (e: IllegalStateException) {
+            // ForegroundServiceStartNotAllowedException (API 31+) lands here.
+            return refuseForeground(e)
+        }
 
         if (!running) {
             running = true
             worker = thread(name = "parastates-ntfy") { listen(server, topic, token) }
         }
-        // START_STICKY: an OEM that kills us should bring us back. The extras
-        // are re-delivered because the intent is redelivered with them.
         return START_REDELIVER_INTENT
+    }
+
+    // START_NOT_STICKY: a refusal repeats on every redelivery, so a sticky
+    // return would restart the failing call in a loop.
+    private fun refuseForeground(e: Exception): Int {
+        Log.e(TAG, "startForeground refused: ${e.message}", e)
+        onForegroundRefused?.invoke()
+        stopSelf()
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {

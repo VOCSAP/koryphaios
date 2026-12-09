@@ -45,6 +45,7 @@ import {
 } from "./paired-hosts.ts";
 import {
   deviceName,
+  onApprovalServiceRefused,
   onApprovalTap,
   openHost,
   openStore,
@@ -66,6 +67,8 @@ let pairing: ApprovalPairing | null = null;
 let stream: Subscription | null = null;
 let device = "phone";
 let notice = "";
+/** Set by the native refusal, which can land while a later step is still awaiting a notice of its own. */
+let approvalServiceRefused = false;
 let graceTimer: ReturnType<typeof setTimeout> | undefined;
 /** URL -> fresh QR token, held in memory only: it is single use. */
 const tokens = new Map<string, string>();
@@ -141,7 +144,7 @@ async function scanApprovals(): Promise<void> {
   await startStream();
   // Announce ourselves: the broker binds the topic to this operator on it.
   const sent = await publish(pairing, pairingBody(pairing), { onError: setNotice });
-  setNotice(sent ? "Pairing sent — waiting for confirmation." : notice);
+  setNotice(sent && !approvalServiceRefused ? "Pairing sent — waiting for confirmation." : notice);
   render();
 }
 
@@ -149,6 +152,7 @@ async function startStream(): Promise<void> {
   stream?.stop();
   stream = null;
   if (!pairing) return;
+  approvalServiceRefused = false;
   pending = loadInbox(store, Date.now());
   stream = subscribe(pairing, onMessage, { onError: setNotice });
   // Passive listening with the screen off needs the native service; without
@@ -394,6 +398,10 @@ export async function boot(): Promise<void> {
   pending = loadInbox(store, Date.now());
   // Approvals is the mode that works everywhere; open on it when it is set up.
   mode = pairing ? "approvals" : "companion";
+  onApprovalServiceRefused(() => {
+    approvalServiceRefused = true;
+    setNotice("Android refused to start background listening: approvals only arrive while this app is open.");
+  });
   if (pairing) await startStream();
   render();
 

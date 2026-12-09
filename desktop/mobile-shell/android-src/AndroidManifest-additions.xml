@@ -1,14 +1,4 @@
-<!--
-  Blocks to merge into android/app/src/main/AndroidManifest.xml after
-  `npx cap add android` (PLAN N5 / MB6).
-
-  The one line that matters most is the foreground service TYPE. Since
-  Android 15, `dataSync` is capped at 6 hours per 24 — a cap that would take
-  the approvals channel down overnight, silently, which is exactly when a long
-  agent run is waiting on the operator. `connectedDevice` carries no such cap
-  and is the accurate description of the work: the service maintains a link to
-  the operator's own broker on their behalf.
--->
+<!-- connectedDevice rather than dataSync: dataSync is capped at 6 hours per 24 since Android 15. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
   <!-- Approvals reach the phone from anywhere; the network is not optional. -->
@@ -21,6 +11,12 @@
   <!-- The service and its declared type (Android 14+ requires both). -->
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+
+  <!-- connectedDevice also demands one of a fixed list of prerequisites
+       (Bluetooth, NFC, USB, Wi-Fi/network state...) or startForeground throws.
+       CHANGE_NETWORK_STATE is the one that is a normal permission: granted at
+       install, no prompt. -->
+  <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
 
   <!--
     OEM skins kill beyond AOSP rules. The exemption is REQUESTED at first pair

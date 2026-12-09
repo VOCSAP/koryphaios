@@ -29,9 +29,11 @@ import {
   selectHost,
   SELECTED_KEY,
 } from "../desktop/mobile-shell/src/paired-hosts.ts";
+import { adoptPairing, APPROVAL_KEY } from "../desktop/mobile-shell/src/approval-pairing.ts";
 import { MemoryStore } from "../desktop/mobile-shell/src/storage.ts";
 import { COMPANION_CRED_STORAGE_KEY } from "../desktop/src/shared/companion.ts";
-import { extractParenBody } from "./_braced-body.ts";
+import { encodePairingPayload } from "../notify/ntfy-protocol.ts";
+import { extractBracedBody, extractParenBody } from "./_braced-body.ts";
 
 const FP = "a".repeat(64);
 const T0 = 1_700_000_000_000;
@@ -250,15 +252,28 @@ describe("a tapped notification opens its request on the selected host", () => {
   async function onDevice(
     prefs: Record<string, string>,
     pending: string,
-    run: (device: { opened: string[]; tap: (id: string) => Promise<void>; shown: () => string }) => void | Promise<void>,
-    failure?: Error
+    run: (device: {
+      opened: string[];
+      tap: (id: string) => Promise<void>;
+      press: (label: string) => Promise<void>;
+      fire: (event: string) => void;
+      shown: () => string;
+    }) => void | Promise<void>,
+    options: {
+      failure?: Error;
+      /** Extra native fakes; `fire` dispatches a window event the shell registered for, as the Android side does. */
+      native?: (fire: (event: string) => void) => { shell?: object; plugins?: object };
+    } = {}
   ): Promise<void> {
+    const { failure } = options;
     const { boot } = await import("../desktop/mobile-shell/src/app.ts");
+    type Clickable = { className: string; textContent: string; onclick?: () => void };
     const node = () => ({
       className: "",
       textContent: "",
-      children: [] as { className: string; textContent: string }[],
-      append(...added: { className: string; textContent: string }[]) {
+      onclick: undefined as (() => void) | undefined,
+      children: [] as Clickable[],
+      append(...added: Clickable[]) {
         this.children.push(...added);
       },
       replaceChildren() {
@@ -267,6 +282,8 @@ describe("a tapped notification opens its request on the selected host", () => {
     });
     const nodes: Record<string, ReturnType<typeof node>> = { tabs: node(), view: node() };
     const listeners: Record<string, () => void> = {};
+    const fire = (event: string) => listeners[event]?.();
+    const extra = options.native?.(fire) ?? {};
     const opened: string[] = [];
     const g = globalThis as { window?: unknown; document?: unknown };
     const saved = { window: g.window, document: g.document };
@@ -296,7 +313,9 @@ describe("a tapped notification opens its request on the selected host", () => {
               pending = "";
               return { approvalId };
             },
+            ...extra.shell,
           },
+          ...extra.plugins,
         },
       },
     };
@@ -310,6 +329,17 @@ describe("a tapped notification opens its request on the selected host", () => {
           listeners["parastatesApproval"]!();
           await settle();
         },
+        press: async (label) => {
+          const flatten = (list: Clickable[]): Clickable[] =>
+            list.flatMap((c) => [c, ...flatten((c as { children?: Clickable[] }).children ?? [])]);
+          const target = flatten([...nodes.tabs!.children, ...nodes.view!.children]).find(
+            (c) => c.textContent === label
+          );
+          expect(target?.onclick, `the screen offers a "${label}" button`).toBeDefined();
+          target!.onclick!();
+          await settle();
+        },
+        fire,
         shown: () =>
           nodes.view!.children
             .filter((c) => c.className === "notice")
@@ -361,8 +391,78 @@ describe("a tapped notification opens its request on the selected host", () => {
       ({ shown }) => {
         expect(shown()).toContain("bridge down");
       },
-      new Error("bridge down")
+      { failure: new Error("bridge down") }
     );
+  });
+
+  describe("a listening service Android refused to start", () => {
+    const REFUSED = "refused to start background listening";
+    const APPROVALS_QR = encodePairingPayload({
+      server: "https://ntfy.example",
+      topic_notif: "n".repeat(48),
+      topic_replies: "r".repeat(48),
+      token: "tk_secret",
+      code: "code-1",
+    });
+
+    async function withFetch(fake: typeof fetch, body: () => Promise<void>): Promise<void> {
+      const real = globalThis.fetch;
+      globalThis.fetch = fake;
+      try {
+        await body();
+      } finally {
+        globalThis.fetch = real;
+      }
+    }
+    const neverAnswers = (() => new Promise(() => {})) as unknown as typeof fetch;
+
+    test("is shown when the refusal comes while the shell starts the service at launch", async () => {
+      const store = new MemoryStore();
+      adoptPairing(store, APPROVALS_QR, T0, "phone");
+      await withFetch(neverAnswers, () =>
+        onDevice(
+          { [APPROVAL_KEY]: store.get(APPROVAL_KEY)! },
+          "",
+          ({ shown }) => {
+            expect(shown()).toContain(REFUSED);
+          },
+          { native: (fire) => ({ shell: { startApprovalService: async () => fire("parastatesServiceRefused") } }) }
+        )
+      );
+    });
+
+    test("stays shown when it lands while the pairing is being sent, and a later attempt starts clean", async () => {
+      await onDevice(
+        {},
+        "",
+        async ({ press, fire, shown }) => {
+          let refusing = true;
+          const fake = (async (_url: string, init?: { method?: string }) => {
+            if (init?.method !== "POST") return new Promise(() => {});
+            if (refusing) fire("parastatesServiceRefused");
+            return { ok: true };
+          }) as unknown as typeof fetch;
+          await withFetch(fake, async () => {
+            await press("Approvals");
+            await press("Scan the approvals QR");
+            expect(shown()).toContain(REFUSED);
+            expect(shown(), "a successful publish must not wipe the refusal").not.toContain("Pairing sent");
+            refusing = false;
+            await press("Unpair");
+            await press("Scan the approvals QR");
+            expect(shown(), "the refusal of one attempt must not silence the next one's success").toContain(
+              "Pairing sent"
+            );
+          });
+        },
+        {
+          native: () => ({
+            shell: { startApprovalService: async () => {}, stopApprovalService: async () => {} },
+            plugins: { CapacitorBarcodeScanner: { scanBarcode: async () => ({ ScanResult: APPROVALS_QR }) } },
+          }),
+        }
+      );
+    });
   });
 });
 
@@ -380,6 +480,12 @@ describe("the Android side, read as text", () => {
     return found[0]![1]!;
   }
 
+  function bodyAfter(source: string, marker: string): string {
+    const at = source.indexOf(marker);
+    expect(at, `${marker} must exist`).toBeGreaterThan(-1);
+    return extractBracedBody(source, source.indexOf("{", at));
+  }
+
   test("the plugin method the shell calls exists", () => {
     const methods = [...plugin.matchAll(/@PluginMethod\s+fun (\w+)\(/g)].map((m) => m[1]);
     expect(methods).toContain(only(platform, /const res = await plugins\(\)\.ParastatesShell\?\.(\w+)\(\);/g));
@@ -391,10 +497,26 @@ describe("the Android side, read as text", () => {
     );
   });
 
+  const listenedBy = (fn: string) =>
+    only(platform, new RegExp(`export function ${fn}\\(listener: \\(\\) => void\\): void \\{\\s*window\\.addEventListener\\("(\\w+)", listener\\)`, "g"));
+
   test("the event the activity fires is the one the shell listens for", () => {
-    expect(only(kotlin("MainActivity"), /triggerWindowJSEvent\("(\w+)"\)/g)).toBe(
-      only(platform, /window\.addEventListener\("(\w+)", listener\)/g)
-    );
+    expect(only(kotlin("MainActivity"), /triggerWindowJSEvent\("(\w+)"\)/g)).toBe(listenedBy("onApprovalTap"));
+  });
+
+  test("the event the plugin fires on a refused service is the one the shell listens for", () => {
+    expect(only(plugin, /triggerWindowJSEvent\("(\w+)"\)/g)).toBe(listenedBy("onApprovalServiceRefused"));
+  });
+
+  test("the plugin tells the shell about a refusal only through the service's callback, and drops it on destroy", () => {
+    expect(
+      bodyAfter(plugin, "override fun load()"),
+      "without this assignment in load() the service refusal never reaches the WebView"
+    ).toMatch(/ApprovalService\.onForegroundRefused = \{\s*bridge\.triggerWindowJSEvent\(/);
+    expect(
+      bodyAfter(plugin, "override fun handleOnDestroy()"),
+      "a callback kept after destroy would call a dead bridge"
+    ).toContain("ApprovalService.onForegroundRefused = null");
   });
 
   test("the activity a notification tap lands on is not exported", () => {
@@ -416,6 +538,55 @@ describe("the Android side, read as text", () => {
     expect(args, "a mutable PendingIntent lets its holder rewrite the approval id").toContain(
       "PendingIntent.FLAG_IMMUTABLE"
     );
+  });
+
+  const CONNECTED_DEVICE_PREREQUISITES = [
+    "BLUETOOTH_ADVERTISE",
+    "BLUETOOTH_CONNECT",
+    "BLUETOOTH_SCAN",
+    "CHANGE_NETWORK_STATE",
+    "CHANGE_WIFI_STATE",
+    "CHANGE_WIFI_MULTICAST_STATE",
+    "NFC",
+    "TRANSMIT_IR",
+    "UWB_RANGING",
+    "RANGING",
+  ];
+
+  test("a connectedDevice service declares one of the permissions Android requires for that type", () => {
+    const manifest = read("android-src/AndroidManifest-additions.xml").replace(/<!--[\s\S]*?-->/g, "");
+    expect(manifest, "the fixture must still declare a connectedDevice service").toMatch(
+      /android:foregroundServiceType="connectedDevice"/
+    );
+    const declared = [...manifest.matchAll(/<uses-permission\s+android:name="android\.permission\.(\w+)"/g)].map(
+      (m) => m[1]!
+    );
+    expect(
+      declared.some((name) => CONNECTED_DEVICE_PREREQUISITES.includes(name)),
+      "startForeground throws SecurityException for connectedDevice without one of these permissions"
+    ).toBe(true);
+  });
+
+  test("a refused startForeground stops the service before the listener thread exists", () => {
+    const service = kotlin("ApprovalService");
+    const start = bodyAfter(service, "override fun onStartCommand(");
+    const worker = start.indexOf("thread(");
+    expect(worker).toBeGreaterThan(-1);
+    expect(start.indexOf("try {"), "startForeground must be guarded before the worker thread starts").toBeGreaterThan(-1);
+    expect(start.indexOf("try {")).toBeLessThan(worker);
+    expect(start.split("startForeground(")).toHaveLength(2);
+    expect(bodyAfter(start, "try {"), "the only startForeground call must sit inside the try").toContain("startForeground(");
+    for (const exception of ["SecurityException", "IllegalStateException"]) {
+      const handler = bodyAfter(start, `catch (e: ${exception})`);
+      expect(handler, `${exception} must end in the refusal helper, not rethrow`).toContain("return refuseForeground(e)");
+      expect(start.indexOf(`catch (e: ${exception})`)).toBeLessThan(worker);
+    }
+    const refusal = bodyAfter(service, "private fun refuseForeground(");
+    const steps = ["Log.e(", "onForegroundRefused?.invoke()", "stopSelf()", "return START_NOT_STICKY"].map((step) =>
+      refusal.indexOf(step)
+    );
+    expect(steps, "refusal must trace, tell the shell, stop the service, then not be redelivered").not.toContain(-1);
+    expect(steps).toEqual([...steps].sort((a, b) => a - b));
   });
 
   test("the exported activity reads nothing from its Intent", () => {
