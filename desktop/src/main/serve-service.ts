@@ -319,14 +319,16 @@ export class ServeService extends EventEmitter {
       effects = reduction.effects
       reply = reduction.reply
     } catch (error) {
-      this.reportError('serve', `Serve lifecycle event ${event.kind} failed`, error)
+      logWarn('serve', `Serve lifecycle event ${event.kind} failed`, error)
+      this.reportError('serve', 'Serve lifecycle event failed, detail in the Deck log file')
       return null
     }
     for (const effect of effects) {
       try {
         this.perform(effect)
       } catch (error) {
-        this.reportError('serve', `Serve effect ${effect.kind} failed outside its failure path`, error)
+        logWarn('serve', `Serve effect ${effect.kind} failed outside its failure path`, error)
+        this.reportError('serve', 'Serve effect failed outside its failure path, detail in the Deck log file')
       }
     }
     this.publish()
@@ -340,7 +342,8 @@ export class ServeService extends EventEmitter {
       try {
         this.emit('changed', this.state())
       } catch (error) {
-        this.reportError('serve', 'Serve state listener failed', error)
+        logWarn('serve', 'Serve state listener failed', error)
+        this.reportError('serve', 'Serve state listener failed, detail in the Deck log file')
       }
     }
     for (let index = this.waiters.length - 1; index >= 0; index--) {
@@ -545,7 +548,10 @@ export class ServeService extends EventEmitter {
           if (response.body) {
             void Promise.resolve()
               .then(() => response.body!.cancel())
-              .catch((error) => this.reportError('serve', 'could not cancel serve health response body', error))
+              .catch((error) => {
+                logWarn('serve', 'could not cancel serve health response body', error)
+                this.reportError('serve', 'could not cancel serve health response body, detail in the Deck log file')
+              })
           }
           this.dispatch({ kind: 'ProbeAnswered', op, status: response.status })
         },

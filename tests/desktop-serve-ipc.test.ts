@@ -361,6 +361,24 @@ test('a cwd that cannot be resolved is refused by its declared name, not by the 
   expectInDeckLog(join(dir, 'web'))
 })
 
+test('a serve.json rejected for a field named like a host path hands the detail to the Deck, not to the journal', async () => {
+  const dir = project()
+  const named = join(dir, 'web')
+  writeFileSync(
+    join(dir, '.claude', 'claude-peers', 'serve.json'),
+    JSON.stringify({ version: 1, actions: [{ name: 'web', cwd: 'web', command: 'bun run dev', url: 'http://${HOST}:${PORT}/' }], [named]: 1 })
+  )
+  const h = harness({ allowed: [dir] })
+
+  const { value, journal } = await journaledWhile(() => h.ipc.start(dir))
+
+  expect(value, 'the renderer keeps the validation detail').toMatchObject({ ok: false, reason: 'config', message: `serve.json: ${named}: unknown field` })
+  expectNoHostPath([...journal, ...h.journal], [dir])
+  expect(h.errors).toEqual(['serve start refused (config): serve.json could not be used, detail in the Deck log file'])
+  expect(h.logged.join('\n'), 'the detail, path included, is kept for the Deck log file').toContain(named)
+  expectInDeckLog(named)
+})
+
 test('an fs error while reading serve.json keeps the project path out of the journal', async () => {
   const base = project()
   const dir = `${base}\0x`

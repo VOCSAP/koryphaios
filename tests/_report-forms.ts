@@ -317,8 +317,6 @@ export const BUILT_MESSAGES: readonly string[] = [
   "serve-ipc.ts: `serve reveal refused (${reason}): ${message}`",
   "serve-ipc.ts: `serve start refused (${reason}): ${message}, detail in the Deck log file`",
   "serve-ipc.ts: `serve start refused (${reason}): ${message}`",
-  "serve-service.ts: `Serve effect ${effect.kind} failed outside its failure path`",
-  "serve-service.ts: `Serve lifecycle event ${event.kind} failed`",
   "session-service.ts: `${field} value refused by the flag allow-list, ${outcome}: ${JSON.stringify(rejected.slice(0, 64))}`",
   "session-service.ts: `Claude launch ${argsIssue.replace(/^contain/, 'contains')}; tile not launched`",
   "session-service.ts: `a turn signal listener of tile ${id} threw`",

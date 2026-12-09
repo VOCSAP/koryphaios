@@ -66,7 +66,12 @@ export function createServeIpc(deps: ServeIpcDeps) {
     }
     if (deps.sandboxEnabled()) return refuse('sandbox', SANDBOX_REFUSAL)
     const read = await deps.readServeConfig(dir)
-    if ('error' in read) return refuse('config', `serve.json: ${read.error}`)
+    if ('error' in read) {
+      // The validation text quotes serve.json: it goes back to the Deck window (serve:* is never reachable from a phone) and to the log file, not to the journal.
+      deps.traceError('serve', 'serve start refused (config)', read.error)
+      deps.reportError('serve', 'serve start refused (config): serve.json could not be used, detail in the Deck log file')
+      return refused('config', `serve.json: ${read.error}`)
+    }
     // One dialog at a time: a repeated start while it is open would stack prompts for the same command.
     if (approving) return refuse('busy', 'an approval dialog for serve.json is already open')
     approving = true

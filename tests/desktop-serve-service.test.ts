@@ -134,6 +134,7 @@ interface HarnessInit {
   run?: ServeServiceDeps['run']
   createLog?: (child: FakeChild) => void
   failTimer?: (ms: number) => boolean
+  timerError?: Error
   onReport?: (message: string) => void
   env?: Record<string, string>
   shell?: string
@@ -186,7 +187,7 @@ function harness(init: HarnessInit = {}) {
       return { status: response }
     }),
     setTimer: (ms, fire) => {
-      if (init.failTimer?.(ms)) throw new Error(`no timer for ${ms}ms`)
+      if (init.failTimer?.(ms)) throw init.timerError ?? new Error(`no timer for ${ms}ms`)
       return clock.setTimer(ms, fire)
     },
     clearTimer: clock.clearTimer,
@@ -435,7 +436,7 @@ test('reports a rejected health response body cancellation', async () => {
   await h.service.start(await action())
   await settle()
 
-  expect(h.errors).toEqual(['could not cancel serve health response body'])
+  expect(h.errors).toEqual(['could not cancel serve health response body, detail in the Deck log file'])
 })
 
 test('reports a throwing state listener and still settles the quit', async () => {
@@ -450,7 +451,7 @@ test('reports a throwing state listener and still settles the quit', async () =>
 
   await completeWithin(h.service.quit(), 'quit with a throwing listener')
 
-  expect(h.errors).toContain('Serve state listener failed')
+  expect(h.errors).toContain('Serve state listener failed, detail in the Deck log file')
   expect(h.service.state()).toEqual({ status: 'idle' })
 })
 
@@ -626,6 +627,41 @@ test.each<[string, string, Arrange]>([
     async (failure, init) => {
       const h = await readyHarness({ ...init, platform: 'win32', run: async () => { throw failure } })
       void h.service.stop()
+    }
+  ],
+  [
+    'lifecycle reduction',
+    'Serve lifecycle event failed',
+    async (failure, init) => {
+      const h = harness(init)
+      ;(h.service as unknown as { dispatch(event: unknown): unknown }).dispatch({ kind: 'Unclassified', detail: failure.message })
+    }
+  ],
+  [
+    'escaped effect',
+    'Serve effect failed outside its failure path',
+    async (failure, init) => {
+      const h = await readyHarness({ ...init, failTimer: (ms) => ms === 3000, timerError: failure })
+      void h.service.quit({ deadlineMs: 5000 })
+    }
+  ],
+  [
+    'state listener',
+    'Serve state listener failed',
+    async (failure, init) => {
+      const h = await readyHarness(init)
+      h.service.on('changed', () => {
+        throw failure
+      })
+      void h.service.stop()
+    }
+  ],
+  [
+    'health body cancellation',
+    'could not cancel serve health response body',
+    async (failure, init) => {
+      const h = harness({ ...init, fetch: async () => ({ status: 200, body: { cancel: () => Promise.reject(failure) } }) })
+      await h.service.start(await action())
     }
   ]
 ])('a %s failure journals its fixed sentence, and main.log holds the detail', async (_name, sentence, arrange) => {
@@ -859,7 +895,7 @@ test('reports an effect that throws outside its failure path and still settles t
   h.clock.advance(5000)
   await completeWithin(quitting, 'quit after a grace timer failure')
 
-  expect(h.errors).toContain('Serve effect armTimer failed outside its failure path')
+  expect(h.errors).toContain('Serve effect failed outside its failure path, detail in the Deck log file')
   expect(h.signals).toEqual([{ pid: -PID, signal: 'SIGINT' }, { pid: -PID, signal: 'SIGKILL' }])
   expect(h.service.state()).toMatchObject({ status: 'failed', error: 'serve process did not stop before the quit deadline' })
 })

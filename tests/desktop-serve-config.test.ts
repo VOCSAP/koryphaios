@@ -13,7 +13,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { approve, readApprovals } from '../desktop/src/main/launch-approval.ts'
-import { initDeckLog } from '../desktop/src/main/log.ts'
+import { initDeckLog, onDeckError } from '../desktop/src/main/log.ts'
 import {
   SERVE_APPROVAL_FIELDS,
   SERVE_CONFIG_FIELD_NAMES,
@@ -494,6 +494,65 @@ test('persists nothing when the operator refuses or the dialog fails', async () 
 
   await resolveApprovedServeConfig({ config, projectKey: 'github.com/acme/web', approvalsFile, confirm: async () => true })
   expect(readApprovals(approvalsFile)).toEqual({ 'github.com/acme/web::serve': serveApprovalHash(config) })
+})
+
+/** A paired phone reads the journal (journal:list is tier 0): no host path may reach it. */
+async function journaledWhile<T>(run: () => Promise<T>): Promise<{ value: T; journal: string[] }> {
+  const journal: string[] = []
+  onDeckError((_scope, text) => journal.push(text))
+  try {
+    return { value: await run(), journal }
+  } finally {
+    onDeckError(() => {})
+  }
+}
+
+function pathForms(path: string): string[] {
+  return [path, path.replace(/\\/g, '/'), path.replace(/\\/g, '\\\\')]
+}
+
+function expectJournalWithoutPath(journal: string[], path: string): void {
+  for (const line of journal) {
+    for (const form of pathForms(path)) expect(line, `the journal line names ${form}`).not.toContain(form)
+  }
+}
+
+function expectDeckLogKeeps(path: string): void {
+  const log = readFileSync(join(logsDir, 'main.log'), 'utf-8')
+  expect(pathForms(path).some((form) => log.includes(form)), `main.log keeps ${path}`).toBe(true)
+}
+
+test('a serve.json rejected for a field named like a host path journals a fixed sentence, and main.log keeps the path', async () => {
+  const project = createProject()
+  writeServeJson(project, { ...validServeJson(), [join(project, 'web')]: 1 })
+
+  const { value, journal } = await journaledWhile(() => readServeConfig(project))
+
+  expect(errorOf(value)).toContain('unknown field')
+  expect(journal).toEqual(['rejected serve.json, detail in the Deck log file'])
+  expectJournalWithoutPath(journal, project)
+  expectDeckLogKeeps(join(project, 'web'))
+})
+
+test('an approval dialog that fails journals a fixed sentence, and main.log keeps the error', async () => {
+  const project = createProject()
+  const config = await validConfig(project)
+
+  const { value, journal } = await journaledWhile(() =>
+    resolveApprovedServeConfig({
+      config,
+      projectKey: 'github.com/acme/web',
+      approvalsFile: join(project, 'launch-approvals.json'),
+      confirm: async () => {
+        throw new Error(`dialog crashed reading ${project}`)
+      }
+    })
+  )
+
+  expect(value).toEqual({ error: 'refused', prompted: true })
+  expect(journal).toEqual(['the serve.json approval dialog failed; nothing was approved, detail in the Deck log file'])
+  expectJournalWithoutPath(journal, project)
+  expectDeckLogKeeps(project)
 })
 
 test('writes launch-approvals.json only from the three native-dialog gates', () => {

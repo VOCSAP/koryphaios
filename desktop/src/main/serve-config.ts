@@ -295,7 +295,8 @@ export async function readServeConfig(projectDir: string): Promise<ServeConfigRe
     return { config: await validateServeConfig(raw, projectDir), path }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    reportError('serve-config', 'rejected serve.json', error)
+    logWarn('serve-config', 'rejected serve.json', error)
+    reportError('serve-config', 'rejected serve.json, detail in the Deck log file')
     return { error: message }
   }
 }
@@ -341,7 +342,8 @@ export async function resolveApprovedServeConfig(opts: {
   try {
     granted = await opts.confirm({ command: action.command, cwd: action.cwd, env: action.env, inheritEnv: action.inheritEnv, port: action.port })
   } catch (error) {
-    reportError('serve-config', 'the serve.json approval dialog failed; nothing was approved', error)
+    logWarn('serve-config', 'the serve.json approval dialog failed; nothing was approved', error)
+    reportError('serve-config', 'the serve.json approval dialog failed; nothing was approved, detail in the Deck log file')
     granted = false
   }
   if (!granted) return { error: 'refused', prompted: true }
