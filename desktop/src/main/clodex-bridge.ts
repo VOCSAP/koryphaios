@@ -79,6 +79,34 @@ export function clodexManifestPath(env: NodeJS.ProcessEnv): string {
   return join(clodexHome(env), 'patch-state.json')
 }
 
+export type PatchedClaude =
+  | { ok: true; path: string }
+  | { ok: false; reason: 'absent' | 'unreadable' | 'invalid'; err?: unknown }
+
+const WINDOWS_ABSOLUTE = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/
+
+/** The claude.exe `clodex patch` rewrote, which the wrapper must run rather than a .cmd it would hand to a shell. */
+export function readPatchedClaude(deps: Pick<ClodexDeps, 'readFile' | 'env'>): PatchedClaude {
+  let manifest: string | null
+  try {
+    manifest = deps.readFile(clodexManifestPath(deps.env))
+  } catch (err) {
+    return { ok: false, reason: 'unreadable', err }
+  }
+  if (manifest === null) return { ok: false, reason: 'absent' }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(manifest)
+  } catch (err) {
+    return { ok: false, reason: 'invalid', err }
+  }
+  const path = parsed && typeof parsed === 'object' ? (parsed as { binaryPath?: unknown }).binaryPath : undefined
+  if (typeof path !== 'string' || !WINDOWS_ABSOLUTE.test(path) || !/\.exe$/i.test(path)) {
+    return { ok: false, reason: 'invalid' }
+  }
+  return { ok: true, path }
+}
+
 /**
  * Parse one `clodex models --json` line (an array of resolved model metadata)
  * into picker entries. The id is what reaches `--model`, so an entry whose id
@@ -209,6 +237,15 @@ export async function probeClodex(deps: ClodexDeps): Promise<ClodexProbeResult> 
   return { state: { installed, serverUp, patch }, models }
 }
 
+export function readFileIfExists(path: string): string | null {
+  try {
+    return readFileSync(path, 'utf-8')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw err
+  }
+}
+
 /**
  * Production IO: login-shell subprocesses, same PATH resolution as the
  * frontier CLI detection (a GUI app inherits none of the operator's shell
@@ -228,14 +265,7 @@ export function defaultClodexDeps(shell: string): ClodexDeps {
   return {
     probeBin: async (bin) => (await runLine(buildDetectCommand(bin))).code === 0,
     run: (cmd, args) => runLine([cmd, ...args].join(' ')),
-    readFile: (path) => {
-      try {
-        return readFileSync(path, 'utf-8')
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
-        throw err
-      }
-    },
+    readFile: readFileIfExists,
     env: process.env,
     onError: reportError
   }

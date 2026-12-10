@@ -15,6 +15,7 @@ import {
   parseClodexModels,
   patchStateFor,
   probeClodex,
+  readPatchedClaude,
   type ClodexDeps
 } from "../desktop/src/main/clodex-bridge.ts";
 import { sanitizeFlagValue } from "../desktop/src/main/session-command.ts";
@@ -288,6 +289,44 @@ test("probeClodex: a stale patch is traced nowhere but reported, an undecidable 
   });
   expect((await probeClodex(undecidable.deps)).state.patch).toBe("unknown");
   expect(undecidable.rec.errors.length).toBe(2); // non-zero exit + undecidable comparison
+});
+
+test("readPatchedClaude reads binaryPath from the manifest under the clodex home", () => {
+  const read: string[] = [];
+  const patched = readPatchedClaude({
+    readFile: (path) => {
+      read.push(path);
+      return JSON.stringify({ binaryPath: "C:\\Users\\a b\\.local\\bin\\claude.EXE", claudeVersion: "2.1.266" });
+    },
+    env: { CLODEX_HOME: HOME } as NodeJS.ProcessEnv
+  });
+  expect(patched).toEqual({ ok: true, path: "C:\\Users\\a b\\.local\\bin\\claude.EXE" });
+  expect(read).toEqual([MANIFEST]);
+});
+
+test("readPatchedClaude accepts a UNC binaryPath", () => {
+  const { deps } = makeDeps({ manifest: JSON.stringify({ binaryPath: "\\\\host\\share\\claude.exe" }) });
+  expect(readPatchedClaude(deps)).toEqual({ ok: true, path: "\\\\host\\share\\claude.exe" });
+});
+
+test.each([
+  ["a .cmd shim", "C:\\Users\\a\\AppData\\Roaming\\npm\\claude.cmd"],
+  ["a relative path", "bin\\claude.exe"],
+  ["a root-relative path", "\\bin\\claude.exe"],
+  ["a drive-relative path", "C:claude.exe"],
+  ["a POSIX path", "/usr/local/bin/claude.exe"],
+  ["a non-string", 42],
+  ["a missing field", undefined]
+] as const)("readPatchedClaude refuses %s as binaryPath", (_what, binaryPath) => {
+  const { deps } = makeDeps({ manifest: JSON.stringify({ binaryPath }) });
+  expect(readPatchedClaude(deps)).toMatchObject({ ok: false, reason: "invalid" });
+});
+
+test("readPatchedClaude tells an absent, an unreadable and a non-JSON manifest apart", () => {
+  expect(readPatchedClaude(makeDeps({ manifest: null }).deps)).toEqual({ ok: false, reason: "absent" });
+  expect(readPatchedClaude(makeDeps({ readThrows: true }).deps)).toMatchObject({ ok: false, reason: "unreadable" });
+  expect(readPatchedClaude(makeDeps({ manifest: "{not json" }).deps)).toMatchObject({ ok: false, reason: "invalid" });
+  expect(readPatchedClaude(makeDeps({ manifest: "null" }).deps)).toMatchObject({ ok: false, reason: "invalid" });
 });
 
 test("defaultClodexDeps: readFile returns content, and null ONLY for a missing file", () => {

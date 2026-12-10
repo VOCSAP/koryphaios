@@ -86,6 +86,7 @@ const { STATUS_FILE_VERSION } = await import("../desktop/src/shared/session-stat
 const { STATUS_SILENCE_MS, STALE_STATUS_FILE_MS } = await import("../desktop/src/main/session-status-file.ts");
 const { onDeckError } = await import("../desktop/src/main/log.ts");
 const { buildLaunchScript, sandboxifyEnv } = await import("../desktop/src/main/sandbox-command.ts");
+const { readFileIfExists } = await import("../desktop/src/main/clodex-bridge.ts");
 
 const SETTINGS = '{"statusLine":{"type":"command","command":"bun statusline"}}';
 const TILE_SETTINGS = '{"tui":"default","env":{"CLAUDE_CODE_NO_FLICKER":"0","CLAUDE_CODE_NATIVE_CURSOR":"1"},"statusLine":{"type":"command","command":"bun statusline"}}';
@@ -3751,6 +3752,124 @@ test.skipIf(process.platform !== "win32")("a tile whose program is not Claude st
   expect(proc.file).toBe("powershell.exe");
   expect(proc.args.at(-1), "the shell runs the tile's own command").toContain("node");
   expect(consulted, "only a Claude argv launch asks whether the launcher exists").toBe(false);
+});
+
+/** A patched claude.exe, a private clodex home whose manifest the test writes, and no CLODEX_CLAUDE_PATH inherited from the runner. */
+function clodexWorld(opts: { shell?: string; scopeEnv?: Record<string, string>; platform?: NodeJS.Platform } = {}) {
+  const bin = mkdtempSync(join(tmpdir(), "kory-clodex-bin-"));
+  tmpDirs.push(bin);
+  const exe = join(bin, "claude.exe");
+  writeFileSync(exe, "");
+  const clodexHome = mkdtempSync(join(tmpdir(), "kory-clodex-home-"));
+  tmpDirs.push(clodexHome);
+  const inherited = Object.keys(process.env).find((key) => key.toUpperCase() === "CLODEX_CLAUDE_PATH");
+  const world = setup({
+    platform: opts.platform ?? "win32",
+    shell: opts.shell ?? "",
+    scopeEnv: { [inherited ?? "CLODEX_CLAUDE_PATH"]: undefined as unknown as string, ...opts.scopeEnv }
+  });
+  const reads: string[] = [];
+  world.svc.setClodexManifest({ readFile: (path) => (reads.push(path), readFileIfExists(path)), env: { CLODEX_HOME: clodexHome } });
+  const manifest = (body: string): void => writeFileSync(join(clodexHome, "patch-state.json"), body);
+  manifest(JSON.stringify({ binaryPath: exe, claudeVersion: "2.1.266" }));
+  return { ...world, exe, bin, reads, manifest };
+}
+
+function clodexKeys(env: Record<string, string | undefined>): Record<string, string | undefined> {
+  return Object.fromEntries(Object.entries(env).filter(([key, value]) => key.toUpperCase() === "CLODEX_CLAUDE_PATH" && value !== undefined));
+}
+
+test.skipIf(process.platform !== "win32")("a Windows clodex tile hands the wrapper the claude.exe its patch manifest names, on the default shell, an explicit shell, the launcher and a resume (Windows only)", async () => {
+  const shellWorld = clodexWorld({ shell: "powershell.exe" });
+  shellWorld.svc.create({ command: "clodex-claude" });
+  expect(clodexKeys(spawned.at(-1)!.env), "explicit shell").toEqual({ CLODEX_CLAUDE_PATH: shellWorld.exe });
+
+  const launched = clodexWorld();
+  const launcher = join(launched.bin, "kory-tile-launcher.exe");
+  writeFileSync(launcher, "");
+  launched.svc.setTileLauncher(() => launcher);
+  launched.svc.create({ command: "clodex-claude" });
+  expect(clodexKeys(spawned.at(-1)!.env), "launcher offered").toEqual({ CLODEX_CLAUDE_PATH: launched.exe });
+
+  const { svc, home, exe } = clodexWorld();
+  const tile = svc.create({ command: "clodex-claude" });
+  expect(clodexKeys(spawned.at(-1)!.env), "default shell, fresh").toEqual({ CLODEX_CLAUDE_PATH: exe });
+
+  const [runtime] = svc.list();
+  const projects = join(home, ".claude", "projects", encodeProjectDir(runtime!.cwd));
+  mkdirSync(projects, { recursive: true });
+  writeFileSync(join(projects, `${runtime!.sessionId}.jsonl`), "{}\n", "utf-8");
+  spawned.at(-1)!.exit(1);
+  await svc.restart(tile.id);
+  expect(lastLine(), "the path under test is the resume").toContain("--resume");
+  expect(clodexKeys(spawned.at(-1)!.env), "resume").toEqual({ CLODEX_CLAUDE_PATH: exe });
+});
+
+test.skipIf(process.platform !== "win32")("a clodex tile keeps a CLODEX_CLAUDE_PATH the env already holds under any spelling (Windows only)", () => {
+  const { svc } = clodexWorld({ scopeEnv: { Clodex_Claude_Path: "D:\\mine\\claude.exe" } });
+  svc.create({ command: "clodex-claude" });
+  expect(clodexKeys(spawned.at(-1)!.env)).toEqual({ Clodex_Claude_Path: "D:\\mine\\claude.exe" });
+});
+
+test.skipIf(process.platform !== "win32")("a clodex tile replaces a blank CLODEX_CLAUDE_PATH and leaves a single spelling (Windows only)", () => {
+  const { svc, exe } = clodexWorld({ scopeEnv: { clodex_claude_path: "  " } });
+  svc.create({ command: "clodex-claude" });
+  expect(clodexKeys(spawned.at(-1)!.env)).toEqual({ CLODEX_CLAUDE_PATH: exe });
+});
+
+test.skipIf(process.platform !== "win32")("a clodex tile sets nothing when the env spells CLODEX_CLAUDE_PATH twice, since the child's value is then unknown (Windows only)", () => {
+  const { svc } = clodexWorld({ scopeEnv: { CLODEX_CLAUDE_PATH: "", Clodex_Claude_Path: "" } });
+  svc.create({ command: "clodex-claude" });
+  expect(clodexKeys(spawned.at(-1)!.env)).toEqual({ CLODEX_CLAUDE_PATH: "", Clodex_Claude_Path: "" });
+});
+
+test.skipIf(process.platform !== "win32")("a clodex tile sets nothing when the patched claude.exe is gone at spawn time (Windows only)", () => {
+  const { svc, exe } = clodexWorld();
+  rmSync(exe);
+  svc.create({ command: "clodex-claude" });
+  expect(clodexKeys(spawned.at(-1)!.env)).toEqual({});
+});
+
+test.skipIf(process.platform !== "win32")("a plain claude tile and a sandboxed clodex tile never read the clodex manifest (Windows only)", () => {
+  const { svc, reads } = clodexWorld();
+  svc.create({});
+  expect(clodexKeys(spawned.at(-1)!.env)).toEqual({});
+  svc.setSandboxProvider(
+    () => ({ engine: "docker", containerId: "kory-sbx", wrap: () => "docker exec kory-sbx claude", cleanup: () => Promise.resolve() }) as never,
+    undefined,
+    () => "/sandbox-peers"
+  );
+  svc.create({ command: "clodex-claude" });
+  expect(reads).toEqual([]);
+});
+
+test("a clodex tile on a host other than Windows never reads the clodex manifest, whatever runs the test", () => {
+  const { svc, reads } = clodexWorld({ platform: "linux", shell: "/bin/sh" });
+  svc.create({ command: "clodex-claude" });
+  expect(reads).toEqual([]);
+});
+
+test.skipIf(process.platform !== "win32")("a clodex manifest that names no usable claude.exe is reported once per episode and sets nothing (Windows only)", () => {
+  const { svc, manifest, exe } = clodexWorld();
+  const kinds = (reports: string[]) => reports.filter((text) => text.startsWith("the clodex patch manifest"));
+
+  manifest(JSON.stringify({ binaryPath: "C:\\npm\\claude.cmd" }));
+  const first = reportsDuring(() => {
+    svc.create({ command: "clodex-claude" });
+    svc.create({ command: "clodex-claude" });
+  });
+  expect(kinds(first.reports), "two spawns of one episode").toHaveLength(1);
+  expect(kinds(first.reports)[0]).toContain("invalid");
+  expect(clodexKeys(spawned.at(-1)!.env)).toEqual({});
+
+  manifest(JSON.stringify({ binaryPath: exe }));
+  const healed = reportsDuring(() => svc.create({ command: "clodex-claude" }));
+  expect(kinds(healed.reports)).toEqual([]);
+  expect(clodexKeys(spawned.at(-1)!.env)).toEqual({ CLODEX_CLAUDE_PATH: exe });
+
+  manifest("{not json");
+  const second = reportsDuring(() => svc.create({ command: "clodex-claude" }));
+  expect(kinds(second.reports), "a new episode reports again").toHaveLength(1);
 });
 
 test("a create that takes the crown mints the bridge for the new tile and strips, marks and revokes the old holder", () => {

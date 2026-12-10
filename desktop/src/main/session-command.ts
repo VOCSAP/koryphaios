@@ -11,6 +11,7 @@ import { isToolNameList } from '../shared/tool-names'
 import { sanitizeFlagValue } from '../shared/flag-value'
 import { claudePluginOmissions } from './mods-working-copy'
 import {
+  clodexRelayArgvIssue,
   dialectArgvIssue,
   parseArgvText,
   quoteArgvToken,
@@ -20,7 +21,7 @@ import {
   type SessionCommand,
   type ShellDialect
 } from './session-argv'
-import { isClaudeLaunch } from './session-kind'
+import { CLODEX_WRAPPER_BIN, isClaudeLaunch, isClodexLaunch } from './session-kind'
 
 /**
  * Pulled out as a pure constant so index.ts's host resolution and
@@ -229,15 +230,25 @@ export function claudeSettingsIssue(
 ): string | undefined {
   const baseArgv = plainBaseArgv(base, dialect)
   if (baseArgv === null && base.trim() !== '' && !shellOwnsBase) return BASE_NOT_PLAIN
+  const relay = clodexRelays(base, baseArgv, dialect)
   const baseIssue = baseArgv
-    ? reservedArgvIssue(baseArgv, { sandboxed }) ?? (shellOwnsBase ? undefined : dialectArgvIssue(baseArgv, dialect))
+    ? reservedArgvIssue(baseArgv, { sandboxed }) ??
+      (shellOwnsBase ? undefined : dialectArgvIssue(baseArgv, dialect)) ??
+      (relay ? clodexRelayArgvIssue(baseArgv.slice(1)) : undefined)
     : shellBaseIssue(base)
   if (baseIssue) return baseIssue
   const extra = args?.trim()
   if (!extra) return undefined
   const parsed = parseArgvText(extra)
   if (!parsed.ok) return parsed.reason
-  return reservedArgvIssue(parsed.argv, { sandboxed }) ?? dialectArgvIssue(parsed.argv, dialect)
+  return reservedArgvIssue(parsed.argv, { sandboxed }) ?? dialectArgvIssue(parsed.argv, dialect) ?? (relay ? clodexRelayArgvIssue(parsed.argv) : undefined)
+}
+
+/** The program is read from the parsed base too: isClodexLaunch does not read a path in apostrophes. */
+function clodexRelays(base: string, baseArgv: readonly string[] | null, dialect: ShellDialect): boolean {
+  if (dialect !== 'powershell') return false
+  const program = baseArgv?.[0]?.split(/[\\/]/).pop()?.toLowerCase().replace(/\.(?:cmd|exe|bat|ps1)$/, '')
+  return program === CLODEX_WRAPPER_BIN || isClodexLaunch(base)
 }
 
 export function pluginDirsForTile(
@@ -373,13 +384,16 @@ const NO_FREE_ARGS: FreeArgs = { text: '', argv: [] }
  * rendered one token at a time; throws on a reserved token or one the dialect
  * cannot pass intact. Any other launch keeps them as verbatim shell text.
  */
-function freeArgs(base: string, args: string | undefined, dialect: ShellDialect, sandboxed: boolean): FreeArgs {
+function freeArgs(base: string, args: string | undefined, dialect: ShellDialect, sandboxed: boolean, relay: boolean): FreeArgs {
   const extra = args?.trim()
   if (!extra) return NO_FREE_ARGS
-  if (!isClaudeLaunch(base)) return { text: extra, argv: [] }
+  if (!isClaudeLaunch(base) && !relay) return { text: extra, argv: [] }
   const parsed = parseArgvText(extra)
   if (!parsed.ok) throw new Error(`args ${parsed.reason}`)
-  const issue = reservedArgvIssue(parsed.argv, { sandboxed }) ?? dialectArgvIssue(parsed.argv, dialect)
+  const issue =
+    reservedArgvIssue(parsed.argv, { sandboxed }) ??
+    dialectArgvIssue(parsed.argv, dialect) ??
+    (relay ? clodexRelayArgvIssue(parsed.argv) : undefined)
   if (issue) throw new Error(`args ${issue}`)
   return { text: renderArgvForShell(parsed.argv, dialect), argv: parsed.argv }
 }
@@ -400,6 +414,10 @@ function composeLaunch(input: SessionCommandInput): Launch {
   const plain = claude ? plainBaseArgv(base, dialect) : null
   if (claude && base !== '' && plain === null && input.shellOwnsBase !== true) throw new Error(`Claude launch ${BASE_NOT_PLAIN.replace(/^contain/, 'contains')}`)
   const baseArgv = input.shellOwnsBase === true ? null : plain
+  const relayArgv = claude ? plain : plainBaseArgv(base, dialect)
+  const relay = clodexRelays(base, relayArgv, dialect)
+  const relayIssue = relay && relayArgv ? clodexRelayArgvIssue(relayArgv.slice(1)) : undefined
+  if (relayIssue) throw new Error(`Claude launch base ${relayIssue.replace(/^contain/, 'contains')}`)
   const head = [
     ...pluginFlags(input.pluginDirs),
     ...mcpConfigFlags(input.mcpConfig),
@@ -437,7 +455,7 @@ function composeLaunch(input: SessionCommandInput): Launch {
     dialect,
     baseArgv,
     before: [...head, { name: '--session-id', value: input.sessionId }],
-    free: freeArgs(base, input.args, dialect, input.sandboxed === true),
+    free: freeArgs(base, input.args, dialect, input.sandboxed === true, relay),
     after: [...effortFlags(input.effort), ...settingsFlags(input.settings)]
   }
 }

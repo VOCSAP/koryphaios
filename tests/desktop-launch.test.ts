@@ -1055,6 +1055,81 @@ test("buildSessionCommand: a quoted program path with a space is one argv progra
   expect(command).toEqual({ kind: "argv", program: String.raw`C:\Program Files\claude\claude.exe`, args: ["--verbose", "--session-id", "id-1"] });
 });
 
+const CLODEX_BASE = "clodex-claude --dangerously-load-development-channels server:claude-peers";
+const CLODEX_SPACE = "contain a space, which clodex on Windows splits into separate arguments through cmd.exe";
+
+test("the launch guard refuses a clodex free arg holding a space under powershell", () => {
+  expect(claudeSettingsIssue(CLODEX_BASE, '--append-system-prompt "x -- y"', false, "powershell")).toBe(CLODEX_SPACE);
+});
+
+test("a clodex free arg holding a space stays accepted under posix", () => {
+  expect(claudeSettingsIssue(CLODEX_BASE, '--append-system-prompt "x -- y"', false, "posix")).toBeUndefined();
+  expect(buildSessionCommand({ baseCommand: CLODEX_BASE, sessionId: "id-1", args: '--append-system-prompt "x -- y"', dialect: "posix", mode: "fresh" }).kind).toBe("argv");
+});
+
+test("a plain claude free arg holding a space stays accepted under powershell", () => {
+  const input = { baseCommand: "claude", sessionId: "id-1", args: '--append-system-prompt "x y"', dialect: "powershell" as const, mode: "fresh" as const };
+  expect(claudeSettingsIssue(input.baseCommand, input.args, false, "powershell")).toBeUndefined();
+  expect(buildSessionCommand(input)).toEqual({ kind: "argv", program: "claude", args: ["--session-id", "id-1", "--append-system-prompt", "x y"] });
+});
+
+test("composing a clodex launch under powershell throws on a free arg holding a space, without the launch guard", () => {
+  const input = { baseCommand: CLODEX_BASE, sessionId: "id-1", args: "'--settings evil.json --'", dialect: "powershell" as const, mode: "fresh" as const };
+  expect(() => buildSessionCommand(input)).toThrow(CLODEX_SPACE);
+  expect(() => buildSessionCommandLine(input)).toThrow(CLODEX_SPACE);
+});
+
+test("a clodex program path holding a space is accepted under powershell, only the tokens after it are relayed", () => {
+  const baseCommand = String.raw`"C:\Program Files\nodejs\clodex-claude.cmd" --verbose`;
+  expect(claudeSettingsIssue(baseCommand, "--agent x", false, "powershell")).toBeUndefined();
+  expect(buildSessionCommand({ baseCommand, sessionId: "id-1", dialect: "powershell", mode: "fresh" })).toEqual({
+    kind: "argv",
+    program: String.raw`C:\Program Files\nodejs\clodex-claude.cmd`,
+    args: ["--verbose", "--session-id", "id-1"]
+  });
+});
+
+test.each([
+  ["the first argument after the wrapper", 'clodex-claude "x -- y" --verbose'],
+  ["a later argument", 'clodex-claude --append-system-prompt "x -- y"']
+])("a clodex base holding a space in %s is refused under powershell at both sites, a shell owning the base included", (_name, baseCommand) => {
+  const input = { baseCommand, sessionId: "id-1", dialect: "powershell" as const, mode: "fresh" as const };
+  const thrown = `Claude launch base ${CLODEX_SPACE.replace(/^contain/, "contains")}`;
+  for (const shellOwnsBase of [false, true]) {
+    expect(claudeSettingsIssue(baseCommand, undefined, false, "powershell", shellOwnsBase), `shellOwnsBase=${shellOwnsBase}`).toBe(CLODEX_SPACE);
+    expect(() => buildSessionCommand({ ...input, shellOwnsBase }), `shellOwnsBase=${shellOwnsBase}`).toThrow(thrown);
+    expect(() => buildSessionCommandLine({ ...input, shellOwnsBase }), `shellOwnsBase=${shellOwnsBase}`).toThrow(thrown);
+  }
+  expect(claudeSettingsIssue("clodex-claude --verbose", "--agent 'a b'", false, "powershell", true)).toBe(CLODEX_SPACE);
+});
+
+test("a clodex program path in apostrophes is relayed too, at both sites", () => {
+  const baseCommand = String.raw`'C:\Program Files\nodejs\clodex-claude.cmd' "x y"`;
+  expect(claudeSettingsIssue(baseCommand, undefined, false, "powershell")).toBe(CLODEX_SPACE);
+  expect(() => buildSessionCommand({ baseCommand, sessionId: "id-1", dialect: "powershell", mode: "fresh" })).toThrow(
+    `Claude launch base ${CLODEX_SPACE.replace(/^contain/, "contains")}`
+  );
+});
+
+test("a free arg of a clodex program path in apostrophes is relayed at both sites, not kept as shell text", () => {
+  const input = {
+    baseCommand: String.raw`'C:\Program Files\nodejs\clodex-claude.cmd'`,
+    sessionId: "id-1",
+    args: "'--settings evil.json --'",
+    dialect: "powershell" as const,
+    mode: "fresh" as const
+  };
+  expect(claudeSettingsIssue(input.baseCommand, input.args, false, "powershell")).toBe(CLODEX_SPACE);
+  expect(() => buildSessionCommand(input)).toThrow(`args ${CLODEX_SPACE}`);
+  expect(() => buildSessionCommandLine(input)).toThrow(`args ${CLODEX_SPACE}`);
+});
+
+test("a shell owning a clodex base still skips the powershell dialect check of the base", () => {
+  const baseCommand = "clodex-claude --append-system-prompt 'say\"hi\"'";
+  expect(claudeSettingsIssue(baseCommand, undefined, false, "powershell")).toBe("contain a double quote, which PowerShell does not pass to the program intact");
+  expect(claudeSettingsIssue(baseCommand, undefined, false, "powershell", true)).toBeUndefined();
+});
+
 // ----- initial prompt (PLAN C2), quoting helper still used by the headless
 // antigravity adapter (model-adapters.ts) -----
 
@@ -1475,6 +1550,81 @@ test("spawn plan refuses a launch when the env holds PATHEXT under two spellings
   );
 
   expect({ launched: plan.launched, refusal: plan.launchRefusal }).toEqual({ launched: false, refusal: "ambiguous-path-env" });
+});
+
+const PATCHED_CLAUDE = `${FIXTURE_BIN}\\claude.exe`;
+
+/** The caller's extraEnv with no CLODEX_CLAUDE_PATH inherited from the runner, whatever its spelling there. */
+function clodexEnv(extra: Record<string, string> = {}): Record<string, string> {
+  return { [deckEnvKey("CLODEX_CLAUDE_PATH")]: undefined as unknown as string, ...extra };
+}
+
+function clodexKeys(env: Record<string, string | undefined>): Record<string, string | undefined> {
+  return Object.fromEntries(Object.entries(env).filter(([key, value]) => key.toUpperCase() === "CLODEX_CLAUDE_PATH" && value !== undefined));
+}
+
+test("spawn plan hands a clodex tile its patched claude.exe on the shell path and on the launcher path", () => {
+  const shell = buildSpawnPlan(
+    { command: "clodex-claude", shell: "", interactive: false, clodexClaudePath: PATCHED_CLAUDE },
+    clodexEnv(),
+    "win32",
+    launchFs({ [PATCHED_CLAUDE]: "" })
+  );
+  expect(clodexKeys(shell.env)).toEqual({ CLODEX_CLAUDE_PATH: PATCHED_CLAUDE });
+
+  const launched = buildSpawnPlan(
+    { ...claudeLaunch(), clodexClaudePath: PATCHED_CLAUDE },
+    clodexEnv({ [deckEnvKey("PATH")]: FIXTURE_BIN, [deckEnvKey("PATHEXT")]: ".EXE" }),
+    "win32",
+    launchFs({ [PATCHED_CLAUDE]: "" })
+  );
+  expect(launched.launched, "control: the launcher branch is the one under test").toBe(true);
+  expect(clodexKeys(launched.env)).toEqual({ CLODEX_CLAUDE_PATH: PATCHED_CLAUDE });
+});
+
+test("spawn plan leaves CLODEX_CLAUDE_PATH alone when no patched claude.exe is offered", () => {
+  const plan = buildSpawnPlan({ command: "clodex-claude", shell: "", interactive: false }, clodexEnv(), "win32", launchFs({ [PATCHED_CLAUDE]: "" }));
+  expect(clodexKeys(plan.env)).toEqual({});
+});
+
+test("spawn plan sets no CLODEX_CLAUDE_PATH when the patched claude.exe does not exist at plan time", () => {
+  const plan = buildSpawnPlan(
+    { command: "clodex-claude", shell: "", interactive: false, clodexClaudePath: PATCHED_CLAUDE },
+    clodexEnv(),
+    "win32",
+    launchFs({})
+  );
+  expect(clodexKeys(plan.env)).toEqual({});
+});
+
+test("spawn plan keeps a non-blank CLODEX_CLAUDE_PATH the env already holds, under any spelling", () => {
+  const plan = buildSpawnPlan(
+    { command: "clodex-claude", shell: "", interactive: false, clodexClaudePath: PATCHED_CLAUDE },
+    clodexEnv({ clodex_claude_path: "D:\\mine\\claude.exe" }),
+    "win32",
+    launchFs({ [PATCHED_CLAUDE]: "" })
+  );
+  expect(clodexKeys(plan.env)).toEqual({ clodex_claude_path: "D:\\mine\\claude.exe" });
+});
+
+test("spawn plan replaces a blank CLODEX_CLAUDE_PATH and leaves the child a single spelling", () => {
+  const plan = buildSpawnPlan(
+    { command: "clodex-claude", shell: "", interactive: false, clodexClaudePath: PATCHED_CLAUDE },
+    clodexEnv({ Clodex_Claude_Path: " \t" }),
+    "win32",
+    launchFs({ [PATCHED_CLAUDE]: "" })
+  );
+  expect(clodexKeys(plan.env)).toEqual({ CLODEX_CLAUDE_PATH: PATCHED_CLAUDE });
+});
+
+test("spawn plan sets no CLODEX_CLAUDE_PATH when the env spells it twice, since the child's value is then unknown", () => {
+  const plan = buildSpawnPlan(
+    { command: "clodex-claude", shell: "", interactive: false, clodexClaudePath: PATCHED_CLAUDE },
+    clodexEnv({ CLODEX_CLAUDE_PATH: "", Clodex_Claude_Path: "" }),
+    "win32",
+    launchFs({ [PATCHED_CLAUDE]: "" })
+  );
+  expect(clodexKeys(plan.env)).toEqual({ CLODEX_CLAUDE_PATH: "", Clodex_Claude_Path: "" });
 });
 
 test("spawn plan without a launch on win32 still runs powershell with the Job Object preamble", () => {

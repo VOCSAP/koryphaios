@@ -90,6 +90,22 @@ export function dialectArgvIssue(argv: readonly string[], dialect: ShellDialect)
   return undefined
 }
 
+// clodex's wrapper starts a .cmd claude with shell: true, so cmd.exe re-reads the joined arguments.
+const CLODEX_RELAY_ISSUES: ReadonlyArray<[string, string]> = [
+  [' ', 'contain a space, which clodex on Windows splits into separate arguments through cmd.exe'],
+  ['\t', 'contain a tab, which clodex on Windows splits into separate arguments through cmd.exe'],
+  ['!', 'contain an exclamation mark, which clodex on Windows hands to cmd.exe, where it can expand a variable']
+]
+
+/** What clodex cannot hand to claude unchanged on Windows, on top of the powershell refusals. */
+export function clodexRelayArgvIssue(argv: readonly string[]): string | undefined {
+  for (const token of argv) {
+    const found = CLODEX_RELAY_ISSUES.find(([character]) => token.includes(character))
+    if (found) return found[1]
+  }
+  return undefined
+}
+
 // PowerShell closes a single-quoted string on any of these four characters, not only on U+0027.
 const POWERSHELL_APOSTROPHES = ["'", ...[0x2018, 0x2019, 0x201a, 0x201b].map((code) => String.fromCharCode(code))]
 

@@ -120,6 +120,7 @@ import { createTileTurnFeed, type TileTurnFeed } from './tile-turn-feed'
 import type { TileRef, TurnSignalServer } from './turn-signal-server'
 import { isToolNameList } from '../shared/tool-names'
 import { assertClodexContextInput, clodexContextEnv, isClodexContextTokens } from '../shared/clodex-context'
+import { readFileIfExists, readPatchedClaude, type ClodexDeps } from './clodex-bridge'
 
 type WrapperRemovalSource = 'configured launch command' | 'tile command override' | 'bridged tile'
 
@@ -686,6 +687,22 @@ export class SessionService extends EventEmitter {
   /** Where the Windows tile launcher should be; its presence is checked at every spawn that would use it. */
   setTileLauncher(provider: () => string): void {
     this.tileLauncherPath = provider
+  }
+
+  private clodexManifest: Pick<ClodexDeps, 'readFile' | 'env'> = { readFile: readFileIfExists, env: process.env }
+  private readonly clodexManifestFailing = createMissingDirTracker()
+
+  setClodexManifest(deps: Pick<ClodexDeps, 'readFile' | 'env'>): void {
+    this.clodexManifest = deps
+  }
+
+  private patchedClaudePath(tileId: string): string | undefined {
+    const patched = readPatchedClaude(this.clodexManifest)
+    if (this.clodexManifestFailing.check(patched.ok)) {
+      const code = patched.ok ? undefined : (patched.err as NodeJS.ErrnoException | undefined)?.code
+      reportError('clodex', 'the clodex patch manifest names no usable claude.exe; clodex tiles resolve claude themselves', patched.ok ? undefined : `tile ${tileId}: ${patched.reason}${code ? ` ${code}` : ''}`)
+    }
+    return patched.ok ? patched.path : undefined
   }
 
   private presentTileLauncher(tileId: string): string | null {
@@ -2348,12 +2365,13 @@ export class SessionService extends EventEmitter {
         reportError('session', `permission lease setup failed for "${def.name}"`, e)
       }
     }
+    const clodexClaudePath = this.platform === 'win32' && !sandboxed && isClodexLaunch(base) ? this.patchedClaudePath(def.id) : undefined
     this.clearSessionHandoff(def.id)
     try {
       this.pty.spawn(
         def.id,
         def.cwd,
-        { command, shell: cfg.shell, interactive: cfg.interactiveShell, ...(launch ? { launch } : {}) },
+        { command, shell: cfg.shell, interactive: cfg.interactiveShell, ...(launch ? { launch } : {}), ...(clodexClaudePath ? { clodexClaudePath } : {}) },
         sessionEnv,
         ({ id, cols, rows }) => this.screenGuard.start(id, cols, rows)
       )

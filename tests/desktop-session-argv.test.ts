@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import {
+  clodexRelayArgvIssue,
   dialectArgvIssue,
   parseArgvText,
   quoteArgvToken,
@@ -130,6 +131,15 @@ test("the powershell dialect passes every other measured token", () => {
     `${chr(0xe9)}${chr(0x20ac)}`
   ];
   expect(dialectArgvIssue(delivered, "powershell")).toBeUndefined();
+});
+
+test.each([
+  ["a space", ["--append-system-prompt", "x -- y"], "contain a space, which clodex on Windows splits into separate arguments through cmd.exe"],
+  ["a tab", ["--append-system-prompt", `x${chr(9)}--${chr(9)}y`], "contain a tab, which clodex on Windows splits into separate arguments through cmd.exe"],
+  ["an exclamation mark", ["--append-system-prompt", "!PATH!"], "contain an exclamation mark, which clodex on Windows hands to cmd.exe, where it can expand a variable"]
+])("the clodex relay refuses a token holding %s", (_name, argv, issue) => {
+  expect(clodexRelayArgvIssue(argv)).toBe(issue);
+  expect(clodexRelayArgvIssue(["--verbose", "server:claude-peers", "a'b", "$HOME"])).toBeUndefined();
 });
 
 test("posix accepts and quotes the characters cmd.exe reads as syntax", () => {

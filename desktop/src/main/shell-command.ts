@@ -29,6 +29,8 @@ export interface SpawnOpts {
   killTreeOnClose?: boolean
   /** Started through the tile launcher, which owns the tile's Job Object, when the program resolves; `command` otherwise. */
   launch?: LaunchRequest
+  /** The claude.exe a Windows clodex tile's wrapper must run; set only when the file exists and the env names none. */
+  clodexClaudePath?: string
 }
 
 export interface LaunchRequest {
@@ -134,6 +136,11 @@ export function buildSpawnPlan(
     ...extraEnv,
     CLAUDE_CODE_NO_FLICKER: '0',
     CLAUDE_CODE_NATIVE_CURSOR: '1'
+  }
+  const clodexClaude = envValue(env, 'CLODEX_CLAUDE_PATH')
+  if (opts.clodexClaudePath !== undefined && clodexClaude !== 'ambiguous' && clodexClaude.value.trim() === '' && fs.existsSync(opts.clodexClaudePath)) {
+    for (const key of Object.keys(env)) if (key.toUpperCase() === 'CLODEX_CLAUDE_PATH') delete env[key]
+    env.CLODEX_CLAUDE_PATH = opts.clodexClaudePath
   }
   const launched = opts.launch ? launchInvocation(opts.launch, env, fs) : null
   if (launched !== null && typeof launched !== 'string') {
