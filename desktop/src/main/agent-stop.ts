@@ -3,7 +3,7 @@
 // StopMode/StopOutcome/StopReport are mirrored by value in the renderer's
 // AgentStopControls component: rename a field here only alongside that copy.
 
-import type { DirectiveOutcome, InjectRefusal, SessionRuntime } from '@shared/types'
+import type { DirectiveOutcome, ExitOutcome, ExitReport, InjectRefusal, SessionRuntime } from '@shared/types'
 import { resolveDirectiveTargets } from './directive'
 
 /**
@@ -203,4 +203,104 @@ export async function broadcastStop(
   }
   deps.journal(`stop ${mode}: ${outcomes.length} target(s)`)
   return { outcomes, missing }
+}
+
+/**
+ * Soft-stop's idle wait, kept separate from DIRECTIVE_IDLE_WAIT_MS on purpose:
+ * tuning one must never detune the other, since a global stop is expected to
+ * give up on an unresponsive tile much sooner than a routine /clear or
+ * /compact would.
+ */
+export const STOP_IDLE_WAIT_MS = 15_000
+
+export const EXIT_COMMAND = '/exit'
+
+export const MAX_TILE_ID_LENGTH = 64
+
+/** Ten names cover the tiles that close during one confirmation; the count still reports the rest. */
+export const MISSING_JOURNAL_IDS = 10
+
+export interface ExitDeps {
+  list(): SessionRuntime[]
+  /** A running Skills sequence holds its tile with no ceiling: a turn queued behind it would never settle. */
+  sequenceActive(id: string): boolean
+  /** Types `command` in the tile's own turn, refusing a draft, a modal or a tile that stays busy. */
+  injectOnEmptyComposer(id: string, command: string): Promise<DirectiveOutcome>
+  journal(line: string): void
+}
+
+/**
+ * Types `/exit` into each listed live tile, in parallel across tiles. The ids
+ * are the renderer's explicit list: an empty one is refused, never read as
+ * "every tile".
+ */
+export async function broadcastExit(deps: ExitDeps, tileIds: unknown): Promise<ExitReport> {
+  const refused = new Error(`agents:exit: tileIds must be a non-empty array of ids of 1 to ${MAX_TILE_ID_LENGTH} characters`)
+  if (!Array.isArray(tileIds) || tileIds.length === 0) throw refused
+  const ids: string[] = []
+  // Indexed, not `every`: `every` skips the holes of a sparse array, which survives the IPC clone.
+  for (let i = 0; i < tileIds.length; i++) {
+    const id: unknown = tileIds[i]
+    if (typeof id !== 'string' || id.length === 0 || id.length > MAX_TILE_ID_LENGTH) throw refused
+    ids.push(id)
+  }
+  const live = new Map<string, SessionRuntime>()
+  for (const s of deps.list()) {
+    if (s.status !== 'exited' && !s.supervisor) live.set(s.id, s)
+  }
+  const targets: SessionRuntime[] = []
+  const missing: string[] = []
+  for (const id of new Set(ids)) {
+    const tile = live.get(id)
+    if (tile) targets.push(tile)
+    else missing.push(id)
+  }
+  const settled = await Promise.allSettled(
+    targets.map(
+      async (t): Promise<ExitOutcome> =>
+        t.claudeLaunch !== true
+          ? 'not-claude'
+          : deps.sequenceActive(t.id)
+            ? 'sequence-active'
+            : deps.injectOnEmptyComposer(t.id, EXIT_COMMAND)
+    )
+  )
+  const outcomes = targets.map((t, i) => {
+    const r = settled[i]
+    if (r && r.status === 'fulfilled') {
+      deps.journal(`exit -> "${t.name}": ${r.value === 'written' ? '/exit typed, the tile may still be up' : r.value}`)
+      return { id: t.id, name: t.name, result: r.value }
+    }
+    deps.journal(`exit -> "${t.name}": error (${String(r ? r.reason : 'missing settle result')})`)
+    return { id: t.id, name: t.name, result: 'error' as const }
+  })
+  if (missing.length > 0) {
+    const named = missing.slice(0, MISSING_JOURNAL_IDS).join(', ')
+    const more = missing.length > MISSING_JOURNAL_IDS ? ` +${missing.length - MISSING_JOURNAL_IDS} more` : ''
+    deps.journal(`exit: ${missing.length} tile(s) not live: ${named}${more}`)
+  }
+  return { outcomes, missing }
+}
+
+export interface ExitService {
+  list(): SessionRuntime[]
+  sequenceActive(id: string): boolean
+  injectOnEmptyComposer(id: string, command: string, idleWaitMs: number): Promise<DirectiveOutcome>
+}
+
+/** The agents:exit IPC handler; `arg` is the renderer's `{ tileIds }`. */
+export function exitHandler(
+  service: ExitService,
+  journal: (line: string) => void
+): (event: unknown, arg: unknown) => Promise<ExitReport> {
+  return (_event, arg) =>
+    broadcastExit(
+      {
+        list: () => service.list(),
+        sequenceActive: (id) => service.sequenceActive(id),
+        injectOnEmptyComposer: (id, command) => service.injectOnEmptyComposer(id, command, STOP_IDLE_WAIT_MS),
+        journal
+      },
+      (arg as { tileIds?: unknown } | null | undefined)?.tileIds
+    )
 }

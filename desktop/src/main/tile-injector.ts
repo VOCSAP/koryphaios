@@ -206,6 +206,16 @@ export class TileInjector {
     )
   }
 
+  /** One turn, no Escape: an open menu or a draft in the composer refuses the command instead of being dismissed. */
+  injectOnEmptyComposer(id: string, command: string, idleWaitMs: number): Promise<DirectiveOutcome> {
+    // Read now, not when the turn starts: a tile respawned in between must not receive the command.
+    const life = this.pty.life(id)
+    return this.inTurn(id, async (isCurrent) => {
+      if (life === null || this.pty.life(id) !== life) return 'no-terminal'
+      return this.injectCommand(id, command, idleWaitMs, isCurrent, { escape: false })
+    })
+  }
+
   /**
    * Types a command the way the operator would: dismiss any open menu (unless
    * `options.escape` is false), settle, then one write carrying the text and

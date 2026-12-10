@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { LaunchConfirmReason, LaunchConfirmTile, SessionRuntime, SkillIneligibility } from '@shared/types'
+import type { ExitOutcome, LaunchConfirmReason, LaunchConfirmTile, SessionRuntime, SkillIneligibility } from '@shared/types'
 import { moveBeside } from '@shared/reorder'
 import { shortModelLabel } from '@shared/models'
 import { GLYPH_ACTIONS, GLYPH_BADGES, GLYPHS, PithosGlyph, roleGlyph } from './icons'
@@ -36,6 +36,18 @@ const RELAUNCH_REASON_KEY = {
   unknown: 'confirm.relaunchReasonUnknown',
   attention: 'confirm.relaunchReasonAttention'
 } as const satisfies Record<LaunchConfirmReason, string>
+
+const EXIT_REFUSAL_KEY: Record<string, string | undefined> = {
+  'refused-modal': 'toast.exitOutcome.refusedModal',
+  'busy-timeout': 'toast.exitOutcome.busyTimeout',
+  'needs-attention': 'toast.exitOutcome.needsAttention',
+  'rate-limited': 'toast.exitOutcome.rateLimited',
+  'screen-unavailable': 'toast.exitOutcome.screenUnavailable',
+  'no-terminal': 'toast.exitOutcome.noTerminal',
+  'sequence-active': 'toast.exitOutcome.sequenceActive',
+  'not-claude': 'toast.exitOutcome.notClaude',
+  error: 'toast.exitOutcome.error'
+} satisfies Record<Exclude<ExitOutcome, 'written'>, string>
 
 // Exported rather than file-local so a single row can be mounted directly with
 // a minimal store surface, instead of dragging in the whole Sidebar tree's
@@ -95,6 +107,7 @@ export function SessionRow({
     tiles: LaunchConfirmTile[]
     confirm: (ids: string[]) => void
   } | null>(null)
+  const [confirmingExitAll, setConfirmingExitAll] = useState(false)
 
   const copyPeerId = (): void => {
     if (!session.peerId) return
@@ -185,6 +198,47 @@ export function SessionRow({
         if (outcome !== 'interrupted') refused(outcome ?? 'missing')
       },
       (e: unknown) => refused(errorText(e))
+    )
+  }
+
+  // /exit is a Claude Code command; the lead and the locked tiles are left out of
+  // "all" and named in the confirmation, while "this peer" may still close them.
+  const exitable = roster.filter((s) => s.claudeLaunch && s.status !== 'exited')
+  const exitAllIds = exitable.filter((s) => !s.lead && !s.locked).map((s) => s.id)
+  const exitAllSkipped = exitable
+    .filter((s) => s.lead || s.locked)
+    .map((s) => t(s.lead ? 'confirm.exitAllSkippedLead' : 'confirm.exitAllSkippedLocked', { name: s.name }))
+  const refusalLabel = (result: string): string => t(EXIT_REFUSAL_KEY[result] ?? 'toast.exitOutcome.other')
+  const exitPeers = (ids: string[], singleName?: string): void => {
+    window.api.agentsExit(ids).then(
+      (report) => {
+        const refused = [
+          ...report.outcomes.filter((o) => o.result !== 'written').map((o) => ({ name: o.name, reason: refusalLabel(o.result) })),
+          ...report.missing.map((id) => ({ name: id, reason: t('toast.exitOutcome.missing') }))
+        ]
+        const typed = report.outcomes.filter((o) => o.result === 'written').length
+        if (singleName !== undefined) {
+          const first = refused[0]
+          if (first === undefined && typed > 0) showToast('toast.exitPeerTyped', 'info', { params: { name: singleName } })
+          else
+            showToast('toast.exitPeerRefused', 'error', {
+              params: { name: singleName, reason: first?.reason ?? refusalLabel('') }
+            })
+        } else if (refused.length === 0) showToast('toast.exitTyped', 'info', { params: { count: typed } })
+        else
+          showToast('toast.exitRefused', 'error', {
+            params: { typed, refused: refused.map((r) => t('toast.exitRefusedItem', r)).join(', ') }
+          })
+      },
+      (e: unknown) => {
+        const msg = errorText(e)
+        try {
+          window.api.reportError('sidebar', `exit failed: ${msg}`)
+        } catch {
+          // Reporting must never mask the toast.
+        }
+        showToast('toast.exitFailed', 'error', { params: { reason: msg } })
+      }
     )
   }
 
@@ -604,6 +658,19 @@ export function SessionRow({
           }}
         />
       )}
+      {confirmingExitAll && (
+        <ConfirmDialog
+          title={t('confirm.exitAllTitle')}
+          message={t('confirm.exitAllMessage', { count: exitAllIds.length })}
+          confirmLabel={t('confirm.exitAllConfirm')}
+          details={exitAllSkipped}
+          onCancel={() => setConfirmingExitAll(false)}
+          onConfirm={() => {
+            setConfirmingExitAll(false)
+            if (exitAllIds.length > 0) exitPeers(exitAllIds)
+          }}
+        />
+      )}
       {menuPos && (
         <ContextMenu
           x={menuPos.x}
@@ -664,6 +731,24 @@ export function SessionRow({
             {
               label: t('sidebar.viewDiff'),
               onSelect: () => openDiff({ dir: session.cwd, title: session.name })
+            },
+            ...(session.claudeLaunch
+              ? [
+                  {
+                    label: t('sidebar.exitPeer'),
+                    onSelect: () => exitPeers([session.id], session.name),
+                    disabled: session.status === 'exited' || remoteHint !== null,
+                    danger: true,
+                    hint: remoteHint ?? undefined
+                  }
+                ]
+              : []),
+            {
+              label: t('sidebar.exitAll'),
+              onSelect: () => setConfirmingExitAll(true),
+              disabled: exitAllIds.length === 0 || remoteHint !== null,
+              danger: true,
+              hint: remoteHint ?? undefined
             },
             ...skillEntries
           ]}

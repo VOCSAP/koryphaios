@@ -1178,3 +1178,363 @@ test("a role change that would cut a turn closes the role dialog, asks, and re-s
     }
   );
 });
+
+function renderRowIn(s: Record<string, unknown>, roster: Record<string, unknown>[]): void {
+  act(() => {
+    root.render(
+      React.createElement(SessionRow, {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake fixture, real component
+        session: s as any,
+        dnd,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake fixture, real component
+        roster: roster as any,
+        collapsed: false
+      })
+    );
+  });
+}
+
+const EXIT_ROSTER = [
+  session(),
+  session({ id: "lead", name: "Lead", lead: true }),
+  session({ id: "locked", name: "Kept", locked: true }),
+  session({ id: "gone", name: "Gone", status: "exited" }),
+  session({ id: "shell", name: "Shell", claudeLaunch: false }),
+  session({ id: "tile-f", name: "Other" })
+];
+
+function exitApi(calls: unknown[][], extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    agentsExit: async (ids: string[]) => {
+      calls.push([ids]);
+      return { outcomes: ids.map((id) => ({ id, name: id, result: "written" })), missing: [] };
+    },
+    reportError: () => {},
+    ...extra
+  };
+}
+
+test("Close the peer types /exit into THIS tile at once, lead and locked tiles included", async () => {
+  const calls: unknown[][] = [];
+  await withApi(exitApi(calls), async () => {
+    renderRow(session({ lead: true, locked: true }));
+    await pickFromMenu("sidebar.exitPeer");
+    expect(roleDialog() === null, "closing one peer asks no confirmation").toBe(true);
+  });
+  expect(calls).toEqual([[["tile-a"]]]);
+});
+
+test("Close the peer is offered but disabled on an exited tile", () => {
+  renderRow(session({ status: "exited" }));
+  openMenu();
+  expect(menuItem("sidebar.exitPeer")?.disabled).toBe(true);
+});
+
+test("Close all peers asks first with the count and the tiles it leaves open, and Cancel sends nothing", async () => {
+  const calls: unknown[][] = [];
+  act(() => {
+    fakeUseDeck.setState({
+      dict: {
+        "confirm.exitAllMessage": "count {count}",
+        "confirm.exitAllSkippedLead": "lead {name}",
+        "confirm.exitAllSkippedLocked": "locked {name}"
+      }
+    });
+  });
+  await withApi(exitApi(calls), async () => {
+    renderRowIn(session(), EXIT_ROSTER);
+    await pickFromMenu("sidebar.exitAll");
+    expect(calls, "nothing is typed before the operator confirms").toEqual([]);
+    expect(roleDialog()?.querySelector(".confirm-msg")?.textContent).toBe("count 2");
+    expect([...roleDialog()!.querySelectorAll(".confirm-details li")].map((li) => li.textContent)).toEqual([
+      "lead Lead",
+      "locked Kept"
+    ]);
+    await clickRole("common.cancel");
+    expect(roleDialog() === null, "Cancel closes the confirmation").toBe(true);
+  });
+  expect(calls, "Cancel types nothing").toEqual([]);
+});
+
+test("confirming Close all peers sends the live Claude tiles that are neither lead nor locked, and toasts what was typed", async () => {
+  const calls: unknown[][] = [];
+  const toasts: unknown[][] = [];
+  fakeUseDeck.setState({ showToast: (...args: unknown[]) => void toasts.push(args) } as never);
+  await withApi(exitApi(calls), async () => {
+    renderRowIn(session(), EXIT_ROSTER);
+    await pickFromMenu("sidebar.exitAll");
+    await clickRole("confirm.exitAllConfirm");
+  });
+  expect(calls).toEqual([[["tile-a", "tile-f"]]]);
+  expect(toasts).toEqual([["toast.exitTyped", "info", { params: { count: 2 } }]]);
+});
+
+test("a non-Claude row offers no Close the peer, yet Close all peers still closes the Claude tiles of the list", async () => {
+  const calls: unknown[][] = [];
+  const shellRow = EXIT_ROSTER.find((s) => s.id === "shell")!;
+  await withApi(exitApi(calls), async () => {
+    renderRowIn(shellRow, EXIT_ROSTER);
+    openMenu();
+    expect(menuItem("sidebar.exitPeer") === undefined, "/exit means nothing to this tile").toBe(true);
+    expect(menuItem("sidebar.exitAll")?.disabled, "the list-scoped entry does not depend on the clicked row").toBe(false);
+    await act(async () => {
+      menuItem("sidebar.exitAll")!.click();
+    });
+    await clickRole("confirm.exitAllConfirm");
+  });
+  expect(calls).toEqual([[["tile-a", "tile-f"]]]);
+});
+
+test("a lead, locked or exited row keeps Close all peers active and sends only the other qualifying tile", async () => {
+  const other = session({ id: "tile-f", name: "Other" });
+  for (const [what, row] of Object.entries({
+    lead: session({ lead: true }),
+    locked: session({ locked: true }),
+    exited: session({ status: "exited" })
+  })) {
+    const calls: unknown[][] = [];
+    await withApi(exitApi(calls), async () => {
+      renderRowIn(row, [row, other]);
+      openMenu();
+      expect(menuItem("sidebar.exitAll")?.disabled, what).toBe(false);
+      await act(async () => {
+        menuItem("sidebar.exitAll")!.click();
+      });
+      await clickRole("confirm.exitAllConfirm");
+    });
+    expect(calls, what).toEqual([[["tile-f"]]]);
+  }
+});
+
+test("a reportError that throws on a /exit rejection still lets the failure toast through", async () => {
+  const toasts: unknown[][] = [];
+  fakeUseDeck.setState({ showToast: (...args: unknown[]) => void toasts.push(args) } as never);
+  await withApi(
+    exitApi([], {
+      agentsExit: async () => {
+        throw new Error("main unreachable");
+      },
+      reportError: () => {
+        throw new Error("journal down");
+      }
+    }),
+    async () => {
+      renderRow(session());
+      await pickFromMenu("sidebar.exitPeer");
+    }
+  );
+  expect(toasts.map((t) => t[0])).toEqual(["toast.exitFailed"]);
+});
+
+test("from the phone both close entries are greyed with the line that says why", () => {
+  act(() => {
+    fakeUseDeck.setState({ remote: true } as never);
+  });
+  renderRowIn(session(), EXIT_ROSTER);
+  openMenu();
+  for (const label of ["sidebar.exitPeer", "sidebar.exitAll"]) {
+    const item = menuItem(label);
+    expect(item?.disabled, label).toBe(true);
+    expect(item?.querySelector(".context-menu-hint")?.textContent, label).toBe("sidebar.remoteBlockedHint");
+  }
+});
+
+test("from the phone a non-Claude row greys Close all peers too, with the line that says why", () => {
+  act(() => {
+    fakeUseDeck.setState({ remote: true } as never);
+  });
+  renderRowIn(EXIT_ROSTER.find((s) => s.id === "shell")!, EXIT_ROSTER);
+  openMenu();
+  const item = menuItem("sidebar.exitAll");
+  expect(item === undefined, "the list-scoped entry is still offered").toBe(false);
+  expect(item?.disabled).toBe(true);
+  expect(item?.querySelector(".context-menu-hint")?.textContent).toBe("sidebar.remoteBlockedHint");
+});
+
+test("confirming Close all peers after every tile exited sends nothing", async () => {
+  const calls: unknown[][] = [];
+  await withApi(exitApi(calls), async () => {
+    renderRowIn(session(), EXIT_ROSTER);
+    await pickFromMenu("sidebar.exitAll");
+    renderRowIn(
+      session(),
+      EXIT_ROSTER.map((s) => ({ ...s, status: "exited" }))
+    );
+    await clickRole("confirm.exitAllConfirm");
+    expect(roleDialog() === null, "Confirm still closes the dialog").toBe(true);
+  });
+  expect(calls, "an empty list never reaches main").toEqual([]);
+});
+
+test("Close all peers is disabled when every live Claude tile is the lead or locked", () => {
+  renderRowIn(session({ lead: true }), [session({ lead: true }), session({ id: "locked", locked: true }), session({ id: "gone", status: "exited" })]);
+  openMenu();
+  expect(menuItem("sidebar.exitAll")?.disabled).toBe(true);
+  expect(menuItem("sidebar.exitPeer")?.disabled, "the lead itself can still be closed alone").toBe(false);
+});
+
+test("a tile that refuses /exit is named with its outcome in an error toast", async () => {
+  const toasts: unknown[][] = [];
+  fakeUseDeck.setState({
+    showToast: (...args: unknown[]) => void toasts.push(args),
+    dict: { "toast.exitRefusedItem": "{name} ({reason})" }
+  } as never);
+  await withApi(
+    exitApi([], {
+      agentsExit: async () => ({
+        outcomes: [
+          { id: "tile-a", name: "worker", result: "written" },
+          { id: "tile-f", name: "Other", result: "refused-modal" }
+        ],
+        missing: ["gone"]
+      })
+    }),
+    async () => {
+      renderRowIn(session(), EXIT_ROSTER);
+      await pickFromMenu("sidebar.exitAll");
+      await clickRole("confirm.exitAllConfirm");
+    }
+  );
+  expect(toasts).toEqual([
+    [
+      "toast.exitRefused",
+      "error",
+      { params: { typed: 1, refused: "Other (toast.exitOutcome.refusedModal), gone (toast.exitOutcome.missing)" } }
+    ]
+  ]);
+});
+
+test("Close the peer reports on that one peer by name, typed or refused", async () => {
+  const name = String(session().name);
+  for (const [what, report, expected] of [
+    ["typed", { outcomes: [{ id: "tile-a", name, result: "written" }], missing: [] }, ["toast.exitPeerTyped", "info", { params: { name } }]],
+    [
+      "refused",
+      { outcomes: [{ id: "tile-a", name, result: "busy-timeout" }], missing: [] },
+      ["toast.exitPeerRefused", "error", { params: { name, reason: "toast.exitOutcome.busyTimeout" } }]
+    ],
+    [
+      "gone",
+      { outcomes: [], missing: ["tile-a"] },
+      ["toast.exitPeerRefused", "error", { params: { name, reason: "toast.exitOutcome.missing" } }]
+    ]
+  ] as const) {
+    const toasts: unknown[][] = [];
+    act(() => {
+      fakeUseDeck.setState({ showToast: (...args: unknown[]) => void toasts.push(args) } as never);
+    });
+    await withApi(exitApi([], { agentsExit: async () => report }), async () => {
+      renderRow(session());
+      await pickFromMenu("sidebar.exitPeer");
+    });
+    expect(toasts, what).toEqual([[...expected]]);
+  }
+});
+
+test("each refusal outcome of Close the peer is shown with its own line", async () => {
+  const name = String(session().name);
+  for (const [outcome, key] of [
+    ["refused-modal", "toast.exitOutcome.refusedModal"],
+    ["busy-timeout", "toast.exitOutcome.busyTimeout"],
+    ["needs-attention", "toast.exitOutcome.needsAttention"],
+    ["rate-limited", "toast.exitOutcome.rateLimited"],
+    ["screen-unavailable", "toast.exitOutcome.screenUnavailable"],
+    ["no-terminal", "toast.exitOutcome.noTerminal"],
+    ["sequence-active", "toast.exitOutcome.sequenceActive"],
+    ["not-claude", "toast.exitOutcome.notClaude"],
+    ["error", "toast.exitOutcome.error"]
+  ]) {
+    const toasts: unknown[][] = [];
+    act(() => {
+      fakeUseDeck.setState({ showToast: (...args: unknown[]) => void toasts.push(args) } as never);
+    });
+    await withApi(
+      exitApi([], { agentsExit: async () => ({ outcomes: [{ id: "tile-a", name, result: outcome }], missing: [] }) }),
+      async () => {
+        renderRow(session());
+        await pickFromMenu("sidebar.exitPeer");
+      }
+    );
+    expect(toasts, outcome).toEqual([["toast.exitPeerRefused", "error", { params: { name, reason: key } }]]);
+  }
+});
+
+test("Close the peer on an empty report is a refusal with the generic line, never a success", async () => {
+  const name = String(session().name);
+  const toasts: unknown[][] = [];
+  fakeUseDeck.setState({ showToast: (...args: unknown[]) => void toasts.push(args) } as never);
+  await withApi(exitApi([], { agentsExit: async () => ({ outcomes: [], missing: [] }) }), async () => {
+    renderRow(session());
+    await pickFromMenu("sidebar.exitPeer");
+  });
+  expect(toasts).toEqual([["toast.exitPeerRefused", "error", { params: { name, reason: "toast.exitOutcome.other" } }]]);
+});
+
+test("with the shipped French strings, Close all names each refused tile as name (reason)", async () => {
+  const fr = JSON.parse(readFileSync(join(import.meta.dir, "..", "desktop", "locales", "fr.json"), "utf8")) as Record<string, string>;
+  const toasts: unknown[][] = [];
+  fakeUseDeck.setState({ showToast: (...args: unknown[]) => void toasts.push(args), dict: fr } as never);
+  await withApi(
+    exitApi([], {
+      agentsExit: async () => ({ outcomes: [{ id: "tile-f", name: "Other", result: "refused-modal" }], missing: ["gone"] })
+    }),
+    async () => {
+      renderRowIn(session(), EXIT_ROSTER);
+      await pickFromMenu(fr["sidebar.exitAll"]!);
+      await clickRole(fr["confirm.exitAllConfirm"]!);
+    }
+  );
+  expect(toasts).toEqual([
+    [
+      "toast.exitRefused",
+      "error",
+      {
+        params: {
+          typed: 0,
+          refused: `Other (${fr["toast.exitOutcome.refusedModal"]}), gone (${fr["toast.exitOutcome.missing"]})`
+        }
+      }
+    ]
+  ]);
+});
+
+test("an outcome the renderer does not know is shown with the generic refusal line", async () => {
+  const toasts: unknown[][] = [];
+  fakeUseDeck.setState({
+    showToast: (...args: unknown[]) => void toasts.push(args),
+    dict: { "toast.exitRefusedItem": "{name} ({reason})" }
+  } as never);
+  await withApi(
+    exitApi([], {
+      agentsExit: async () => ({ outcomes: [{ id: "tile-f", name: "Other", result: "some-future-refusal" }], missing: [] })
+    }),
+    async () => {
+      renderRowIn(session(), EXIT_ROSTER);
+      await pickFromMenu("sidebar.exitAll");
+      await clickRole("confirm.exitAllConfirm");
+    }
+  );
+  expect(toasts).toEqual([["toast.exitRefused", "error", { params: { typed: 0, refused: "Other (toast.exitOutcome.other)" } }]]);
+});
+
+test("a /exit main rejects is traced and toasted with the error text", async () => {
+  const reported: string[] = [];
+  const toasts: unknown[][] = [];
+  const failure = new Error("main unreachable");
+  fakeUseDeck.setState({ showToast: (...args: unknown[]) => void toasts.push(args) } as never);
+  await withApi(
+    exitApi([], {
+      agentsExit: async () => {
+        throw failure;
+      },
+      reportError: (_scope: string, msg: string) => void reported.push(msg)
+    }),
+    async () => {
+      renderRow(session());
+      await pickFromMenu("sidebar.exitPeer");
+    }
+  );
+  const reason = storeMockStubs.errorText(failure);
+  expect(reported.join("\n"), "the rejection must reach the Deck journal").toContain(reason);
+  expect(toasts, "and the operator").toEqual([["toast.exitFailed", "error", { params: { reason } }]]);
+});

@@ -229,14 +229,6 @@ function noProxyWithLoopback(env: NodeJS.ProcessEnv): string {
 }
 
 /**
- * Soft-stop's idle wait (aaf4537d lot 3), kept separate from
- * DIRECTIVE_IDLE_WAIT_MS on purpose: tuning one must never detune the other,
- * since a global stop is expected to give up on an unresponsive tile much
- * sooner than a routine /clear or /compact would.
- */
-export const STOP_IDLE_WAIT_MS = 15_000
-
-/**
  * Card 032bdeae: remove()'s gracefulClose budgets. Deliberately SHORTER than
  * gracefulClose's own 1500/1500ms defaults -- a session tile being closed
  * has no reason to wait as long as a directive injection does, and the
@@ -2706,6 +2698,14 @@ export class SessionService extends EventEmitter {
   injectCommandOutOfTurn(id: string, command: string, idleWaitMs: number): Promise<DirectiveOutcome> {
     this.revokeHold(id, 'operator stop')
     return this.injector.injectCommand(id, command, idleWaitMs)
+  }
+
+  injectOnEmptyComposer(id: string, command: string, idleWaitMs: number): Promise<DirectiveOutcome> {
+    return this.injector.injectOnEmptyComposer(id, command, idleWaitMs)
+  }
+
+  sequenceActive(id: string): boolean {
+    return this.sequenceSlots.has(id)
   }
 
   /**

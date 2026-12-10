@@ -5,12 +5,20 @@ import { test, expect } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
+  broadcastExit,
   broadcastStop,
+  EXIT_COMMAND,
+  exitHandler,
   lockTargets,
+  MAX_TILE_ID_LENGTH,
+  MISSING_JOURNAL_IDS,
   SOFT_STOP_MESSAGE,
+  STOP_IDLE_WAIT_MS,
   STOP_MODES,
   stopTouchesLocks,
   toInterruptMode,
+  type ExitDeps,
+  type ExitService,
   type StopDeps,
   type StopMode,
   type StopOutcome
@@ -347,4 +355,285 @@ test("ipc.ts's real interrupt adapter forwards service.interrupt(id, toInterrupt
     adapter('tile-a', mode)
     expect(calls).toEqual([{ id: 'tile-a', mode: toInterruptMode(mode) }])
   }
+})
+
+function exitDeps(overrides: Partial<ExitDeps> = {}) {
+  const typed: Array<{ id: string; command: string }> = []
+  const journal: string[] = []
+  const deps: ExitDeps = {
+    list: () => [
+      tile({ id: 'a', name: 'alpha', peerId: 'peer-a', claudeLaunch: true }),
+      tile({ id: 'b', name: 'beta', peerId: null, claudeLaunch: true }),
+      tile({ id: 'gone', name: 'gone', status: 'exited', claudeLaunch: true }),
+      tile({ id: 'sup', name: 'supervisor', supervisor: true, claudeLaunch: true }),
+      tile({ id: 'shell', name: 'shell', claudeLaunch: false })
+    ],
+    sequenceActive: () => false,
+    injectOnEmptyComposer: async (id, command) => {
+      typed.push({ id, command })
+      return 'written'
+    },
+    journal: (line) => journal.push(line),
+    ...overrides
+  }
+  return { deps, typed, journal }
+}
+
+test('agents:exit refuses an empty list instead of reading it as every tile, and types nothing', async () => {
+  for (const bad of [[], undefined, null, 'a', [''], ['a', 7]]) {
+    const { deps, typed } = exitDeps()
+    await expect(broadcastExit(deps, bad)).rejects.toThrow('tileIds must be a non-empty array')
+    expect(typed).toEqual([])
+  }
+})
+
+test('agents:exit refuses a sparse or over-long id list before typing or journaling anything', async () => {
+  const bad = {
+    sparse: new Array(1),
+    'sparse after a real id': Object.assign(new Array(2), { 0: 'a' }),
+    'an id too long': ['x'.repeat(MAX_TILE_ID_LENGTH + 1)]
+  }
+  for (const [what, ids] of Object.entries(bad)) {
+    const { deps, typed, journal } = exitDeps()
+    let listCalls = 0
+    const list = deps.list
+    deps.list = () => {
+      listCalls++
+      return list()
+    }
+    await expect(broadcastExit(deps, ids), what).rejects.toThrow('tileIds must be a non-empty array')
+    expect(typed, what).toEqual([])
+    expect(journal, what).toEqual([])
+    expect(listCalls, `${what}: the roster is read before the ids are validated`).toBe(0)
+  }
+})
+
+test('agents:exit types /exit into every tile of a roster of 257 restored sessions', async () => {
+  const ids = Array.from({ length: 257 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`)
+  const { deps, typed } = exitDeps({ list: () => ids.map((id) => tile({ id, name: id, claudeLaunch: true })) })
+
+  const report = await broadcastExit(deps, ids)
+
+  expect(ids[256]).toHaveLength(36)
+  expect(typed.map((t) => t.id)).toEqual(ids)
+  expect(report.outcomes.every((o) => o.result === 'written')).toBe(true)
+  expect(report.missing).toEqual([])
+})
+
+test('agents:exit accepts an id exactly at the length bound', async () => {
+  const { deps } = exitDeps()
+  const longest = 'y'.repeat(MAX_TILE_ID_LENGTH)
+
+  const report = await broadcastExit(deps, ['a', longest])
+
+  expect(report.outcomes.map((o) => o.id)).toEqual(['a'])
+  expect(report.missing).toEqual([longest])
+})
+
+test('agents:exit types into every live tile when the list names a tile that closed after the list was built', async () => {
+  const { deps, typed } = exitDeps({
+    list: () => ['a', 'b', 'c', 'd'].map((id) => tile({ id, name: id, claudeLaunch: true }))
+  })
+
+  const report = await broadcastExit(deps, ['a', 'b', 'c', 'd', 'gone'])
+
+  expect(typed.map((t) => t.id)).toEqual(['a', 'b', 'c', 'd'])
+  expect(report.outcomes.map((o) => [o.id, o.result])).toEqual([
+    ['a', 'written'],
+    ['b', 'written'],
+    ['c', 'written'],
+    ['d', 'written']
+  ])
+  expect(report.missing).toEqual(['gone'])
+})
+
+test('agents:exit resolves every id against a single read of the roster', async () => {
+  let listCalls = 0
+  const roster = ['a', 'b'].map((id) => tile({ id, name: id, claudeLaunch: true }))
+  const { deps, typed } = exitDeps({
+    list: () => (++listCalls === 1 ? roster : roster.filter((t) => t.id !== 'a'))
+  })
+
+  const report = await broadcastExit(deps, ['a', 'b'])
+
+  expect(listCalls).toBe(1)
+  expect(typed.map((t) => t.id)).toEqual(['a', 'b'])
+  expect(report.outcomes.map((o) => [o.id, o.result])).toEqual([
+    ['a', 'written'],
+    ['b', 'written']
+  ])
+  expect(report.missing).toEqual([])
+})
+
+test('agents:exit types /exit once into a tile listed twice', async () => {
+  const { deps, typed } = exitDeps()
+
+  const report = await broadcastExit(deps, ['a', 'a'])
+
+  expect(typed).toEqual([{ id: 'a', command: '/exit' }])
+  expect(report).toEqual({ outcomes: [{ id: 'a', name: 'alpha', result: 'written' }], missing: [] })
+})
+
+test('agents:exit on an empty roster reports every listed id as missing', async () => {
+  const { deps, typed } = exitDeps({ list: () => [] })
+
+  const report = await broadcastExit(deps, ['a', 'b'])
+
+  expect(typed).toEqual([])
+  expect(report).toEqual({ outcomes: [], missing: ['a', 'b'] })
+})
+
+test('agents:exit names a bounded number of missing ids in the journal and returns all of them', async () => {
+  const ids = Array.from({ length: MISSING_JOURNAL_IDS * 3 }, (_, i) => `unknown-${String(i).padStart(3, '0')}`)
+  const { deps, journal } = exitDeps({ list: () => [] })
+
+  const report = await broadcastExit(deps, ids)
+
+  expect(report.missing).toEqual(ids)
+  const line = journal.find((l) => l.includes('not live')) ?? ''
+  expect(line).toBe(
+    `exit: ${ids.length} tile(s) not live: ${ids.slice(0, MISSING_JOURNAL_IDS).join(', ')} +${ids.length - MISSING_JOURNAL_IDS} more`
+  )
+})
+
+test('agents:exit on an empty roster reports a single id as missing instead of refusing it', async () => {
+  const { deps, typed } = exitDeps({ list: () => [] })
+
+  const report = await broadcastExit(deps, ['a'])
+
+  expect(typed).toEqual([])
+  expect(report).toEqual({ outcomes: [], missing: ['a'] })
+})
+
+test('agents:exit answers not-claude for a non-Claude tile held by a Skills sequence, without typing', async () => {
+  const { deps, typed } = exitDeps({ sequenceActive: () => true })
+
+  const report = await broadcastExit(deps, ['shell'])
+
+  expect(typed).toEqual([])
+  expect(report.outcomes.map((o) => [o.id, o.result])).toEqual([['shell', 'not-claude']])
+})
+
+test('agents:exit never types /exit into a tile that does not run Claude Code', async () => {
+  const { deps, typed } = exitDeps({
+    list: () => [
+      tile({ id: 'shell', name: 'shell', claudeLaunch: false }),
+      tile({ id: 'unknown', name: 'unknown' }),
+      tile({ id: 'a', name: 'alpha', claudeLaunch: true })
+    ]
+  })
+
+  const report = await broadcastExit(deps, ['shell', 'unknown', 'a'])
+
+  expect(typed.map((t) => t.id)).toEqual(['a'])
+  expect(report.outcomes.map((o) => [o.id, o.result])).toEqual([
+    ['shell', 'not-claude'],
+    ['unknown', 'not-claude'],
+    ['a', 'written']
+  ])
+})
+
+function exitService() {
+  const calls: Array<[string, string, number]> = []
+  const service: ExitService = {
+    list: () => [tile({ id: 'a', name: 'alpha', claudeLaunch: true }), tile({ id: 'b', name: 'beta', claudeLaunch: true })],
+    sequenceActive: (id) => id === 'b',
+    injectOnEmptyComposer: async (id, command, idleWaitMs) => {
+      calls.push([id, command, idleWaitMs])
+      return 'written'
+    }
+  }
+  return { service, calls }
+}
+
+test('the agents:exit handler reads tileIds from its argument and types through the guarded injection with the stop wait', async () => {
+  const { service, calls } = exitService()
+  const journal: string[] = []
+
+  const report = await exitHandler(service, (line) => journal.push(line))({}, { tileIds: ['a', 'b'] })
+
+  expect(calls).toEqual([['a', '/exit', STOP_IDLE_WAIT_MS]])
+  expect(report.outcomes.map((o) => [o.id, o.result])).toEqual([
+    ['a', 'written'],
+    ['b', 'sequence-active']
+  ])
+  expect(journal.some((line) => line.includes('"alpha"'))).toBe(true)
+})
+
+test('the agents:exit handler refuses an argument without a tileIds list', async () => {
+  const { service, calls } = exitService()
+  for (const arg of [undefined, null, ['a'], { ids: ['a'] }]) {
+    await expect(exitHandler(service, () => {})({}, arg)).rejects.toThrow('tileIds must be a non-empty array')
+  }
+  expect(calls).toEqual([])
+})
+
+test('agents:exit types exactly /exit into each listed live tile and nowhere else', async () => {
+  const { deps, typed } = exitDeps()
+
+  const report = await broadcastExit(deps, ['b'])
+
+  expect(EXIT_COMMAND).toBe('/exit')
+  expect(typed).toEqual([{ id: 'b', command: '/exit' }])
+  expect(report).toEqual({ outcomes: [{ id: 'b', name: 'beta', result: 'written' }], missing: [] })
+})
+
+test('agents:exit never types into an exited, unknown or supervisor tile, and names them as missing', async () => {
+  const { deps, typed, journal } = exitDeps()
+
+  const report = await broadcastExit(deps, ['a', 'gone', 'nope', 'sup'])
+
+  expect(typed.map((t) => t.id)).toEqual(['a'])
+  expect(report.missing).toEqual(['gone', 'nope', 'sup'])
+  expect(journal.some((line) => line.includes('3 tile(s) not live'))).toBe(true)
+})
+
+test('agents:exit refuses a tile held by a Skills sequence without queueing behind it', async () => {
+  const { deps, typed } = exitDeps({ sequenceActive: (id) => id === 'a' })
+
+  const report = await broadcastExit(deps, ['a', 'b'])
+
+  expect(typed.map((t) => t.id)).toEqual(['b'])
+  expect(report.outcomes.map((o) => [o.id, o.result])).toEqual([
+    ['a', 'sequence-active'],
+    ['b', 'written']
+  ])
+})
+
+test('agents:exit keeps a guard refusal per tile and turns a rejected injection into error', async () => {
+  const { deps, journal } = exitDeps({
+    injectOnEmptyComposer: async (id) => {
+      if (id === 'a') throw new Error('turn no longer current')
+      return 'refused-modal'
+    }
+  })
+
+  const report = await broadcastExit(deps, ['a', 'b'])
+
+  expect(report.outcomes.map((o) => [o.id, o.result])).toEqual([
+    ['a', 'error'],
+    ['b', 'refused-modal']
+  ])
+  expect(journal.some((line) => line.includes('"alpha": error (Error: turn no longer current)'))).toBe(true)
+})
+
+test('agents:exit types into every tile without waiting for another tile to settle', async () => {
+  const started: string[] = []
+  let releaseA!: () => void
+  const aHeld = new Promise<void>((resolve) => {
+    releaseA = resolve
+  })
+  const { deps } = exitDeps({
+    injectOnEmptyComposer: async (id) => {
+      started.push(id)
+      if (id === 'a') await aHeld
+      return 'written'
+    }
+  })
+
+  const pending = broadcastExit(deps, ['a', 'b'])
+  await Promise.resolve()
+  expect(started).toEqual(['a', 'b'])
+  releaseA()
+  expect((await pending).outcomes.map((o) => o.result)).toEqual(['written', 'written'])
 })

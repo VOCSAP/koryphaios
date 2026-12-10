@@ -110,6 +110,7 @@ export const COMPANION_MANIFEST = {
   // trust-changing (agents:stop), reading the current stop state is not.
   agentsStop: { kind: 'invoke', channel: 'agents:stop' },
   agentsStopState: { kind: 'invoke', channel: 'agents:stop-state' },
+  agentsExit: { kind: 'invoke', channel: 'agents:exit' },
 
   // worktrees
   removeWorktree: { kind: 'invoke', channel: 'worktree:remove' },
@@ -621,6 +622,8 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   // Trust-changing: stops every live tile at once (pause/soft/hard), the
   // remote-companion equivalent of pulling the plug on the whole session.
   'agents:stop': 3,
+  // Ends agent sessions: a gesture of the operator at the machine, never of a paired phone.
+  'agents:exit': 3,
   // Trust-changing: these decide WHERE agents execute, which image they run
   // and which extra files get duplicated next to them. The custom
   // Dockerfile fragment and the settings overlay both decide what CODE and

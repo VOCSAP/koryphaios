@@ -234,6 +234,10 @@ test('agents:stop (trust-changing) is remote-blocked; agents:stop-state (read) i
   expect(REMOTE_BLOCKED_CHANNELS.has('agents:stop-state')).toBe(false)
 })
 
+test('agents:exit, which ends agent sessions, is remote-blocked', () => {
+  expect(REMOTE_BLOCKED_CHANNELS.has('agents:exit'), 'a paired phone must not type /exit into the tiles').toBe(true)
+})
+
 // approvals:reply, decline, ack and allow release a stopped agent directly,
 // unlike inbox:reply where the recipient keeps judgement -- a remote companion
 // answering here manufactures the consent that was the only thing stopping

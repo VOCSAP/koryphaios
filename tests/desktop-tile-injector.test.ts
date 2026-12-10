@@ -948,3 +948,52 @@ test('a hold queued across a respawn of its tile refuses to write on the new PTY
   expect(seen.injected).toBe('no-terminal')
   expect(writes).toEqual([])
 })
+
+test('injectOnEmptyComposer refuses a draft in the composer and writes nothing, not even an Escape', async () => {
+  const draft = clearScreen(' half a thought')
+  const { injector, writes, logs } = fixture({ reads: [draft, draft] })
+
+  expect(await injector.injectOnEmptyComposer('t1', '/exit', 1000)).toBe('refused-modal')
+
+  expect(writes).toEqual([])
+  expect(logs.some((line) => line.includes('draft-present'))).toBe(true)
+})
+
+test('injectOnEmptyComposer types the command alone on an empty composer', async () => {
+  const { injector, writes } = fixture()
+
+  expect(await injector.injectOnEmptyComposer('t1', '/exit', 1000)).toBe('written')
+
+  expect(writes).toHaveLength(1)
+  expect(writes[0]).toContain('/exit')
+})
+
+test('injectOnEmptyComposer waits for the turn already running on its tile', async () => {
+  const { injector, writes } = fixture()
+  let finishTurn!: () => void
+  const turn = injector.inTurn('t1', () => new Promise<void>((resolve) => (finishTurn = resolve)))
+
+  const exit = injector.injectOnEmptyComposer('t1', '/exit', 1000)
+  await microtasks()
+  expect(writes).toEqual([])
+
+  finishTurn()
+  await turn
+  expect(await reachedWithin(exit, 'the queued /exit')).toBe('written')
+  expect(writes).toHaveLength(1)
+})
+
+test('injectOnEmptyComposer writes nothing into a PTY that replaced the tile while it waited for its turn', async () => {
+  const { injector, writes, respawn } = fixture()
+  let finishTurn!: () => void
+  const turn = injector.inTurn('t1', () => new Promise<void>((resolve) => (finishTurn = resolve)))
+
+  const exit = injector.injectOnEmptyComposer('t1', '/exit', 1000)
+  await microtasks()
+  respawn()
+  finishTurn()
+  await turn
+
+  expect(await reachedWithin(exit, 'the queued /exit')).toBe('no-terminal')
+  expect(writes).toEqual([])
+})

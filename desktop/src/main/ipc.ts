@@ -36,7 +36,7 @@ import type {
 } from '@shared/types'
 import { inboxEntryKey } from '@shared/types'
 import { ROADMAP_SYNC_RESOLUTIONS } from '@shared/roadmap-sync'
-import { broadcastStop, lockTargets, STOP_MODES, stopTouchesLocks, toInterruptMode } from './agent-stop'
+import { broadcastStop, exitHandler, lockTargets, STOP_IDLE_WAIT_MS, STOP_MODES, stopTouchesLocks, toInterruptMode } from './agent-stop'
 import type { SandboxService } from './sandbox-service'
 import { readServeConfig, type ServeApprovalPrompt } from './serve-config'
 import { createServeIpc } from './serve-ipc'
@@ -115,7 +115,6 @@ import {
 } from './worktree-service'
 import { resolve as resolvePath } from 'node:path'
 import type { SessionService } from './session-service'
-import { STOP_IDLE_WAIT_MS } from './session-service'
 import type { CallerAttendance, WorkspaceService } from './workspace-service'
 import type { Journal, JournalKind } from './journal'
 import { listAgents } from './agents'
@@ -1317,6 +1316,7 @@ export function registerIpc({
     // count.
     return { live: live.length, busy: busy.length, unknown: unknown.length, paused: 0, parkedCards: 0 }
   })
+  regHandle('agents:exit', exitHandler(service, (line) => journal.add('dispatch', line)))
 
   // ----- help assistant (PLAN C9) -----
   // One throwaway `claude -p` per question: no MCP (--strict-mcp-config), no

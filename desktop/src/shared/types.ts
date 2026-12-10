@@ -1582,6 +1582,20 @@ export interface StopState {
   parkedCards: number
 }
 
+/**
+ * 'written' means `/exit` was typed and submitted, never that the tile closed:
+ * with background work running, Claude Code answers with a modal and stays up.
+ * 'sequence-active': a Skills sequence holds the tile, nothing was typed.
+ * 'not-claude': the tile does not run Claude Code, nothing was typed.
+ */
+export type ExitOutcome = DirectiveOutcome | 'sequence-active' | 'not-claude' | 'error'
+
+export interface ExitReport {
+  outcomes: { id: string; name: string; result: ExitOutcome }[]
+  /** Requested tile ids that are unknown, exited or the supervisor; nothing was typed into them. */
+  missing: string[]
+}
+
 export interface RoadmapListResponse {
   items: RoadmapItem[]
   /**
@@ -3057,6 +3071,8 @@ export interface DeckApi {
   agentsStop(mode: StopMode, peerIds?: string[]): Promise<StopReport>
   /** Live/busy/paused tile counts (card aaf4537d lot 3). Companion-tier 0. */
   agentsStopState(): Promise<StopState>
+  /** Types `/exit` into each listed live tile; an empty list is refused. Companion-tier 3. */
+  agentsExit(tileIds: string[]): Promise<ExitReport>
 
   // worktrees (PLAN C4/C6)
   /** Remove a worktree dir (branch is kept; git refuses dirty trees). */

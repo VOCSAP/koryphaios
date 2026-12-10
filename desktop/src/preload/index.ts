@@ -218,6 +218,7 @@ const api: DeckApi = {
   roadmapLotProposalDismiss: (id) => ipcRenderer.invoke('roadmapSync:dismissLotProposal', id),
   agentsStop: (mode: StopMode, peerIds?: string[]) => ipcRenderer.invoke('agents:stop', { mode, peerIds }),
   agentsStopState: () => ipcRenderer.invoke('agents:stop-state'),
+  agentsExit: (tileIds: string[]) => ipcRenderer.invoke('agents:exit', { tileIds }),
   removeWorktree: (path: string) => ipcRenderer.invoke('worktree:remove', path),
   listWorktrees: () => ipcRenderer.invoke('worktree:list'),
   createWorktree: (branch: string) => ipcRenderer.invoke('worktree:create', branch),
