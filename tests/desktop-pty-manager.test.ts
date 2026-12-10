@@ -271,6 +271,75 @@ test("PtyManager applies terminal JobStartup status updates through handleData",
   expect(reports).toEqual([["pty", "kory-job: tree kill disabled for tile tile-7", undefined]]);
 });
 
+const LAUNCH = { file: "C:\\Kory\\kory-tile-launcher.exe", args: ["--deck-pid", "42", "--", "C:\\Tools\\claude.exe"] };
+
+function launchOpts(launch?: typeof LAUNCH) {
+  return { command: "claude", shell: "", interactive: false, ...(launch ? { launch } : {}) };
+}
+
+function createScanningManager(adapter: FakePtyAdapter) {
+  const reports: Array<[string, string, unknown]> = [];
+  const timers = new FakeTimers();
+  const manager = new PtyManager({
+    pty: adapter,
+    now: () => 1_000,
+    setTimeout: timers.setTimeout.bind(timers),
+    clearTimeout: timers.clearTimeout.bind(timers),
+    reportError: (scope, message, error) => reports.push([scope, message, error]),
+    platform: "win32"
+  });
+  return { manager, reports };
+}
+
+test("PtyManager spawns a launch tile through the launcher and ignores the shell's Job Object warning", () => {
+  const adapter = new FakePtyAdapter();
+  const { manager, reports } = createScanningManager(adapter);
+
+  manager.spawn("tile-7", "C:/work", launchOpts(LAUNCH));
+  manager.spawn("tile-8", "C:/work", launchOpts());
+  expect(adapter.calls[0]!.file).toBe(LAUNCH.file);
+  expect(adapter.calls[0]!.args).toEqual(LAUNCH.args);
+  adapter.calls[0]!.proc.emitData("WARNING: kory-job: tree kill disabled: x\r\n");
+  adapter.calls[1]!.proc.emitData("WARNING: kory-job: tree kill disabled: x\r\n");
+
+  expect(reports).toEqual([["pty", "kory-job: tree kill disabled for tile tile-8", undefined]]);
+});
+
+test("PtyManager reports a launcher failure at the head of a launch tile's output once", () => {
+  const adapter = new FakePtyAdapter();
+  const { manager, reports } = createScanningManager(adapter);
+
+  manager.spawn("tile-7", "C:/work", launchOpts(LAUNCH));
+  const proc = adapter.calls[0]!.proc;
+  proc.emitData("kory-");
+  proc.emitData("launch: program is not an absolute .exe\r\n");
+  proc.emitData("kory-launch: program is not an absolute .exe\r\n");
+
+  expect(reports).toEqual([["pty", "kory-launch: the tile launcher failed", "tile tile-7"]]);
+});
+
+test("PtyManager does not report a kory-launch line that follows the launched program's own output", () => {
+  const adapter = new FakePtyAdapter();
+  const { manager, reports } = createScanningManager(adapter);
+
+  manager.spawn("tile-7", "C:/work", launchOpts(LAUNCH));
+  const proc = adapter.calls[0]!.proc;
+  proc.emitData("\x1b[?9001h\x1b[?1004h\x1b[?25l\x1b[2J\x1b[m\x1b[HWelcome to Claude Code\r\n");
+  proc.emitData("kory-launch: quoted by the program\r\n");
+
+  expect(reports).toEqual([]);
+});
+
+test("PtyManager never reads a kory-launch line from a tile spawned through the shell", () => {
+  const adapter = new FakePtyAdapter();
+  const { manager, reports } = createScanningManager(adapter);
+
+  manager.spawn("tile-7", "C:/work", launchOpts());
+  adapter.calls[0]!.proc.emitData("kory-launch: printed by the program itself\r\n");
+
+  expect(reports).toEqual([]);
+});
+
 test("PtyManager gives a replacement PTY a distinct life identity", () => {
   const adapter = new FakePtyAdapter();
   const { manager } = createManager(adapter);

@@ -14,6 +14,8 @@ const LEFT_BRACKET = 0x5b
 const RIGHT_BRACKET = 0x5d
 const BACKSLASH = 0x5c
 const JOB_WARNING_MARKER = 'kory-job: tree kill disabled'
+/** Written by the native tile launcher at the head of the tile output when it cannot start the program. */
+export const LAUNCH_FAILURE_MARKER = 'kory-launch:'
 
 type ParserState = 'text' | 'esc' | 'csi' | 'osc' | 'oscEsc'
 
@@ -25,7 +27,10 @@ export class JobStartupStatus {
 
   constructor(
     private readonly startedAt: number,
-    private readonly windowMs = JOB_STARTUP_SCAN_WINDOW_MS
+    private readonly windowMs = JOB_STARTUP_SCAN_WINDOW_MS,
+    private readonly marker = JOB_WARNING_MARKER,
+    /** The marker counts only as the first visible text: any other visible text ends the scan unreported. */
+    private readonly anchored = false
   ) {}
 
   consume(data: string, now: number): JobStartupUpdate {
@@ -33,9 +38,15 @@ export class JobStartupStatus {
     if (now - this.startedAt >= this.windowMs) return this.finish(false)
 
     const output = this.tail + this.stripControlSequences(data)
-    if (output.includes(JOB_WARNING_MARKER)) return this.finish(true)
+    if (this.anchored) {
+      if (output.startsWith(this.marker)) return this.finish(true)
+      if (!this.marker.startsWith(output)) return this.finish(false)
+      this.tail = output
+      return { reportFailure: false, done: false }
+    }
+    if (output.includes(this.marker)) return this.finish(true)
 
-    this.tail = output.slice(-(JOB_WARNING_MARKER.length - 1))
+    this.tail = output.slice(-(this.marker.length - 1))
     return { reportFailure: false, done: false }
   }
 

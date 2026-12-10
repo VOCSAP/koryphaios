@@ -25,6 +25,8 @@ export interface SpawnOpts {
   /** Load the interactive shell / profile (alias resolution) with marker stripping. */
   interactive: boolean
   killTreeOnClose?: boolean
+  /** Spawned as is, without a shell: the launcher owns the tile's Job Object. */
+  launch?: { file: string; args: string[] }
 }
 
 export interface ShellInvocation {
@@ -75,7 +77,9 @@ export function buildSpawnPlan(
   extraEnv: Record<string, string> | undefined,
   plat: NodeJS.Platform
 ): SpawnPlan {
-  const invocation = buildShellInvocation({ ...opts, killTreeOnClose: true }, plat)
+  const invocation: ShellInvocation = opts.launch
+    ? { file: opts.launch.file, args: [...opts.launch.args], marker: null }
+    : buildShellInvocation({ ...opts, killTreeOnClose: true }, plat)
   const env: Record<string, string | undefined> = {
     ...process.env,
     // Populate the status-line peer_id cache so the Deck can show peer_id.
@@ -85,6 +89,7 @@ export function buildSpawnPlan(
     CLAUDE_CODE_NO_FLICKER: '0',
     CLAUDE_CODE_NATIVE_CURSOR: '1'
   }
-  if (plat === 'win32') env.KORY_JOB_PS = JOB_PREAMBLE_PS
+  if (opts.launch) delete env.KORY_JOB_PS
+  else if (plat === 'win32') env.KORY_JOB_PS = JOB_PREAMBLE_PS
   return { invocation, env }
 }

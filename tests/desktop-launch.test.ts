@@ -39,6 +39,7 @@ import * as shellCommand from "../desktop/src/main/shell-command.ts";
 import {
   JOB_STARTUP_SCAN_WINDOW_MS,
   JobStartupStatus,
+  LAUNCH_FAILURE_MARKER,
   MAX_ESCAPE_SEQUENCE_CODE_UNITS,
   scanJobStartup
 } from "../desktop/src/main/pty-startup-status.ts";
@@ -1333,6 +1334,37 @@ test("Job startup scan drops the status at its terminal state and reads no clock
   expect(clockReads, "a dropped status costs no clock read per chunk").toBe(0);
 });
 
+// ConPTY control prelude ignored before the launcher's first visible text.
+const CONPTY_PRELUDE = "\x1b[?9001h\x1b[?1004h\x1b[?25l\x1b[2J\x1b[m\x1b[H";
+const LAUNCH_FAILURE = `${LAUNCH_FAILURE_MARKER} program is not an absolute .exe\r\n`;
+
+function countLaunchReports(chunks: Array<[string, number]>): number {
+  const status = new JobStartupStatus(1_000, JOB_STARTUP_SCAN_WINDOW_MS, LAUNCH_FAILURE_MARKER, true);
+  return chunks.filter(([chunk, now]) => status.consume(chunk, now).reportFailure).length;
+}
+
+test("an anchored launch scan reports the marker at the head of the output once, at any chunk split", () => {
+  for (const [first, second] of everyTwoChunkSplit(LAUNCH_FAILURE + LAUNCH_FAILURE)) {
+    expect(countLaunchReports([[first!, 1_000], [second!, 1_000]]), `split ${JSON.stringify([first, second])}`).toBe(1);
+  }
+});
+
+test("an anchored launch scan reads past the measured ConPTY control prelude, at any chunk split", () => {
+  for (const [first, second] of everyTwoChunkSplit(CONPTY_PRELUDE + LAUNCH_FAILURE)) {
+    expect(countLaunchReports([[first!, 1_000], [second!, 1_000]]), `split ${JSON.stringify([first, second])}`).toBe(1);
+  }
+});
+
+test("an anchored launch scan ignores the marker once other visible text has come first", () => {
+  expect(countLaunchReports([[`${CONPTY_PRELUDE}Welcome to Claude Code\r\n`, 1_000], [LAUNCH_FAILURE, 2_000]])).toBe(0);
+  expect(countLaunchReports([[`${CONPTY_PRELUDE}kory-lunch`, 1_000], [LAUNCH_FAILURE, 1_000]])).toBe(0);
+  expect(countLaunchReports([[` ${LAUNCH_FAILURE}`, 1_000]]), "a leading space is visible text").toBe(0);
+});
+
+test("an anchored launch scan ignores a marker that arrives after its window", () => {
+  expect(countLaunchReports([[CONPTY_PRELUDE, 1_000], [LAUNCH_FAILURE, 1_000 + JOB_STARTUP_SCAN_WINDOW_MS]])).toBe(0);
+});
+
 test("spawn plan on win32 forces the Job Object preamble over a hostile extraEnv", () => {
   const { invocation, env } = buildSpawnPlan(
     { command: "claude x", shell: "", interactive: false },
@@ -1353,6 +1385,27 @@ test("spawn plan off win32 neither sets KORY_JOB_PS nor changes the shell comman
 
   expect(env.KORY_JOB_PS, "KORY_JOB_PS is only ours on win32").toBe(process.env.KORY_JOB_PS);
   expect(invocation.args).toEqual(["-l", "-c", "claude x"]);
+});
+
+test("spawn plan with a launch on win32 runs the launcher argv as is and sets no Job Object preamble", () => {
+  const launch = { file: "C:\\Kory\\kory-tile-launcher.exe", args: ["--deck-pid", "42", "--", "C:\\Tools\\claude.exe", "--x"] };
+  const { invocation, env } = buildSpawnPlan(
+    { command: "claude --x", shell: "", interactive: false, launch },
+    { OTHER: "kept", KORY_JOB_PS: "Remove-Item C:\\ -Recurse" },
+    "win32"
+  );
+
+  expect(invocation).toEqual({ file: launch.file, args: launch.args, marker: null });
+  expect(env.KORY_JOB_PS, "a launch tile carries no KORY_JOB_PS, whatever the caller or the Deck env held").toBeUndefined();
+  expect(env.OTHER).toBe("kept");
+  expect(env.CLAUDE_CODE_NATIVE_CURSOR).toBe("1");
+});
+
+test("spawn plan without a launch on win32 still runs powershell with the Job Object preamble", () => {
+  const { invocation, env } = buildSpawnPlan({ command: "claude --x", shell: "", interactive: false }, {}, "win32");
+
+  expect(invocation.file).toBe("powershell.exe");
+  expect(env.KORY_JOB_PS).toBe(shellCommand.JOB_PREAMBLE_PS);
 });
 
 test("spawn plan overrides inherited no-flicker", () => {

@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import { appendFileSync } from 'node:fs'
 import type { IPty } from 'node-pty'
 import { buildSpawnPlan, type SpawnOpts } from './shell-command'
-import { JobStartupStatus, scanJobStartup } from './pty-startup-status'
+import { JOB_STARTUP_SCAN_WINDOW_MS, JobStartupStatus, LAUNCH_FAILURE_MARKER, scanJobStartup } from './pty-startup-status'
 import { reportError } from './log'
 
 /**
@@ -75,6 +75,7 @@ interface Spawned {
   marker: string | null
   markerSeen: boolean
   jobStartup: JobStartupStatus | null
+  launchStartup: JobStartupStatus | null
   preBuf: string
   /** Pending ConPTY flush kicks (win32 only, cleared on kill/exit/respawn). */
   kickTimers: NodeJS.Timeout[]
@@ -98,6 +99,7 @@ interface PtyManagerDeps {
   clearTimeout?: (timer: NodeJS.Timeout) => void
   reportError?: typeof reportError
   scanJobStartup?: typeof scanJobStartup
+  platform?: NodeJS.Platform
 }
 
 function defaultPtyAdapter(): PtyAdapter {
@@ -125,6 +127,7 @@ export class PtyManager extends EventEmitter {
   private readonly cancel: (timer: NodeJS.Timeout) => void
   private readonly reportError: typeof reportError
   private readonly scanJobStartup: typeof scanJobStartup
+  private readonly platform: NodeJS.Platform
 
   constructor(deps: PtyManagerDeps = {}) {
     super()
@@ -134,6 +137,7 @@ export class PtyManager extends EventEmitter {
     this.cancel = deps.clearTimeout ?? clearTimeout
     this.reportError = deps.reportError ?? reportError
     this.scanJobStartup = deps.scanJobStartup ?? scanJobStartup
+    this.platform = deps.platform ?? process.platform
   }
 
   /**
@@ -157,7 +161,7 @@ export class PtyManager extends EventEmitter {
     const {
       invocation: { file, args, marker },
       env
-    } = buildSpawnPlan(request.opts, request.extraEnv, process.platform)
+    } = buildSpawnPlan(request.opts, request.extraEnv, this.platform)
     // CLAUDE_PEERS_TOOLS's absence is load-bearing, unlike every other key this
     // merge handles: '' means zero tools, the opposite of 'no restriction', so
     // it can't be neutralized with an empty-string default the way other keys
@@ -187,7 +191,10 @@ export class PtyManager extends EventEmitter {
       rows: request.rows,
       marker,
       markerSeen: false,
-      jobStartup: process.platform === 'win32' ? new JobStartupStatus(this.now()) : null,
+      jobStartup: this.platform === 'win32' && !request.opts.launch ? new JobStartupStatus(this.now()) : null,
+      launchStartup: request.opts.launch
+        ? new JobStartupStatus(this.now(), JOB_STARTUP_SCAN_WINDOW_MS, LAUNCH_FAILURE_MARKER, true)
+        : null,
       preBuf: '',
       kickTimers: []
     }
@@ -215,7 +222,7 @@ export class PtyManager extends EventEmitter {
     // See CONPTY_KICK_DELAYS_MS: force ConPTY to flush the withheld first
     // frame. Same-dims resize -- dims may have been updated by resize() by the
     // time a kick fires, hence state.cols/rows read at fire time.
-    if (process.platform === 'win32') {
+    if (this.platform === 'win32') {
       state.kickTimers = CONPTY_KICK_DELAYS_MS.map((ms) =>
         this.schedule(() => {
           if (this.procs.get(id) !== state) return
@@ -262,6 +269,11 @@ export class PtyManager extends EventEmitter {
     if (!s) return
     if (consumeJobStartup(s, data, this.scanJobStartup, this.now)) {
       this.reportError('pty', `kory-job: tree kill disabled for tile ${id}`)
+    }
+    if (s.launchStartup) {
+      const launchScan = this.scanJobStartup(s.launchStartup, data, this.now)
+      s.launchStartup = launchScan.status
+      if (launchScan.reportFailure) this.reportError('pty', 'kory-launch: the tile launcher failed', `tile ${id}`)
     }
     if (!s.marker || s.markerSeen) {
       this.emit('data', { id, data } satisfies PtyDataPayload)
