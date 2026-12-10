@@ -1,8 +1,15 @@
 import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   isInsideDir,
+  isLauncherProgram,
   resolveWindowsLaunchTarget,
+  tileLauncherPathFor,
+  windowsCommandLine,
   type LaunchRefusal,
   type LaunchTargetDeps
 } from "../desktop/src/main/windows-launch-target.ts";
@@ -214,4 +221,67 @@ test("a name that already carries an extension matches that file only", () => {
 test("an empty or absent program is refused", () => {
   expect(resolveWindowsLaunchTarget("  ", disk({}, ["C:\\Tools"]))).toEqual({ ok: false, reason: "empty-name" });
   expect(resolveWindowsLaunchTarget("claude", disk({}, ["C:\\Tools"]))).toEqual({ ok: false, reason: "not-found" });
+});
+
+test("the command line quotes arguments exactly as the tile launcher does", () => {
+  expect(windowsCommandLine([])).toBe("");
+  expect(windowsCommandLine(["--a", "b c", ""])).toBe('--a "b c" ""');
+  expect(windowsCommandLine(["a\\b", "a b\\", 'say "hi"\\', 'a\\"b'])).toBe('a\\b "a b\\\\" "say \\"hi\\"\\\\" "a\\\\\\"b"');
+  expect(windowsCommandLine(["tab\there", "new\nline", "v\vtab", "trail\\\\", "accent é \u{1F600}"])).toBe(
+    '"tab\there" "new\nline" "v\vtab" trail\\\\ "accent é \u{1F600}"'
+  );
+});
+
+const ROUND_TRIP_ARGS = [
+  "--session-id",
+  "plain",
+  "two words",
+  "",
+  'a "quoted" word',
+  '"',
+  "trailing backslash\\",
+  "spaced trailing backslash \\",
+  "two\\\\",
+  'backslash then quote\\"',
+  'mid\\"quote',
+  "tab\there",
+  "new\nline",
+  "--settings",
+  '{"statusLine":{"command":"C:\\\\x y\\\\s.cmd"}}',
+  "accent é and \u{1F600}"
+];
+
+test.skipIf(process.platform !== "win32")("a Windows child reads the command line back as the exact arguments (Windows only)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "kory-cmdline-"));
+  try {
+    const script = join(dir, "argv.js");
+    writeFileSync(script, "process.stdout.write(JSON.stringify(process.argv.slice(2)))");
+    const child = spawnSync(process.execPath, [windowsCommandLine([script, ...ROUND_TRIP_ARGS])], {
+      argv0: `"${process.execPath}"`,
+      windowsVerbatimArguments: true,
+      encoding: "utf8"
+    });
+    expect(child.status).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual(ROUND_TRIP_ARGS);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("only claude and clodex-claude are launcher programs, whatever their case, folder or shim extension", () => {
+  for (const program of ["claude", "CLAUDE.EXE", "clodex-claude.cmd", "C:\\Tools\\clodex-claude.ps1", "C:/x/Claude.exe"]) {
+    expect({ program, launcher: isLauncherProgram(program) }).toEqual({ program, launcher: true });
+  }
+  for (const program of ["npx", "wsl", "claude-code", "claude.bat", "claude.exe.bak", "myclaude", ""]) {
+    expect({ program, launcher: isLauncherProgram(program) }).toEqual({ program, launcher: false });
+  }
+});
+
+test("the tile launcher is read from the package resources when packaged and from the build output in development", () => {
+  expect(tileLauncherPathFor(true, "C:\\Kory\\resources", "C:\\Kory\\resources\\app.asar")).toBe(
+    "C:\\Kory\\resources\\tile-launcher\\kory-tile-launcher.exe"
+  );
+  expect(tileLauncherPathFor(false, "C:\\electron\\resources", "C:\\src\\desktop")).toBe(
+    "C:\\src\\desktop\\tile-launcher-dist\\kory-tile-launcher.exe"
+  );
 });

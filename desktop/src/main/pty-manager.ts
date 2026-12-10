@@ -4,6 +4,7 @@ import type { IPty } from 'node-pty'
 import { buildSpawnPlan, type SpawnOpts } from './shell-command'
 import { JOB_STARTUP_SCAN_WINDOW_MS, JobStartupStatus, LAUNCH_FAILURE_MARKER, scanJobStartup } from './pty-startup-status'
 import { reportError } from './log'
+import { windowsCommandLine } from './windows-launch-target'
 
 /**
  * KORY_PTY_RAW_CAPTURE hex-dumps the first RAW_CAPTURE_LIMIT PTY chunks before
@@ -176,7 +177,7 @@ export class PtyManager extends EventEmitter {
     if (!request.extraEnv || !('CLAUDE_PEERS_DEPOSIT_CAPABILITY' in request.extraEnv)) env.CLAUDE_PEERS_DEPOSIT_CAPABILITY = ''
     if (!request.extraEnv || !('CLAUDE_PEERS_TELEMETRY_CAPABILITY' in request.extraEnv)) env.CLAUDE_PEERS_TELEMETRY_CAPABILITY = ''
 
-    const proc = this.pty.spawn(file, args, {
+    const proc = this.pty.spawn(file, request.opts.launch ? windowsCommandLine(args) : args, {
       name: 'xterm-256color',
       cols: request.cols,
       rows: request.rows,
@@ -210,6 +211,9 @@ export class PtyManager extends EventEmitter {
       if (this.procs.get(id) !== state) return
       this.procs.delete(id)
       for (const t of state.kickTimers) this.cancel(t)
+      if (state.launchStartup) {
+        this.reportError('pty', 'kory-launch: the tile launcher exited before any output', `tile ${id}`)
+      }
       this.emit('exit', { id, exitCode } satisfies PtyExitPayload)
     })
     try {

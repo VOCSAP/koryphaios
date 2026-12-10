@@ -115,3 +115,42 @@ export function resolveWindowsLaunchTarget(name: string, deps: LaunchTargetDeps)
   const found = findOnPath(candidateNames(program, pathextList(deps.pathext)), deps)
   return typeof found === 'string' ? classify(found, deps) : found
 }
+
+const NEEDS_QUOTES = /[ \t\n\v"]/
+
+function quoteArg(arg: string): string {
+  if (arg !== '' && !NEEDS_QUOTES.test(arg)) return arg
+  let quoted = '"'
+  let backslashes = 0
+  for (const c of arg) {
+    if (c === '\\') {
+      backslashes++
+      continue
+    }
+    quoted += '\\'.repeat(c === '"' ? backslashes * 2 + 1 : backslashes) + c
+    backslashes = 0
+  }
+  return `${quoted}${'\\'.repeat(backslashes * 2)}"`
+}
+
+/**
+ * The arguments of a Windows command line under the MSVCRT rules, the same bytes the tile launcher
+ * writes for its child. The program is left out: node-pty quotes the file itself and appends this
+ * string verbatim, whereas an argument array would be re-quoted by node-pty's own rules.
+ */
+export function windowsCommandLine(args: readonly string[]): string {
+  return args.map(quoteArg).join(' ')
+}
+
+const LAUNCHER_PROGRAMS = new Set(['claude', 'clodex-claude'])
+
+export function isLauncherProgram(program: string): boolean {
+  const name = win32.basename(program.trim()).toLowerCase().replace(/\.(?:exe|cmd|ps1)$/, '')
+  return LAUNCHER_PROGRAMS.has(name)
+}
+
+export function tileLauncherPathFor(isPackaged: boolean, resourcesPath: string, appPath: string): string {
+  return isPackaged
+    ? win32.join(resourcesPath, 'tile-launcher', 'kory-tile-launcher.exe')
+    : win32.join(appPath, 'tile-launcher-dist', 'kory-tile-launcher.exe')
+}
