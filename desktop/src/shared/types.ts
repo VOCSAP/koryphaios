@@ -775,7 +775,7 @@ export interface CreateSessionInput {
    * own doc for the three-state contract this must not collapse).
    */
   peerTools?: string[]
-  /** Extra free-form launch args appended verbatim. */
+  /** Free launch args: parsed and rendered token by token for a claude base, appended as shell text otherwise. */
   args?: string
   /** Initial prompt submitted on the fresh launch (positional arg, PLAN C2). */
   prompt?: string

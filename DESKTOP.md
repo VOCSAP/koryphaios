@@ -678,10 +678,12 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
   wrapper is a host binary, so sandbox mode ignores a tile's `bridge` marker
   outright, tracing the drop rather than launching it unbridged. GLOBAL-only
   (never read from a repo):
-  resume-digest sources. Separately, `agent`/`model`/`args` interpolated into
-  the login-shell command line are allow-listed + quoted (`sanitizeFlagValue` /
-  `quotePromptArg` in `session-command.ts`) — add new interpolated fields the
-  same way, never raw. `config:set` refuses a `projectDir` override (it would
+  resume-digest sources. Separately, `agent`/`model` interpolated into the
+  login-shell command line are allow-listed (`sanitizeFlagValue`) and
+  double-quoted, and a claude tile's free `args` go through the closed grammar
+  of `session-argv.ts` (`parseArgvText`, then `renderArgvForShell` token by
+  token; a non-claude base keeps them as shell text). Add new interpolated
+  fields the same way, never raw. `config:set` refuses a `projectDir` override (it would
   repoint every project-scoped resolver past the boot gate).
 - **Companion LAN access (MB1–MB6)**: the 📱 button starts an
   HTTPS+WebSocket server (`main/companion-server.ts`) that serves the built
