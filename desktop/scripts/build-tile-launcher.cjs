@@ -1,6 +1,6 @@
 const { copyFileSync, mkdirSync } = require("node:fs");
 const { execFileSync } = require("node:child_process");
-const { join } = require("node:path");
+const { join } = require("node:path").win32;
 
 function planLauncherBuild(platform, desktopDir) {
   if (platform !== "win32") return null;

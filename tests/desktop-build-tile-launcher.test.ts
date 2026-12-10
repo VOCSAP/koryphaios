@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 
 const require = createRequire(import.meta.url);
 const SCRIPT_PATH = join(import.meta.dir, "..", "desktop", "scripts", "build-tile-launcher.cjs");
@@ -78,7 +78,7 @@ test("staging copies only the launcher executable and deletes nothing", () => {
 
     buildLauncher(plan, () => {}, fs);
 
-    expect(calls).toEqual([`mkdir ${plan.distDir}`, `copy ${plan.exe} ${join(plan.distDir, "kory-tile-launcher.exe")}`]);
+    expect(calls).toEqual([`mkdir ${plan.distDir}`, `copy ${plan.exe} ${win32.join(plan.distDir, "kory-tile-launcher.exe")}`]);
     expect(readdirSync(plan.distDir)).toEqual(["fake-child.exe"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
