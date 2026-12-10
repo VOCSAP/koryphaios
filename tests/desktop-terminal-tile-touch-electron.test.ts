@@ -15,9 +15,15 @@ const slash = (path: string): string => path.replace(/\\/g, "/");
 const ENTRY = `
 import { React, act, createRoot } from ${JSON.stringify(slash(join(DESKTOP, "tests-support", "react-test-harness.ts")))}
 import { useDeck } from ${JSON.stringify(slash(join(DESKTOP, "src", "renderer", "src", "store.ts")))}
-import { TerminalTile } from ${JSON.stringify(slash(join(DESKTOP, "src", "renderer", "src", "components", "TerminalTile.tsx")))}
+import { MobileAgents } from ${JSON.stringify(slash(join(DESKTOP, "src", "renderer", "src", "components", "MobileAgents.tsx")))}
+import { HomeView } from ${JSON.stringify(slash(join(DESKTOP, "src", "renderer", "src", "components", "HomeView.tsx")))}
+import { KeyBar } from ${JSON.stringify(slash(join(DESKTOP, "src", "renderer", "src", "components", "KeyBar.tsx")))}
+import { getTerminal } from ${JSON.stringify(slash(join(DESKTOP, "src", "renderer", "src", "terminal-registry.ts")))}
 
 const w = window as any
+w.__term = (id: string) => getTerminal(id)
+const session = (id: string) => ({ id, name: id, cwd: 'C:/', status: 'running', windowsPty: null })
+w.__state = () => ({ selectedId: useDeck.getState().selectedId, maximizedId: useDeck.getState().maximizedId })
 w.__setMobile = (mobile: boolean): void => {
   useDeck.setState({ mobile })
   document.getElementById('app')!.className = mobile ? 'app app-mobile' : 'app'
@@ -26,11 +32,32 @@ w.__setFontSize = (fontSize: number): void => {
   act(() => useDeck.setState({ config: { ...useDeck.getState().config!, fontSize } }))
 }
 w.__mount = (mobile: boolean): void => {
-  useDeck.setState({ config: { ...(useDeck.getState().config ?? {}), fontSize: 13, theme: 'dark' } } as any)
+  useDeck.setState({
+    config: { ...(useDeck.getState().config ?? {}), fontSize: 13, theme: 'dark' },
+    sessions: [session('s1'), session('s2')],
+    selectedId: 's1'
+  } as any)
   w.__setMobile(mobile)
   const root = createRoot(document.getElementById('slot')!)
-  root.render(React.createElement(TerminalTile, { session: { id: 's1', name: 's1', cwd: 'C:/', status: 'running', windowsPty: null } as any, hidden: false }))
+  root.render(React.createElement(MobileAgents))
   w.__unmount = () => root.unmount()
+}
+// The home view as App lays it out on the phone: the supervisor terminal, then
+// its key bar.
+w.__mountHome = (): void => {
+  useDeck.setState({
+    config: { ...(useDeck.getState().config ?? {}), fontSize: 13, theme: 'dark' },
+    sessions: [{ ...session('sup'), supervisor: true }],
+    selectedId: null
+  } as any)
+  w.__setMobile(true)
+  const root = createRoot(document.getElementById('slot')!)
+  root.render(
+    React.createElement(React.Fragment, null,
+      React.createElement('div', { className: 'mview mview-home' }, React.createElement(HomeView, { active: true })),
+      React.createElement('div', { className: 'mview-homekeys' }, React.createElement(KeyBar, { sessionId: 'sup' })))
+  )
+  w.__unmountHome = () => root.unmount()
 }
 `;
 
@@ -48,23 +75,22 @@ const PAGE = `<!doctype html>
   const noop = () => {}
   window.api = new Proxy({}, {
     get: (_t, k) => {
-      if (k === 'onPtyData') return (cb) => { window.__pty = cb; return noop }
+      // Every mounted tile subscribes; each filters on its own session id.
+      if (k === 'onPtyData') return (cb) => { (window.__ptySubs ||= []).push(cb); return noop }
       if (k === 'reportError') return (s, m) => { (window.__errors ||= []).push(s + ': ' + m) }
       return () => noop
     }
   })
+  window.__pty = (e) => (window.__ptySubs || []).forEach((cb) => cb(e))
   window.addEventListener('error', (e) => { (window.__errors ||= []).push('uncaught: ' + e.message) })
 </script>
 </head>
 <body>
-<div id="app" class="app app-mobile"><div class="mview"><div class="mpager"><div class="mpager-tile" id="slot"></div></div></div></div>
+<div id="app" class="app app-mobile"><div class="mview" id="slot"></div></div>
 <div style="height: 2000px"></div>
 <script>
-  // Stands in for the agents pager's swipe handler, which listens on .mpager-tile.
-  window.__swipe = { starts: 0, ends: 0, dx: null }
-  const pager = document.getElementById('slot')
-  pager.addEventListener('touchstart', (e) => { window.__swipe.starts++; window.__swipe.x0 = e.touches[0].clientX })
-  pager.addEventListener('touchend', (e) => { window.__swipe.ends++; window.__swipe.dx = e.changedTouches[0].clientX - window.__swipe.x0 })
+  window.__xtermFocus = 0
+  document.addEventListener('focusin', (e) => { if (e.target.classList.contains('xterm-helper-textarea')) window.__xtermFocus++ })
 </script>
 <script src="out/entry.js"></script>
 </body>
@@ -126,11 +152,41 @@ app.whenReady().then(async () => {
       while (!done(seen) && Date.now() < deadline) { await sleep(25); seen = await hostListeners() }
       return seen
     }
+    // True once the expression holds, false after 2 s; the assertion names it.
+    const evUntil = async (expression) => {
+      const deadline = Date.now() + 2000
+      while (!(await ev(expression))) {
+        if (Date.now() > deadline) return false
+        await sleep(25)
+      }
+      return true
+    }
+    const active = 'document.activeElement && (document.activeElement.className || document.activeElement.tagName)'
+    const composeFocused = "document.activeElement && document.activeElement.classList.contains('keybar-input')"
     const vp = "document.querySelector('.tile-body .xterm-viewport')"
     const pageScrollers = "[...document.querySelectorAll('*')].concat([document.scrollingElement]).filter((e) => e && e.scrollTop > 0 && !e.classList.contains('xterm-viewport')).map((e) => (e.className || e.tagName) + ':' + e.scrollTop)"
 
-    step('mount')
     await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false })
+    const blur = 'document.activeElement && document.activeElement.blur(); window.__xtermFocus = 0; 0'
+
+    // Taps come before any drag or swipe in each scene: Chromium drops a tap
+    // that follows another gesture too closely. The home view goes first; it
+    // has no pager, so its supervisor terminal relies on the focus redirect alone.
+    step('home')
+    await ev('window.__mountHome(); 0')
+    await evUntil("document.querySelector('.home-view .xterm-viewport') !== null")
+    await sleep(300)
+    const home = await ev("(() => { const r = document.querySelector('.home-view .tile-body').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()")
+    await ev(blur)
+    await touch('touchStart', home.x, home.y)
+    await touch('touchEnd')
+    out.home = { tapReached: await evUntil(composeFocused) }
+    await ev(blur)
+    await ev("window.__term('sup').focus(); 0")
+    out.home.termFocusReached = await evUntil(composeFocused)
+    await ev('window.__unmountHome(); 0')
+
+    step('mount')
     await ev('window.__mount(true)')
     await sleep(300)
     await ev("window.__host = document.querySelector('.tile-body'); window.__pty({ id: 's1', data: Array.from({ length: 3000 }, (_, i) => 'line ' + i).join('\\\\r\\\\n') }); new Promise((r) => setTimeout(r, 300))")
@@ -149,35 +205,71 @@ app.whenReady().then(async () => {
     await fling(x, high, low)
     const samples = []
     for (let i = 0; i < 8; i++) { samples.push(await ev(vp + '.scrollTop')); await sleep(60) }
-    out.inertia = { start, samples }
+    out.inertia = { start, samples, focusAfter: await ev('document.activeElement && (document.activeElement.className || document.activeElement.tagName)') }
 
     await sleep(1500)
     step('tap')
-    await ev('document.activeElement && document.activeElement.blur()')
-    const before = await ev('document.activeElement && document.activeElement.tagName')
-    await touch('touchStart', x, g.top + g.height / 2)
+    const y = g.top + g.height / 2
+    await ev(blur)
+    const before = await ev(active)
+    await touch('touchStart', x, y)
     await touch('touchEnd')
-    await sleep(200)
-    out.tap = { before, after: await ev('document.activeElement && document.activeElement.className') }
+    const tapped = await evUntil(composeFocused)
+    // Settles before reading a count that must stay at zero.
+    await sleep(150)
+    out.tap = { before, reached: tapped, xtermFocus: await ev('window.__xtermFocus') }
+
+    step('shaky tap')
+    await ev(blur)
+    await touch('touchStart', x, y)
+    await touch('touchMove', x + 12, y)
+    await touch('touchEnd')
+    out.shakyTap = { reached: await evUntil(composeFocused) }
+
+    step('tile button')
+    const button = await ev("(() => { const b = [...document.querySelectorAll('.tile-btn-expand')].find((e) => e.getBoundingClientRect().width > 0); const r = b.getBoundingClientRect(); const x = r.left + r.width / 2, y = r.top + r.height / 2; const hit = document.elementFromPoint(x, y); return { x, y, onButton: hit === b || b.contains(hit) } })()")
+    await touch('touchStart', button.x, button.y)
+    await touch('touchEnd')
+    await evUntil("window.__state().maximizedId !== null")
+    out.buttonTap = { onButton: button.onButton, maximizedId: (await ev('window.__state()')).maximizedId }
+
+    step('drag')
+    await ev(blur)
+    await touch('touchStart', x, y)
+    for (let i = 1; i <= 4; i++) { await sleep(12); await touch('touchMove', x - 10 * i, y) }
+    await touch('touchEnd')
+    // Settles before reading a focus that must not have moved.
+    await sleep(150)
+    out.drag = { focus: await ev(active) }
 
     step('swipe')
-    await ev('window.__swipe = { starts: 0, ends: 0, dx: null }; 0')
-    const y = g.top + g.height / 2
+    await ev("document.querySelector('.keybar-input').value = 'draft for s1'; 0")
+    const selectedBefore = (await ev('window.__state()')).selectedId
     await touch('touchStart', 340, y)
     for (let i = 1; i <= 8; i++) { await sleep(12); await touch('touchMove', 340 - (280 * i) / 8, y) }
     await touch('touchEnd')
-    await sleep(100)
-    out.swipe = await ev('window.__swipe')
+    await evUntil("window.__state().selectedId !== 's1'")
+    out.swipe = { before: selectedBefore, after: (await ev('window.__state()')).selectedId, draft: await ev("document.querySelector('.keybar-input').value") }
 
+    // insertSnippet ends with term.focus(): a programmatic focus must land in the field too.
+    step('term focus')
+    await ev(blur)
+    await ev("window.__term('s2').focus(); 0")
+    out.termFocus = { reached: await evUntil(composeFocused) }
+
+    const inputmode = "window.__host.querySelector('textarea').getAttribute('inputmode')"
     step('listeners mobile')
     out.listeners = { mobile: await hostListeners() }
+    out.inputmode = { mobile: await ev(inputmode) }
     step('toggle desktop')
     await ev('window.__setMobile(false)')
     out.listeners.desktop = await listenersUntil((seen) => !seen.includes('touchmove:capture'))
+    out.inputmode.desktop = await ev(inputmode)
     out.desktopScreenPointerEvents = await ev("getComputedStyle(document.querySelector('.tile-body .xterm-screen')).pointerEvents")
     step('toggle mobile')
     await ev('window.__setMobile(true)')
     out.listeners.mobileAgain = await listenersUntil((seen) => seen.includes('touchmove:capture'))
+    out.inputmode.mobileAgain = await ev(inputmode)
     step('unmount')
     // The font change commits synchronously and schedules a refit for the next
     // frame; the tile is gone by then. Two frames later that refit has run.
@@ -201,10 +293,16 @@ interface ProbeResult {
   page: { scrollHeight: number; clientHeight: number; written: number; reset: number };
   geometry: { top: number; height: number; scrollTop: number; bottom: number };
   boundary: { scrolled: string[]; viewport: number };
-  inertia: { start: number; samples: number[] };
-  tap: { before: string; after: string };
-  swipe: { starts: number; ends: number; dx: number | null };
+  inertia: { start: number; samples: number[]; focusAfter: string };
+  tap: { before: string; reached: boolean; xtermFocus: number };
+  drag: { focus: string };
+  shakyTap: { reached: boolean };
+  swipe: { before: string; after: string; draft: string };
+  termFocus: { reached: boolean };
+  home: { tapReached: boolean; termFocusReached: boolean };
+  buttonTap: { onButton: boolean; maximizedId: string | null };
   listeners: { mobile: string[]; desktop: string[]; mobileAgain: string[]; unmounted: string[] };
+  inputmode: { mobile: string | null; desktop: string | null; mobileAgain: string | null };
   desktopScreenPointerEvents: string;
   reports: string[];
 }
@@ -295,6 +393,7 @@ describe.skipIf(!ELECTRON_READY)("TerminalTile touch scrolling on the mobile she
 
   test("a fling past the end of the scrollback does not chain to the page", () => {
     const { boundary, geometry } = probe();
+    expect(geometry.bottom, "the scrollback does not overflow the viewport").toBeGreaterThan(0);
     expect(geometry.scrollTop, "the scrollback starts at its bottom").toBe(geometry.bottom);
     expect(boundary.scrolled, "an ancestor of the terminal scrolled").toEqual([]);
     expect(boundary.viewport).toBe(geometry.bottom);
@@ -307,17 +406,50 @@ describe.skipIf(!ELECTRON_READY)("TerminalTile touch scrolling on the mobile she
     expect(Math.min(...later), `no inertia after touchEnd: ${inertia.samples.join(",")}`).toBeLessThan(first!);
   });
 
-  test("a tap on the terminal focuses its input", () => {
+  test("a tap on the terminal focuses the compose field, never xterm's own textarea", () => {
     const { tap } = probe();
     expect(tap.before).toBe("BODY");
-    expect(tap.after).toContain("xterm-helper-textarea");
+    expect(tap.reached, "the compose field never got the focus within 2 s").toBe(true);
+    expect(tap.xtermFocus, "the pager let the tap's mouse events reach xterm").toBe(0);
   });
 
-  test("a horizontal swipe over the terminal still reaches the agents pager", () => {
+  test("a vertical drag on the terminal scrolls it without focusing the compose field", () => {
+    expect(probe().inertia.focusAfter).not.toContain("keybar-input");
+  });
+
+  test("a 40 px horizontal drag is neither a tap nor a swipe", () => {
+    expect(probe().drag.focus).not.toContain("keybar-input");
+  });
+
+  test("a tap that slides 12 px still ends in the compose field", () => {
+    expect(probe().shakyTap.reached, "the compose field never got the focus within 2 s").toBe(true);
+  });
+
+  test("a horizontal swipe over the terminal still moves the agents pager", () => {
     const { swipe } = probe();
-    expect(swipe.starts, "touchstart never reached the pager").toBe(1);
-    expect(swipe.ends, "touchend never reached the pager").toBe(1);
-    expect(swipe.dx).toBeLessThan(-80);
+    expect({ before: swipe.before, after: swipe.after }).toEqual({ before: "s1", after: "s2" });
+  });
+
+  test("a draft typed for one agent does not follow the swipe to the next", () => {
+    expect(probe().swipe.draft).toBe("");
+  });
+
+  test("a programmatic focus on xterm, as insertSnippet does, ends in the compose field", () => {
+    expect(probe().termFocus.reached, "the compose field never got the focus within 2 s").toBe(true);
+  });
+
+  test("on the home view, a tap or a focus on the supervisor terminal ends in its compose field", () => {
+    expect(probe().home).toEqual({ tapReached: true, termFocusReached: true });
+  });
+
+  test("a tap on a tile-head button still clicks it", () => {
+    const { buttonTap } = probe();
+    expect(buttonTap.onButton, "the tap point is not on the maximize button").toBe(true);
+    expect(buttonTap.maximizedId, "the maximize button never received its click").toBe("s1");
+  });
+
+  test("xterm's textarea keeps the virtual keyboard closed on the mobile shell only", () => {
+    expect(probe().inputmode).toEqual({ mobile: "none", desktop: null, mobileAgain: "none" });
   });
 
   test("the touchmove interceptor follows the mobile flag on a live tile and leaves with it", () => {

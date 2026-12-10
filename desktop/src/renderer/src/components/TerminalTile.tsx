@@ -11,6 +11,7 @@ import { createSessionTerminal } from '../terminal-focus-report'
 import { sessionLinkDeps } from '../terminal-link-deps'
 import { ConfirmDialog } from './ConfirmDialog'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
+import { focusComposeField } from './KeyBar'
 import { SnippetsDialog } from './SnippetsDialog'
 import { TileApprovalPanel } from './TileApprovalPanel'
 import { TileSequenceBanner } from './TileSequenceBanner'
@@ -164,14 +165,27 @@ export function TerminalTile({
   // Mobile shell: the browser scrolls .xterm-viewport natively, with inertia.
   // xterm's own touchmove on .xterm scrolls it by hand and cancels that native
   // pan, so it is stopped at the host in the capture phase. touchstart is let
-  // through: the agents pager reads it for its swipe.
+  // through: the agents pager reads it for its swipe. Typing goes through the
+  // key bar's compose field, since xterm duplicates Android IME input: any
+  // focus landing on xterm's textarea moves on to that field, and the textarea
+  // never raises the virtual keyboard while it briefly holds the focus.
   useEffect(() => {
     const host = hostRef.current
     if (!mobile || !host) return
     const stop = (e: TouchEvent): void => e.stopPropagation()
     host.addEventListener('touchmove', stop, { capture: true, passive: true })
-    return () => host.removeEventListener('touchmove', stop, { capture: true })
-  }, [mobile])
+    const textarea = host.querySelector('textarea')
+    textarea?.setAttribute('inputmode', 'none')
+    const redirect = (e: FocusEvent): void => {
+      if (e.target === textarea) focusComposeField(id)
+    }
+    host.addEventListener('focusin', redirect)
+    return () => {
+      host.removeEventListener('touchmove', stop, { capture: true })
+      host.removeEventListener('focusin', redirect)
+      textarea?.removeAttribute('inputmode')
+    }
+  }, [mobile, id])
 
   // When a tile becomes visible again, it needs a fresh fit.
   useEffect(() => {

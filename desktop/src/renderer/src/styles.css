@@ -9454,12 +9454,40 @@ body:has(.rm-modal) .rm-conflict-modal {
 /* ----- Terminal key bar ----- */
 .keybar {
   display: flex;
-  gap: 4px;
+  flex-direction: column;
+  gap: 6px;
   padding: 6px;
-  overflow-x: auto;
   background: var(--bg-2);
   border-top: 1px solid var(--border);
   flex: 0 0 auto;
+}
+/* Compose row: the message-bar recipe (field + filled accent send) at touch
+   size. The field grows with its text up to four lines. */
+.keybar-compose {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+.keybar-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 40px;
+  max-height: 104px;
+  field-sizing: content;
+  resize: none;
+  border-radius: 8px;
+  font-family: var(--mono);
+  font-size: 16px;
+}
+/* Rides on .send-btn; only the touch size differs. */
+.keybar-send {
+  width: 44px;
+  height: 40px;
+}
+.keybar-keys {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
 }
 .keybar-btn {
   flex: 0 0 auto;

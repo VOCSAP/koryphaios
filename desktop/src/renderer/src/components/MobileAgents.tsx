@@ -3,13 +3,10 @@ import { GLYPH_ACTIONS, GLYPH_BADGES } from './icons'
 import { useDeck } from '../store'
 import { useT } from '../i18n'
 import { TerminalTile } from './TerminalTile'
-import { KeyBar } from './KeyBar'
+import { KeyBar, focusComposeField } from './KeyBar'
 
-// Mobile agents view (PLAN MB3 — EXPLORATION §4): a PAGER. One session fills
-// the screen; a chip row switches (color dot + attention/quota badges); a
-// horizontal swipe on the pager moves prev/next. All tiles stay MOUNTED
-// (hidden pattern) exactly like the desktop maximized mode, so xterm
-// scrollback survives switching.
+// Every tile stays mounted, hidden when not current, so xterm scrollback
+// survives switching agents.
 
 export function MobileAgents(): React.JSX.Element {
   const t = useT()
@@ -81,6 +78,15 @@ export function MobileAgents(): React.JSX.Element {
           // so terminal scrolling and taps never page by accident.
           if (Math.abs(dx) > 80 && Math.abs(dx) > 2 * Math.abs(dy)) {
             step(dx < 0 ? 1 : -1)
+            return
+          }
+          // A tap on the terminal types into the compose field. Cancelling the
+          // touchend also keeps the synthetic mouse events away from xterm.
+          // Tile-head buttons keep their click.
+          const onTerminal = e.target instanceof Element && e.target.closest('.tile-body') !== null
+          if (current && onTerminal && Math.abs(dx) < 10 && Math.abs(dy) < 10) {
+            e.preventDefault()
+            focusComposeField(current.id)
           }
         }}
       >
@@ -88,7 +94,8 @@ export function MobileAgents(): React.JSX.Element {
           <TerminalTile key={s.id} session={s} hidden={s.id !== (current?.id ?? '')} />
         ))}
       </div>
-      <KeyBar sessionId={current?.id ?? null} />
+      {/* Keyed by session: a draft never follows the swipe to another agent. */}
+      <KeyBar key={current?.id ?? ''} sessionId={current?.id ?? null} />
     </div>
   )
 }
