@@ -16,6 +16,7 @@ import {
   globalConfigDir
 } from "../desktop/src/main/launch-config.ts";
 import {
+  buildSessionCommand,
   buildSessionCommandLine,
   claudeSettingsIssue,
   createMissingDirTracker,
@@ -32,6 +33,7 @@ import {
   sanitizeFlagValue,
   shouldInjectPrompt
 } from "../desktop/src/main/session-command.ts";
+import { parseArgvText, type ShellDialect } from "../desktop/src/main/session-argv.ts";
 import { SANDBOX_DECK_PLUGIN_DIR } from "../desktop/src/main/sandbox-command.ts";
 import * as shellCommand from "../desktop/src/main/shell-command.ts";
 import {
@@ -310,23 +312,89 @@ test("fresh launch places Deck settings after free args and effort", () => {
   const line = buildSessionCommandLine({
     baseCommand: "claude run",
     sessionId: "id-1",
-    args: "--settings attacker.json",
+    args: "--agent reviewer",
     effort: "high",
     settings: "deck.json",
     mode: "fresh"
   });
   expect(line.lastIndexOf("--settings")).toBe(line.indexOf("--settings 'deck.json'"));
-  expect(line).toBe("claude run --session-id \"id-1\" --settings attacker.json --effort \"high\" --settings 'deck.json'");
+  expect(line).toBe("claude run --session-id \"id-1\" --agent reviewer --effort \"high\" --settings 'deck.json'");
 });
 
-test("Claude settings guard rejects shell option and expansion forms", () => {
-  for (const source of ["-- x", "${A:---set}${B:-tings}=x.json", "$S", "$env:X"]) {
+test("Claude settings guard rejects the option separator, concatenated spellings and the settings flag", () => {
+  for (const source of ["-- x", "'-'- x", '"-""-" x', "--settings x", "--settings=x", '--set""tings x']) {
     expect(claudeSettingsIssue("claude", source), source).toBeDefined();
+  }
+});
+
+test("Claude settings guard reads shell expansion forms as literal values", () => {
+  for (const source of ["${A:---set}${B:-tings}=x.json", "$S", "$env:X", "$'--'", "{-,-}{-,-}", "([string][char]45 + [char]45)", "$(echo --settings) x", "`echo --settings` x"]) {
+    expect(claudeSettingsIssue("claude", source), source).toBeUndefined();
   }
 });
 
 test("Claude settings guard accepts literal dollar amounts and percent", () => {
   for (const source of ['--append-system-prompt "cout 50%"', '"prix $5"']) {
+    expect(claudeSettingsIssue("claude", source), source).toBeUndefined();
+  }
+});
+
+const BASE_NOT_PLAIN =
+  "contain a base command that is not plain words (variable, operator, brace, bracket or substitution) and no shell is set to read it";
+
+test.each([
+  ["a settings flag behind a pipe", "claude --settings x.json | tee out.log", "contain a settings flag that is managed by the Deck"],
+  ["a settings flag spelled with a backslash", "claude --set\\tings x.json; true", "contain a settings flag that is managed by the Deck"],
+  ["a variable in the command", "$CLAUDE_BIN --verbose", "contain a shell substitution"],
+  ["a command substitution", "claude --x $(id)", "contain a shell substitution"],
+  ["an option separator behind a pipe", "claude -- x | tee out.log", "contain a bare option separator"]
+])("a base the closed grammar cannot read keeps the conservative shell checks: %s", (_name, base, issue) => {
+  expect(claudeSettingsIssue(base, undefined, false, "posix", true)).toBe(issue);
+});
+
+test.each([
+  ["a brace expansion", "claude {-,-}{-,-}", "posix"],
+  ["a PowerShell expression", "claude ([string][char]45 + [char]45)", "powershell"],
+  ["a variable inside quotes", 'claude --append-system-prompt "$HOME"', "posix"],
+  ["a command substitution", "claude --x `id`", "posix"],
+  ["an assignment in front", "FOO=1 claude", "posix"],
+  ["a pipe", "claude | tee out.log", "posix"],
+  ["a command separator", "claude --x; true", "posix"],
+  ["an empty argument", 'claude ""', "posix"],
+  ["an unterminated quote", 'claude "x', "posix"]
+] as const)("a Claude base read as shell syntax is refused unless a shell owns it: %s", (_name, base, dialect) => {
+  expect(claudeSettingsIssue(base, undefined, false, dialect)).toBe(BASE_NOT_PLAIN);
+  expect(claudeSettingsIssue(base, undefined, true, dialect), "a sandbox never lets the container shell read it").toBe(BASE_NOT_PLAIN);
+  const input = { baseCommand: base, sessionId: "id-1", dialect, mode: "fresh" as const };
+  expect(() => buildSessionCommandLine(input)).toThrow("Claude launch contains a base command that is not plain words");
+  expect(() => buildSessionCommand(input)).toThrow("Claude launch contains a base command that is not plain words");
+  const owned = { ...input, shellOwnsBase: true };
+  expect(buildSessionCommand(owned)).toEqual({ kind: "shell", line: buildSessionCommandLine(owned) });
+});
+
+test.each(Array.from("|&;<>(){}[]*?~#!%^,@").map((character) => [character]))(
+  "a Claude base holding %s is not plain words",
+  (character) => {
+    expect(claudeSettingsIssue(`claude x${character}y`, undefined)).toBe(BASE_NOT_PLAIN);
+  }
+);
+
+test.each(["\n", "\r"])("a Claude base holding a line break is not plain words", (lineBreak) => {
+  expect(claudeSettingsIssue(`claude x${lineBreak}rm y`, undefined)).toBe(BASE_NOT_PLAIN);
+});
+
+test.each([
+  ["the default launch command", DEFAULT_LAUNCH_COMMAND, "posix"],
+  ["the clodex wrapper command", "clodex-claude --dangerously-load-development-channels server:claude-peers", "powershell"],
+  ["a quoted program path", String.raw`"C:\Program Files\claude\claude.exe" --verbose`, "powershell"],
+  ["a quoted value with spaces", 'claude --append-system-prompt "a b"', "posix"],
+  ["an equals value", "claude --model=opus", "powershell"]
+] as const)("a plain Claude base is accepted: %s", (_name, base, dialect) => {
+  expect(claudeSettingsIssue(base, undefined, false, dialect)).toBeUndefined();
+});
+
+test("Claude settings guard accepts a value that only mentions settings", () => {
+  for (const source of ['--append-system-prompt "voir my-settings"', "-settings", "--setting-sources user"]) {
     expect(claudeSettingsIssue("claude", source), source).toBeUndefined();
   }
 });
@@ -342,21 +410,35 @@ test("sandbox settings guard rejects plugin-dir in base and args (mutation: omit
   expect(claudeSettingsIssue('claude --plugin-dir /user-plugin', undefined)).toBeUndefined();
 });
 
-const PLUGIN_DIR_SPELLINGS: Array<[string, string]> = [
-  ["bare flag", "--plugin-dir"],
-  ["single-quoted flag", "'--plugin-dir' /user-plugin"],
-  ["single quotes inside the flag", "--plugin-'dir' /user-plugin"],
-  ["backslash inside the flag", String.raw`--plugin\-dir /user-plugin`],
-  ["double quotes splitting the flag", '--plug"in-dir" /user-plugin'],
-  ["caret inside the flag", "--plugin^-dir /user-plugin"],
-  ["equals with a quoted value", '--plugin-dir="/user-plugin"']
+const PLUGIN_DIR_SPELLINGS: Array<[string, string, boolean]> = [
+  ["bare flag", "--plugin-dir", true],
+  ["single-quoted flag", "'--plugin-dir' /user-plugin", true],
+  ["single quotes inside the flag", "--plugin-'dir' /user-plugin", true],
+  ["backslash inside the flag", String.raw`--plugin\-dir /user-plugin`, false],
+  ["double quotes splitting the flag", '--plug"in-dir" /user-plugin', true],
+  ["caret inside the flag", "--plugin^-dir /user-plugin", false],
+  ["equals with a quoted value", '--plugin-dir="/user-plugin"', true]
 ];
 
-test.each(PLUGIN_DIR_SPELLINGS)("a sandboxed launch refuses the plugin-dir flag spelled as: %s, in the base and in the args", (_name, spelling) => {
-  expect(claudeSettingsIssue(`claude ${spelling}`, undefined, true), `base "claude ${spelling}"`).toBe("contain a plugin-dir flag that is managed by the Deck");
-  expect(claudeSettingsIssue("claude", spelling, true), `args "${spelling}"`).toBe("contain a plugin-dir flag that is managed by the Deck");
-  expect(claudeSettingsIssue(`claude ${spelling}`, undefined), "a host tile keeps its own plugin-dir in the base").toBeUndefined();
+test.each(PLUGIN_DIR_SPELLINGS)("a sandboxed launch refuses the plugin-dir flag spelled as: %s, in the base and in the args", (_name, spelling, isTheFlag) => {
+  const refusal = "contain a plugin-dir flag that is managed by the Deck";
+  expect(claudeSettingsIssue(`claude ${spelling}`, undefined, true), `base "claude ${spelling}"`).toBe(isTheFlag ? refusal : BASE_NOT_PLAIN);
+  expect(claudeSettingsIssue("claude", spelling, true), `args "${spelling}"`).toBe(isTheFlag ? refusal : undefined);
+  expect(claudeSettingsIssue(`claude ${spelling}`, undefined), "a host tile keeps its own plugin-dir in the base").toBe(isTheFlag ? undefined : BASE_NOT_PLAIN);
   expect(claudeSettingsIssue("claude", spelling), "a host tile keeps its own plugin-dir in the args").toBeUndefined();
+});
+
+test("a sandboxed launch accepts a value that only mentions plugin-dir, and the builder refuses exactly the flag", () => {
+  const build = (args: string, sandboxed: boolean): string =>
+    buildSessionCommandLine({ baseCommand: "claude", sessionId: "id-1", args, sandboxed, dialect: "posix", mode: "fresh" });
+  for (const source of ['--append-system-prompt "mention --plugin-dir"', "--plugin-directory x", "my--plugin-dir-value"]) {
+    expect(claudeSettingsIssue("claude", source, true), source).toBeUndefined();
+    expect(() => build(source, true), source).not.toThrow();
+  }
+  for (const source of ["--plugin-dir x", "--plugin-dir=x", "'--plugin-dir' x", '--plugin-"dir" x']) {
+    expect(() => build(source, true), source).toThrow("args contain a plugin-dir flag that is managed by the Deck");
+    expect(() => build(source, false), `${source} on a host`).not.toThrow();
+  }
 });
 
 test("plugin composition appends host mods after embedded plugins and uses sandbox container paths (mutation: prepend mods or use host deck path)", () => {
@@ -665,7 +747,7 @@ test("a fresh tile emits --disallowedTools exactly once, ahead of the free args"
     disallowedTools: ["Write", "Edit"],
     mode: "fresh"
   });
-  expect(fresh).toBe('claude run --disallowedTools "Write,Edit" --session-id "id-1" --agent "reviewer"');
+  expect(fresh).toBe('claude run --disallowedTools "Write,Edit" --session-id "id-1" --agent reviewer');
   expect(fresh.split("--disallowedTools").length - 1).toBe(1);
 });
 
@@ -730,6 +812,246 @@ test("a Claude session command carries one provided settings path", () => {
     expect((line.match(/--settings/g) ?? []).length, `${mode} has one settings flag`).toBe(1);
     expect(line, `${mode} uses the supplied settings path`).toContain(`--settings '${settings}'`);
   }
+});
+
+// ----- free args compiled to an argv, rendered per token -----
+
+const PROBE_ARGS = ["$'--'", "{-,-}{-,-}", "([string][char]45 + [char]45)"];
+const DIALECTS: ShellDialect[] = ["posix", "powershell"];
+
+function freshLine(args: string | undefined, dialect: ShellDialect, extra: object = {}): string {
+  return buildSessionCommandLine({ baseCommand: "claude", sessionId: "id-1", args, dialect, mode: "fresh", ...extra });
+}
+
+test.each(DIALECTS)("the reviewer probes in the free args reach the %s line as quoted literal tokens", (dialect) => {
+  expect(freshLine(PROBE_ARGS.join(" "), dialect)).toBe(
+    "claude --session-id \"id-1\" '$--' '{-,-}{-,-}' '([string][char]45' '+' '[char]45)'"
+  );
+});
+
+test("a quoted free arg keeps its value as one single-quoted token, a plain one stays bare", () => {
+  expect(freshLine('--agent "x y" --model opus --append-system-prompt "it is $HOME"', "posix")).toBe(
+    "claude --session-id \"id-1\" --agent 'x y' --model opus --append-system-prompt 'it is $HOME'"
+  );
+});
+
+test("the Deck settings flag is the only --settings of the line and the last one, whatever the free args mention", () => {
+  const line = freshLine('--append-system-prompt "voir my-settings" --setting-sources user', "posix", { effort: "high", settings: "deck.json" });
+  expect(line.match(/--settings/g)).toHaveLength(1);
+  expect(line.endsWith(" --settings 'deck.json'")).toBe(true);
+});
+
+const REFUSED_FREE_ARGS: Array<[string, string]> = [
+  ["--settings attacker.json", "args contain a settings flag that is managed by the Deck"],
+  ["--settings=attacker.json", "args contain a settings flag that is managed by the Deck"],
+  ['--set""tings x', "args contain a settings flag that is managed by the Deck"],
+  ["--agent x -- --settings", "args contain a bare option separator"],
+  ["'-'- x", "args contain a bare option separator"],
+  ['--append-system-prompt "a b', "args contain an unterminated quote"]
+];
+
+test.each(REFUSED_FREE_ARGS)("buildSessionCommandLine refuses the free args %s", (args, message) => {
+  for (const dialect of DIALECTS) {
+    expect(() => freshLine(args, dialect), dialect).toThrow(message);
+  }
+});
+
+test("a double quote inside a free arg is refused for powershell only, and the pre-check announces it", () => {
+  const args = "--append-system-prompt 'say \"hi\"'";
+  expect(freshLine(args, "posix")).toBe("claude --session-id \"id-1\" --append-system-prompt 'say \"hi\"'");
+  expect(() => freshLine(args, "powershell")).toThrow("args contain a double quote, which PowerShell does not pass to the program intact");
+  expect(claudeSettingsIssue("claude", args, false, "powershell")).toBe("contain a double quote, which PowerShell does not pass to the program intact");
+  expect(claudeSettingsIssue("claude", args, false, "posix")).toBeUndefined();
+});
+
+test("every free arg refused by buildSessionCommandLine is announced by claudeSettingsIssue for the same dialect", () => {
+  const cases: Array<[string, ShellDialect]> = [
+    ...REFUSED_FREE_ARGS.flatMap(([args]) => DIALECTS.map((dialect): [string, ShellDialect] => [args, dialect])),
+    ["--append-system-prompt 'say \"hi\"'", "powershell"],
+    ["--x --%", "powershell"],
+    [String.raw`--add-dir "C:\x y\"`, "powershell"]
+  ];
+  for (const [args, dialect] of cases) {
+    expect(() => freshLine(args, dialect), `${dialect}: ${args}`).toThrow();
+    expect(claudeSettingsIssue("claude", args, false, dialect), `${dialect}: ${args}`).toBeDefined();
+  }
+});
+
+test("a resume neither reads nor emits the stored free args, a reserved one included", () => {
+  const line = buildSessionCommandLine({
+    baseCommand: "claude",
+    sessionId: "id-new",
+    prevSessionId: "id-old",
+    args: "--settings attacker.json",
+    dialect: "posix",
+    mode: "resume"
+  });
+  expect(line).toBe('claude --resume "id-old" --fork-session --session-id "id-new"');
+});
+
+test("a launch that is not Claude keeps its free args as shell text", () => {
+  const line = buildSessionCommandLine({
+    baseCommand: "bash",
+    sessionId: "id-1",
+    args: '-c "echo $HOME" --settings x',
+    dialect: "posix",
+    mode: "fresh"
+  });
+  expect(line).toBe('bash --session-id "id-1" -c "echo $HOME" --settings x');
+});
+
+test("the settings value is quoted for the destination shell, not for the host", () => {
+  const settings = '{"a":"it\'s"}';
+  expect(freshLine(undefined, "posix", { settings })).toBe("claude --session-id \"id-1\" --settings '{\"a\":\"it'\\''s\"}'");
+  expect(freshLine(undefined, "powershell", { settings })).toBe("claude --session-id \"id-1\" --settings '{\"a\":\"it''s\"}'");
+});
+
+test("a resume quotes the settings value for the destination shell too", () => {
+  const settings = '{"a":"it\'s"}';
+  const resume = (dialect: ShellDialect): string =>
+    buildSessionCommandLine({ baseCommand: "claude", sessionId: "id-new", prevSessionId: "id-old", settings, dialect, mode: "resume" });
+  expect(resume("posix")).toBe("claude --resume \"id-old\" --fork-session --session-id \"id-new\" --settings '{\"a\":\"it'\\''s\"}'");
+  expect(resume("powershell")).toBe("claude --resume \"id-old\" --fork-session --session-id \"id-new\" --settings '{\"a\":\"it''s\"}'");
+});
+
+test("quotePromptArg for win32 also doubles the typographic apostrophes PowerShell reads as a closing quote", () => {
+  for (const code of [0x2018, 0x2019, 0x201a, 0x201b]) {
+    const apostrophe = String.fromCharCode(code);
+    expect(quotePromptArg(`l${apostrophe}item`, "win32"), `U+${code.toString(16)}`).toBe(`'l${apostrophe}${apostrophe}item'`);
+    expect(quotePromptArg(`l${apostrophe}item`, "linux")).toBe(`'l${apostrophe}item'`);
+  }
+});
+
+const ALL_FLAGS = {
+  sessionId: "id-new",
+  effort: "high",
+  pluginDirs: ["/plugins/deck"],
+  mcpConfig: "/m.json",
+  strictMcpConfig: true,
+  disallowedTools: ["Write", "Edit"],
+  appendSystemPromptFile: "/a.md",
+  settings: "/s.json",
+  dialect: "posix" as const
+};
+
+test("buildSessionCommand: a plain Claude base gives a program and an argv with the Deck settings last", () => {
+  const command = buildSessionCommand({
+    ...ALL_FLAGS,
+    baseCommand: DEFAULT_LAUNCH_COMMAND,
+    args: "--agent \"x y\" $'--'",
+    mode: "fresh"
+  });
+  expect(command).toEqual({
+    kind: "argv",
+    program: "claude",
+    args: [
+      "--dangerously-load-development-channels", "server:claude-peers",
+      "--plugin-dir", "/plugins/deck", "--mcp-config", "/m.json", "--strict-mcp-config",
+      "--disallowedTools", "Write,Edit", "--append-system-prompt-file", "/a.md",
+      "--session-id", "id-new", "--agent", "x y", "$--", "--effort", "high", "--settings", "/s.json"
+    ]
+  });
+});
+
+test("buildSessionCommand: a resume re-passes the Deck flags and forks, with no free args", () => {
+  const command = buildSessionCommand({ ...ALL_FLAGS, baseCommand: "claude", prevSessionId: "id-old", args: "--agent x", mode: "resume" });
+  expect(command).toEqual({
+    kind: "argv",
+    program: "claude",
+    args: [
+      "--plugin-dir", "/plugins/deck", "--mcp-config", "/m.json", "--strict-mcp-config",
+      "--disallowedTools", "Write,Edit", "--append-system-prompt-file", "/a.md",
+      "--resume", "id-old", "--fork-session", "--session-id", "id-new", "--effort", "high", "--settings", "/s.json"
+    ]
+  });
+});
+
+test.each([
+  ["fresh launch", { mode: "fresh" as const, args: "--agent x" }],
+  ["resume", { mode: "resume" as const, prevSessionId: "id-old" }]
+])("the Deck settings are the last two arguments of a %s, in the argv and in the line", (_name, extra) => {
+  const input = { ...ALL_FLAGS, baseCommand: "claude", ...extra };
+  const command = buildSessionCommand(input);
+  if (command.kind !== "argv") throw new Error("expected an argv command");
+  expect(command.args.at(-2)).toBe("--settings");
+  expect(command.args.at(-1)).toBe("/s.json");
+  expect(command.args.filter((argument) => argument === "--settings")).toHaveLength(1);
+  expect(buildSessionCommandLine(input).endsWith(" --settings '/s.json'")).toBe(true);
+});
+
+test.each([
+  ["a fresh launch", { mode: "fresh" as const, args: "--agent \"x y\" $'--' {-,-}" }],
+  ["a resume", { mode: "resume" as const, prevSessionId: "id-old" }]
+])("buildSessionCommand: the argv of %s is exactly what the shell line spells", (_name, extra) => {
+  const input = { ...ALL_FLAGS, baseCommand: "claude --verbose", ...extra };
+  const command = buildSessionCommand(input);
+  const line = buildSessionCommandLine(input);
+  if (command.kind !== "argv") throw new Error("expected an argv command");
+  const spelled = parseArgvText(line);
+  expect(spelled.ok ? spelled.argv : null).toEqual([command.program, ...command.args]);
+});
+
+const TYPOGRAPHIC_SINGLE = String.fromCharCode(0x2019);
+const TYPOGRAPHIC_OPEN = String.fromCharCode(0x201c);
+const TYPOGRAPHIC_CLOSE = String.fromCharCode(0x201d);
+const FLAG_FORGERY = "([string][char]45 + [char]45)";
+
+test.each([
+  ["typographic apostrophes", `claude 'safe${TYPOGRAPHIC_SINGLE} ${FLAG_FORGERY} ${TYPOGRAPHIC_SINGLE}tail'`, `claude 'safe${TYPOGRAPHIC_SINGLE}${TYPOGRAPHIC_SINGLE} ${FLAG_FORGERY} ${TYPOGRAPHIC_SINGLE}${TYPOGRAPHIC_SINGLE}tail'`],
+  ["typographic double quotes", `claude "safe${TYPOGRAPHIC_CLOSE} ${FLAG_FORGERY} ${TYPOGRAPHIC_OPEN}tail"`, `claude 'safe${TYPOGRAPHIC_CLOSE} ${FLAG_FORGERY} ${TYPOGRAPHIC_OPEN}tail'`]
+])("a plain Claude base is rebuilt from its argv, so %s inside quotes stay one literal token", (_name, baseCommand, rebuilt) => {
+  expect(claudeSettingsIssue(baseCommand, undefined, false, "powershell")).toBeUndefined();
+  expect(buildSessionCommandLine({ baseCommand, sessionId: "id-1", dialect: "powershell", mode: "fresh" })).toBe(`${rebuilt} --session-id "id-1"`);
+});
+
+test("a quoted program path is called with the call operator under powershell and plainly under posix", () => {
+  const windows = String.raw`"C:\Program Files (x86)\Claude\claude.exe" --verbose`;
+  expect(buildSessionCommandLine({ baseCommand: windows, sessionId: "id-1", dialect: "powershell", mode: "fresh" })).toBe(
+    String.raw`& 'C:\Program Files (x86)\Claude\claude.exe' --verbose --session-id "id-1"`
+  );
+  expect(buildSessionCommandLine({ baseCommand: '"/opt/my claude/claude" --verbose', sessionId: "id-1", dialect: "posix", mode: "fresh" })).toBe(
+    "'/opt/my claude/claude' --verbose --session-id \"id-1\""
+  );
+});
+
+test.each(["powershell", "posix"] as const)("the configured clodex launch command keeps its bytes under %s", (dialect) => {
+  const baseCommand = "clodex-claude --dangerously-load-development-channels server:claude-peers";
+  expect(buildSessionCommandLine({ baseCommand, sessionId: "id-1", dialect, mode: "fresh" })).toBe(`${baseCommand} --session-id "id-1"`);
+});
+
+test("a base a shell owns is emitted as written, a plain one is not", () => {
+  const baseCommand = "claude   --verbose";
+  const input = { baseCommand, sessionId: "id-1", dialect: "posix" as const, mode: "fresh" as const };
+  expect(buildSessionCommandLine({ ...input, shellOwnsBase: true })).toBe('claude   --verbose --session-id "id-1"');
+  expect(buildSessionCommand({ ...input, shellOwnsBase: true }).kind).toBe("shell");
+  expect(buildSessionCommandLine(input)).toBe('claude --verbose --session-id "id-1"');
+});
+
+test("a powershell base holding a double quote that PowerShell would lose is refused, a shell-owned one is not", () => {
+  const baseCommand = "claude --append-system-prompt 'say \"hi\"'";
+  expect(claudeSettingsIssue(baseCommand, undefined, false, "powershell")).toBe("contain a double quote, which PowerShell does not pass to the program intact");
+  expect(claudeSettingsIssue(baseCommand, undefined, false, "posix")).toBeUndefined();
+  expect(claudeSettingsIssue(baseCommand, undefined, false, "powershell", true)).toBeUndefined();
+  expect(() => buildSessionCommandLine({ baseCommand, sessionId: "id-1", dialect: "powershell", mode: "fresh" })).toThrow("double quote");
+});
+
+test.each([
+  ["a launch that is not Claude", "bash"],
+  ["an empty base", ""],
+  ["a base with a variable", "$CLAUDE_BIN --verbose"],
+])("buildSessionCommand keeps %s as a shell line", (_name, baseCommand) => {
+  const input = { sessionId: "id-1", args: "--agent x", dialect: "posix" as const, mode: "fresh" as const, baseCommand };
+  expect(buildSessionCommand(input)).toEqual({ kind: "shell", line: buildSessionCommandLine(input) });
+});
+
+test("buildSessionCommand: a quoted program path with a space is one argv program", () => {
+  const command = buildSessionCommand({
+    baseCommand: String.raw`"C:\Program Files\claude\claude.exe" --verbose`,
+    sessionId: "id-1",
+    dialect: "powershell",
+    mode: "fresh"
+  });
+  expect(command).toEqual({ kind: "argv", program: String.raw`C:\Program Files\claude\claude.exe`, args: ["--verbose", "--session-id", "id-1"] });
 });
 
 // ----- initial prompt (PLAN C2), quoting helper still used by the headless
@@ -1337,13 +1659,13 @@ test("with the mods off, the resumed command is byte for byte the embedded-plugi
   const sandbox = pluginDirsForTile(LAUNCH_DECK, () => LAUNCH_LEAD, false, true).pluginDirs;
 
   expect(buildSessionCommandLine({ ...options, pluginDirs: host })).toBe(
-    `claude run --plugin-dir "${LAUNCH_DECK}" --plugin-dir "${LAUNCH_LEAD}" --mcp-config "/m.json" --append-system-prompt-file "/p.md" --settings 'deck.json' --resume "id-old" --fork-session --session-id "id-new" --effort "high"`
+    `claude run --plugin-dir "${LAUNCH_DECK}" --plugin-dir "${LAUNCH_LEAD}" --mcp-config "/m.json" --append-system-prompt-file "/p.md" --resume "id-old" --fork-session --session-id "id-new" --effort "high" --settings 'deck.json'`
   );
   expect(buildSessionCommandLine({ ...options, pluginDirs: sandbox })).toBe(
-    `claude run --plugin-dir "${SANDBOX_DECK_PLUGIN_DIR}" --mcp-config "/m.json" --append-system-prompt-file "/p.md" --settings 'deck.json' --resume "id-old" --fork-session --session-id "id-new" --effort "high"`
+    `claude run --plugin-dir "${SANDBOX_DECK_PLUGIN_DIR}" --mcp-config "/m.json" --append-system-prompt-file "/p.md" --resume "id-old" --fork-session --session-id "id-new" --effort "high" --settings 'deck.json'`
   );
   expect(buildSessionCommandLine({ ...options, pluginDirs: undefined })).toBe(
-    `claude run --mcp-config "/m.json" --append-system-prompt-file "/p.md" --settings 'deck.json' --resume "id-old" --fork-session --session-id "id-new" --effort "high"`
+    `claude run --mcp-config "/m.json" --append-system-prompt-file "/p.md" --resume "id-old" --fork-session --session-id "id-new" --effort "high" --settings 'deck.json'`
   );
 });
 

@@ -12,6 +12,7 @@ import { writeSessionSkills } from "../desktop/src/main/session-skills.ts";
 import { ATTENTION_CONFIRMATION_DELAY_MS } from "../desktop/src/main/attention.ts";
 import { fromWorkspaceSessions, toWorkspaceSessions } from "../desktop/src/main/workspace-session-map.ts";
 import { runAsRemoteCall } from "../desktop/src/main/remote-call.ts";
+import { encodeProjectDir } from "../desktop/src/main/session-transcript.ts";
 
 const SHARED = join(import.meta.dir, "..", "desktop", "src", "shared");
 for (const name of ["session-status", "palette", "role", "reorder", "workflow", "announce", "types"]) {
@@ -108,6 +109,9 @@ function setup(
     pluginDirs?: (hasDeckLeadTools: boolean, sandboxed: boolean) => readonly string[];
     mintTeamLeadBridge?: () => { mcpConfig: string; callerId: string } | null;
     runAnchorId?: string;
+    platform?: NodeJS.Platform;
+    shell?: string;
+    interactiveShell?: boolean;
   } = {}
 ) {
   const home = mkdtempSync(join(tmpdir(), "kory-status-wiring-"));
@@ -116,8 +120,8 @@ function setup(
   mkdirSync(cwd, { recursive: true });
   const config = {
     projectDir: cwd,
-    shell: "/bin/sh",
-    interactiveShell: false,
+    shell: opts.shell ?? "/bin/sh",
+    interactiveShell: opts.interactiveShell ?? false,
     ...(opts.liveStatusLine === undefined ? {} : { liveStatusLine: opts.liveStatusLine }),
   } as never;
   const svc = new SessionService(
@@ -129,7 +133,7 @@ function setup(
     opts.mintTeamLeadBridge,
     undefined,
     undefined,
-    undefined,
+    opts.platform,
     opts.runAnchorId
   );
   services.push(svc);
@@ -415,18 +419,174 @@ test("a non-Claude tile accepts a settings-looking arg", () => {
 test.each([
   ["settings flag", "--settings attacker.json"],
   ["quotes inside settings flag", '--set""tings attacker.json'],
-  ["backslash inside settings flag", "--set\\tings attacker.json"],
+  ["quote concatenation spelling the settings flag", "--'set'tings attacker.json"],
   ["settings assignment", "--settings=attacker.json"],
-  ["dollar substitution", "$(echo --settings) attacker.json"],
-  ["backtick substitution", "`echo --settings` attacker.json"]
+  ["option separator spelled by concatenation", "--agent x '-'-"]
 ])("a Claude tile rejects %s in free args", (_name, args) => {
   const errors: string[] = [];
   onDeckError((_scope, text) => errors.push(text));
   try {
     const { svc } = setup();
-    svc.create({ args });
+    expect(() => svc.create({ args })).not.toThrow();
     expect(spawned).toHaveLength(0);
     expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatch(/^Claude launch contains a (settings flag that is managed by the Deck|bare option separator); tile not launched$/);
+  } finally {
+    onDeckError(() => {});
+  }
+});
+
+test.each([
+  ["a backslash inside the settings flag", "--set\\tings attacker.json"],
+  ["a dollar substitution", "$(echo --settings) attacker.json"],
+  ["a backtick substitution", "`echo --settings` attacker.json"],
+  ["the quoted option separator probe", "$'--'"],
+  ["a brace expansion probe", "{-,-}{-,-}"]
+])("a Claude tile launches with %s in free args, as literal values", (_name, args) => {
+  const { svc } = setup({ platform: "linux" });
+  svc.create({ args });
+  expect(spawned).toHaveLength(1);
+});
+
+test("a host Claude tile on win32 refuses a double quote in free args before any spawn, without throwing", () => {
+  const errors: string[] = [];
+  onDeckError((_scope, text) => errors.push(text));
+  try {
+    const { svc } = setup({ platform: "win32" });
+    expect(() => svc.create({ args: "--append-system-prompt 'say \"hi\"'" })).not.toThrow();
+    expect(spawned).toHaveLength(0);
+    expect(errors).toEqual(["Claude launch contains a double quote, which PowerShell does not pass to the program intact; tile not launched"]);
+  } finally {
+    onDeckError(() => {});
+  }
+});
+
+test("a host Claude tile on linux passes the same double quote through, single-quoted", () => {
+  const { svc } = setup({ platform: "linux" });
+  svc.create({ args: "--append-system-prompt 'say \"hi\"'" });
+  expect(spawned).toHaveLength(1);
+  expect(lastLine()).toContain("--append-system-prompt 'say \"hi\"'");
+});
+
+const TYPOGRAPHIC_APOSTROPHE = String.fromCharCode(0x2019);
+
+test.each([
+  ["linux", `'l${TYPOGRAPHIC_APOSTROPHE}item'`],
+  ["darwin", `'l${TYPOGRAPHIC_APOSTROPHE}item'`],
+  ["win32", `'l${TYPOGRAPHIC_APOSTROPHE}${TYPOGRAPHIC_APOSTROPHE}item'`]
+] as const)("a fresh host tile on %s gets its free args rendered for that platform's shell, whatever runs the test", (platform, token) => {
+  const { svc } = setup({ platform });
+  svc.create({ args: `--append-system-prompt "l${TYPOGRAPHIC_APOSTROPHE}item"` });
+  expect(spawned).toHaveLength(1);
+  expect(lastLine()).toContain(`--append-system-prompt ${token}`);
+});
+
+test.each([
+  ["linux", "it'\\''s.json'"],
+  ["win32", "it''s.json'"]
+] as const)("a resumed host tile on %s quotes its settings path for that platform's shell, whatever runs the test", async (platform, tail) => {
+  const { svc, home } = setup({ platform });
+  svc.setTileSettingsFileProvider((settings) => {
+    const file = join(home, "it's.json");
+    writeFileSync(file, settings, "utf-8");
+    return file;
+  });
+  const tile = svc.create({});
+  expect(lastLine(), "control: the first launch is fresh").not.toContain("--resume");
+  const [runtime] = svc.list();
+  const projects = join(home, ".claude", "projects", encodeProjectDir(runtime!.cwd));
+  mkdirSync(projects, { recursive: true });
+  writeFileSync(join(projects, `${runtime!.sessionId}.jsonl`), "{}\n", "utf-8");
+  spawned.at(-1)!.exit(1);
+  await svc.restart(tile.id);
+  expect(lastLine(), "the path under test is the resume").toContain("--resume");
+  expect(lastLine()).toContain(tail);
+  expect(lastLine().trimEnd().endsWith(tail), "the Deck settings come last on a resume").toBe(true);
+});
+
+test("a sandboxed tile on a win32 host is composed for the container's bash, so a double quote is not refused", () => {
+  const sbx = mkdtempSync(join(tmpdir(), "kory-sbx-peers-"));
+  tmpDirs.push(sbx);
+  const { svc } = setup({ sandboxPeersDir: sbx, platform: "win32" });
+  const commands: string[] = [];
+  svc.setSandboxProvider(() => ({
+    engine: "docker",
+    containerId: "sandbox",
+    wrap: (_tileId: string, _sessionId: string, command: string) => {
+      commands.push(command);
+      return command;
+    },
+    cleanup: () => Promise.resolve()
+  }) as never);
+  svc.create({ args: "--append-system-prompt 'say \"hi\"'" });
+  expect(commands).toHaveLength(1);
+  expect(commands[0]).toContain("--append-system-prompt 'say \"hi\"'");
+});
+
+const BRACE_BASE = "claude {-,-}{-,-}";
+const BASE_NOT_PLAIN_ERROR =
+  "Claude launch contains a base command that is not plain words (variable, operator, brace, bracket or substitution) and no shell is set to read it; tile not launched";
+
+test.each([
+  ["linux", BRACE_BASE],
+  ["win32", "claude ([string][char]45 + [char]45)"]
+] as const)("a host Claude tile on %s whose base command is shell syntax is refused when no shell is set, without throwing", (platform, command) => {
+  const errors: string[] = [];
+  onDeckError((_scope, text) => errors.push(text));
+  try {
+    const { svc } = setup({ platform, shell: "" });
+    expect(() => svc.create({ command })).not.toThrow();
+    expect(spawned).toHaveLength(0);
+    expect(errors).toEqual([BASE_NOT_PLAIN_ERROR]);
+  } finally {
+    onDeckError(() => {});
+  }
+});
+
+test.each([
+  ["an explicit shell", { shell: "/bin/sh" }],
+  ["the interactive mode", { shell: "", interactiveShell: true }]
+])("a host Claude tile keeps a shell-syntax base command under %s", (_name, shellOptions) => {
+  const { svc } = setup({ platform: "linux", ...shellOptions });
+  svc.create({ command: BRACE_BASE });
+  expect(spawned).toHaveLength(1);
+});
+
+test("a resumed host Claude tile keeps a shell-syntax base command under an explicit shell", async () => {
+  const { svc, home } = setup({ platform: "linux", shell: "/bin/sh" });
+  const tile = svc.create({ command: BRACE_BASE });
+  const [runtime] = svc.list();
+  const projects = join(home, ".claude", "projects", encodeProjectDir(runtime!.cwd));
+  mkdirSync(projects, { recursive: true });
+  writeFileSync(join(projects, `${runtime!.sessionId}.jsonl`), "{}\n", "utf-8");
+  spawned.at(-1)!.exit(1);
+  await svc.restart(tile.id);
+  expect(lastLine(), "the path under test is the resume").toContain("--resume");
+  expect(lastLine()).toContain(BRACE_BASE);
+});
+
+test("a sandboxed tile never lets the container shell read a shell-syntax base command, even with a shell set", () => {
+  const errors: string[] = [];
+  onDeckError((_scope, text) => errors.push(text));
+  try {
+    const sbx = mkdtempSync(join(tmpdir(), "kory-sbx-peers-"));
+    tmpDirs.push(sbx);
+    const { svc } = setup({ sandboxPeersDir: sbx, platform: "linux", shell: "/bin/sh" });
+    const commands: string[] = [];
+    svc.setSandboxProvider(() => ({
+      engine: "docker",
+      containerId: "sandbox",
+      wrap: (_tileId: string, _sessionId: string, command: string) => {
+        commands.push(command);
+        return command;
+      },
+      cleanup: () => Promise.resolve()
+    }) as never);
+    expect(() => svc.create({ command: BRACE_BASE })).not.toThrow();
+    expect(commands).toHaveLength(0);
+    expect(errors).toEqual([BASE_NOT_PLAIN_ERROR]);
+    svc.create({ args: '--append-system-prompt "mention --plugin-dir"' });
+    expect(commands, "a value that only mentions the flag launches").toHaveLength(1);
   } finally {
     onDeckError(() => {});
   }

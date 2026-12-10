@@ -22,6 +22,7 @@ import type {
   ThalposStatus
 } from '@shared/types'
 import { PtyManager, validPtyDimensions } from './pty-manager'
+import type { ShellDialect } from './session-argv'
 import { hasEnabledMods, type LaunchAttemptRegistry, type LaunchModCopy, type LaunchModPlan } from './mod-launch-plan'
 import { saveSessions } from './store'
 import { fetchTilePeers, type BrokerEndpoint } from './broker-client'
@@ -2067,6 +2068,9 @@ export class SessionService extends EventEmitter {
       reportError('session', resolved.bridgeIssue)
     }
     const sandboxed = this.runsInSandbox(def)
+    // The sandbox runs the container's bash; a host line is read by the shell buildShellInvocation picks for the platform.
+    const dialect: ShellDialect = sandboxed || this.platform !== 'win32' ? 'posix' : 'powershell'
+    const shellOwnsBase = !sandboxed && (cfg.interactiveShell === true || Boolean(cfg.shell))
     const activeMods = hasEnabledMods(cfg.enabledMods)
     const refusal = modPlan && 'refused' in modPlan ? modPlan.refused : modPlan && modPlan.mode !== (sandboxed ? 'sandbox' : 'host') ? 'launch plan mode does not match tile' : activeMods && !modPlan ? 'active mods have no launch plan' : null
     if (refusal) {
@@ -2084,7 +2088,7 @@ export class SessionService extends EventEmitter {
         reportError('session', `mod "${diagnostic.plugin}" omitted: ${diagnostic.reason}`)
       }
     }
-    const argsIssue = isClaudeLaunch(base) ? claudeSettingsIssue(base, def.args, sandboxed) : undefined
+    const argsIssue = isClaudeLaunch(base) ? claudeSettingsIssue(base, def.args, sandboxed, dialect, shellOwnsBase) : undefined
     if (argsIssue) {
       reportError('session', `Claude launch ${argsIssue.replace(/^contain/, 'contains')}; tile not launched`)
       return
@@ -2155,6 +2159,9 @@ export class SessionService extends EventEmitter {
         disallowedTools: def.disallowedTools,
         appendSystemPromptFile: def.appendSystemPromptFile,
         settings,
+        dialect,
+        sandboxed,
+        shellOwnsBase,
         mode: 'resume'
       })
     } else {
@@ -2170,6 +2177,9 @@ export class SessionService extends EventEmitter {
         disallowedTools: def.disallowedTools,
         appendSystemPromptFile: def.appendSystemPromptFile,
         settings,
+        dialect,
+        sandboxed,
+        shellOwnsBase,
         mode: 'fresh'
       })
       // The prompt is recorded here rather than passed via argv, since Windows'

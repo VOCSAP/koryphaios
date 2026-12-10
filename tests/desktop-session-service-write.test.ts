@@ -758,9 +758,7 @@ test("SessionService rejects a sandbox plugin-dir before spawning a PTY (mutatio
 test.each([
   ["a bare flag", "--plugin-dir"],
   ["a single-quoted flag", "'--plugin-dir' /user-plugin"],
-  ["a backslash inside the flag", String.raw`--plugin\-dir /user-plugin`],
-  ["double quotes splitting the flag", '--plug"in-dir" /user-plugin'],
-  ["a caret inside the flag", "--plugin^-dir /user-plugin"]
+  ["double quotes splitting the flag", '--plug"in-dir" /user-plugin']
 ])("a sandboxed tile is not launched with a user plugin-dir spelled as %s, fresh or resumed, from its args or its base command", (_name, spelling) => {
   const home = mkdtempSync(join(tmpdir(), "kory-pty-sandbox-spelling-"));
   const cwd = join(home, "project");
@@ -792,6 +790,33 @@ test.each([
     service.restoreFrom([{ ...def }]);
     expect(sessionPtys.length - spawned, "control: the same resume without the flag does start a PTY").toBe(1);
     expect(sessionPtys.at(-1)?.args.join(" "), "control: that PTY is a real resume").toContain("--resume");
+  } finally {
+    service.closeAll();
+    for (const pty of sessionPtys.splice(0)) pty.exit();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  ["a backslash inside the flag", String.raw`--plugin\-dir /user-plugin`],
+  ["a caret inside the flag", "--plugin^-dir /user-plugin"]
+])("a sandboxed tile takes a plugin-dir spelled as %s as a literal value in its args and refuses it in its base command", (_name, spelling) => {
+  const home = mkdtempSync(join(tmpdir(), "kory-pty-sandbox-literal-"));
+  const cwd = join(home, "project");
+  const service = createSessionService(home, cwd);
+  service.setSandboxProvider(
+    () => ({ wrap: (_tileId: string, _sessionId: string, command: string) => command, cleanup: async () => {} }),
+    undefined,
+    () => "/sandbox/peers"
+  );
+
+  try {
+    const before = sessionPtys.length;
+    service.create({ command: `claude ${spelling}` });
+    expect(sessionPtys.length - before, "the base command is shell syntax the Deck does not read").toBe(0);
+    service.create({ args: spelling });
+    expect(sessionPtys.length - before, "the args are literal values, not the flag").toBe(1);
+    expect(sessionPtys.at(-1)?.args.join(" "), "the spelling reaches the container as one quoted literal").toContain(`'${spelling.split(" ")[0]}'`);
   } finally {
     service.closeAll();
     for (const pty of sessionPtys.splice(0)) pty.exit();

@@ -10,6 +10,17 @@ import { join, posix } from 'node:path'
 import { isToolNameList } from '../shared/tool-names'
 import { sanitizeFlagValue } from '../shared/flag-value'
 import { claudePluginOmissions } from './mods-working-copy'
+import {
+  dialectArgvIssue,
+  parseArgvText,
+  quoteArgvToken,
+  renderArgvForShell,
+  renderCommandForShell,
+  reservedArgvIssue,
+  type SessionCommand,
+  type ShellDialect
+} from './session-argv'
+import { isClaudeLaunch } from './session-kind'
 
 /**
  * Pulled out as a pure constant so index.ts's host resolution and
@@ -93,7 +104,45 @@ export interface SessionCommandInput {
   appendSystemPromptFile?: string
   /** Generated Claude settings value, emitted once on fresh and resume launches. */
   settings?: string
+  /**
+   * Shell that will read the line: a sandbox runs the container's bash whatever the host is.
+   * Absent => the host's own (PowerShell on win32, POSIX elsewhere).
+   */
+  dialect?: ShellDialect
+  /** The launch runs in a sandbox, where the Deck owns --plugin-dir. */
+  sandboxed?: boolean
+  /** An interactive profile or an explicit shell reads the base command, so it may hold shell syntax. */
+  shellOwnsBase?: boolean
   mode: SpawnMode
+}
+
+/**
+ * A flag the Deck composes itself, kept apart from its spelling so that one
+ * list yields both the shell line and the argv.
+ */
+interface DeckFlag {
+  name: string
+  /** Absent for a switch. */
+  value?: string
+  /** 'single': quoted for the destination dialect. Otherwise the value is double-quoted. */
+  quote?: 'single'
+}
+
+function defaultDialect(): ShellDialect {
+  return process.platform === 'win32' ? 'powershell' : 'posix'
+}
+
+function renderDeckFlags(flags: readonly DeckFlag[], dialect: ShellDialect): string {
+  return flags
+    .map((flag) => {
+      if (flag.value === undefined) return ` ${flag.name}`
+      return ` ${flag.name} ${flag.quote === 'single' ? quoteArgvToken(flag.value, dialect) : `"${flag.value}"`}`
+    })
+    .join('')
+}
+
+function deckFlagsArgv(flags: readonly DeckFlag[]): string[] {
+  return flags.flatMap((flag) => (flag.value === undefined ? [flag.name] : [flag.name, flag.value]))
 }
 
 /**
@@ -102,60 +151,93 @@ export interface SessionCommandInput {
  * menu, a template, a restored workspace, and a deck-control agent — rather
  * than one entry point at a time.
  */
-function effortFlag(effort?: string): string {
+function effortFlags(effort?: string): DeckFlag[] {
   const e = sanitizeFlagValue(effort ?? '')
-  return e ? ` --effort "${e}"` : ''
+  return e ? [{ name: '--effort', value: e }] : []
 }
 
-/** ` --mcp-config "<path>"` when set, otherwise empty. */
-function mcpConfigFlag(mcpConfig?: string): string {
+function mcpConfigFlags(mcpConfig?: string): DeckFlag[] {
   const p = mcpConfig?.trim()
-  return p ? ` --mcp-config "${p}"` : ''
+  return p ? [{ name: '--mcp-config', value: p }] : []
 }
 
-/** ` --strict-mcp-config` only for the exact boolean `true`, otherwise empty. */
-function strictMcpConfigFlag(strict?: boolean): string {
-  return strict === true ? ' --strict-mcp-config' : ''
+function strictMcpConfigFlags(strict?: boolean): DeckFlag[] {
+  return strict === true ? [{ name: '--strict-mcp-config' }] : []
 }
 
-/** ` --disallowedTools "<a,b>"` for a non-empty list; throws on a name outside the allow-list. */
-function disallowedToolsFlag(tools?: readonly string[]): string {
-  if (tools === undefined || tools.length === 0) return ''
+/** Throws on a name outside the allow-list. */
+function disallowedToolsFlags(tools?: readonly string[]): DeckFlag[] {
+  if (tools === undefined || tools.length === 0) return []
   if (!isToolNameList(tools)) throw new Error('disallowedTools holds a name outside the tool-name allow-list')
-  return ` --disallowedTools "${tools.join(',')}"`
+  return [{ name: '--disallowedTools', value: tools.join(',') }]
 }
 
-/** ` --append-system-prompt-file "<path>"` when set, otherwise empty. */
-function appendSystemPromptFlag(path?: string): string {
+function appendSystemPromptFlags(path?: string): DeckFlag[] {
   const p = path?.trim()
-  return p ? ` --append-system-prompt-file "${p}"` : ''
+  return p ? [{ name: '--append-system-prompt-file', value: p }] : []
 }
 
-export function claudeSettingsIssue(base: string, args: string | undefined, sandboxed = false): string | undefined {
-  const source = `${base} ${args ?? ''}`
-  if (source.includes('$(') || source.includes('`') || source.includes('${') || /\$[A-Za-z_]/.test(source)) {
-    return 'contain a shell substitution'
-  }
-  if (/(?:^|\s)--(?=\s|$)/.test(source)) return 'contain a bare option separator'
-  const normalized = source.replace(/["'\\^]/g, '')
-  if (sandboxed && normalized.includes('--plugin-dir')) return 'contain a plugin-dir flag that is managed by the Deck'
-  return normalized.includes('--settings') || normalized.includes('-settings')
-    ? 'contain a settings flag that is managed by the Deck'
-    : undefined
-}
-
-function settingsFlag(settings?: string): string {
+function settingsFlags(settings?: string): DeckFlag[] {
   const value = settings?.trim()
-  return value ? ` --settings ${quotePromptArg(value)}` : ''
+  return value ? [{ name: '--settings', value, quote: 'single' }] : []
 }
 
-/** ` --plugin-dir "<dir>"` for every non-empty embedded plugin directory. */
-function pluginFlags(pluginDirs?: readonly string[]): string {
+/** One `--plugin-dir` for every non-empty embedded plugin directory. */
+function pluginFlags(pluginDirs?: readonly string[]): DeckFlag[] {
   return (pluginDirs ?? [])
     .map((pluginDir) => pluginDir.trim())
     .filter(Boolean)
-    .map((pluginDir) => ` --plugin-dir "${pluginDir}"`)
-    .join('')
+    .map((pluginDir) => ({ name: '--plugin-dir', value: pluginDir }))
+}
+
+const SHELL_SYNTAX = /[|&;<>(){}[\]*?~#!%^,@\r\n]/
+
+const BASE_NOT_PLAIN =
+  'contain a base command that is not plain words (variable, operator, brace, bracket or substitution) and no shell is set to read it'
+
+/**
+ * The base as an argv, when it is plain words and quotes. Null when a shell
+ * reads more into it than the grammar does (expansion, operators, a leading
+ * variable assignment), so the line stays a shell command.
+ */
+function plainBaseArgv(base: string, dialect: ShellDialect): string[] | null {
+  if (/[$`]/.test(base)) return null
+  const outsideQuotes = base.replace(/"[^"]*"|'[^']*'/g, '')
+  if (SHELL_SYNTAX.test(outsideQuotes)) return null
+  if (dialect === 'posix' && outsideQuotes.includes('\\')) return null
+  const parsed = parseArgvText(base)
+  if (!parsed.ok || parsed.argv.length === 0) return null
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(parsed.argv[0]!)) return null
+  return parsed.argv
+}
+
+function shellBaseIssue(base: string): string | undefined {
+  if (base.includes('$(') || base.includes('`') || base.includes('${') || /\$[A-Za-z_]/.test(base)) {
+    return 'contain a shell substitution'
+  }
+  if (/(?:^|\s)--(?=\s|$)/.test(base)) return 'contain a bare option separator'
+  const normalized = base.replace(/["'\\^]/g, '')
+  return normalized.includes('--settings') ? 'contain a settings flag that is managed by the Deck' : undefined
+}
+
+export function claudeSettingsIssue(
+  base: string,
+  args: string | undefined,
+  sandboxed = false,
+  dialect: ShellDialect = 'posix',
+  shellOwnsBase = false
+): string | undefined {
+  const baseArgv = plainBaseArgv(base, dialect)
+  if (baseArgv === null && base.trim() !== '' && !shellOwnsBase) return BASE_NOT_PLAIN
+  const baseIssue = baseArgv
+    ? reservedArgvIssue(baseArgv, { sandboxed }) ?? (shellOwnsBase ? undefined : dialectArgvIssue(baseArgv, dialect))
+    : shellBaseIssue(base)
+  if (baseIssue) return baseIssue
+  const extra = args?.trim()
+  if (!extra) return undefined
+  const parsed = parseArgvText(extra)
+  if (!parsed.ok) return parsed.reason
+  return reservedArgvIssue(parsed.argv, { sandboxed }) ?? dialectArgvIssue(parsed.argv, dialect)
 }
 
 export function pluginDirsForTile(
@@ -270,17 +352,61 @@ export function createMissingDirTracker(): { check(exists: boolean): boolean } {
  * parses (shell-command.ts: POSIX `sh -l -c "<cmd>"`, win32 PowerShell
  * `-Command <cmd>`). Single quotes are the only quoting that is inert in both
  * flavours (no $/backtick expansion); the embedded-quote escape differs:
- * POSIX `'\''`, PowerShell doubles it (`''`). Newlines survive inside quotes.
+ * POSIX `'\''`, PowerShell doubles it (`''`) and also the typographic
+ * apostrophes it reads as a closing quote. Newlines survive inside quotes.
  */
 export function quotePromptArg(prompt: string, plat: NodeJS.Platform = process.platform): string {
-  if (plat === 'win32') return `'${prompt.replace(/'/g, "''")}'`
-  return `'${prompt.replace(/'/g, "'\\''")}'`
+  return quoteArgvToken(prompt, plat === 'win32' ? 'powershell' : 'posix')
 }
 
 export { sanitizeFlagValue }
 
-export function buildSessionCommandLine(input: SessionCommandInput): string {
+interface FreeArgs {
+  text: string
+  argv: string[]
+}
+
+const NO_FREE_ARGS: FreeArgs = { text: '', argv: [] }
+
+/**
+ * The free args of a claude launch, compiled by the closed grammar and
+ * rendered one token at a time; throws on a reserved token or one the dialect
+ * cannot pass intact. Any other launch keeps them as verbatim shell text.
+ */
+function freeArgs(base: string, args: string | undefined, dialect: ShellDialect, sandboxed: boolean): FreeArgs {
+  const extra = args?.trim()
+  if (!extra) return NO_FREE_ARGS
+  if (!isClaudeLaunch(base)) return { text: extra, argv: [] }
+  const parsed = parseArgvText(extra)
+  if (!parsed.ok) throw new Error(`args ${parsed.reason}`)
+  const issue = reservedArgvIssue(parsed.argv, { sandboxed }) ?? dialectArgvIssue(parsed.argv, dialect)
+  if (issue) throw new Error(`args ${issue}`)
+  return { text: renderArgvForShell(parsed.argv, dialect), argv: parsed.argv }
+}
+
+interface Launch {
+  base: string
+  dialect: ShellDialect
+  baseArgv: string[] | null
+  before: DeckFlag[]
+  free: FreeArgs
+  after: DeckFlag[]
+}
+
+function composeLaunch(input: SessionCommandInput): Launch {
   const base = input.baseCommand.trim()
+  const dialect = input.dialect ?? defaultDialect()
+  const claude = isClaudeLaunch(base)
+  const plain = claude ? plainBaseArgv(base, dialect) : null
+  if (claude && base !== '' && plain === null && input.shellOwnsBase !== true) throw new Error(`Claude launch ${BASE_NOT_PLAIN.replace(/^contain/, 'contains')}`)
+  const baseArgv = input.shellOwnsBase === true ? null : plain
+  const head = [
+    ...pluginFlags(input.pluginDirs),
+    ...mcpConfigFlags(input.mcpConfig),
+    ...strictMcpConfigFlags(input.strictMcpConfig),
+    ...disallowedToolsFlags(input.disallowedTools),
+    ...appendSystemPromptFlags(input.appendSystemPromptFile)
+  ]
 
   if (input.mode === 'resume' && input.prevSessionId) {
     // No args / --agent / --model: Claude auto-restores them on --fork-session.
@@ -288,15 +414,54 @@ export function buildSessionCommandLine(input: SessionCommandInput): string {
     // --settings are the exceptions (not auto-restored). --append-system-prompt-file
     // is restored from the transcript's prompt snapshot; re-passing it does not duplicate it.
     // Ids are quoted although UUID-shaped: prevSessionId can come from a file in a dir mounted into sandbox containers.
-    return `${base}${pluginFlags(input.pluginDirs)}${mcpConfigFlag(input.mcpConfig)}${strictMcpConfigFlag(input.strictMcpConfig)}${disallowedToolsFlag(input.disallowedTools)}${appendSystemPromptFlag(input.appendSystemPromptFile)}${settingsFlag(input.settings)} --resume "${input.prevSessionId}" --fork-session --session-id "${input.sessionId}"${effortFlag(input.effort)}`
+    return {
+      base,
+      dialect,
+      baseArgv,
+      before: [
+        ...head,
+        { name: '--resume', value: input.prevSessionId },
+        { name: '--fork-session' },
+        { name: '--session-id', value: input.sessionId },
+        ...effortFlags(input.effort),
+        ...settingsFlags(input.settings)
+      ],
+      free: NO_FREE_ARGS,
+      after: []
+    }
   }
 
-  let line = `${base}${pluginFlags(input.pluginDirs)}${mcpConfigFlag(input.mcpConfig)}${strictMcpConfigFlag(input.strictMcpConfig)}${disallowedToolsFlag(input.disallowedTools)}${appendSystemPromptFlag(input.appendSystemPromptFile)} --session-id "${input.sessionId}"`
-  const extra = input.args?.trim()
-  if (extra) line += ` ${extra}`
-  line += effortFlag(input.effort)
-  line += settingsFlag(input.settings)
-  return line
+  // Both launches end with the Deck settings: Claude keeps the last --settings it sees.
+  return {
+    base,
+    dialect,
+    baseArgv,
+    before: [...head, { name: '--session-id', value: input.sessionId }],
+    free: freeArgs(base, input.args, dialect, input.sandboxed === true),
+    after: [...effortFlags(input.effort), ...settingsFlags(input.settings)]
+  }
+}
+
+function renderLine({ base, dialect, baseArgv, before, free, after }: Launch): string {
+  const head = baseArgv ? renderCommandForShell(baseArgv, dialect) : base
+  return `${head}${renderDeckFlags(before, dialect)}${free.text ? ` ${free.text}` : ''}${renderDeckFlags(after, dialect)}`
+}
+
+export function buildSessionCommandLine(input: SessionCommandInput): string {
+  return renderLine(composeLaunch(input))
+}
+
+/**
+ * The same launch as an argv, when the base is a claude command made of plain
+ * words: the Deck flags and the compiled free args are values, never text a
+ * shell reads. Any other launch stays the shell line.
+ */
+export function buildSessionCommand(input: SessionCommandInput): SessionCommand {
+  const launch = composeLaunch(input)
+  const { baseArgv, before, free, after } = launch
+  if (baseArgv === null) return { kind: 'shell', line: renderLine(launch) }
+  const [program, ...baseArgs] = baseArgv
+  return { kind: 'argv', program: program!, args: [...baseArgs, ...deckFlagsArgv(before), ...free.argv, ...deckFlagsArgv(after)] }
 }
 
 /**
