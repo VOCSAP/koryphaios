@@ -41,6 +41,11 @@ extraResources:
 win:
   # A file, not a directory: a directory would be downscaled from its largest PNG.
   icon: build/icon.ico
+  extraResources:
+    - from: tile-launcher-dist
+      to: tile-launcher
+      filter:
+        - kory-tile-launcher.exe
   target:
     - nsis
     - zip

@@ -15,6 +15,7 @@
     "build:cli": "bun build cli/kory-rules.ts --target=node --outfile=deck-plugin/bin/kory-rules.mjs && bun build cli/session-handoff.ts --target=node --outfile=deck-lead-plugin/bin/kory-session-handoff.mjs",
     "build:mcp": "bun build mcp/deck-control-mcp.ts --target=node --outfile=deck-plugin/mcp/deck-control-mcp.mjs && bun build mcp/demo-browser-mcp.ts --target=node --outfile=deck-plugin/mcp/demo-browser-mcp.mjs && bun build ../server-deck.ts --target=node --outfile=deck-plugin/mcp/server-deck.mjs",
     "build:design": "bun build design-client/deck-design.ts --target=browser --outfile=deck-plugin/design/deck-design.js",
+    "build:launcher": "node scripts/build-tile-launcher.cjs",
     "dev": "npm run build:hook && npm run build:cli && npm run build:mcp && npm run build:design && electron-vite dev",
     "start": "electron-vite preview",
     "build": "npm run build:hook && npm run build:cli && npm run build:mcp && npm run build:design && electron-vite build && node scripts/write-build-info.js",
@@ -23,8 +24,8 @@
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "rebuild": "electron-rebuild -f -w node-pty",
     "postinstall": "node scripts/rebuild-native.js",
-    "package": "npm run build && electron-builder",
-    "package:win": "npm run build && electron-builder --win",
+    "package": "npm run build && npm run build:launcher && electron-builder",
+    "package:win": "npm run build && npm run build:launcher && electron-builder --win",
     "package:mac": "npm run build && electron-builder --mac",
     "package:linux": "npm run build && electron-builder --linux"
   },

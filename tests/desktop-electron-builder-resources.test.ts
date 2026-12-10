@@ -96,6 +96,49 @@ function parseExtraResourcesEntries(yamlText: string): ExtraResourceEntry[] {
   return entries;
 }
 
+function winSection(yamlText: string): string {
+  const lines = yamlText.split(/\r?\n/);
+  const startIdx = lines.findIndex((line) => /^win:\s*$/.test(line));
+  if (startIdx === -1) return "";
+  const body: string[] = [];
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (/^\S/.test(line)) break;
+    body.push(line.replace(/^ {2}/, ""));
+  }
+  return body.join("\n");
+}
+
+function parseWinExtraResourcesEntries(yamlText: string): ExtraResourceEntry[] {
+  return parseExtraResourcesEntries(winSection(yamlText));
+}
+
+// A job body: every line between `  <job>:` and the next job or top-level key.
+function workflowJob(workflowText: string, job: string): string {
+  const lines = workflowText.split(/\r?\n/);
+  const startIdx = lines.findIndex((line) => line === `  ${job}:`);
+  if (startIdx === -1) return "";
+  const body: string[] = [];
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (/^ {0,2}\S/.test(line)) break;
+    body.push(line);
+  }
+  return body.join("\n");
+}
+
+// Steps sit at six spaces of indent and their keys at eight; nested maps (`with:`) are skipped.
+function workflowSteps(jobText: string): Record<string, string>[] {
+  const steps: Record<string, string>[] = [];
+  for (const line of jobText.split("\n")) {
+    const item = line.match(/^ {6}- ([\w-]+):\s*(.*)$/);
+    const field = line.match(/^ {8}([\w-]+):\s*(.*)$/);
+    if (item) steps.push({ [item[1]!]: item[2]! });
+    else if (field && steps.length > 0) steps[steps.length - 1]![field[1]!] = field[2]!;
+  }
+  return steps;
+}
+
 function checkSourceEntries(desktopDir: string, entries: ExtraResourceEntry[]): ResourceCheck {
   const result: ResourceCheck = { missing: [], empty: [], absent: [], unexpected: [] };
   for (const entry of entries) checkDir(join(desktopDir, entry.from), entry.from, entry.to, result);
@@ -127,10 +170,16 @@ test("the desk backchannel hook is built before deck-plugin is packaged", () => 
     expect(buildIndex).toBeGreaterThanOrEqual(0);
     expect(builderIndex).toBeGreaterThan(buildIndex);
   }
+  for (const packageScript of ["package", "package:win"] as const) {
+    const steps = pkg.scripts![packageScript]!.split("&&").map((step) => step.trim());
+    expect(steps.indexOf("npm run build:launcher")).toBeGreaterThan(steps.indexOf("npm run build"));
+    expect(steps.findIndex((step) => step.startsWith("electron-builder"))).toBeGreaterThan(steps.indexOf("npm run build:launcher"));
+  }
 });
 
 test("electron-builder.yml declares at least the known extraResources entries", () => {
-  const targets = parseExtraResourcesTargets(readFileSync(YML_PATH, "utf-8"));
+  const yaml = readFileSync(YML_PATH, "utf-8");
+  const targets = parseExtraResourcesTargets(yaml);
   expect(targets).toEqual(
     expect.arrayContaining([
       "locales",
@@ -141,6 +190,52 @@ test("electron-builder.yml declares at least the known extraResources entries", 
       AVATAR_TRAY_ICON_DIRNAME,
       MODS_DIRNAME
     ])
+  );
+  expect(parseWinExtraResourcesEntries(yaml)).toContainEqual({ from: "tile-launcher-dist", to: "tile-launcher" });
+});
+
+test("the Windows tile-launcher resource admits only the launcher executable", () => {
+  const winYaml = winSection(readFileSync(YML_PATH, "utf-8"));
+  expect(parseExtraResourcesFilter(winYaml, "tile-launcher")).toEqual(["kory-tile-launcher.exe"]);
+});
+
+test("the Windows release builds and checks the tile launcher between the app build and packaging", () => {
+  const release = readFileSync(join(import.meta.dir, "..", ".github", "workflows", "desktop-release.yml"), "utf-8");
+  expect(release).toMatch(/^ +os: \[[^\]]*\bwindows-latest\b/m);
+  const steps = workflowSteps(workflowJob(release, "release"));
+  const at = (name: string) => steps.findIndex((step) => step.name === name);
+  const build = at("Build (electron-vite)");
+  const launcher = at("Build tile launcher");
+  const check = at("Check tile launcher is staged");
+  const packaging = at("Package installers + zip");
+  expect(build).toBeGreaterThanOrEqual(0);
+  expect(launcher).toBeGreaterThan(build);
+  expect(check).toBeGreaterThan(launcher);
+  expect(packaging).toBe(check + 1);
+  expect(steps[launcher]).toMatchObject({ if: "matrix.os == 'windows-latest'", "working-directory": "desktop", run: "npm run build:launcher" });
+  expect(steps[check]).toMatchObject({ if: "matrix.os == 'windows-latest'", "working-directory": "desktop", shell: "bash" });
+  expect(steps[check]!.run).toStartWith("test -f tile-launcher-dist/kory-tile-launcher.exe || {");
+  expect(steps[check]!.run).toContain("exit 1");
+  const scratchDir = mkdtempSync(join(tmpdir(), "kory-release-check-"));
+  try {
+    const runCheck = () =>
+      Bun.spawnSync(["bash", "-c", steps[check]?.run ?? ""], { cwd: scratchDir, stdout: "pipe", stderr: "pipe" }).exitCode;
+    expect(runCheck(), "the staging check passes without the launcher").not.toBe(0);
+    mkdirSync(join(scratchDir, "tile-launcher-dist"));
+    writeFileSync(join(scratchDir, "tile-launcher-dist", "kory-tile-launcher.exe"), "launcher");
+    expect(runCheck(), "the staging check fails with the launcher staged").toBe(0);
+  } finally {
+    rmSync(scratchDir, { recursive: true, force: true });
+  }
+});
+
+test("CI runs the tile launcher crate tests on Windows against the locked dependencies", () => {
+  const job = workflowJob(readFileSync(join(import.meta.dir, "..", ".github", "workflows", "desktop-build.yml"), "utf-8"), "tile-launcher");
+  expect(job).toMatch(/^ {4}runs-on: windows-latest$/m);
+  expect(job).toMatch(/^ {4}permissions:\n {6}contents: read$/m);
+  expect(job).not.toMatch(/^ {4}if:/m);
+  expect(workflowSteps(job)).toContainEqual(
+    expect.objectContaining({ "working-directory": "desktop/tile-launcher", run: "cargo test --locked" })
   );
 });
 

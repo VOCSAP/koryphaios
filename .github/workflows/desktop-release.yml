@@ -52,6 +52,18 @@ jobs:
         working-directory: desktop
         run: npm run build
 
+      - name: Build tile launcher
+        if: matrix.os == 'windows-latest'
+        working-directory: desktop
+        run: npm run build:launcher
+
+      # electron-builder only warns when an extraResources source is missing.
+      - name: Check tile launcher is staged
+        if: matrix.os == 'windows-latest'
+        working-directory: desktop
+        shell: bash
+        run: test -f tile-launcher-dist/kory-tile-launcher.exe || { echo "::error::tile-launcher-dist/kory-tile-launcher.exe is missing"; exit 1; }
+
       # Host-OS targets only (electron-builder defaults to the runner's platform).
       - name: Package installers + zip
         working-directory: desktop

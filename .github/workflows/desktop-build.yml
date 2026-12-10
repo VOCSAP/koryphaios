@@ -246,3 +246,14 @@ jobs:
         shell: bash
         timeout-minutes: 25
         run: bun scripts/partition-integration-tests.ts
+
+  tile-launcher:
+    name: tile launcher (windows)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test tile launcher
+        working-directory: desktop/tile-launcher
+        run: cargo test --locked
