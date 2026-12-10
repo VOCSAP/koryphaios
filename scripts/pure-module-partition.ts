@@ -58,6 +58,8 @@ export const EXEMPTIONS: Exemptions = {
       `${NATIVE_DEPS_REASON_MARKER} (spawns desktop/node_modules/electron for its end-to-end TLS WebSocket regression); run by the '${INTEGRATION_STEP_NAME}' step in desktop-build.yml, not the pure-module matrix`,
     "desktop-xterm-screen-electron.test.ts":
       `${NATIVE_DEPS_REASON_MARKER} (spawns desktop/node_modules/electron to verify the xterm CommonJS bridge); run by the '${INTEGRATION_STEP_NAME}' step in desktop-build.yml, not the pure-module matrix`,
+    "desktop-terminal-tile-touch-electron.test.ts":
+      `${NATIVE_DEPS_REASON_MARKER} (spawns desktop/node_modules/electron to drive touch gestures on the real TerminalTile over CDP); run by the '${INTEGRATION_STEP_NAME}' step in desktop-build.yml, not the pure-module matrix`,
     "desktop-settings-view-dom.test.ts":
       `${NATIVE_DEPS_REASON_MARKER} (imports the renderer SettingsView, whose NotificationChannels needs qrcode-generator from desktop/node_modules); run by the '${INTEGRATION_STEP_NAME}' step in desktop-build.yml, not the pure-module matrix`,
     "desktop-approval-window-electron.test.ts":

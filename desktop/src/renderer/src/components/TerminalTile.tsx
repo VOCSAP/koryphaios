@@ -36,6 +36,7 @@ export function TerminalTile({
   const selectedId = useDeck((s) => s.selectedId)
   const setMaximized = useDeck((s) => s.setMaximized)
   const setSelected = useDeck((s) => s.setSelected)
+  const mobile = useDeck((s) => s.mobile)
   const restartSession = useDeck((s) => s.restartSession)
   const clearAttention = useDeck((s) => s.clearAttention)
   const removeSession = useDeck((s) => s.removeSession)
@@ -61,12 +62,8 @@ export function TerminalTile({
     if (!term || !fit || !host) return
     // Skip while collapsed/hidden -- fitting a 0-sized element corrupts dims.
     if (host.clientWidth < 4 || host.clientHeight < 4) return
-    try {
-      fit.fit()
-      window.api.ptyResize(id, term.cols, term.rows)
-    } catch {
-      /* terminal mid-teardown */
-    }
+    fit.fit()
+    window.api.ptyResize(id, term.cols, term.rows)
   }
 
   useEffect(() => {
@@ -163,6 +160,18 @@ export function TerminalTile({
     return () => ro.disconnect()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // Mobile shell: the browser scrolls .xterm-viewport natively, with inertia.
+  // xterm's own touchmove on .xterm scrolls it by hand and cancels that native
+  // pan, so it is stopped at the host in the capture phase. touchstart is let
+  // through: the agents pager reads it for its swipe.
+  useEffect(() => {
+    const host = hostRef.current
+    if (!mobile || !host) return
+    const stop = (e: TouchEvent): void => e.stopPropagation()
+    host.addEventListener('touchmove', stop, { capture: true, passive: true })
+    return () => host.removeEventListener('touchmove', stop, { capture: true })
+  }, [mobile])
 
   // When a tile becomes visible again, it needs a fresh fit.
   useEffect(() => {

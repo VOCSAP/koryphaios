@@ -9440,6 +9440,16 @@ body:has(.rm-modal) .rm-conflict-modal {
 .mpager-tile .tile {
   height: 100%;
 }
+/* Native touch scroll of the terminal: the finger must land on the viewport
+   (xterm paints .xterm-screen over it as a sibling), and a fling that hits the
+   end must not chain to the page. Costs the tap on a terminal link. */
+.app-mobile .tile-body .xterm-screen {
+  pointer-events: none;
+}
+.app-mobile .tile-body .xterm-viewport {
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
+}
 
 /* ----- Terminal key bar ----- */
 .keybar {
