@@ -169,6 +169,7 @@ const ACCEPTED_UNMAPPED: Record<string, string> = {
   png: "binary asset, never highlighted",
   ogg: "binary audio asset, never highlighted",
   txt: "plain text, no grammar to apply (also the extension of non-source fixtures that source scanners must skip)",
+  lock: "lockfiles of different formats share it (bun.lock is JSONC, Cargo.lock is TOML and resolves by its exact name), so the extension names no grammar",
 };
 /**
  * The DOMAIN the scan must still cover, not its sensitivity. Raising

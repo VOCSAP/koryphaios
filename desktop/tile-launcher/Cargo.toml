@@ -1,0 +1,37 @@
+[package]
+name = "kory-tile-launcher"
+version = "0.1.0"
+edition = "2021"
+description = "Windows root process of a Koryphaios tile: starts the tile's program inside a kill-on-close Job Object"
+publish = false
+
+[lib]
+name = "kory_tile_launcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kory-tile-launcher"
+path = "src/main.rs"
+
+# Test double launched by the integration tests. Not shipped.
+[[bin]]
+name = "fake-child"
+path = "src/bin/fake_child.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

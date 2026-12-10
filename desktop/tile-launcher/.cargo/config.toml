@@ -1,0 +1,4 @@
+# Without the redistributable VC++ runtime installed, a dynamically linked
+# launcher fails in the loader before main, so no refusal message is printed.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
