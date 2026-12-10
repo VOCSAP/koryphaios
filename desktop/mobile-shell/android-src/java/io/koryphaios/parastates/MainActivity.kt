@@ -1,17 +1,13 @@
 package io.koryphaios.parastates
 
-// The activity (PLAN MB6 native TODOs).
-//
-// Copy to android/app/src/main/java/io/koryphaios/parastates/ after `cap add android`.
-//
 // Two protections, both about what is on screen rather than on the wire:
 //
-//  - FLAG_SECURE. Companion mode shows a TERMINAL. Paths, branch names and
-//    occasionally a secret end up in the recent-apps thumbnail, which Android
-//    persists to disk, and in any screenshot. The flag blocks both.
-//  - A biometric gate on launch and on resume. Same reasoning as a messaging
-//    app: the phone is unlocked and handed around far more often than a laptop,
-//    and this one can approve `rm -rf` on a work machine.
+//  - The recents thumbnail is hidden: Android persists it to disk and a
+//    terminal would leave paths and secrets there. setRecentsScreenshotEnabled(false)
+//    from API 33 keeps screenshots allowed; below it only FLAG_SECURE hides the
+//    thumbnail, and it blocks screenshots too.
+//  - A biometric gate on launch and on resume: the phone circulates unlocked
+//    and can approve a destructive command on the workstation.
 
 import android.os.Build
 import android.os.Bundle
@@ -37,7 +33,11 @@ class MainActivity : BridgeActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         registerPlugin(ParastatesShellPlugin::class.java)
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            setRecentsScreenshotEnabled(false)
+        } else {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
         // A cold start reaches onResume without passing through onPause.
         armGate()
     }

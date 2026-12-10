@@ -106,7 +106,7 @@ a delivered one.
 | Foreground service (`connectedDevice`) | Doze suspends network access and ignores wakelocks. `dataSync` is capped at 6 h/24 h since Android 15 — it would die overnight, silently |
 | Notification actions | the app is not running when the request arrives |
 | Certificate pinning | the WebView's only hook is `onReceivedSslError`, and its default is to cancel |
-| `FLAG_SECURE` + biometric gate | a terminal leaks paths and sometimes secrets into the recent-apps thumbnail |
+| Hidden recent-apps thumbnail (`FLAG_SECURE` below API 33) + biometric gate | a terminal leaks paths and sometimes secrets into the recent-apps thumbnail |
 | Battery-optimisation exemption | OEM skins kill beyond AOSP rules (dontkillmyapp.com) |
 | QR scanning | camera access |
 

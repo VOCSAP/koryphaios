@@ -632,8 +632,9 @@ Validation Android (aucun test possible ici — pas de SDK) :
 - [ ] Même essai sur un OEM agressif (Xiaomi/Samsung), exemption d'optimisation
       batterie accordée puis refusée.
 - [ ] Redémarrage du téléphone : le service repart, l'appairage survit.
-- [ ] `FLAG_SECURE` : la vignette des applis récentes est bien noire, la
-      capture d'écran refusée.
+- [ ] Vignette et capture : sous Android 13 et plus, la vignette des applis
+      récentes est masquée ET une capture d'écran réussit ; sous l'API 33
+      (API 29 à 32, `FLAG_SECURE`), vignette noire et capture refusée.
 - [ ] Verrou biométrique au retour d'arrière-plan ; refus ⇒ l'app se ferme.
 - [ ] **Pinning** : ouvrir un Deck appairé passe sans avertissement ; le même
       Deck après effacement de son état applicatif (nouveau certificat) doit

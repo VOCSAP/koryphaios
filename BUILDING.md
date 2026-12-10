@@ -227,7 +227,8 @@ apply plugin: 'org.jetbrains.kotlin.android'
 `cap add android` also generates its own `MainActivity.java` in the same
 package as the `MainActivity.kt` you copy in. Two classes, one name: Kotlin
 fails with `Redeclaration`. Delete the generated `.java`, as the `rm` above
-does — the `.kt` is the real one, with the biometric gate and `FLAG_SECURE`.
+does — the `.kt` is the real one, with the biometric gate and the hidden
+recent-apps thumbnail (`FLAG_SECURE` below API 33 only).
 
 **2. `minSdkVersion = 29`,** raised from the 24 Capacitor 8 defaults to, in
 `android/variables.gradle`. `@capacitor/barcode-scanner` 3.1.0 pulls

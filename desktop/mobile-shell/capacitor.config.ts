@@ -23,8 +23,8 @@ const config: CapacitorConfig = {
     androidScheme: 'https'
   },
   android: {
-    // A terminal shows paths/secrets: block screenshots + recent-apps preview.
-    // (FLAG_SECURE is also set natively in MainActivity as defense in depth.)
+    // A terminal shows paths/secrets: MainActivity hides the recent-apps
+    // thumbnail natively; screenshots are allowed from API 33.
     allowMixedContent: false
   }
 }

@@ -30,7 +30,7 @@ here are copied into it and the manifest blocks merged.
 
 | File | Covers |
 |---|---|
-| `java/io/koryphaios/parastates/MainActivity.kt` | `FLAG_SECURE`, biometric gate on launch and on resume |
+| `java/io/koryphaios/parastates/MainActivity.kt` | hidden recent-apps thumbnail (`FLAG_SECURE` below API 33), biometric gate on launch and on resume |
 | `java/io/koryphaios/parastates/ApprovalTapActivity.kt` | the non-exported activity a notification tap lands on; hands the approval id to `MainActivity` |
 | `java/io/koryphaios/parastates/ParastatesShellPlugin.kt` | the `ParastatesShell` bridge `platform.ts` calls |
 | `java/io/koryphaios/parastates/ApprovalService.kt` | the foreground service that keeps listening in Doze |

@@ -28,6 +28,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.http.SslError
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -58,8 +59,13 @@ class CompanionWebView : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // A terminal is on the other side of this: no thumbnail, no screenshot.
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        // A terminal is on the other side of this: no recents thumbnail. Below
+        // API 33 only FLAG_SECURE hides it, at the price of blocking screenshots.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            setRecentsScreenshotEnabled(false)
+        } else {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
 
         val url = intent.getStringExtra("url") ?: return finish()
         var expected = intent.getStringExtra("fingerprint").orEmpty()
