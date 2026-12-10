@@ -2067,7 +2067,8 @@ textarea::-webkit-resizer {
 .field textarea,
 .rm-tag-search-input,
 .notif-link-row input,
-.aq-other-input {
+.aq-other-input,
+.companion-compare-input {
   font: inherit;
   background: var(--bg);
   color: var(--fg);
@@ -9151,19 +9152,12 @@ body:has(.rm-modal) .rm-conflict-modal {
   height: 100%;
   display: block;
 }
-.companion-url {
-  font-size: 11px;
-  color: var(--fg-dim);
-  word-break: break-all;
-  text-align: center;
-}
 .companion-error {
   color: #ff6b6b;
   font-size: 13px;
   text-align: center;
 }
 
-/* ----- Companion paired-device list (Lot 2: list + revoke) ----- */
 .companion-devices {
   width: 100%;
   margin-top: 12px;
@@ -9207,6 +9201,99 @@ body:has(.rm-modal) .rm-conflict-modal {
 }
 .companion-devices .link-btn:hover {
   text-decoration: underline;
+}
+
+/* ----- Companion pending candidates: the local key confirmation ----- */
+.companion-candidates {
+  width: 100%;
+}
+.companion-candidates h3 {
+  font-size: 13px;
+  margin: 0 0 6px;
+}
+.companion-candidate-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.companion-candidate {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  background: var(--bg-3);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.companion-candidate.is-expired {
+  opacity: 0.6;
+}
+.companion-candidate-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.companion-candidate-expiry {
+  color: var(--fg-dim);
+  font-variant-numeric: tabular-nums;
+}
+/* 16 groups of 4 in a 4x4 grid: the same layout the phone shows, so the
+   operator finds group N by position rather than by counting a 64-char run. */
+.companion-fp {
+  display: grid;
+  grid-template-columns: repeat(4, auto);
+  justify-content: space-between;
+  gap: 4px 10px;
+  font-family: var(--mono);
+  font-size: 13px;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  user-select: text;
+}
+.companion-fp-group {
+  padding: 1px 4px;
+  border-radius: 4px;
+  color: var(--fg-dim);
+}
+.companion-fp-group.is-target {
+  color: var(--fg);
+  font-weight: 600;
+  outline: 1px solid var(--accent);
+}
+.companion-compare {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+.companion-compare-hint {
+  line-height: 1.4;
+}
+.companion-compare-input {
+  font-family: var(--mono);
+  letter-spacing: 0.1em;
+}
+.companion-compare-input:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+.companion-compare-input:disabled {
+  opacity: 0.4;
+}
+.companion-candidate-refusal {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger);
+}
+.companion-candidate-actions {
+  margin: 0;
 }
 
 /* ----- Remote link overlay (reconnecting / host gone) ----- */

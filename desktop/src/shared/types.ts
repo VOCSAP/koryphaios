@@ -2632,22 +2632,22 @@ export interface SessionQuotaEvent {
 }
 
 /** The typed surface exposed on `window.api` by the preload script. */
-/** Companion LAN bridge status (PLAN MB1/MB2), main ⇄ renderer. */
+/** Companion LAN bridge status, main to renderer. */
 export interface CompanionInfo {
   running: boolean
-  /** https URL of the served UI (no token — the QR appends `#t=`). */
+  /** https origin of the served UI; carries no secret. */
   url: string | null
   /** Name of the network interface the server is bound to; null when stopped. */
   lanInterface: string | null
-  /** Pairing token to embed in the QR; null once consumed or stopped. */
+  /** Pairing token while armed; null once consumed or stopped. */
   pairingToken: string | null
   /**
-   * SHA-256 of the served certificate, lowercase hex — travels in the QR as
-   * `&f=` so the Android shell can PIN this host (MB6). Not a secret: it is
-   * the public cert's digest, and the cert is presented to every visitor.
+   * SHA-256 of the served certificate, lowercase hex. `qr` carries it as the
+   * endpoint's `serverCertFingerprint` so the native client pins this host.
+   * Not a secret: every visitor is shown the certificate.
    */
   certFingerprint: string
-  /** The v2 QR text; null once the token is consumed or when stopped. */
+  /** The v2 QR JSON (deckId, armEpoch, endpoints, token); null once the token is consumed or when stopped. */
   qr: string | null
   clients: number
 }
