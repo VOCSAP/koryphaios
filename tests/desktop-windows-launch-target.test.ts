@@ -7,6 +7,7 @@ import { join } from "node:path";
 import {
   isInsideDir,
   isLauncherProgram,
+  planTileLaunch,
   resolveWindowsLaunchTarget,
   tileLauncherPathFor,
   windowsCommandLine,
@@ -269,12 +270,53 @@ test.skipIf(process.platform !== "win32")("a Windows child reads the command lin
 });
 
 test("only claude and clodex-claude are launcher programs, whatever their case, folder or shim extension", () => {
-  for (const program of ["claude", "CLAUDE.EXE", "clodex-claude.cmd", "C:\\Tools\\clodex-claude.ps1", "C:/x/Claude.exe"]) {
+  for (const program of ["claude", "CLAUDE.EXE", "  CLAUDE.EXE  ", "clodex-claude.cmd", "C:\\Tools\\clodex-claude.ps1", "C:/x/Claude.exe"]) {
     expect({ program, launcher: isLauncherProgram(program) }).toEqual({ program, launcher: true });
   }
   for (const program of ["npx", "wsl", "claude-code", "claude.bat", "claude.exe.bak", "myclaude", ""]) {
     expect({ program, launcher: isLauncherProgram(program) }).toEqual({ program, launcher: false });
   }
+});
+
+test("the command line refuses an argument holding a NUL character", () => {
+  expect(() => windowsCommandLine(["--settings", `a${String.fromCharCode(0)}b`])).toThrow("NUL");
+});
+
+const ARGV_COMMAND = { kind: "argv" as const, program: "claude", args: ["--session-id", "s", "--settings", "f.json"] };
+const ELIGIBLE = {
+  platform: "win32" as NodeJS.Platform,
+  sandboxed: false,
+  wrapped: false,
+  shellOwnsBase: false,
+  command: ARGV_COMMAND as Parameters<typeof planTileLaunch>[0]["command"],
+  deckPid: 4242,
+  launcher: (): string | null => "C:\\Kory\\kory-tile-launcher.exe"
+};
+
+test("a Windows claude argv launch outside the sandbox and the operator's shell goes through the launcher", () => {
+  expect(planTileLaunch(ELIGIBLE)).toEqual({
+    launcher: "C:\\Kory\\kory-tile-launcher.exe",
+    deckPid: 4242,
+    program: "claude",
+    args: ["--session-id", "s", "--settings", "f.json"]
+  });
+});
+
+test("every other launch stays on the shell, and only an eligible one asks whether the launcher exists", () => {
+  const cases: Array<[string, Partial<typeof ELIGIBLE>]> = [
+    ["off Windows", { platform: "linux" }],
+    ["sandboxed", { sandboxed: true }],
+    ["wrapped by the sandbox", { wrapped: true }],
+    ["read by the operator's shell", { shellOwnsBase: true }],
+    ["a shell line", { command: { kind: "shell", line: "claude --x" } }],
+    ["another program", { command: { ...ARGV_COMMAND, program: "npx" } }]
+  ];
+  for (const [name, change] of cases) {
+    let asked = false;
+    const plan = planTileLaunch({ ...ELIGIBLE, ...change, launcher: () => ((asked = true), "C:\\Kory\\kory-tile-launcher.exe") });
+    expect({ name, plan, asked }).toEqual({ name, plan: null, asked: false });
+  }
+  expect(planTileLaunch({ ...ELIGIBLE, launcher: () => null }), "a missing launcher").toBeNull();
 });
 
 test("the tile launcher is read from the package resources when packaged and from the build output in development", () => {

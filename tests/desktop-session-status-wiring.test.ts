@@ -112,6 +112,7 @@ function setup(
     platform?: NodeJS.Platform;
     shell?: string;
     interactiveShell?: boolean;
+    scopeEnv?: Record<string, string>;
   } = {}
 ) {
   const home = mkdtempSync(join(tmpdir(), "kory-status-wiring-"));
@@ -126,7 +127,7 @@ function setup(
   } as never;
   const svc = new SessionService(
     () => config,
-    () => ({}),
+    () => opts.scopeEnv ?? {},
     "claude",
     opts.pluginDirs ?? (() => []),
     home,
@@ -3668,6 +3669,89 @@ function reportsDuring<T>(run: () => T): { out: T; reports: string[] } {
     onDeckError(() => {});
   }
 }
+
+/** A PATH directory holding claude.exe and the tile launcher, keyed as the Deck env keys PATH so it replaces it. */
+function launcherWorld(shell: string) {
+  const bin = mkdtempSync(join(tmpdir(), "kory-launcher-"));
+  tmpDirs.push(bin);
+  writeFileSync(join(bin, "claude.exe"), "");
+  const launcher = join(bin, "kory-tile-launcher.exe");
+  writeFileSync(launcher, "");
+  const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
+  const world = setup({ platform: "win32", shell, scopeEnv: { [pathKey]: bin } });
+  return { ...world, bin, launcher };
+}
+
+test.skipIf(process.platform !== "win32")("a Windows claude tile starts through the tile launcher with the Deck pid and the Deck settings last (Windows only)", () => {
+  const { svc, bin, launcher } = launcherWorld("");
+  svc.setTileLauncher(() => launcher);
+
+  svc.create({});
+  const proc = spawned.at(-1)!;
+  const line = proc.args as unknown as string;
+
+  expect(proc.file).toBe(launcher);
+  expect(typeof line, "node-pty receives one command line").toBe("string");
+  expect(line.startsWith(`--deck-pid ${process.pid} -- ${join(bin, "claude.exe")} `), line).toBe(true);
+  expect(line, "Claude keeps the last --settings it sees").toMatch(/ --settings (?:[^\s"]+|"[^"]+")$/);
+  expect(proc.env.KORY_JOB_PS).toBeUndefined();
+});
+
+test.skipIf(process.platform !== "win32")("a Windows claude tile stays on the operator's shell when one is configured (Windows only)", () => {
+  const { svc, launcher } = launcherWorld("powershell.exe");
+  svc.setTileLauncher(() => launcher);
+
+  svc.create({});
+
+  expect(spawned.at(-1)!.file).toBe("powershell.exe");
+});
+
+test.skipIf(process.platform !== "win32")("a missing tile launcher sends Claude tiles to the shell and is reported once while it stays missing (Windows only)", () => {
+  const { svc, bin } = launcherWorld("");
+  svc.setTileLauncher(() => join(bin, "absent-launcher.exe"));
+
+  const { out: first, reports } = reportsDuring(() => {
+    const tile = svc.create({});
+    svc.create({});
+    return tile;
+  });
+
+  expect(spawned.map((proc) => proc.file)).toEqual(["powershell.exe", "powershell.exe"]);
+  expect(reports.filter((text) => text.startsWith("kory-launch:"))).toEqual([
+    `kory-launch: the tile launcher is missing; Claude tiles start through the shell: tile ${first.id}`
+  ]);
+});
+
+test.skipIf(process.platform !== "win32")("a sandboxed Claude tile keeps its wrapped shell line and never asks for the tile launcher (Windows only)", () => {
+  const { svc, launcher } = launcherWorld("");
+  let consulted = false;
+  svc.setTileLauncher(() => ((consulted = true), launcher));
+  svc.setSandboxProvider(
+    () => ({ engine: "docker", containerId: "kory-sbx", wrap: () => "docker exec kory-sbx claude", cleanup: () => Promise.resolve() }) as never,
+    undefined,
+    () => "/sandbox-peers"
+  );
+
+  svc.create({});
+  const proc = spawned.at(-1)!;
+
+  expect(proc.file).toBe("powershell.exe");
+  expect(proc.args.at(-1)).toEndWith("docker exec kory-sbx claude");
+  expect(consulted, "a sandboxed tile never reaches the launcher decision").toBe(false);
+});
+
+test.skipIf(process.platform !== "win32")("a tile whose program is not Claude stays on the shell and never asks for the tile launcher (Windows only)", () => {
+  const { svc, launcher } = launcherWorld("");
+  let consulted = false;
+  svc.setTileLauncher(() => ((consulted = true), launcher));
+
+  svc.create({ command: "node" });
+  const proc = spawned.at(-1)!;
+
+  expect(proc.file).toBe("powershell.exe");
+  expect(proc.args.at(-1), "the shell runs the tile's own command").toContain("node");
+  expect(consulted, "only a Claude argv launch asks whether the launcher exists").toBe(false);
+});
 
 test("a create that takes the crown mints the bridge for the new tile and strips, marks and revokes the old holder", () => {
   const w = leadWorld();

@@ -273,7 +273,7 @@ test("PtyManager applies terminal JobStartup status updates through handleData",
   expect(reports).toEqual([["pty", "kory-job: tree kill disabled for tile tile-7", undefined]]);
 });
 
-const LAUNCH = { file: "C:\\Kory\\kory-tile-launcher.exe", args: ["--deck-pid", "42", "--", "C:\\Tools\\claude.exe"] };
+const LAUNCH = { launcher: "C:\\Kory\\kory-tile-launcher.exe", deckPid: 42, program: "C:\\Tools\\claude.exe", args: [] as string[] };
 
 function launchOpts(launch?: typeof LAUNCH) {
   return { command: "claude", shell: "", interactive: false, ...(launch ? { launch } : {}) };
@@ -288,7 +288,13 @@ function createScanningManager(adapter: FakePtyAdapter) {
     setTimeout: timers.setTimeout.bind(timers),
     clearTimeout: timers.clearTimeout.bind(timers),
     reportError: (scope, message, error) => reports.push([scope, message, error]),
-    platform: "win32"
+    platform: "win32",
+    launchFs: {
+      existsSync: (path) => path === LAUNCH.program,
+      readText: (path) => {
+        throw new Error(`no fixture text for ${path}`);
+      }
+    }
   });
   return { manager, reports };
 }
@@ -299,7 +305,7 @@ test("PtyManager spawns a launch tile through the launcher and ignores the shell
 
   manager.spawn("tile-7", "C:/work", launchOpts(LAUNCH));
   manager.spawn("tile-8", "C:/work", launchOpts());
-  expect(adapter.calls[0]!.file).toBe(LAUNCH.file);
+  expect(adapter.calls[0]!.file).toBe(LAUNCH.launcher);
   expect(adapter.calls[0]!.rawArgs).toBe("--deck-pid 42 -- C:\\Tools\\claude.exe");
   adapter.calls[0]!.proc.emitData("WARNING: kory-job: tree kill disabled: x\r\n");
   adapter.calls[1]!.proc.emitData("WARNING: kory-job: tree kill disabled: x\r\n");
@@ -345,13 +351,31 @@ test("PtyManager never reads a kory-launch line from a tile spawned through the 
 test("PtyManager hands node-pty a launch tile's arguments as one command line string, and a shell tile's as an array", () => {
   const adapter = new FakePtyAdapter();
   const { manager } = createScanningManager(adapter);
-  const launch = { file: LAUNCH.file, args: [...LAUNCH.args, "--settings", '{"a":"x y\\"}', ""] };
+  const launch = { ...LAUNCH, args: ["--settings", '{"a":"x y\\"}', ""] };
 
   manager.spawn("tile-7", "C:/work", launchOpts(launch));
   manager.spawn("tile-8", "C:/work", launchOpts());
 
   expect(adapter.calls[0]!.rawArgs).toBe('--deck-pid 42 -- C:\\Tools\\claude.exe --settings "{\\"a\\":\\"x y\\\\\\"}" ""');
   expect(Array.isArray(adapter.calls[1]!.rawArgs)).toBe(true);
+});
+
+test("PtyManager starts a launch whose program does not resolve through the shell, reports it, and scans it as a shell tile", () => {
+  const adapter = new FakePtyAdapter();
+  const { manager, reports } = createScanningManager(adapter);
+  const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
+
+  manager.spawn("tile-7", "C:/work", launchOpts({ ...LAUNCH, program: "claude" }), { [pathKey]: "C:\\Empty" });
+  const call = adapter.calls[0]!;
+  call.proc.emitData("kory-launch: printed by the program itself\r\n");
+  call.proc.emitData("WARNING: kory-job: tree kill disabled: x\r\n");
+
+  expect(call.file).toBe("powershell.exe");
+  expect(Array.isArray(call.rawArgs)).toBe(true);
+  expect(reports).toEqual([
+    ["pty", "kory-launch: the launch target did not resolve; tile started through the shell", "tile tile-7: not-found"],
+    ["pty", "kory-job: tree kill disabled for tile tile-7", undefined]
+  ]);
 });
 
 const NO_OUTPUT_REPORT: [string, string, unknown] = ["pty", "kory-launch: the tile launcher exited before any output", "tile tile-7"];

@@ -10,7 +10,9 @@
 // *start marker* and PtyManager strips everything up to and including it.
 
 import { randomBytes } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
 import { platform } from 'node:os'
+import { resolveWindowsLaunchTarget, type LaunchRefusal } from './windows-launch-target'
 
 export const JOB_PREAMBLE_PS =
   "Add-Type -ErrorAction Stop -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class KoryJob { [DllImport(\"kernel32.dll\", SetLastError = true)] static extern IntPtr CreateJobObjectW(IntPtr a, IntPtr n); [DllImport(\"kernel32.dll\", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr j, int c, byte[] i, uint l); [DllImport(\"kernel32.dll\", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p); [DllImport(\"kernel32.dll\")] static extern IntPtr GetCurrentProcess(); public static IntPtr Handle; public static bool Enter() { Handle = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero); byte[] info = new byte[144]; BitConverter.GetBytes((uint)0x2800).CopyTo(info, 16); return Handle != IntPtr.Zero && SetInformationJobObject(Handle, 9, info, 144) && AssignProcessToJobObject(Handle, GetCurrentProcess()); } }'\n" +
@@ -25,9 +27,23 @@ export interface SpawnOpts {
   /** Load the interactive shell / profile (alias resolution) with marker stripping. */
   interactive: boolean
   killTreeOnClose?: boolean
-  /** Spawned as is, without a shell: the launcher owns the tile's Job Object. */
-  launch?: { file: string; args: string[] }
+  /** Started through the tile launcher, which owns the tile's Job Object, when the program resolves; `command` otherwise. */
+  launch?: LaunchRequest
 }
+
+export interface LaunchRequest {
+  launcher: string
+  deckPid: number
+  program: string
+  args: string[]
+}
+
+export interface LaunchFs {
+  existsSync: (path: string) => boolean
+  readText: (path: string) => string
+}
+
+const NODE_FS: LaunchFs = { existsSync, readText: (path) => readFileSync(path, 'utf8') }
 
 export interface ShellInvocation {
   file: string
@@ -67,19 +83,49 @@ export function buildShellInvocation(
   return { file: shell, args, marker }
 }
 
+export type SpawnLaunchRefusal = LaunchRefusal | 'ambiguous-path-env'
+
 export interface SpawnPlan {
   invocation: ShellInvocation
   env: Record<string, string | undefined>
+  launched: boolean
+  /** Why a requested launch went through the shell instead, or null. */
+  launchRefusal: SpawnLaunchRefusal | null
 }
 
+type EnvLookup = { value: string } | 'ambiguous'
+
+// Windows env names ignore case, so two keys such as Path and PATH leave the child's value unknown.
+function envValue(env: Record<string, string | undefined>, name: string): EnvLookup {
+  const keys = Object.keys(env).filter((key) => key.toUpperCase() === name && env[key] !== undefined)
+  if (keys.length > 1) return 'ambiguous'
+  return { value: keys.length === 1 ? env[keys[0]!]! : '' }
+}
+
+function launchInvocation(
+  launch: LaunchRequest,
+  env: Record<string, string | undefined>,
+  fs: LaunchFs
+): ShellInvocation | SpawnLaunchRefusal {
+  const path = envValue(env, 'PATH')
+  const pathext = envValue(env, 'PATHEXT')
+  if (path === 'ambiguous' || pathext === 'ambiguous') return 'ambiguous-path-env'
+  const target = resolveWindowsLaunchTarget(launch.program, { path: path.value, pathext: pathext.value, ...fs })
+  if (!target.ok) return target.reason
+  return {
+    file: launch.launcher,
+    args: ['--deck-pid', String(launch.deckPid), '--', target.file, ...target.prefixArgs, ...launch.args],
+    marker: null
+  }
+}
+
+/** The program of a launch is resolved from the PATH this very env hands the child, as the shell would have. */
 export function buildSpawnPlan(
   opts: SpawnOpts,
   extraEnv: Record<string, string> | undefined,
-  plat: NodeJS.Platform
+  plat: NodeJS.Platform,
+  fs: LaunchFs = NODE_FS
 ): SpawnPlan {
-  const invocation: ShellInvocation = opts.launch
-    ? { file: opts.launch.file, args: [...opts.launch.args], marker: null }
-    : buildShellInvocation({ ...opts, killTreeOnClose: true }, plat)
   const env: Record<string, string | undefined> = {
     ...process.env,
     // Populate the status-line peer_id cache so the Deck can show peer_id.
@@ -89,7 +135,16 @@ export function buildSpawnPlan(
     CLAUDE_CODE_NO_FLICKER: '0',
     CLAUDE_CODE_NATIVE_CURSOR: '1'
   }
-  if (opts.launch) delete env.KORY_JOB_PS
-  else if (plat === 'win32') env.KORY_JOB_PS = JOB_PREAMBLE_PS
-  return { invocation, env }
+  const launched = opts.launch ? launchInvocation(opts.launch, env, fs) : null
+  if (launched !== null && typeof launched !== 'string') {
+    delete env.KORY_JOB_PS
+    return { invocation: launched, env, launched: true, launchRefusal: null }
+  }
+  if (plat === 'win32') env.KORY_JOB_PS = JOB_PREAMBLE_PS
+  return {
+    invocation: buildShellInvocation({ ...opts, killTreeOnClose: true }, plat),
+    env,
+    launched: false,
+    launchRefusal: launched
+  }
 }

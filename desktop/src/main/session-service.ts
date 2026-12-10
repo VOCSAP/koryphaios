@@ -28,15 +28,19 @@ import { saveSessions } from './store'
 import { fetchTilePeers, type BrokerEndpoint } from './broker-client'
 import { PEER_POLL_MS, TilePeerPoller } from './peer-state'
 import {
+  buildSessionCommand,
   buildSessionCommandLine,
   claudeSettingsIssue,
+  createMissingDirTracker,
   encodeInitialPromptKeystrokes,
   sanitizeFlagValue,
   shouldInjectPrompt,
   DECK_LEAD_PLUGIN_DIRNAME,
   DECK_PLUGIN_DIRNAME,
+  type SessionCommandInput,
   type SpawnMode
 } from './session-command'
+import { planTileLaunch } from './windows-launch-target'
 import { ThinkingDetector } from './thinking'
 import { isClaudeLaunch, isClodexLaunch, withClodexWrapper, withoutClodexWrapper } from './session-kind'
 import { buildTileSettings } from './statusline-settings'
@@ -676,6 +680,24 @@ export class SessionService extends EventEmitter {
     this.hostSupportsKoryTelemetry = provider
   }
 
+  private tileLauncherPath: (() => string) | null = null
+  private readonly tileLauncherMissing = createMissingDirTracker()
+
+  /** Where the Windows tile launcher should be; its presence is checked at every spawn that would use it. */
+  setTileLauncher(provider: () => string): void {
+    this.tileLauncherPath = provider
+  }
+
+  private presentTileLauncher(tileId: string): string | null {
+    if (!this.tileLauncherPath) return null
+    const file = this.tileLauncherPath()
+    const exists = existsSync(file)
+    if (this.tileLauncherMissing.check(exists)) {
+      reportError('session', 'kory-launch: the tile launcher is missing; Claude tiles start through the shell', `tile ${tileId}`)
+    }
+    return exists ? file : null
+  }
+
   /** Where the tiles report their turns; null while no server is up. */
   private turnSignalUrl: string | null = null
   private turnSignalSubscribe: TurnSignalServer['subscribe'] | null = null
@@ -1054,14 +1076,6 @@ export class SessionService extends EventEmitter {
     }
     assertClodexContextInput(input.clodexContextTokens)
     const cfg = this.getConfig()
-    // B6: agent/model are structured identifiers that get interpolated into the
-    // login-shell command line, so they are allow-listed (sanitizeFlagValue) and
-    // double-quoted — a template- or companion-supplied `model: "x$(cmd)"` can no
-    // longer reach the shell. The double quotes also suppress `[1m]` glob
-    // expansion of the 1M-context model form. `input.args` stays a free-form
-    // shell fragment: after B4 (template approval) / B5 every path that reaches
-    // here is operator-authorized (advanced menu, approved template, trusted
-    // companion cred), so it is not further escaped.
     const agent = this.flagValue('agent', input.agent)
     const model = this.flagValue('model', input.model)
     const args = [
@@ -2136,11 +2150,12 @@ export class SessionService extends EventEmitter {
     const statusSourceTrusted = fallbackInjected || koryModuleServed
 
     let command: string
+    let commandInput: SessionCommandInput
     let forkedFrom = ''
     if (effective === 'resume') {
       forkedFrom = def.sessionId
       def.sessionId = randomUUID()
-      command = buildSessionCommandLine({
+      commandInput = {
         baseCommand: base,
         sessionId: def.sessionId,
         prevSessionId: forkedFrom,
@@ -2155,10 +2170,11 @@ export class SessionService extends EventEmitter {
         sandboxed,
         shellOwnsBase,
         mode: 'resume'
-      })
+      }
+      command = buildSessionCommandLine(commandInput)
     } else {
       if (!def.sessionId) def.sessionId = randomUUID()
-      command = buildSessionCommandLine({
+      commandInput = {
         baseCommand: base,
         sessionId: def.sessionId,
         args: def.args,
@@ -2173,7 +2189,8 @@ export class SessionService extends EventEmitter {
         sandboxed,
         shellOwnsBase,
         mode: 'fresh'
-      })
+      }
+      command = buildSessionCommandLine(commandInput)
       // The prompt is recorded here rather than passed via argv, since Windows'
       // CommandLineToArgvW mangles it past the first embedded quote.
       // Recorded for the startup-ack handler to type once the tile is up.
@@ -2311,6 +2328,15 @@ export class SessionService extends EventEmitter {
         logInfo('thalpos', `THALPOS_AUTOSTART exported to the tile "${def.name}"`)
       }
     }
+    const launch = planTileLaunch({
+      platform: this.platform,
+      sandboxed,
+      wrapped,
+      shellOwnsBase,
+      command: buildSessionCommand(commandInput),
+      deckPid: process.pid,
+      launcher: () => this.presentTileLauncher(def.id)
+    })
     let permissionLease: PermissionLeaseHandle | null = null
     if (!sandboxed && isClaudeLaunch(base) && this.permissionLeases) {
       try {
@@ -2327,7 +2353,7 @@ export class SessionService extends EventEmitter {
       this.pty.spawn(
         def.id,
         def.cwd,
-        { command, shell: cfg.shell, interactive: cfg.interactiveShell },
+        { command, shell: cfg.shell, interactive: cfg.interactiveShell, ...(launch ? { launch } : {}) },
         sessionEnv,
         ({ id, cols, rows }) => this.screenGuard.start(id, cols, rows)
       )

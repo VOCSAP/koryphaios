@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { appendFileSync } from 'node:fs'
 import type { IPty } from 'node-pty'
-import { buildSpawnPlan, type SpawnOpts } from './shell-command'
+import { buildSpawnPlan, type LaunchFs, type SpawnOpts } from './shell-command'
 import { JOB_STARTUP_SCAN_WINDOW_MS, JobStartupStatus, LAUNCH_FAILURE_MARKER, scanJobStartup } from './pty-startup-status'
 import { reportError } from './log'
 import { windowsCommandLine } from './windows-launch-target'
@@ -101,6 +101,7 @@ interface PtyManagerDeps {
   reportError?: typeof reportError
   scanJobStartup?: typeof scanJobStartup
   platform?: NodeJS.Platform
+  launchFs?: LaunchFs
 }
 
 function defaultPtyAdapter(): PtyAdapter {
@@ -129,6 +130,7 @@ export class PtyManager extends EventEmitter {
   private readonly reportError: typeof reportError
   private readonly scanJobStartup: typeof scanJobStartup
   private readonly platform: NodeJS.Platform
+  private readonly launchFs: LaunchFs | undefined
 
   constructor(deps: PtyManagerDeps = {}) {
     super()
@@ -139,6 +141,7 @@ export class PtyManager extends EventEmitter {
     this.reportError = deps.reportError ?? reportError
     this.scanJobStartup = deps.scanJobStartup ?? scanJobStartup
     this.platform = deps.platform ?? process.platform
+    this.launchFs = deps.launchFs
   }
 
   /**
@@ -161,8 +164,13 @@ export class PtyManager extends EventEmitter {
   private spawnNow(id: string, request: SpawnRequest): number {
     const {
       invocation: { file, args, marker },
-      env
-    } = buildSpawnPlan(request.opts, request.extraEnv, this.platform)
+      env,
+      launched,
+      launchRefusal
+    } = buildSpawnPlan(request.opts, request.extraEnv, this.platform, this.launchFs)
+    if (launchRefusal !== null) {
+      this.reportError('pty', 'kory-launch: the launch target did not resolve; tile started through the shell', `tile ${id}: ${launchRefusal}`)
+    }
     // CLAUDE_PEERS_TOOLS's absence is load-bearing, unlike every other key this
     // merge handles: '' means zero tools, the opposite of 'no restriction', so
     // it can't be neutralized with an empty-string default the way other keys
@@ -177,7 +185,7 @@ export class PtyManager extends EventEmitter {
     if (!request.extraEnv || !('CLAUDE_PEERS_DEPOSIT_CAPABILITY' in request.extraEnv)) env.CLAUDE_PEERS_DEPOSIT_CAPABILITY = ''
     if (!request.extraEnv || !('CLAUDE_PEERS_TELEMETRY_CAPABILITY' in request.extraEnv)) env.CLAUDE_PEERS_TELEMETRY_CAPABILITY = ''
 
-    const proc = this.pty.spawn(file, request.opts.launch ? windowsCommandLine(args) : args, {
+    const proc = this.pty.spawn(file, launched ? windowsCommandLine(args) : args, {
       name: 'xterm-256color',
       cols: request.cols,
       rows: request.rows,
@@ -192,8 +200,8 @@ export class PtyManager extends EventEmitter {
       rows: request.rows,
       marker,
       markerSeen: false,
-      jobStartup: this.platform === 'win32' && !request.opts.launch ? new JobStartupStatus(this.now()) : null,
-      launchStartup: request.opts.launch
+      jobStartup: this.platform === 'win32' && !launched ? new JobStartupStatus(this.now()) : null,
+      launchStartup: launched
         ? new JobStartupStatus(this.now(), JOB_STARTUP_SCAN_WINDOW_MS, LAUNCH_FAILURE_MARKER, true)
         : null,
       preBuf: '',

@@ -6,6 +6,7 @@
 // skipped for a later candidate, since the shell would have run that winner.
 
 import { win32 } from 'node:path'
+import type { LaunchRequest } from './shell-command'
 
 export type LaunchRefusal =
   | 'empty-name'
@@ -119,6 +120,7 @@ export function resolveWindowsLaunchTarget(name: string, deps: LaunchTargetDeps)
 const NEEDS_QUOTES = /[ \t\n\v"]/
 
 function quoteArg(arg: string): string {
+  if (arg.includes('\0')) throw new Error('a command line argument cannot hold a NUL character')
   if (arg !== '' && !NEEDS_QUOTES.test(arg)) return arg
   let quoted = '"'
   let backslashes = 0
@@ -153,4 +155,25 @@ export function tileLauncherPathFor(isPackaged: boolean, resourcesPath: string, 
   return isPackaged
     ? win32.join(resourcesPath, 'tile-launcher', 'kory-tile-launcher.exe')
     : win32.join(appPath, 'tile-launcher-dist', 'kory-tile-launcher.exe')
+}
+
+export interface TileLaunchInput {
+  platform: NodeJS.Platform
+  sandboxed: boolean
+  /** The command line was rewritten by the sandbox wrapper. */
+  wrapped: boolean
+  /** cfg.shell or interactiveShell: the operator's shell reads the launch. */
+  shellOwnsBase: boolean
+  command: { kind: 'argv'; program: string; args: string[] } | { kind: 'shell'; line: string }
+  deckPid: number
+  /** The launcher exe when it exists; called last, so only a tile the launcher would run reports its absence. */
+  launcher: () => string | null
+}
+
+export function planTileLaunch(input: TileLaunchInput): LaunchRequest | null {
+  if (input.platform !== 'win32' || input.sandboxed || input.wrapped || input.shellOwnsBase) return null
+  const { command } = input
+  if (command.kind !== 'argv' || !isLauncherProgram(command.program)) return null
+  const launcher = input.launcher()
+  return launcher === null ? null : { launcher, deckPid: input.deckPid, program: command.program, args: command.args }
 }

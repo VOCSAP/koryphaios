@@ -154,7 +154,7 @@ test("every sanitizeFlagValue call in session-service goes through flagValue", (
 test("each buildSessionCommandLine call of startPty routes its effort through flagValue", () => {
   const head = "private startPty(def: SessionDef, mode: SpawnMode, modPlan?: LaunchModPlan): void {";
   const body = extractBracedBody(SRC, sliceOnce(head) + head.length - 1);
-  const callHead = "buildSessionCommandLine({";
+  const callHead = "commandInput = {";
   const literals: string[] = [];
   for (let i = body.indexOf(callHead); i !== -1; i = body.indexOf(callHead, i + 1)) {
     literals.push(codeOnly(extractBracedBody(body, i + callHead.length - 1)));
@@ -169,7 +169,7 @@ test("each buildSessionCommandLine call of startPty routes its effort through fl
 test("session handoff capability reaches both launch modes and the child environment", () => {
   const head = "private startPty(def: SessionDef, mode: SpawnMode, modPlan?: LaunchModPlan): void {";
   const body = extractBracedBody(SRC, sliceOnce(head) + head.length - 1);
-  const callHead = "buildSessionCommandLine({";
+  const callHead = "commandInput = {";
   const literals: string[] = [];
   for (let i = body.indexOf(callHead); i !== -1; i = body.indexOf(callHead, i + 1)) {
     literals.push(codeOnly(extractBracedBody(body, i + callHead.length - 1)));

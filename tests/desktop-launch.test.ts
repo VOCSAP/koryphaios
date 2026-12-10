@@ -1387,18 +1387,94 @@ test("spawn plan off win32 neither sets KORY_JOB_PS nor changes the shell comman
   expect(invocation.args).toEqual(["-l", "-c", "claude x"]);
 });
 
-test("spawn plan with a launch on win32 runs the launcher argv as is and sets no Job Object preamble", () => {
-  const launch = { file: "C:\\Kory\\kory-tile-launcher.exe", args: ["--deck-pid", "42", "--", "C:\\Tools\\claude.exe", "--x"] };
-  const { invocation, env } = buildSpawnPlan(
-    { command: "claude --x", shell: "", interactive: false, launch },
-    { OTHER: "kept", KORY_JOB_PS: "Remove-Item C:\\ -Recurse" },
-    "win32"
+const LAUNCHER = "C:\\Kory\\kory-tile-launcher.exe";
+const FIXTURE_BIN = "C:\\KoryFixture\\bin";
+
+/** The key the Deck's own env uses for a name, so an override replaces it instead of adding a second spelling. */
+function deckEnvKey(name: string): string {
+  return Object.keys(process.env).find((key) => key.toUpperCase() === name) ?? name;
+}
+
+function launchFs(files: Record<string, string>) {
+  const byKey = new Map(Object.entries(files).map(([path, text]) => [path.toLowerCase(), text]));
+  return {
+    existsSync: (path: string) => byKey.has(path.toLowerCase()),
+    readText: (path: string) => {
+      const text = byKey.get(path.toLowerCase());
+      if (text === undefined) throw new Error(`fixture has no file ${path}`);
+      return text;
+    }
+  };
+}
+
+function claudeLaunch(program = "claude") {
+  return { command: "claude --x", shell: "", interactive: false, launch: { launcher: LAUNCHER, deckPid: 42, program, args: ["--x", "a b"] } };
+}
+
+test("spawn plan resolves a launch from the PATH of the env it hands the child and runs the launcher without a Job Object preamble", () => {
+  const plan = buildSpawnPlan(
+    claudeLaunch(),
+    { [deckEnvKey("PATH")]: FIXTURE_BIN, [deckEnvKey("PATHEXT")]: ".COM;.EXE", OTHER: "kept", KORY_JOB_PS: "Remove-Item C:\\ -Recurse" },
+    "win32",
+    launchFs({ [`${FIXTURE_BIN}\\claude.exe`]: "" })
   );
 
-  expect(invocation).toEqual({ file: launch.file, args: launch.args, marker: null });
-  expect(env.KORY_JOB_PS, "a launch tile carries no KORY_JOB_PS, whatever the caller or the Deck env held").toBeUndefined();
-  expect(env.OTHER).toBe("kept");
-  expect(env.CLAUDE_CODE_NATIVE_CURSOR).toBe("1");
+  expect(plan.invocation).toEqual({
+    file: LAUNCHER,
+    args: ["--deck-pid", "42", "--", `${FIXTURE_BIN}\\claude.exe`, "--x", "a b"],
+    marker: null
+  });
+  expect({ launched: plan.launched, refusal: plan.launchRefusal }).toEqual({ launched: true, refusal: null });
+  expect(plan.env.KORY_JOB_PS, "a launch tile carries no KORY_JOB_PS, whatever the caller or the Deck env held").toBeUndefined();
+  expect(plan.env.OTHER).toBe("kept");
+  expect(plan.env.CLAUDE_CODE_NATIVE_CURSOR).toBe("1");
+});
+
+test("spawn plan puts an npm shim's node.exe first and its script before the tile's arguments", () => {
+  const shim = [
+    "$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent",
+    '  & "$basedir/node$exe"  "$basedir/node_modules/clodex/cli.js" $args',
+    ""
+  ].join("\n");
+  const plan = buildSpawnPlan(
+    claudeLaunch("clodex-claude"),
+    { [deckEnvKey("PATH")]: FIXTURE_BIN, [deckEnvKey("PATHEXT")]: ".EXE;.CMD" },
+    "win32",
+    launchFs({ [`${FIXTURE_BIN}\\clodex-claude.ps1`]: shim, [`${FIXTURE_BIN}\\node.exe`]: "" })
+  );
+
+  expect(plan.invocation.args).toEqual([
+    "--deck-pid", "42", "--", `${FIXTURE_BIN}\\node.exe`, `${FIXTURE_BIN}\\node_modules\\clodex\\cli.js`, "--x", "a b"
+  ]);
+});
+
+test("spawn plan starts a launch whose program does not resolve through the shell line with the Job Object preamble", () => {
+  const plan = buildSpawnPlan(claudeLaunch(), { [deckEnvKey("PATH")]: FIXTURE_BIN }, "win32", launchFs({}));
+
+  expect({ launched: plan.launched, refusal: plan.launchRefusal }).toEqual({ launched: false, refusal: "not-found" });
+  expect(plan.invocation.file).toBe("powershell.exe");
+  expect(plan.invocation.args.at(-1)).toEndWith("claude --x");
+  expect(plan.env.KORY_JOB_PS).toBe(shellCommand.JOB_PREAMBLE_PS);
+});
+
+test("spawn plan refuses a launch when the env holds PATH under two spellings, since the child's value is then unknown", () => {
+  const deckKey = deckEnvKey("PATH");
+  const otherSpelling = deckKey === "PATH" ? "Path" : "PATH";
+  const plan = buildSpawnPlan(claudeLaunch(), { [otherSpelling]: FIXTURE_BIN }, "win32", launchFs({ [`${FIXTURE_BIN}\\claude.exe`]: "" }));
+
+  expect(process.env[deckKey], "the Deck env must carry PATH for this case to hold two spellings").toBeDefined();
+  expect({ launched: plan.launched, refusal: plan.launchRefusal }).toEqual({ launched: false, refusal: "ambiguous-path-env" });
+});
+
+test("spawn plan refuses a launch when the env holds PATHEXT under two spellings", () => {
+  const plan = buildSpawnPlan(
+    claudeLaunch(),
+    { [deckEnvKey("PATH")]: FIXTURE_BIN, PATHEXT: ".EXE", Pathext: ".EXE" },
+    "win32",
+    launchFs({ [`${FIXTURE_BIN}\\claude.exe`]: "" })
+  );
+
+  expect({ launched: plan.launched, refusal: plan.launchRefusal }).toEqual({ launched: false, refusal: "ambiguous-path-env" });
 });
 
 test("spawn plan without a launch on win32 still runs powershell with the Job Object preamble", () => {

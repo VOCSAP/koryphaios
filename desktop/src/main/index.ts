@@ -36,6 +36,7 @@ import {
   makePluginDirsResolver,
   modsDirFor
 } from './session-command'
+import { tileLauncherPathFor } from './windows-launch-target'
 import { buildStatusLineSettings, statusLineHookPath, writeTileSettings } from './statusline-settings'
 import { createSessionHandoffLaunch, purgeSessionHandoffDrafts } from './session-handoff'
 import { hostClaudeVersion, hostSupportsKoryTelemetry, prewarmClaudeVersion } from './usage-service'
@@ -873,6 +874,7 @@ service.setSessionHandoffLaunchProvider((tileId, helperPath) => createSessionHan
   app.getPath('logs')
 ))
 service.setHostTelemetryProvider(hostSupportsKoryTelemetry)
+service.setTileLauncher(() => tileLauncherPathFor(app.isPackaged, process.resourcesPath, app.getAppPath()))
 service.setSessionSkillsStateDir(sessionSkillsStateDir)
 
 const journal = createPersistentJournal({
