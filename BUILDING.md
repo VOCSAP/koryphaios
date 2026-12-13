@@ -295,6 +295,18 @@ in months. Treat a green TypeScript suite as saying nothing at all about the
 Kotlin;
 `BACKLOG.md` §3.2 lists what to expect and the field checks that need a phone.
 
+The companion enrolment Kotlin also has JVM unit tests, in `android-src/test/`.
+They need the SDK and the `android/` project of §5.2, and a first run online to
+fetch junit and org.json. From `desktop/mobile-shell`:
+
+```bash
+cp -r android-src/java/* android/app/src/main/java/
+android/gradlew -p android -I ../android-src/jvm-test.init.gradle :app:testDebugUnitTest --tests 'io.koryphaios.parastates.*'
+```
+
+Keep `--tests`: it makes a run where `-I` was forgotten fail, instead of passing
+on the generated project's own test.
+
 ### 5.5 A shareable APK
 
 `npx cap run android` produces a **debug** build — fine for your own device,
