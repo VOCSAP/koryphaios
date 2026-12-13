@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Runs inside the container of scripts/ci-replay.ts --docker.
 # /replay/tree.tar holds the host working tree: tracked and untracked-not-ignored
 # files, so uncommitted work is what gets replayed. The host tree itself is not mounted.
 set -euo pipefail
@@ -21,7 +20,8 @@ n=$(git ls-files --eol | grep -c 'w/crlf' || true)
 export CI_REPLAY_TMP=/work/tmp
 mkdir -p "$CI_REPLAY_TMP"
 set +e
-bun scripts/ci-replay.ts --ci-order --split "${1:-6}"
+bun scripts/ci-replay.ts --ci-order --split "${1:-6}" ${2:+--json "$2"}
 code=$?
-cp -r "$CI_REPLAY_TMP/logs" /out/logs || echo "[ci-replay] could not copy the logs to /out/logs: they are lost with the container" >&2
+# A run whose logs are lost is not green, whether or not a result document was asked for.
+cp -r "$CI_REPLAY_TMP/logs" /out/logs || { echo "[ci-replay] could not copy the logs to /out/logs: they are lost with the container" >&2; [ "$code" -ne 0 ] || code=1; }
 exit $code

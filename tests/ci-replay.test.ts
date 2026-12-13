@@ -213,6 +213,11 @@ describe("the replay script's own wiring", () => {
     expect(env.PATH?.startsWith("/x")).toBe(true);
   });
 
+  test("childEnv drops the variables that change what bun test prints, whatever the case", () => {
+    const env = replay.childEnv({ AGENT: "1", Repl_Id: "r", FORCE_COLOR: "1", KEEP: "k" }, "/t", []);
+    expect(["AGENT", "Repl_Id", "FORCE_COLOR", "KEEP"].filter((k) => k in env)).toEqual(["KEEP"]);
+  });
+
   test("a child started by run() does not see the Deck control token", async () => {
     const saved = [process.env.CI_REPLAY_TMP, process.env.DECK_CONTROL_TOKEN] as const;
     process.env.CI_REPLAY_TMP = join(work, "run");
@@ -242,13 +247,15 @@ describe("the replay script's own wiring", () => {
       {
         spawnSync: fake,
         run: async (argv, _cwd, log) => {
+          calls.push(`${argv[0]} ${argv[1]}`);
           dockerRun = argv;
           writeFileSync(log, "== ci-replay verdict == linux (logs: /work/tmp/logs)\nPASS x 1s\n");
           return 0;
         },
       },
     );
-    expect(calls).toEqual(["git", "tar", "docker"]);
+    expect(calls).toEqual(["git", "tar", "docker build", "docker run"]);
+    expect(dockerRun.at(-1)).toBe("3");
     expect(dockerRun.filter((a) => a === "-v")).toHaveLength(2);
     const targets = dockerRun.filter((_, i) => dockerRun[i - 1] === "-v").map((m) => m.slice(m.lastIndexOf(":/") + 1));
     expect(targets).toEqual(["/replay:ro", "/out"]);
@@ -278,6 +285,21 @@ describe("container hand-over", () => {
     const mounts = args.filter((_, i) => args[i - 1] === "-v");
     expect(mounts).toEqual(["/r:/replay:ro", "/o:/out"]);
     expect(args.slice(-3)).toEqual(["bash", "/replay/in-container.sh", "3"]);
+  });
+
+  test("the container script is red when its logs cannot be copied out, the replay's own code first", () => {
+    const at = mkdtempSync(join(tmpdir(), "ci-replay-sh-"));
+    const script = join(at, "in-container.sh");
+    writeFileSync(script, readFileSync(join(import.meta.dir, "..", "scripts", "ci-replay", "in-container.sh"), "utf8").replace(/\r\n/g, "\n"));
+    // Without a PATH only these functions can stand for its commands: nothing real runs.
+    const stubs = 'PATH=/nonexistent; mkdir() { :; }; tar() { :; }; cd() { :; }; git() { :; }; grep() { echo 0; }; bun() { return "$REPLAY_CODE"; }; cp() { return "$COPY_CODE"; }; . "$1"';
+    const exit = (replayCode: number, copyCode: number): number =>
+      Bun.spawnSync([replay.findBash(), "-c", stubs, "probe", script.replace(/\\/g, "/")], { cwd: at, env: { ...process.env, REPLAY_CODE: String(replayCode), COPY_CODE: String(copyCode) } }).exitCode;
+    try {
+      expect([exit(0, 0), exit(0, 1), exit(7, 0), exit(7, 1)]).toEqual([0, 1, 7, 7]);
+    } finally {
+      rmSync(at, { recursive: true, force: true });
+    }
   });
 
   test("a tar list keeps awkward names verbatim, with no trailing separator", () => {

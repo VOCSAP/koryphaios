@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "verdict": "fail",
+  "complete": true,
+  "steps": [
+    {
+      "id": "native/build",
+      "name": "build (native)",
+      "status": "fail",
+      "logs": [],
+      "substeps": [
+        { "id": "native/build/step/1", "name": "Bun tests (integration)", "status": "fail", "logs": [], "substeps": [] }
+      ]
+    }
+  ],
+  "failures": [
+    {
+      "step": "native/build/step/1",
+      "file": "tests/a.test.ts",
+      "name": "configuration > parses config",
+      "error_lines": ["error: expect(received).toBe(expected)", "Expected: 2", "Received: 1"]
+    },
+    {
+      "step": "native/build/step/1",
+      "file": "tests/a.test.ts",
+      "name": "multi\nline name",
+      "error_lines": ["error: expect(received).toBe(expected)", "Expected: \"b\"", "Received: \"a\""]
+    },
+    {
+      "step": "native/build/step/1",
+      "file": "tests/a.test.ts",
+      "name": "times out",
+      "error_lines": []
+    },
+    {
+      "step": "native/build/step/1",
+      "file": "tests/b.test.ts",
+      "name": "configuration > parses config",
+      "error_lines": ["error: expect(received).toBe(expected)", "Expected: 4", "Received: 3"]
+    },
+    {
+      "step": "native/build/step/1",
+      "file": "tests/b.test.ts",
+      "name": "hook > (unnamed)",
+      "error_lines": ["error: hook broke"]
+    }
+  ]
+}

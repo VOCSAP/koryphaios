@@ -1,0 +1,110 @@
+
+::group::tests\a.test.ts:
+1 | import { describe, expect, test } from "bun:test";
+2 | describe("configuration", () => {
+3 |   test("parses config", () => { expect(1).toBe(2); });
+                                              ^
+error: expect(received).toBe(expected)
+
+Expected: 2
+Received: 1
+
+      at <anonymous> (C:\repo\tests\a.test.ts:3:43)
+
+::error file=tests\a.test.ts,line=3,col=43,title=error: expect(received).toBe(expected)::Expected: 2%0AReceived: 1%0A%0A      at <anonymous> (C:\repo\tests\a.test.ts:3:43)
+(fail) configuration > parses config [0.33ms]
+1 | import { describe, expect, test } from "bun:test";
+2 | describe("configuration", () => {
+3 |   test("parses config", () => { expect(1).toBe(2); });
+4 | });
+5 | test("multi\nline name", () => { expect("a").toBe("b"); });
+                                                 ^
+error: expect(received).toBe(expected)
+
+Expected: "b"
+Received: "a"
+
+      at <anonymous> (C:\repo\tests\a.test.ts:5:46)
+
+::error file=tests\a.test.ts,line=5,col=46,title=error: expect(received).toBe(expected)::Expected: "b"%0AReceived: "a"%0A%0A      at <anonymous> (C:\repo\tests\a.test.ts:5:46)
+(fail) multi
+line name [0.79ms]
+::error title=error: Test "times out" timed out after 40ms::
+(fail) times out [40.43ms]
+  ^ this test timed out after 40ms.
+(pass) passes 0 [0.03ms]
+(pass) passes 1
+(pass) passes 2
+(pass) passes 3
+(pass) passes 4
+(pass) passes 5
+(pass) passes 6
+(pass) passes 7
+(pass) passes 8
+(pass) passes 9
+(pass) passes 10
+(pass) passes 11
+(pass) passes 12
+(pass) passes 13
+(pass) passes 14
+(pass) passes 15
+(pass) passes 16
+(pass) passes 17
+(pass) passes 18
+(pass) passes 19
+(pass) passes 20
+(pass) passes 21
+
+::endgroup::
+
+::group::tests\b.test.ts:
+1 | import { describe, expect, test, beforeAll } from "bun:test";
+2 | describe("configuration", () => {
+3 |   test("parses config", () => { expect(3).toBe(4); });
+                                              ^
+error: expect(received).toBe(expected)
+
+Expected: 4
+Received: 3
+
+      at <anonymous> (C:\repo\tests\b.test.ts:3:43)
+
+::error file=tests\b.test.ts,line=3,col=43,title=error: expect(received).toBe(expected)::Expected: 4%0AReceived: 3%0A%0A      at <anonymous> (C:\repo\tests\b.test.ts:3:43)
+(fail) configuration > parses config [0.24ms]
+1 | import { describe, expect, test, beforeAll } from "bun:test";
+2 | describe("configuration", () => {
+3 |   test("parses config", () => { expect(3).toBe(4); });
+4 | });
+5 | describe("hook", () => {
+6 |   beforeAll(() => { throw new Error("hook broke"); });
+                                                    ^
+error: hook broke
+      at <anonymous> (C:\repo\tests\b.test.ts:6:49)
+
+::error file=tests\b.test.ts,line=6,col=49,title=error: hook broke::%0A      at <anonymous> (C:\repo\tests\b.test.ts:6:49)
+(fail) hook > (unnamed) [0.22ms]
+
+::endgroup::
+
+::group::tests\c.test.ts:
+
+# Unhandled error between tests
+-------------------------------
+error: Cannot find module './does-not-exist.ts' from 'C:\repo\tests\c.test.ts'
+-------------------------------
+
+
+6 tests failed:
+(fail) configuration > parses config [0.33ms]
+(fail) multi
+line name [0.79ms]
+(fail) times out [40.43ms]
+  ^ this test timed out after 40ms.
+(fail) configuration > parses config [0.24ms]
+(fail) hook > (unnamed) [0.22ms]
+
+ 22 pass
+ 6 fail
+ 1 error
+ 3 expect() calls
+Ran 28 tests across 3 files. [64.00ms]

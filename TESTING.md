@@ -85,7 +85,7 @@ the workarounds for the known environment quirks below.
 
 ### Replaying the CI test steps locally
 
-`bun scripts/ci-replay.ts [--docker] [--no-native] [--split N] [--all-steps] [--keep]`
+`bun scripts/ci-replay.ts [--docker] [--no-native] [--split N] [--all-steps] [--keep] [--json <file>]`
 replays, on the CURRENT working tree, the test steps of
 `.github/workflows/desktop-build.yml`: the steps are parsed from the workflow
 (a step added there runs here by default; the typechecks and the node-pty ABI
@@ -121,12 +121,19 @@ runs under pwsh.
 
 The output is one PASS/FAIL line per step, with the log folder, then the failing
 tests; exit code 1 when anything is red. It runs with `CI=true`, the Deck env
-purged (`DECK_CONTROL_*` included), a temp folder of its own (`CI_REPLAY_TMP=<dir>`
+purged (`DECK_CONTROL_*` included), without the variables that change what
+`bun test` prints (`AGENT`, `REPL_ID`, `FORCE_COLOR`). Each `bun test` step
+writes its reporter to `*.stderr.log` and its stdout to `*.log`, and a step whose
+reporter log is incomplete is red (`LOG INCOMPLETE`). The run has a temp folder of its own (`CI_REPLAY_TMP=<dir>`
 to name one), and a neutral `core.hooksPath`. A step that changes a tracked file
 turns the run red (hash of `git diff HEAD --binary` before and after), and so does
 an edit made by another session while the replay runs: re-run when the shared tree
 moved. It installs dependencies, so it is not a read-only probe of `node_modules`.
 Not covered: macOS, and anything a GitHub runner has that the image lacks.
+
+`--json <file>` also writes a structured result that attributes each failure to
+its step and its test file, and keeps the logs it names: contract in
+`docs/ci-replay-json.md`.
 
 ## Cost budget (measured 2026-10-18)
 
