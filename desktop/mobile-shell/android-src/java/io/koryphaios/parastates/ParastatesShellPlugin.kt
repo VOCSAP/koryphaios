@@ -20,6 +20,27 @@ import com.getcapacitor.annotation.CapacitorPlugin
 import java.io.IOException
 import java.security.GeneralSecurityException
 
+/**
+ * The code `resetDeviceKey` rejects with, or null. Admissions go first: when they
+ * cannot be erased nothing has changed, while a key deleted first would strand
+ * admissions that the next key, a new one, cannot use.
+ */
+internal fun resetFailure(clearAdmissions: () -> Unit, deleteKey: () -> Unit): String? {
+    try {
+        clearAdmissions()
+    } catch (e: IOException) {
+        Log.w("parastates", "companion admissions could not be erased", e)
+        return EnrollmentFailure.UNEXPECTED.code
+    }
+    try {
+        deleteKey()
+    } catch (e: GeneralSecurityException) {
+        Log.w("parastates", "companion device key could not be deleted", e)
+        return EnrollmentFailure.IDENTITY.code
+    }
+    return null
+}
+
 @CapacitorPlugin(name = "ParastatesShell")
 class ParastatesShellPlugin : Plugin() {
 
@@ -133,14 +154,11 @@ class ParastatesShellPlugin : Plugin() {
     /** Delete a device key the Decks cannot use: every Deck then has to be paired again. */
     @PluginMethod
     fun resetDeviceKey(call: PluginCall) {
-        try {
-            CompanionIdentity.reset()
-        } catch (e: GeneralSecurityException) {
-            Log.w("parastates", "companion device key could not be deleted", e)
-            refuse(call, EnrollmentFailure.IDENTITY.code)
+        val code = resetFailure({ CompanionAdmissionStore.of(context).clear() }, CompanionIdentity::reset)
+        if (code != null) {
+            refuse(call, code)
             return
         }
-        CompanionAdmissionStore.of(context).clear()
         activity.runOnUiThread { WebView.clearClientCertPreferences { call.resolve() } }
     }
 

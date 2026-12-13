@@ -1,8 +1,8 @@
 package io.koryphaios.parastates
 
-// The WebView that shows an admitted Deck (PLAN N5, companion mode). A separate
-// activity from the shell's own UI: the shell picks a Deck, this displays it,
-// and backing out returns to the picker.
+// The WebView that shows an admitted Deck (companion mode). A separate activity
+// from the shell's own UI: the shell picks a Deck, this displays it, and backing
+// out returns to the picker.
 //
 // Everything that decides anything comes from the native admission store, never
 // from the intent: the origin, the pin and the credential.

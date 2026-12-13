@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
@@ -80,36 +81,47 @@ class CompanionAdmissionStore internal constructor(
         if (credential == null || !TOKEN_PATTERN.matches(credential)) null else Admission(deck, credential)
     }
 
+    /** Throws when the admissions stay on disk: a caller must not report them erased. */
     fun clear() {
         synchronized(LOCK) {
-            if (file.exists() && !file.delete()) warn("companion admission store could not be deleted")
+            Files.deleteIfExists(file.toPath())
+            Files.deleteIfExists(pending().toPath())
         }
     }
 
     fun forget(deckId: String) {
         synchronized(LOCK) {
-            val all = read()
+            // An interrupted write can hold a Deck the file never got.
+            Files.deleteIfExists(pending().toPath())
+            // A store that cannot be read may still hold the credential: no success to report.
+            val all = stored() ?: throw IOException("companion admission store refused, nothing forgotten")
             if (all.remove(deckId) != null) write(all)
         }
     }
 
-    private fun read(): JSONObject {
+    private fun read(): JSONObject = stored() ?: JSONObject()
+
+    /** Empty when there is no file, null when the file is there and cannot be read. */
+    private fun stored(): JSONObject? {
         if (!file.exists()) return JSONObject()
         if (file.length() > MAX_FILE_BYTES) {
             warn("companion admission store over $MAX_FILE_BYTES bytes, starting empty")
-            return JSONObject()
+            return null
         }
         return try {
             JSONObject(file.readText(Charsets.UTF_8))
         } catch (e: Exception) {
             // Android's JSONException text quotes the whole input, credentials included.
             warn("companion admission store unreadable (${e.javaClass.simpleName}), starting empty")
-            JSONObject()
+            null
         }
     }
 
+    /** Holds every credential of an interrupted write until something deletes it. */
+    private fun pending() = File(file.parentFile, "${file.name}.tmp")
+
     private fun write(all: JSONObject) {
-        val tmp = File(file.parentFile, "${file.name}.tmp")
+        val tmp = pending()
         tmp.writeText(all.toString(), Charsets.UTF_8)
         Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
