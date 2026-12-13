@@ -151,3 +151,56 @@ Résultat de `demo.ts` (agy simulé, broker réel isolé), avec et sans PTY :
 - Essayer `--input-format stream-json` (un seul processus agy longue durée) une
   fois le blocage #318 confirmé corrigé.
 - Tests dans les formes du dépôt (`TESTING.md`) avant toute intégration.
+
+## 7. Donner à agy la même config que les agents Claude Code (optionnel)
+
+Question : un agent agy branché sur le réseau peut-il respecter les mêmes
+interdits, hooks et serveurs MCP que les agents Claude Code du projet ? Rien
+n'est partagé automatiquement entre les deux outils, mais chaque morceau se
+traduit, avec des pertes. Code : `poc/agy-config-sync/` (branche
+`poc/agy-config-sync`, PR séparée de celle du pont pour pouvoir la garder ou
+l'écarter seule).
+
+| Morceau | Côté Claude Code | Côté agy | Traduction |
+|---|---|---|---|
+| MCP | `.mcp.json`, `mcpServers` | `.agents/mcp_config.json`, `mcpServers` | presque une copie ; HTTP : `serverUrl` au lieu de `url` ; pas de SSE |
+| Interdits | `.claude/settings.json`, `permissions.allow/deny/ask` | `~/.gemini/antigravity-cli/settings.json`, `permissions.allow/deny/ask`, priorité Deny > Ask > Allow | règle par règle (`Bash(git:*)` → `command(git)`, `Read(x)` → `read_file(x)`…) ; pas de glob côté agy |
+| Hooks | `.claude/settings.json`, `hooks` | `.agents/hooks.json` | même idée, formats différents : un adaptateur lance le script Claude inchangé |
+
+*Sources : https://antigravity.google/docs/permissions.md ;
+https://antigravity.google/docs/hooks.md ;
+https://www.antigravity.google/docs/cli/mcp.*
+
+Ce que montre le POC :
+
+- `sync.ts` lit la config Claude du projet et écrit `.agents/` ; sans
+  `--write` il n'écrit rien. Il produit un rapport de tout ce qui n'a pas pu
+  être traduit.
+- `hook-adapter.ts` fait tourner un hook Claude sous agy : il remet l'entrée au
+  format Claude (`Bash`, `tool_input.command`…) et retraduit la réponse
+  (`exit 2` → `deny`, `permissionDecision: allow` → `auto_approve`,
+  `updatedInput` → `overwrite`, `Stop` bloqué → `continue`).
+- Vérifié dans ce conteneur (`selftest.ts`, 40/40) : le hook réel du dépôt,
+  `.claude/hooks/no-full-suite.sh`, refuse `bun test` et accepte
+  `bun test tests/broker.test.ts` quand l'appel arrive au format agy.
+
+Pertes et points non vérifiés :
+
+1. **Permissions globales seulement** : la documentation ne décrit aucun
+   fichier de permissions par projet pour le CLI. Les règles d'un projet
+   s'appliquent donc à tout ce qu'agy ouvre. Le script ne touche pas à ce
+   fichier sans `--merge-permissions-into`.
+2. **Pas de glob** dans les règles de fichiers d'agy : `Read(**/*.pem)` ne se
+   traduit pas. Un `deny` perdu est signalé en `[warn]` dans le rapport.
+3. **Événements sans équivalent** : `Notification`, `SubagentStop`,
+   `PreCompact`, `SessionEnd`. `UserPromptSubmit` est approché par
+   `PreInvocation` au premier appel du tour, non vérifié.
+4. **`PostToolUse`** : agy ignore la réponse du hook et ne lui passe pas le
+   résultat de l'outil.
+5. **Noms d'arguments des outils agy non documentés** (`run_command`,
+   `read_file`…) : l'adaptateur essaie une liste de noms probables. Aucune
+   information confirmée à ce sujet tant qu'agy n'a pas été lancé.
+6. Rien n'a tourné contre le vrai `agy`.
+
+Si le convertisseur est gardé, la suite logique est qu'une tuile Kory
+« Antigravity » le lance sur son worktree (point 3 de la section 6).
