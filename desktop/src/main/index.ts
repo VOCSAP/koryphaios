@@ -311,6 +311,7 @@ import { revealFormatChars } from '../../../shared/text'
 import { addEventSink, broadcast, isLocalIpcEvent, regHandle, regOn } from './api-registry'
 import { CompanionServer } from './companion-server'
 import { createCompanionIpc } from './companion-ipc'
+import { companionDeckNames } from '../shared/companion-pairing'
 import {
   SUPERVISOR_BRIEFING,
   SUPERVISOR_NAME,
@@ -3521,15 +3522,12 @@ app.whenReady().then(async () => {
       designServer = srv
     })
     .catch((e) => reportError('design', 'design endpoint failed to start', e))
-  // Companion server (PLAN MB1/MB2): LAN bridge, started only by the operator
-  // via the 📱 button. Ephemeral by design — quitting the app revokes it.
   companionServer = new CompanionServer({
     staticDir: join(__dirname, '../renderer'),
     stateDir: join(app.getPath('userData'), APP_STATE_SUBDIR),
+    label: companionDeckNames(cliContext.projectDir, hostname()),
     journal: (msg) => journal.add('session', msg),
     onStatus: (info) => broadcast('companion:changed', info),
-    // Lot 2: surface a device connection to the operator (renderer toast) so an
-    // unexpected reconnect from a lost device is visible, not just journaled.
     onDeviceConnected: (addr, kind) => broadcast('companion:device-connected', { addr, kind })
   })
   regHandle('companion:start', async () => {
@@ -3541,7 +3539,6 @@ app.whenReady().then(async () => {
     return companionServer!.info
   })
   regHandle('companion:status', () => companionServer!.info)
-  // Lot 2: paired-device management (list + manual revoke = lost-phone kill switch).
   regHandle('companion:devices', () => companionServer!.listDevices())
   regHandle('companion:revoke', (_e, id: string) => companionServer!.revokeDevice(id))
   regHandle('companion:revoke-all', () => companionServer!.revokeAllDevices())

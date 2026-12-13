@@ -239,7 +239,6 @@ function findSourcePictographs(root: string, files: string[]): string[] {
 // This baseline may only ever shrink, never grow.
 const KNOWN_SOURCE_PICTOGRAPHS: string[] = [
   "main/explorer-service.ts U+1F4C1",
-  "main/index.ts U+1F4F1",
   "main/index.ts U+2387",
   "main/ipc.ts U+2387",
   "preload/browser-inspect.ts U+2316",

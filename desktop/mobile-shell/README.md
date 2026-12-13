@@ -65,6 +65,10 @@ What is easy to get wrong:
 
 - **An entry is a `deckId`, not an address.** Two Decks may answer at the same
   address, and a `deckId` lasts one run of the desktop app.
+- **The name shown is not the identity.** The code may carry a project and a
+  host name: the list shows the project, then the host and address. Anyone can
+  print a code, so nothing is decided from those names. Without them the
+  address is the title.
 - **Restarting the APP does not ask for a new code; restarting the companion
   server does.** Each start is a new arm that ends every admission. After a
   restart of the desktop app the port and the `deckId` change too, so the old

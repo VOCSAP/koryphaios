@@ -6,9 +6,11 @@
 
 import { isPrivateHost } from "../../../shared/net.ts";
 import {
+  companionQrLabel,
   parseCompanionQrV2Json,
   upsertCompanionDeck,
   type CompanionDeckDescriptor,
+  type CompanionQrLabel,
   type CompanionQrV2,
 } from "../../src/shared/companion-pairing.ts";
 import { readJson, writeJson, type KeyValueStore } from "./storage.ts";
@@ -26,6 +28,8 @@ export const V1_KEYS = [
 ] as const;
 
 export interface PairedDeck extends CompanionDeckDescriptor {
+  /** Display only: the descriptor alone says which Deck this is. */
+  label?: CompanionQrLabel;
   addedAt: number;
 }
 
@@ -86,8 +90,23 @@ export function clearDecks(store: KeyValueStore): void {
   store.remove(SELECTED_DECK_KEY);
 }
 
+const addressOf = (deck: PairedDeck): string => new URL(deck.endpoints[0]!.origin).host;
+
+/** The stored label as a Deck could have written it, or undefined. */
+function shownLabel(deck: PairedDeck): CompanionQrLabel | undefined {
+  const { project, host } = (deck.label ?? {}) as Partial<Record<keyof CompanionQrLabel, unknown>>;
+  return typeof project === "string" && typeof host === "string" ? companionQrLabel(project, host) : undefined;
+}
+
+/** The name an entry is listed by: its project, or its address when the code named none. */
 export function deckLabel(deck: PairedDeck): string {
-  return new URL(deck.endpoints[0]!.origin).host;
+  return shownLabel(deck)?.project ?? addressOf(deck);
+}
+
+/** The machine and address under a project name; "" when the name is already the address. */
+export function deckWhere(deck: PairedDeck): string {
+  const label = shownLabel(deck);
+  return label ? `${label.host} · ${addressOf(deck)}` : "";
 }
 
 // isPrivateHost matches string prefixes, so a name such as 10.evil.com passes
@@ -139,7 +158,9 @@ export function recordDeck(
   const kept = decks.filter((d) => d !== evicted);
   const next = upsertCompanionDeck(kept, qr, kept.length + 1)!;
   persist(store, {
-    decks: next.map((d) => (d.deckId === qr.deckId ? { ...d, addedAt: known?.addedAt ?? now } : (d as PairedDeck))),
+    decks: next.map((d) =>
+      d.deckId === qr.deckId ? { ...d, label: qr.label, addedAt: known?.addedAt ?? now } : (d as PairedDeck)
+    ),
     selected: qr.deckId,
   });
   return evicted;

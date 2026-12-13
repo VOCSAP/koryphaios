@@ -38,6 +38,13 @@ Appairer, puis **Open**. Attendu : le Deck s'affiche, le journal montre
 `companion: device resumed from <adresse>` et aucun
 `companion: upgrade refused`. Si ce cas échoue, ne pas continuer.
 
+Au passage, contrôler la liste : nom du projet en titre, machine et adresse
+dessous. Lancer le Deck depuis un dossier au nom accentué (par exemple
+`Été-démo`) : le QR doit se lire et les accents arriver intacts. S'ils sont
+abîmés, noter ce que le téléphone affiche. Recommencer avec un dossier au nom
+long et sans espace (32 caractères) : le titre se coupe par des points de
+suspension, **Open** et **Forget** restent lisibles.
+
 ### 1. Mise à jour depuis l'appairage par URL
 
 Partir d'un téléphone qui a un Deck enregistré par l'ancienne application, puis
@@ -93,9 +100,107 @@ appairer. Noter ce que voit le téléphone et ce que voit le Deck. Attendu au
 pire : le Deck admet l'appareil et le téléphone n'affiche pas d'entrée ; un
 nouveau code permet de recommencer. Désactiver l'option après le cas.
 
+## Cas qui demandent une préparation
+
+Suivre les traces du téléphone avec `adb logcat -s parastates`.
+
+Les cas 10, 11 et 13 utilisent un **Deck d'essai** : un serveur jetable, sur
+l'IP privée du poste, qui reprend `companion-tls.ts` et `companion-pairing.ts`,
+affiche son propre code QR et confirme lui-même la clé du téléphone. Il a son
+propre certificat : ne jamais copier la clé TLS du vrai Deck.
+
+### 9. Clé appareil incompatible
+
+**Non exécutable tant que l'outillage n'est pas livré** : il manque la variante
+d'APK dont la clé n'autorise que `DIGEST_SHA256`.
+
+- Préparation : désinstaller n'est pas nécessaire. Construire une APK jetable
+  dont la clé n'autorise que `DIGEST_SHA256`, l'installer après un reset de la
+  clé, scanner un code (la clé est alors créée), puis installer l'APK à valider
+  par-dessus avec `adb install -r`.
+- Geste : scanner un code du Deck.
+- Attendu à l'écran : « This phone's key cannot be used. Reset it below, then
+  pair each Deck again. » `logcat` : `companion device key unreadable`. Journal
+  du Deck : aucun `companion: enrolment requested`.
+- Geste : **Reset this phone's key**, **Delete the key**, scanner de nouveau.
+- Attendu : l'appairage aboutit, journal `companion: enrolment requested`.
+
+### 10. Certificat accepté par le magasin du système
+
+**Non exécutable tant que l'outillage n'est pas livré** : il manque le Deck
+d'essai, la variante d'APK qui fait confiance aux autorités de l'utilisateur et
+l'autorité d'essai.
+
+- Préparation : appairer avec le Deck d'essai. Construire une APK jetable dont la
+  configuration réseau (`debug-overrides`) fait confiance aux autorités de
+  l'utilisateur, installer sur le téléphone une autorité d'essai, puis relancer
+  le Deck d'essai sur le même port avec un certificat signé par elle. Une
+  autorité publique ne signe pas une IP privée : il n'y a pas d'autre moyen.
+- Geste : **Open**.
+- Attendu à l'écran : le viewer se ferme, rien du Deck n'est resté affiché.
+  `logcat` : `viewer page started, pinned=false` puis
+  `companion Deck not verified against its pin, viewer closed`. Côté Deck
+  d'essai : aucune connexion WebSocket et aucun `hello`.
+- Nettoyage : retirer l'autorité d'essai du téléphone.
+
+### 11. Clé non présentée à un autre port
+
+**Non exécutable tant que l'outillage n'est pas livré** : il manque le Deck
+d'essai et son second serveur.
+
+- Préparation : le Deck d'essai sert une page qui charge une ressource sur un
+  second port de la même IP ; un second serveur y demande un certificat client et
+  journalise ce qu'il reçoit. Si la page ne peut pas le faire, lancer la requête
+  depuis `chrome://inspect` (disponible sur une APK de débogage, à vérifier).
+- Geste : appairer avec le Deck d'essai, **Open**.
+- Attendu : le premier serveur reçoit la clé du téléphone, le second ne reçoit
+  aucun certificat client.
+
+### 12. Les seize groupes
+
+- Geste : scanner un code du Deck et comparer, avant de taper quoi que ce soit,
+  les seize groupes numérotés du téléphone avec ceux de la demande affichée par
+  le Deck. Taper d'abord un autre groupe que celui demandé, puis le bon.
+- Attendu à l'écran : les seize groupes sont identiques et dans le même ordre ;
+  avec le mauvais groupe, **Confirmer ce téléphone** reste inactif ; avec le
+  bon, l'appairage aboutit.
+
+### 13. Certificat changé après l'appairage
+
+**Non exécutable tant que l'outillage n'est pas livré** : il manque le Deck
+d'essai.
+
+- Préparation : appairer avec le Deck d'essai, puis le relancer sur le même port
+  avec un autre certificat autosigné.
+- Geste : **Open**.
+- Attendu à l'écran : le viewer se ferme sans message. `logcat` :
+  `viewer certificate error <n>, pinned before=false` puis
+  `companion Deck not verified against its pin, viewer closed`.
+
+### 14. Deux Decks, le bon s'ouvre
+
+- Préparation : deux Kory lancés depuis deux projets, serveur companion démarré
+  dans chacun, les deux appairés.
+- Geste : **Open** sur la première entrée, revenir, **Open** sur la seconde.
+- Attendu à l'écran : chaque entrée porte le nom de son projet et ouvre le Deck
+  correspondant. Journal : `companion: device resumed from <adresse>` seulement
+  chez le Deck ouvert.
+
+### 15. Passage du Wi-Fi à Tailscale
+
+- Préparation : appairer en Wi-Fi ; Tailscale actif sur le téléphone, avec une
+  route vers le réseau du Deck.
+- Geste : couper le Wi-Fi, **Open**.
+- Attendu à l'écran : le Deck s'affiche sans nouveau scan. Journal :
+  `companion: device resumed from <adresse>` ; si la passerelle Tailscale
+  traduit les adresses, c'est la sienne qui apparaît. Sans route, la WebView
+  montre sa page d'erreur réseau : le noter.
+
 ## Nettoyage
 
 - Au Deck : révoquer les appareils de test, puis arrêter le serveur companion.
 - Au téléphone : **Forget** sur les Decks de test et options développeur
-  remises en l'état.
+  remises en l'état ; réinstaller l'APK à valider si une APK jetable l'a
+  remplacée.
+- Arrêter le Deck d'essai.
 - Supprimer la copie jetable qui a servi à construire l'APK.

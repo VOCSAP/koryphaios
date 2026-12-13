@@ -55,12 +55,13 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-const serverWith = (lan: LanDeps) =>
+const serverWith = (lan: LanDeps, label?: { project: string; host: string }) =>
   new CompanionServer({
     staticDir: join(root, 'static'),
     stateDir: join(root, 'state'),
     journal: () => undefined,
     onStatus: () => undefined,
+    label,
     lan
   })
 
@@ -382,6 +383,23 @@ test('revoking one device, or all of them, closes its sockets and empties the li
     expect(await reachedWithin(session.closed, 'close', 1500)).toBe(4403)
     expect(s.server.revokeAllDevices()).toBe(0)
   })
+})
+
+test('the QR carries the Deck names cleaned, and a name that cannot be written is left out without breaking the status', async () => {
+  const labelOf = async (label?: { project: string; host: string }) => {
+    const server = serverWith({ probe: async () => '127.0.0.1', interfaces: loopbackOnly }, label)
+    try {
+      const info = await reachedWithin(server.start(), 'start()')
+      const parsed = parseCompanionQrV2Json(info.qr!)
+      if (!parsed.ok) throw new Error(`QR refused: ${parsed.reason}`)
+      return parsed.qr.label
+    } finally {
+      await reachedWithin(server.stop(true), 'stop()')
+    }
+  }
+  expect(await labelOf({ project: ' my "app"‮ ', host: 'DESKTOP-1' })).toEqual({ project: 'my app', host: 'DESKTOP-1' })
+  expect(await labelOf({ project: '', host: 'DESKTOP-1' })).toBeUndefined()
+  expect(await labelOf()).toBeUndefined()
 })
 
 test('the QR names this Deck, this arming, this address and this certificate until the token is consumed', async () => {

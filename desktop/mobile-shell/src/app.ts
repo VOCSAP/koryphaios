@@ -34,6 +34,7 @@ import {
   clearDecks,
   conflictsWithSaved,
   deckLabel,
+  deckWhere,
   DECKS_KEY,
   SELECTED_DECK_KEY,
   loadDecks,
@@ -393,6 +394,8 @@ function renderCompanion(root: HTMLElement): void {
       const row = el("li", deck.deckId === state.selected ? "row is-selected" : "row");
       const name = el("div", "grow");
       name.append(el("strong", "", deckLabel(deck)));
+      const where = deckWhere(deck);
+      if (where) name.append(el("small", "", where));
       name.append(el("small", "", `Paired ${new Date(deck.addedAt).toLocaleString()}`));
       row.append(name);
 

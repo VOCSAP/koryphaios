@@ -17,6 +17,8 @@ export const COMPANION_QR_MAX_ENDPOINTS = 4
 export const COMPANION_QR_MAX_CHARS = 2048
 /** Same bound as the mobile host list: the bytes come off a camera. */
 export const COMPANION_MAX_DECKS = 12
+/** Per label value, in code points: every character makes the code denser. */
+export const COMPANION_LABEL_MAX_POINTS = 32
 
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,128}$/
@@ -29,6 +31,12 @@ export interface CompanionQrEndpoint {
   serverCertFingerprint: string
 }
 
+/** What a phone shows for a Deck. Display only: never identity, never trust. */
+export interface CompanionQrLabel {
+  project: string
+  host: string
+}
+
 export interface CompanionQrV2 {
   mode: 'companion'
   v: 2
@@ -36,6 +44,7 @@ export interface CompanionQrV2 {
   armEpoch: string
   endpoints: CompanionQrEndpoint[]
   token: string
+  label?: CompanionQrLabel
 }
 
 export type CompanionQrRefusal =
@@ -50,6 +59,7 @@ export type CompanionQrRefusal =
   | 'endpoints'
   | 'origin'
   | 'pin'
+  | 'label'
 
 export type CompanionQrParse = { ok: true; qr: CompanionQrV2 } | { ok: false; reason: CompanionQrRefusal }
 
@@ -70,11 +80,40 @@ function hasExactKeys(o: Record<string, unknown>, keys: readonly string[]): bool
   return own.length === keys.length && keys.every((k) => Object.hasOwn(o, k))
 }
 
+// C0, C1, bidi controls and lone surrogates disguise a name; a quote or a
+// backslash would need an escape, which the code never carries.
+const LABEL_STRIPPED = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff"\\]/gu
+
+function cleanLabelText(raw: string): string {
+  return Array.from(raw.replace(LABEL_STRIPPED, '').trim()).slice(0, COMPANION_LABEL_MAX_POINTS).join('').trim()
+}
+
+export function companionDeckNames(projectDir: string, host: string): CompanionQrLabel {
+  const segments = projectDir.split(/[/\\]/).filter(Boolean)
+  const driveRoot = segments.length === 1 && /^[A-Za-z]:$/.test(segments[0]!)
+  return { project: driveRoot ? '' : (segments.at(-1) ?? ''), host }
+}
+
+/** The only shape of a label: what the Deck prints and what the parser accepts. Undefined when a name is left empty. */
+export function companionQrLabel(project: string, host: string): CompanionQrLabel | undefined {
+  const label = { project: cleanLabelText(project), host: cleanLabelText(host) }
+  return label.project && label.host ? label : undefined
+}
+
+function parseLabel(value: unknown): CompanionQrLabel | null {
+  if (!isRecord(value) || !hasExactKeys(value, ['project', 'host'])) return null
+  const { project, host } = value
+  if (typeof project !== 'string' || typeof host !== 'string') return null
+  const produced = companionQrLabel(project, host)
+  return produced?.project === project && produced.host === host ? produced : null
+}
+
 const refuse = (reason: CompanionQrRefusal): CompanionQrParse => ({ ok: false, reason })
 
 /** Closed shape: an unknown key, a wrong type or an unnormalized origin refuses the whole code. */
 export function parseCompanionQrV2(value: unknown): CompanionQrParse {
-  if (!isRecord(value) || !hasExactKeys(value, ['mode', 'v', 'deckId', 'armEpoch', 'endpoints', 'token'])) {
+  const keys = ['mode', 'v', 'deckId', 'armEpoch', 'endpoints', 'token']
+  if (!isRecord(value) || !hasExactKeys(value, Object.hasOwn(value, 'label') ? [...keys, 'label'] : keys)) {
     return refuse('shape')
   }
   if (value.mode !== 'companion') return refuse('mode')
@@ -95,7 +134,10 @@ export function parseCompanionQrV2(value: unknown): CompanionQrParse {
     if (parsed.some((e) => e.origin === origin)) return refuse('endpoints')
     parsed.push({ origin, serverCertFingerprint })
   }
-  return { ok: true, qr: { mode: 'companion', v: COMPANION_QR_VERSION, deckId, armEpoch, endpoints: parsed, token } }
+  const qr: CompanionQrV2 = { mode: 'companion', v: COMPANION_QR_VERSION, deckId, armEpoch, endpoints: parsed, token }
+  if (!Object.hasOwn(value, 'label')) return { ok: true, qr }
+  const label = parseLabel(value.label)
+  return label ? { ok: true, qr: { ...qr, label } } : refuse('label')
 }
 
 /**
@@ -108,6 +150,7 @@ function hasRepeatedKey(text: string, qr: CompanionQrV2): boolean {
   const occurrences = (key: string) => text.match(new RegExp(`"${key}"\\s*:`, 'g'))?.length ?? 0
   return (
     ['mode', 'v', 'deckId', 'armEpoch', 'endpoints', 'token'].some((key) => occurrences(key) !== 1) ||
+    ['label', 'project', 'host'].some((key) => occurrences(key) !== (qr.label ? 1 : 0)) ||
     ['origin', 'serverCertFingerprint'].some((key) => occurrences(key) !== qr.endpoints.length)
   )
 }

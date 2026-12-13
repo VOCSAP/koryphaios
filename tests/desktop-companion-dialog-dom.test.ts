@@ -263,6 +263,22 @@ test("the QR encodes the full v2 text and neither its token nor its JSON reaches
   }
 });
 
+test("an accented project name is handed to the QR library as UTF-8 bytes", async () => {
+  const text = buildCompanionQrV2({
+    mode: "companion",
+    v: 2,
+    deckId: "deck-1",
+    armEpoch: "epoch-1",
+    endpoints: [{ origin: ORIGIN, serverCertFingerprint: SERVER_FP }],
+    token: PAIRING_VALUE,
+    label: { project: "Été 中", host: "poste" },
+  });
+  info = { ...RUNNING, qr: text };
+  await mount();
+  // The library keeps one byte per character.
+  expect(Array.from(qrTexts.at(-1)!, (c) => c.charCodeAt(0))).toEqual([...new TextEncoder().encode(text)]);
+});
+
 test("without an injected draw, the group comes from crypto.getRandomValues", async () => {
   const realGetRandomValues = crypto.getRandomValues;
   const requested: string[] = [];

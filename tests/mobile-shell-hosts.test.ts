@@ -35,7 +35,9 @@ const APPROVALS_QR = encodePairingPayload({
   code: "code-1",
 });
 
-function code(deckId: string, origin = ORIGIN, armEpoch = "arm1"): string {
+type Label = { project: string; host: string };
+
+function code(deckId: string, origin = ORIGIN, armEpoch = "arm1", label?: Label): string {
   return JSON.stringify({
     mode: "companion",
     v: 2,
@@ -43,11 +45,12 @@ function code(deckId: string, origin = ORIGIN, armEpoch = "arm1"): string {
     armEpoch,
     endpoints: [{ origin, serverCertFingerprint: FP }],
     token: TOKEN,
+    ...(label ? { label } : {}),
   });
 }
 
-function qrOf(deckId: string, origin = ORIGIN, armEpoch = "arm1") {
-  const read = readCompanionCode(code(deckId, origin, armEpoch));
+function qrOf(deckId: string, origin = ORIGIN, armEpoch = "arm1", label?: Label) {
+  const read = readCompanionCode(code(deckId, origin, armEpoch, label));
   if (!read.ok) throw new Error(read.reason);
   return read.qr;
 }
@@ -182,6 +185,8 @@ async function onDevice(
     fire: (event: string) => void;
     shown: () => string;
     labels: () => string[];
+    /** Every text on screen, in order. */
+    texts: () => string[];
     location: { href: string };
   }) => void | Promise<void>,
   options: {
@@ -277,6 +282,7 @@ async function onDevice(
           .map((c) => c.textContent)
           .join(),
       labels: () => screen().filter((c) => c.onclick).map((c) => c.textContent),
+      texts: () => screen().map((c) => c.textContent).filter(Boolean),
     });
   } finally {
     g.window = saved.window;
@@ -412,6 +418,74 @@ describe("pairing from the shell", () => {
       },
       { native: scanning(code("deck-0", "https://10.0.0.99:8443"), { pairDeck: async () => void calls++ }) }
     );
+  });
+});
+
+describe("the name a Deck is listed by", () => {
+  const LABEL = { project: "koryphaios", host: "DESKTOP-1" };
+
+  test("is kept from the code, replaced at each pairing, and never decides which Deck it is", () => {
+    const store = new MemoryStore();
+    recordDeck(store, qrOf("desk", ORIGIN, "arm1", LABEL), T0);
+    recordDeck(store, qrOf("laptop", ORIGIN, "arm1", LABEL), T0 + 1);
+    const labelsByDeck = () => loadDecks(store).decks.map((d) => [d.deckId, d.label?.project]);
+    expect(labelsByDeck()).toEqual([
+      ["desk", "koryphaios"],
+      ["laptop", "koryphaios"],
+    ]);
+    expect(conflictsWithSaved(loadDecks(store), qrOf("desk", ORIGIN, "arm1", { project: "other", host: "h" }))).toBe(false);
+
+    recordDeck(store, qrOf("desk", ORIGIN, "arm2", { project: "renamed", host: "h" }), T0 + 2);
+    recordDeck(store, qrOf("laptop", ORIGIN, "arm2"), T0 + 3);
+    expect(labelsByDeck()).toEqual([
+      ["desk", "renamed"],
+      ["laptop", undefined],
+    ]);
+  });
+
+  test("is the project over the host and address, or the address alone", async () => {
+    const store = new MemoryStore();
+    recordDeck(store, qrOf("desk", "https://10.0.0.20:8443", "arm1", LABEL), T0);
+    recordDeck(store, qrOf("laptop", "https://10.0.0.30:8443", "arm1", { ...LABEL, host: "PORTABLE" }), T0 + 1);
+    recordDeck(store, qrOf("unnamed", "https://10.0.0.40:8443"), T0 + 2);
+    const prefs = { [DECKS_KEY]: store.get(DECKS_KEY)!, [SELECTED_DECK_KEY]: store.get(SELECTED_DECK_KEY)! };
+    await onDevice(prefs, "", ({ texts }) => {
+      const rows = texts().filter((t) => !t.startsWith("Paired "));
+      expect(rows.join("|")).toContain(
+        [
+          "koryphaios|DESKTOP-1 · 10.0.0.20:8443|Open|Forget",
+          "koryphaios|PORTABLE · 10.0.0.30:8443|Open|Forget",
+          "10.0.0.40:8443|Open|Forget",
+        ].join("|")
+      );
+    });
+  });
+
+  test("a stored name no Deck could have written is cleaned or ignored, the entry stays", async () => {
+    const entry = (deckId: string, label: unknown) => ({
+      deckId,
+      armEpoch: "arm1",
+      endpoints: [{ origin: ORIGIN, serverCertFingerprint: FP }],
+      addedAt: T0,
+      label,
+    });
+    const prefs = {
+      [DECKS_KEY]: JSON.stringify([
+        entry("a", { project: 7, host: "h" }),
+        entry("b", "koryphaios"),
+        entry("c", { project: "evil‮project", host: "h\u0000" }),
+      ]),
+    };
+    await onDevice(prefs, "", ({ texts }) => {
+      const rows = texts().filter((t) => !t.startsWith("Paired "));
+      expect(rows.join("|")).toContain(
+        [
+          "10.0.0.20:8443|Open|Forget",
+          "10.0.0.20:8443|Open|Forget",
+          "evilproject|h · 10.0.0.20:8443|Open|Forget",
+        ].join("|")
+      );
+    });
   });
 });
 

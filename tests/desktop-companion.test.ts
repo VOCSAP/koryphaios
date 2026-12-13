@@ -1,8 +1,4 @@
-// PLAN MB1/MB2: companion protocol invariants (manifest coverage, channel
-// uniqueness, tier completeness), the LAN-only guard, the frame parser, and
-// the pairing/lockout lifecycle. All pure — no electron, no sockets, no
-// desktop/node_modules dependency (this file runs in CI before desktop
-// deps are installed, see the source-scan test near the bottom for why).
+// Pure so protocol invariants run before optional desktop dependencies are installed.
 
 import { test, expect } from 'bun:test'
 import { createHash, randomBytes, X509Certificate } from 'node:crypto'
@@ -11,6 +7,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { generate as generateCert } from 'selfsigned'
 import { extractBracedBody } from './_braced-body'
+import ts from 'typescript6'
 import { reachedWithin } from './_bounded-await'
 import { COMPANION_LOCAL_FAILURE_BOUND, createCompanionIpc } from '../desktop/src/main/companion-ipc.ts'
 import {
@@ -38,7 +35,10 @@ import {
   shouldForwardEvent
 } from '../desktop/src/shared/companion.ts'
 import {
+  COMPANION_LABEL_MAX_POINTS,
   COMPANION_PAIRING_BUDGET,
+  companionDeckNames,
+  companionQrLabel,
   COMPANION_QR_MAX_CHARS,
   COMPANION_QR_MAX_ENDPOINTS,
   buildCompanionQrV2,
@@ -58,7 +58,7 @@ import {
 
 test('channels are unique within each transport kind', () => {
   // A channel MAY serve both an invoke and an event (e.g. broker:status,
-  // workspace:current) — the frame type disambiguates. But two invokes, or
+  // workspace:current) -- the frame type disambiguates. But two invokes, or
   // two events, on the same channel would collide on the bridge.
   for (const kind of ['invoke', 'send', 'event'] as const) {
     const channels = Object.values(COMPANION_MANIFEST)
@@ -460,12 +460,71 @@ test('companion sources still wire maxPayload and the local-caller predicate (we
   ).toContain('isLocal: isLocalIpcEvent')
 })
 
-// Same weak tier, same warning: shouldForwardEvent is pure and tested above,
-// but nothing here proves the server's outbound path really consults it -- the
-// event push runs inside a WebSocket connection this file never opens. What
-// the scan does bite: the call being deleted, and a SECOND, unaudited decision
-// path reappearing next to it (a bare membership test on either set).
-test('companion-server.ts source still routes every outbound event through shouldForwardEvent (weak guard, see comment)', () => {
+test('a Deck goes by the folder it runs in, under either separator, and by its machine', () => {
+  expect(companionDeckNames('C:\\work\\koryphaios', 'PC')).toEqual({ project: 'koryphaios', host: 'PC' })
+  expect(companionDeckNames('/home/me/été/', 'box')).toEqual({ project: 'été', host: 'box' })
+  expect(companionDeckNames('/', 'box')).toEqual({ project: '', host: 'box' })
+  for (const root of ['C:\\', 'C:', 'd:/']) {
+    expect(companionDeckNames(root, 'PC'), root).toEqual({ project: '', host: 'PC' })
+  }
+  expect(companionDeckNames('C:/work\\app\\', 'PC').project).toBe('app')
+})
+
+const isNamed = (node: ts.Node | undefined, name: string): boolean => !!node && ts.isIdentifier(node) && node.text === name
+
+/**
+ * True when `source` builds exactly one CompanionServer and the object it is
+ * handed ends up with `label: companionDeckNames(cliContext.projectDir, hostname())`.
+ */
+function setsDeckLabel(source: string): boolean {
+  const built: ts.NewExpression[] = []
+  const visit = (node: ts.Node): void => {
+    if (ts.isNewExpression(node) && isNamed(node.expression, 'CompanionServer')) built.push(node)
+    ts.forEachChild(node, visit)
+  }
+  visit(ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true))
+  const options = built.length === 1 ? built[0]!.arguments?.[0] : undefined
+  if (!options || !ts.isObjectLiteralExpression(options)) return false
+
+  const labels = options.properties.filter((p) => isNamed(p.name, 'label'))
+  const label = labels[0]
+  if (labels.length !== 1 || !label || !ts.isPropertyAssignment(label)) return false
+  // A later spread could replace it.
+  if (options.properties.slice(options.properties.indexOf(label)).some(ts.isSpreadAssignment)) return false
+
+  const call = label.initializer
+  if (!ts.isCallExpression(call) || !isNamed(call.expression, 'companionDeckNames') || call.arguments.length !== 2) return false
+  const [dir, host] = call.arguments
+  return (
+    !!dir && ts.isPropertyAccessExpression(dir) && isNamed(dir.expression, 'cliContext') && isNamed(dir.name, 'projectDir') &&
+    !!host && ts.isCallExpression(host) && isNamed(host.expression, 'hostname') && host.arguments.length === 0
+  )
+}
+
+test('the Deck hands those names to its companion server', () => {
+  const call = 'companionDeckNames(cliContext.projectDir, hostname())'
+  const built = (options: string) => `server = new CompanionServer({ a: 1, ${options} })`
+  expect(setsDeckLabel(built(`label: ${call},`))).toBe(true)
+  const dead = [
+    '',
+    `// label: ${call},\n`,
+    `/* label: ${call}, */`,
+    `note: 'label: ${call},',`,
+    'note: `\nlabel: ' + call + ',\n`,',
+    'note: `${`\nlabel: ' + call + ',\n`}`,',
+    `name: ${call},`,
+    `label: companionDeckNames(cliContext.projectDir, ''),`,
+    `label: ${call}, label: undefined,`,
+    `label: ${call}, ...overrides,`
+  ]
+  for (const options of dead) expect(setsDeckLabel(built(options)), options).toBe(false)
+  expect(setsDeckLabel(`${built(`label: ${call},`)}\n${built('')}`), 'a second construction').toBe(false)
+
+  const src = readFileSync(join(import.meta.dir, '..', 'desktop', 'src', 'main', 'index.ts'), 'utf8')
+  expect(setsDeckLabel(src), 'without it the code carries no name and the phone lists addresses').toBe(true)
+})
+
+test('companion-server.ts source still routes every outbound event through shouldForwardEvent (weak guard)', () => {
   const src = readFileSync(join(import.meta.dir, '..', 'desktop', 'src', 'main', 'companion-server.ts'), 'utf8')
   expect(src).toContain('shouldForwardEvent(channel, ctx.mode)')
   expect(src).not.toContain('LIGHT_MODE_BLOCKED_EVENTS.has(')
@@ -575,6 +634,72 @@ test('the JSON form of a v2 QR refuses malformed, oversized and __proto__-carryi
   })
   const poisoned = JSON.stringify(qrFixture()).replace('{', '{"__proto__":{"admin":true},')
   expect(parseCompanionQrV2Json(poisoned)).toEqual({ ok: false, reason: 'shape' })
+})
+
+const HOSTILE_NAMES = [
+  'say "hi"',
+  'a\\b',
+  'line\nbreak\ttab',
+  '\u0085next‮override⁦isolate؜‏',
+  'lone\ud800surrogate\udfff',
+  ' '.repeat(3) + 'padded' + ' '.repeat(3),
+  'p'.repeat(31) + '😀😀',
+  'x'.repeat(31) + ' ' + 'y',
+  'é'.repeat(40),
+  '"project":',
+  'koryphaios'
+]
+
+test('every label the producer builds prints a code its parser reads back', () => {
+  for (const name of HOSTILE_NAMES) {
+    const label = companionQrLabel(name, name)
+    expect(label, JSON.stringify(name)).toBeDefined()
+    expect(Array.from(label!.project).length).toBeLessThanOrEqual(COMPANION_LABEL_MAX_POINTS)
+    const qr: CompanionQrV2 = { ...parsedQr(), label: label! }
+    expect(parseCompanionQrV2Json(buildCompanionQrV2(qr)), JSON.stringify(name)).toEqual({ ok: true, qr })
+  }
+  expect(companionQrLabel('p'.repeat(31) + '😀😀', 'h')!.project).toBe('p'.repeat(31) + '😀')
+  expect(companionQrLabel('say "hi"', 'a\\b')).toEqual({ project: 'say hi', host: 'ab' })
+  expect(companionQrLabel('‮\u0007lone\ud800', ' host ')).toEqual({ project: 'lone', host: 'host' })
+  const disguises = 'a\u0000b\u001fc\u007fd\u0085e\u009ff؜g‎h‏i‪j‮k⁦l⁩m'
+  expect(companionQrLabel(disguises, 'h')!.project).toBe('abcdefghijklm')
+})
+
+test('a label with nothing left on one side is no label', () => {
+  for (const empty of ['', '   ', '"\\', '\u0000‮']) {
+    expect(companionQrLabel(empty, 'host'), JSON.stringify(empty)).toBeUndefined()
+    expect(companionQrLabel('project', empty), JSON.stringify(empty)).toBeUndefined()
+  }
+})
+
+test('the parser takes a label only as the producer writes it, and refuses the whole code otherwise', () => {
+  const label = { project: 'koryphaios', host: 'DESKTOP-1' }
+  expect(parseCompanionQrV2(qrFixture({ label }))).toEqual({ ok: true, qr: qrFixture({ label }) as unknown as CompanionQrV2 })
+  expect(parseCompanionQrV2(qrFixture())).toEqual({ ok: true, qr: qrFixture() as unknown as CompanionQrV2 })
+  const refused: unknown[] = [
+    undefined,
+    null,
+    'koryphaios',
+    { ...label, extra: 'x' },
+    { project: 'koryphaios' },
+    { project: 'koryphaios', host: 7 },
+    { project: '', host: 'h' },
+    { project: ' padded', host: 'h' },
+    { project: 'p'.repeat(COMPANION_LABEL_MAX_POINTS + 1), host: 'h' },
+    { project: 'a‮b', host: 'h' },
+    { project: 'p', host: 'a"b' }
+  ]
+  for (const bad of refused) {
+    expect(parseCompanionQrV2(qrFixture({ label: bad })), JSON.stringify(bad)).toEqual({ ok: false, reason: 'label' })
+  }
+  const text = buildCompanionQrV2({ ...parsedQr(), label })
+  for (const [key, repeated] of [
+    ['project', text.replace('"label":{', '"label":{"project":"other",')],
+    ['host', text.replace('"label":{', '"label":{"host":"other",')],
+    ['label', text.replace('{', '{"label":{},')]
+  ] as const) {
+    expect(parseCompanionQrV2Json(repeated), `a repeated ${key}`).toEqual({ ok: false, reason: 'shape' })
+  }
 })
 
 test('normalizeCompanionOrigin returns the bare https origin or null', () => {

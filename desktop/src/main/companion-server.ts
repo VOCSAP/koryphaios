@@ -28,7 +28,9 @@ import {
 import {
   buildCompanionQrV2,
   CompanionPairingAuth,
+  companionQrLabel,
   type CompanionAdmissionRef,
+  type CompanionQrLabel,
   type CompanionTransportIdentity
 } from '../shared/companion-pairing'
 import { invokeRemote, sendRemote, addEventSink } from './api-registry'
@@ -56,6 +58,8 @@ export interface CompanionDeps {
   mintCredential?: () => string
   nowEpochMs?: () => number
   httpTimeoutMs?: number
+  /** Names the phone lists this Deck by; cleaned before they reach the code. */
+  label?: { project: string; host: string }
 }
 
 interface ClientCtx {
@@ -123,8 +127,10 @@ export class CompanionServer {
   private lanInterface: string | null = null
   private pairingToken: string | null = null
   private fingerprint = ''
+  private readonly label: CompanionQrLabel | undefined
 
   constructor(private readonly deps: CompanionDeps) {
+    this.label = deps.label && companionQrLabel(deps.label.project, deps.label.host)
     this.auth = new CompanionPairingAuth({
       deckId: this.deckId,
       nowEpochMs: deps.nowEpochMs ?? (() => Date.now()),
@@ -150,7 +156,8 @@ export class CompanionServer {
               deckId: this.deckId,
               armEpoch: epoch,
               endpoints: [{ origin: this.url, serverCertFingerprint: this.fingerprint }],
-              token
+              token,
+              ...(this.label ? { label: this.label } : {})
             })
           : null,
       clients: [...this.clients].filter((c) => c.admission).length

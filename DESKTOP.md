@@ -695,7 +695,9 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
   Ephemeral session model: a phone is its device key (mTLS). The listener asks
   every client for a certificate (`main/companion-tls.ts`); the key is read from
   the TLS socket only (`identityFromSocket`), the one producer of a
-  `CompanionTransportIdentity`. A one-shot QR token (`CompanionInfo.qr`, QR v2)
+  `CompanionTransportIdentity`. A one-shot QR token (`CompanionInfo.qr`, QR v2,
+  with an optional display-only `label: {project, host}` built by
+  `companionQrLabel`, any other label refusing the code)
   only creates a CANDIDATE key over `POST /companion/v2/propose`; the operator
   confirms that exact key at the Deck (`companion:candidates|confirm|reject`,
   tier 3 and on the explicit remote-blocked floor, `main/companion-ipc.ts`,

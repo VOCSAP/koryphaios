@@ -58,7 +58,9 @@ export function normalizeGroupInput(text: string): string {
 
 function qrSvg(text: string): string {
   const qr = qrcode(0, 'M')
-  qr.addData(text)
+  // The library keeps the low byte of each character, so it is handed the UTF-8
+  // bytes as characters. Its byte function would do it, but every code in the app shares it.
+  qr.addData(String.fromCharCode(...new TextEncoder().encode(text)))
   qr.make()
   return qr.createSvgTag({ cellSize: 5, margin: 2, scalable: true })
 }
