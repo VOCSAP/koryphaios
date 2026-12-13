@@ -9,9 +9,24 @@ generated project, as documented in each file's header.
 no Android SDK, so nothing under `android-src/` is checked by `bun test` or by
 a typecheck. What *is* checked is everything they call into: the pairing
 parsing, the host registry, the inbox reducer and the wire format all live in
-`../src/` and in `notify/ntfy-protocol.ts`, under test. The Kotlin here is
-deliberately thin for that reason — it moves bytes and manages Android
-lifecycles, it does not decide anything.
+`../src/` and in `notify/ntfy-protocol.ts`, under test.
+
+The approvals side of the Kotlin here is deliberately thin for that reason: it
+moves bytes and manages Android lifecycles. The companion files are the
+exception. The device key and the credential never pass through the shell's
+JavaScript, and an admitted Deck's origin and pin are read from the native store,
+so those files decide, and their decisions have JVM tests under `test/`
+(command in [`BUILDING.md`](../../../BUILDING.md) §5.4).
+
+The shell's own JavaScript can destroy the device key: `resetDeviceKey` asks for
+no native gesture, and every Deck then has to be paired again. The page a Deck
+serves cannot reach it, since it runs in a separate WebView with no Capacitor
+bridge.
+
+A pairing is stored when the pairing screen delivers its result, and not before.
+If Android kills the process between that write and the answer reaching the
+shell, the phone keeps an admission the shell does not list, and the Deck it
+evicted to make room shows as not admitted: scan that Deck again.
 
 ## Install
 
@@ -34,14 +49,17 @@ here are copied into it and the manifest blocks merged.
 | `java/io/koryphaios/parastates/ApprovalTapActivity.kt` | the non-exported activity a notification tap lands on; hands the approval id to `MainActivity` |
 | `java/io/koryphaios/parastates/ParastatesShellPlugin.kt` | the `ParastatesShell` bridge `platform.ts` calls |
 | `java/io/koryphaios/parastates/ApprovalService.kt` | the foreground service that keeps listening in Doze |
-| `java/io/koryphaios/parastates/CompanionWebView.kt` | the paired-Deck viewer: certificate pinning, credential round trip |
-| `AndroidManifest-additions.xml` | permissions and the service type declaration |
+| `java/io/koryphaios/parastates/CompanionIdentity.kt` | the device key every Deck enrols, its fingerprint, and the check that an existing key can serve TLS |
+| `java/io/koryphaios/parastates/CompanionEnrollment.kt` | `propose` and `status` over pinned mTLS, and the validation of every answer |
+| `java/io/koryphaios/parastates/CompanionPairingActivity.kt` | the pairing screen: the 16 numbered fingerprint groups, then polling until the Deck confirms |
+| `java/io/koryphaios/parastates/CompanionAdmissionStore.kt` | what each Deck granted (origin, pin, credential), bound to its `armEpoch`; keeps the 12 most recently used |
+| `java/io/koryphaios/parastates/CompanionWebView.kt` | the admitted-Deck viewer: certificate pin, client key, credential seeded into the pinned page alone |
+| `AndroidManifest-additions.xml` | permissions, the service type declaration and the non-exported activities |
+| `jvm-test.init.gradle` | adds `test/` to the generated project's unit tests |
 
-There is no separate pinning class. An earlier draft had one (`PinnedTrust.kt`,
-an `X509TrustManager`) that nothing ever instantiated — dead code claiming a
-security property is worse than none, because it reads as implemented. A
-WebView offers exactly one trust hook, `onReceivedSslError`, so the pin lives
-in `CompanionWebView` where that hook is.
+The server pin is enforced twice, once per TLS client: `CompanionEnrollment`
+pins its own `HttpsURLConnection` with a trust manager, and `CompanionWebView`
+pins in `onReceivedSslError`, the only trust hook a WebView offers.
 
 ## The two traps these files exist to avoid
 

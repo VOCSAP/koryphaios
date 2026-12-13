@@ -1,383 +1,768 @@
-// COMPANION multi-host registry of the Android shell (PLAN N5).
+// COMPANION Deck registry of the Android shell.
 //
 // The Android build does not exist in this container, so the shell's decision
-// logic lives in pure modules and is verified here. The load-bearing property
-// is the SPLIT: companion pairing and approval pairing must never touch each
-// other's state.
+// logic lives in pure modules and is verified here, and its wiring runs against
+// a fake device.
 
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
-  absorbPendingCredential,
-  absorbPendingPin,
-  addHost,
-  companionResumeScript,
-  defaultLabel,
-  forgetCredential,
-  HOSTS_KEY,
-  isPrivateHostname,
-  loadHosts,
-  MAX_HOSTS,
-  navigationUrl,
-  normalizeFingerprint,
-  parseCompanionQr,
-  PENDING_CRED_KEY,
-  PENDING_PIN_KEY,
-  rememberCredential,
-  removeHost,
-  selectedHost,
-  selectHost,
-  SELECTED_KEY,
+  conflictsWithSaved,
+  DECKS_KEY,
+  loadDecks,
+  NATIVE_ERROR_MESSAGES,
+  readCompanionCode,
+  recordDeck,
+  SELECTED_DECK_KEY,
 } from "../desktop/mobile-shell/src/paired-hosts.ts";
+import { openHost, openStore } from "../desktop/mobile-shell/src/platform.ts";
+import { INBOX_KEY } from "../desktop/mobile-shell/src/approval-inbox.ts";
 import { adoptPairing, APPROVAL_KEY } from "../desktop/mobile-shell/src/approval-pairing.ts";
 import { MemoryStore } from "../desktop/mobile-shell/src/storage.ts";
-import { COMPANION_CRED_STORAGE_KEY } from "../desktop/src/shared/companion.ts";
+import { COMPANION_MAX_DECKS } from "../desktop/src/shared/companion-pairing.ts";
 import { encodePairingPayload } from "../notify/ntfy-protocol.ts";
 import { extractBracedBody, extractParenBody } from "./_braced-body.ts";
 
 const FP = "a".repeat(64);
 const T0 = 1_700_000_000_000;
+const TOKEN = "t".repeat(32);
+const ORIGIN = "https://10.0.0.20:8443";
+const APPROVALS_QR = encodePairingPayload({
+  server: "https://ntfy.example",
+  topic_notif: "n".repeat(48),
+  topic_replies: "r".repeat(48),
+  token: "tk_secret",
+  code: "code-1",
+});
 
-function qr(url: string, token = "tok", fingerprint = FP): string {
-  return `${url}/#t=${token}${fingerprint ? `&f=${fingerprint}` : ""}`;
+function code(deckId: string, origin = ORIGIN, armEpoch = "arm1"): string {
+  return JSON.stringify({
+    mode: "companion",
+    v: 2,
+    deckId,
+    armEpoch,
+    endpoints: [{ origin, serverCertFingerprint: FP }],
+    token: TOKEN,
+  });
 }
 
-describe("parseCompanionQr (hostile: bytes off a camera)", () => {
-  test("reads the origin, the token and the fingerprint", () => {
-    expect(parseCompanionQr(qr("https://10.0.0.20:8443"))).toEqual({
-      url: "https://10.0.0.20:8443",
-      token: "tok",
-      fingerprint: FP,
-    });
-  });
+function qrOf(deckId: string, origin = ORIGIN, armEpoch = "arm1") {
+  const read = readCompanionCode(code(deckId, origin, armEpoch));
+  if (!read.ok) throw new Error(read.reason);
+  return read.qr;
+}
 
-  test("accepts a QR from a Deck that carries no fingerprint yet", () => {
-    expect(parseCompanionQr("https://10.0.0.20:8443/#t=tok")).toEqual({
-      url: "https://10.0.0.20:8443",
-      token: "tok",
-      fingerprint: "",
-    });
-  });
+/** Preferences of a phone paired with `count` Decks, `deck-0` the oldest; the last one is selected. */
+function savedDecks(count: number): Record<string, string> {
+  const store = new MemoryStore();
+  for (let i = 0; i < count; i++) recordDeck(store, qrOf(`deck-${i}`, `https://10.0.0.${20 + i}:8443`), T0 + i);
+  return { [DECKS_KEY]: store.get(DECKS_KEY)!, [SELECTED_DECK_KEY]: store.get(SELECTED_DECK_KEY)! };
+}
 
-  test("refuses a downgrade to plain http", () => {
-    expect(parseCompanionQr("http://10.0.0.20:8443/#t=tok")).toBeNull();
-  });
+const registry = (prefs: Record<string, string>) => loadDecks(new MemoryStore(prefs));
+const deckIds = (prefs: Record<string, string>) => registry(prefs).decks.map((d) => d.deckId);
 
-  test("refuses a public address: a printed QR cannot redirect the shell", () => {
-    expect(parseCompanionQr("https://evil.example.com/#t=tok")).toBeNull();
-  });
+/** What a Capacitor plugin rejects with. */
+const rejection = (errorCode: string) => Object.assign(new Error(`companion: ${errorCode}`), { code: errorCode });
 
-  test("refuses a QR with no token, junk, and an oversize payload", () => {
-    expect(parseCompanionQr("https://10.0.0.20:8443/")).toBeNull();
-    expect(parseCompanionQr("hello")).toBeNull();
-    expect(parseCompanionQr(`https://10.0.0.20:8443/#t=${"x".repeat(3000)}`)).toBeNull();
-  });
-
-  test("accepts a tailnet address, so roaming works without a code change", () => {
-    expect(parseCompanionQr("https://100.101.102.103:8443/#t=tok")?.url).toBe(
-      "https://100.101.102.103:8443"
-    );
-  });
-
-  test("refuses the 100.x range that is NOT CGNAT", () => {
-    expect(isPrivateHostname("100.63.0.1")).toBe(false);
-    expect(isPrivateHostname("100.128.0.1")).toBe(false);
-    expect(isPrivateHostname("100.64.0.1")).toBe(true);
-  });
-});
-
-describe("normalizeFingerprint", () => {
-  test("accepts colon-separated and bare hex, rejects the wrong length", () => {
-    expect(normalizeFingerprint("AA:BB")).toBe("");
-    expect(normalizeFingerprint(FP.toUpperCase())).toBe(FP);
-    expect(normalizeFingerprint(FP.replace(/(..)/g, "$1:").slice(0, -1))).toBe(FP);
-    expect(normalizeFingerprint("zz")).toBe("");
-  });
-});
-
-describe("the host list", () => {
-  test("a scan adds an entry and selects it", () => {
-    const store = new MemoryStore();
-    const state = addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    expect(state.hosts).toHaveLength(1);
-    expect(state.selected).toBe("https://10.0.0.20:8443");
-    expect(state.hosts[0]!.label).toBe("10.0.0.20:8443");
-    expect(state.hosts[0]!.fingerprint).toBe(FP);
-  });
-
-  test("several Decks coexist, and the selector picks between them", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0, "bureau");
-    addHost(store, parseCompanionQr(qr("https://10.0.0.30:8443"))!, T0 + 1, "portable");
-    const state = selectHost(store, "https://10.0.0.20:8443");
-    expect(state.hosts).toHaveLength(2);
-    expect(selectedHost(state)?.label).toBe("bureau");
-  });
-
-  test("re-scanning a known Deck refreshes it instead of duplicating it", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0, "bureau");
-    rememberCredential(store, "https://10.0.0.20:8443", "cred-1", T0);
-    const state = addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443", "tok2"))!, T0 + 5);
-    expect(state.hosts).toHaveLength(1);
-    // The label and the resume credential survive a token refresh.
-    expect(state.hosts[0]!.label).toBe("bureau");
-    expect(state.hosts[0]!.credential).toBe("cred-1");
-    expect(state.hosts[0]!.lastSeenAt).toBe(T0 + 5);
-  });
-
-  test("a re-scan without a fingerprint does not erase the pin", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    const state = addHost(store, parseCompanionQr("https://10.0.0.20:8443/#t=tok2")!, T0 + 1);
-    expect(state.hosts[0]!.fingerprint).toBe(FP);
-  });
-
-  test("removing the selected host falls back to another", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    addHost(store, parseCompanionQr(qr("https://10.0.0.30:8443"))!, T0 + 1);
-    const state = removeHost(store, "https://10.0.0.30:8443");
-    expect(state.hosts).toHaveLength(1);
-    expect(state.selected).toBe("https://10.0.0.20:8443");
-  });
-
-  test("removing the last host leaves no selection", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    const state = removeHost(store, "https://10.0.0.20:8443");
-    expect(state.hosts).toHaveLength(0);
-    expect(state.selected).toBe("");
-    expect(selectedHost(state)).toBeNull();
-  });
-
-  test("the list is capped, evicting the least recently seen", () => {
-    const store = new MemoryStore();
-    for (let i = 0; i < MAX_HOSTS + 3; i++) {
-      addHost(store, parseCompanionQr(qr(`https://10.0.0.${10 + i}:8443`))!, T0 + i);
+describe("a scanned companion code (hostile: bytes off a camera)", () => {
+  test("a code pointing outside the private network is refused, names that look private included", () => {
+    for (const origin of [
+      "https://8.8.8.8:8443",
+      "https://evil.example.com",
+      "https://10.evil.com:8443",
+      "https://192.168.evil.com:8443",
+      "https://127.0.0.1.nip.io:8443",
+      "https://deck.local:8443",
+      "https://100.128.0.1:8443",
+      "https://[2001:db8::1]:8443",
+    ]) {
+      expect(readCompanionCode(code("d", origin)), origin).toEqual({ ok: false, reason: "not-private" });
     }
-    const state = loadHosts(store);
-    expect(state.hosts).toHaveLength(MAX_HOSTS);
-    expect(state.hosts.some((h) => h.url === "https://10.0.0.10:8443")).toBe(false);
-    expect(state.hosts.some((h) => h.url.endsWith(`.${10 + MAX_HOSTS + 2}:8443`))).toBe(true);
+    for (const origin of [
+      "https://10.0.0.20:8443",
+      "https://192.168.1.20:8443",
+      "https://172.16.0.1:8443",
+      "https://100.101.102.103:8443",
+      "https://[fd12:3456::1]:8443",
+      "https://[fe80::1]:8443",
+    ]) {
+      expect(readCompanionCode(code("d", origin)).ok, origin).toBe(true);
+    }
+  });
+
+  test("only an origin written the canonical way reaches the private-address judgement", () => {
+    const table: Record<string, "ok" | "invalid" | "not-private"> = {
+      "010.0.0.1": "invalid",
+      "10.00.0.1": "invalid",
+      "012.0.0.1": "invalid",
+      "0x0a.0.0.1": "invalid",
+      "167772161": "invalid",
+      "10.1": "invalid",
+      "10.0.0.1.": "invalid",
+      "[::ffff:10.0.0.1]": "invalid",
+      "[::ffff:a00:1]": "not-private",
+      "[FD12:3456::1]": "invalid",
+      "DECK.local": "invalid",
+      "172.15.255.255": "not-private",
+      "172.16.0.1": "ok",
+      "172.31.255.255": "ok",
+      "172.32.0.1": "not-private",
+      "100.63.255.255": "not-private",
+      "100.64.0.1": "ok",
+      "100.127.255.255": "ok",
+      "100.128.0.1": "not-private",
+    };
+    const judged = Object.keys(table).map((host) => {
+      const read = readCompanionCode(code("d", `https://${host}:8443`));
+      return [host, read.ok ? "ok" : read.reason];
+    });
+    expect(Object.fromEntries(judged)).toEqual(table);
+  });
+
+  test("a URL code reads as an outdated Deck, anything else as not a code", () => {
+    expect(readCompanionCode(" https://10.0.0.20:8443/#t=tok ")).toEqual({ ok: false, reason: "outdated" });
+    expect(readCompanionCode("hello")).toEqual({ ok: false, reason: "invalid" });
+  });
+});
+
+describe("the Deck registry", () => {
+  test("an entry is a deckId: a shared address makes two Decks, a new arm replaces one", () => {
+    const store = new MemoryStore();
+    recordDeck(store, qrOf("desk"), T0);
+    recordDeck(store, qrOf("laptop"), T0 + 1);
+    recordDeck(store, qrOf("desk", ORIGIN, "arm2"), T0 + 5);
+    const { decks, selected } = loadDecks(store);
+    expect(decks.map((d) => [d.deckId, d.armEpoch, d.addedAt])).toEqual([
+      ["desk", "arm2", T0],
+      ["laptop", "arm1", T0 + 1],
+    ]);
+    expect(selected).toBe("desk");
+  });
+
+  test("a Deck named as dropped by its own pairing stays", () => {
+    const store = new MemoryStore();
+    recordDeck(store, qrOf("desk"), T0);
+    expect(recordDeck(store, qrOf("desk", ORIGIN, "arm2"), T0 + 1, "desk")).toBeNull();
+    expect(loadDecks(store).decks.map((d) => [d.deckId, d.armEpoch, d.addedAt])).toEqual([["desk", "arm2", T0]]);
+  });
+
+  test("only the same arm showing other endpoints conflicts with what is saved", () => {
+    const store = new MemoryStore();
+    recordDeck(store, qrOf("desk"), T0);
+    const state = loadDecks(store);
+    expect(conflictsWithSaved(state, qrOf("desk", "https://10.0.0.99:8443"))).toBe(true);
+    expect(conflictsWithSaved(state, qrOf("desk", "https://10.0.0.99:8443", "arm2"))).toBe(false);
+    expect(conflictsWithSaved(state, qrOf("other", "https://10.0.0.99:8443"))).toBe(false);
   });
 
   test("a corrupted preference degrades to 'nothing paired', never to a crash", () => {
-    const store = new MemoryStore({ [HOSTS_KEY]: "{not json", [SELECTED_KEY]: "https://x" });
-    expect(loadHosts(store)).toEqual({ hosts: [], selected: "" });
-  });
-
-  test("entries that are not hosts are dropped on load", () => {
-    const store = new MemoryStore({ [HOSTS_KEY]: JSON.stringify([{ url: "ftp://x" }, null, 42]) });
-    expect(loadHosts(store).hosts).toHaveLength(0);
-  });
-
-  test("a selection pointing at a vanished host resolves to the first one", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    store.set(SELECTED_KEY, "https://10.0.0.9:8443");
-    expect(loadHosts(store).selected).toBe("https://10.0.0.20:8443");
-  });
-
-  test("selecting an unknown host is a no-op", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    expect(selectHost(store, "https://10.0.0.9:8443").selected).toBe("https://10.0.0.20:8443");
-  });
-
-  test("defaultLabel falls back to the raw string for a bad URL", () => {
-    expect(defaultLabel("not a url")).toBe("not a url");
-  });
-});
-
-describe("trust on first use actually pins", () => {
-  test("a digest observed on first connection becomes the pin", () => {
-    // Without this write-back, an entry with no fingerprint accepted ANY
-    // certificate on every later visit — permanently, for every Deck paired
-    // before the QR carried one. That is a MITM window, not a first-second one.
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr("https://10.0.0.20:8443/#t=tok")!, T0);
-    expect(loadHosts(store).hosts[0]!.fingerprint).toBe("");
-
-    store.set(
-      PENDING_PIN_KEY,
-      JSON.stringify({ url: "https://10.0.0.20:8443", fingerprint: FP })
-    );
-    const state = absorbPendingPin(store, T0 + 1);
-    expect(state.hosts[0]!.fingerprint).toBe(FP);
-    expect(store.get(PENDING_PIN_KEY)).toBeNull();
-  });
-
-  test("an existing pin is never overwritten by whatever was just served", () => {
-    // Re-pinning on sight would make the pin meaningless: an attacker's
-    // certificate would simply replace the real one.
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    store.set(
-      PENDING_PIN_KEY,
-      JSON.stringify({ url: "https://10.0.0.20:8443", fingerprint: "b".repeat(64) })
-    );
-    expect(absorbPendingPin(store, T0 + 1).hosts[0]!.fingerprint).toBe(FP);
-  });
-
-  test("a malformed digest, an unknown host and junk all change nothing", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr("https://10.0.0.20:8443/#t=tok")!, T0);
-    for (const junk of [
-      "{oops",
-      JSON.stringify({ url: "https://10.0.0.20:8443", fingerprint: "nothex" }),
-      JSON.stringify({ url: "https://10.0.0.9:8443", fingerprint: FP }),
-    ]) {
-      store.set(PENDING_PIN_KEY, junk);
-      expect(absorbPendingPin(store, T0).hosts[0]!.fingerprint).toBe("");
-      expect(store.get(PENDING_PIN_KEY)).toBeNull();
-    }
-  });
-});
-
-describe("a tapped notification opens its request on the selected host", () => {
-  const OTHER = "https://10.0.0.20:8443";
-  const SELECTED = "https://10.0.0.21:8443";
-  const ID = "0bc8cbab-3a77-440d-b5ea-d1bc649e2907";
-  const settle = () => new Promise((resolve) => setImmediate(resolve));
-
-  function pairedPrefs(credential: string): Record<string, string> {
-    const store = new MemoryStore();
-    for (const url of [OTHER, SELECTED]) addHost(store, parseCompanionQr(qr(url))!, T0);
-    if (credential) rememberCredential(store, SELECTED, credential, T0);
-    return { [HOSTS_KEY]: store.get(HOSTS_KEY)!, [SELECTED_KEY]: store.get(SELECTED_KEY)! };
-  }
-
-  /** Boots the real shell against a fake device, the native plugin handing each pending id over once. */
-  async function onDevice(
-    prefs: Record<string, string>,
-    pending: string,
-    run: (device: {
-      opened: string[];
-      tap: (id: string) => Promise<void>;
-      press: (label: string) => Promise<void>;
-      fire: (event: string) => void;
-      shown: () => string;
-    }) => void | Promise<void>,
-    options: {
-      failure?: Error;
-      /** Extra native fakes; `fire` dispatches a window event the shell registered for, as the Android side does. */
-      native?: (fire: (event: string) => void) => { shell?: object; plugins?: object };
-    } = {}
-  ): Promise<void> {
-    const { failure } = options;
-    const { boot } = await import("../desktop/mobile-shell/src/app.ts");
-    type Clickable = { className: string; textContent: string; onclick?: () => void };
-    const node = () => ({
-      className: "",
-      textContent: "",
-      onclick: undefined as (() => void) | undefined,
-      children: [] as Clickable[],
-      append(...added: Clickable[]) {
-        this.children.push(...added);
-      },
-      replaceChildren() {
-        this.children = [];
-      },
-    });
-    const nodes: Record<string, ReturnType<typeof node>> = { tabs: node(), view: node() };
-    const listeners: Record<string, () => void> = {};
-    const fire = (event: string) => listeners[event]?.();
-    const extra = options.native?.(fire) ?? {};
-    const opened: string[] = [];
-    const g = globalThis as { window?: unknown; document?: unknown };
-    const saved = { window: g.window, document: g.document };
-    g.document = {
-      hidden: false,
-      getElementById: (id: string) => nodes[id],
-      createElement: node,
-      addEventListener: () => {},
-    };
-    g.window = {
-      addEventListener: (name: string, listener: () => void) => {
-        listeners[name] = listener;
-      },
-      Capacitor: {
-        Plugins: {
-          Preferences: {
-            get: async ({ key }: { key: string }) => ({ value: prefs[key] ?? null }),
-            set: async ({ key, value }: { key: string; value: string }) => void (prefs[key] = value),
-            remove: async ({ key }: { key: string }) => void delete prefs[key],
-          },
-          ParastatesShell: {
-            deviceName: async () => ({ name: "phone" }),
-            openHost: async ({ url }: { url: string }) => void opened.push(url),
-            takeApprovalId: async () => {
-              if (failure) throw failure;
-              const approvalId = pending;
-              pending = "";
-              return { approvalId };
-            },
-            ...extra.shell,
-          },
-          ...extra.plugins,
-        },
-      },
-    };
-    try {
-      await boot();
-      await settle();
-      await run({
-        opened,
-        tap: async (id) => {
-          pending = id;
-          listeners["parastatesApproval"]!();
-          await settle();
-        },
-        press: async (label) => {
-          const flatten = (list: Clickable[]): Clickable[] =>
-            list.flatMap((c) => [c, ...flatten((c as { children?: Clickable[] }).children ?? [])]);
-          const target = flatten([...nodes.tabs!.children, ...nodes.view!.children]).find(
-            (c) => c.textContent === label
-          );
-          expect(target?.onclick, `the screen offers a "${label}" button`).toBeDefined();
-          target!.onclick!();
-          await settle();
-        },
-        fire,
-        shown: () =>
-          nodes.view!.children
-            .filter((c) => c.className === "notice")
-            .map((c) => c.textContent)
-            .join(),
+    for (const raw of ["{not json", JSON.stringify([null, 42, { deckId: "d" }])]) {
+      expect(loadDecks(new MemoryStore({ [DECKS_KEY]: raw, [SELECTED_DECK_KEY]: "d" }))).toEqual({
+        decks: [],
+        selected: "",
       });
-    } finally {
-      g.window = saved.window;
-      g.document = saved.document;
     }
+  });
+});
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+let instance = 0;
+
+type Clickable = { className: string; textContent: string; onclick?: () => void; children?: Clickable[] };
+
+/** Boots the real shell against a fake device, the native plugin handing each pending id over once. */
+async function onDevice(
+  prefs: Record<string, string>,
+  pending: string,
+  run: (device: {
+    opened: unknown[];
+    tap: (id: string) => Promise<void>;
+    press: (label: string) => Promise<void>;
+    fire: (event: string) => void;
+    shown: () => string;
+    labels: () => string[];
+    location: { href: string };
+  }) => void | Promise<void>,
+  options: {
+    failure?: Error;
+    browser?: boolean;
+    /** Extra native fakes; `fire` dispatches a window event the shell registered for, as the Android side does. */
+    native?: (fire: (event: string) => void) => { shell?: object; plugins?: object };
+  } = {}
+): Promise<void> {
+  const { failure } = options;
+  // One module instance per boot: the shell keeps its screen state at module level.
+  // No type cast on the specifier: the partition scanner reads its fixed head.
+  const { boot } = (await import(
+    `../desktop/mobile-shell/src/app.ts?instance=${++instance}`
+  )) as typeof import("../desktop/mobile-shell/src/app.ts");
+  const node = () => ({
+    className: "",
+    textContent: "",
+    onclick: undefined as (() => void) | undefined,
+    children: [] as Clickable[],
+    append(...added: Clickable[]) {
+      this.children.push(...added);
+    },
+    replaceChildren() {
+      this.children = [];
+    },
+  });
+  const nodes: Record<string, ReturnType<typeof node>> = { tabs: node(), view: node() };
+  const listeners: Record<string, () => void> = {};
+  const fire = (event: string) => listeners[event]?.();
+  const extra = options.native?.(fire) ?? {};
+  const opened: unknown[] = [];
+  const location = { href: "" };
+  const g = globalThis as { window?: unknown; document?: unknown };
+  const saved = { window: g.window, document: g.document };
+  g.document = {
+    hidden: false,
+    getElementById: (id: string) => nodes[id],
+    createElement: node,
+    addEventListener: () => {},
+  };
+  const shell = {
+    deviceName: async () => ({ name: "phone" }),
+    openHost: async (o: unknown) => void opened.push(o),
+    takeApprovalId: async () => {
+      if (failure) throw failure;
+      const approvalId = pending;
+      pending = "";
+      return { approvalId };
+    },
+    ...extra.shell,
+  };
+  g.window = {
+    location,
+    addEventListener: (name: string, listener: () => void) => {
+      listeners[name] = listener;
+    },
+    Capacitor: {
+      Plugins: {
+        Preferences: {
+          get: async ({ key }: { key: string }) => ({ value: prefs[key] ?? null }),
+          set: async ({ key, value }: { key: string; value: string }) => void (prefs[key] = value),
+          remove: async ({ key }: { key: string }) => void delete prefs[key],
+        },
+        ...(options.browser ? {} : { ParastatesShell: shell }),
+        ...extra.plugins,
+      },
+    },
+  };
+  const flatten = (list: Clickable[]): Clickable[] => list.flatMap((c) => [c, ...flatten(c.children ?? [])]);
+  const screen = () => flatten([...nodes.tabs!.children, ...nodes.view!.children]);
+  try {
+    await boot();
+    await settle();
+    await run({
+      opened,
+      location,
+      tap: async (id) => {
+        pending = id;
+        listeners["parastatesApproval"]!();
+        await settle();
+      },
+      press: async (label) => {
+        const target = screen().find((c) => c.textContent === label);
+        expect(target?.onclick, `the screen offers a "${label}" button`).toBeDefined();
+        target!.onclick!();
+        await settle();
+      },
+      fire,
+      shown: () =>
+        nodes.view!.children
+          .filter((c) => c.className === "notice")
+          .map((c) => c.textContent)
+          .join(),
+      labels: () => screen().filter((c) => c.onclick).map((c) => c.textContent),
+    });
+  } finally {
+    g.window = saved.window;
+    g.document = saved.document;
   }
+}
+
+/** What the native pairing resolves once the Deck admitted this phone. */
+const admitted = (deckId = "desk", armEpoch = "arm1") => ({ deckId, armEpoch });
+
+/** A camera that reads `raw`, and the native calls a test wants to observe. */
+const scanning = (raw: string, shell: object) => () => ({
+  shell,
+  plugins: { CapacitorBarcodeScanner: { scanBarcode: async () => ({ ScanResult: raw }) } },
+});
+
+describe("pairing from the shell", () => {
+  test("hands the Deck to the native screen and saves it only once admitted", async () => {
+    const prefs: Record<string, string> = {};
+    const calls: unknown[] = [];
+    let answer: (error?: Error) => void = () => {};
+    const pairDeck = (o: unknown) => {
+      calls.push(o);
+      return new Promise<object>((resolve, reject) => {
+        answer = (error) => (error ? reject(error) : resolve(admitted()));
+      });
+    };
+    await onDevice(
+      prefs,
+      "",
+      async ({ press, shown }) => {
+        await press("Scan a Deck QR");
+        await press("Scan a Deck QR");
+        expect(calls, "a second tap while pairing starts no second pairing").toEqual([
+          { deckId: "desk", armEpoch: "arm1", origin: ORIGIN, serverCertFingerprint: FP, token: TOKEN },
+        ]);
+        expect(deckIds(prefs)).toEqual([]);
+
+        answer(rejection("cancelled"));
+        await settle();
+        expect(deckIds(prefs)).toEqual([]);
+        expect(shown()).toBe("");
+
+        await press("Scan a Deck QR");
+        answer(rejection("bad-token"));
+        await settle();
+        expect(deckIds(prefs)).toEqual([]);
+        expect(shown()).toBe(NATIVE_ERROR_MESSAGES["bad-token"]!);
+
+        await press("Scan a Deck QR");
+        answer(rejection("brand-new-code"));
+        await settle();
+        expect(shown()).toContain("brand-new-code");
+
+        await press("Scan a Deck QR");
+        answer();
+        await settle();
+        expect(deckIds(prefs)).toEqual(["desk"]);
+        expect(shown()).toBe("");
+      },
+      { native: scanning(code("desk"), { pairDeck }) }
+    );
+  });
+
+  test("the pairing token never reaches the phone's storage", async () => {
+    const prefs: Record<string, string> = {};
+    await onDevice(
+      prefs,
+      "",
+      async ({ press }) => {
+        await press("Scan a Deck QR");
+        expect(deckIds(prefs)).toEqual(["desk"]);
+        expect(JSON.stringify(prefs)).not.toContain(TOKEN);
+      },
+      { native: scanning(code("desk"), { pairDeck: async () => admitted() }) }
+    );
+  });
+
+  test("an answer naming another Deck or arm saves nothing", async () => {
+    for (const answer of [{}, admitted("other"), admitted("desk", "arm2")]) {
+      const prefs: Record<string, string> = {};
+      await onDevice(
+        prefs,
+        "",
+        async ({ press, shown }) => {
+          await press("Scan a Deck QR");
+          expect(deckIds(prefs), JSON.stringify(answer)).toEqual([]);
+          expect(shown()).toBe(NATIVE_ERROR_MESSAGES.mismatch!);
+        },
+        { native: scanning(code("desk"), { pairDeck: async () => answer }) }
+      );
+    }
+  });
+
+  test("only the Deck the phone says it dropped leaves a full list", async () => {
+    const cases: Array<{ evictedDeckId?: string; gone: string[]; says: string }> = [
+      { evictedDeckId: "deck-3", gone: ["deck-3"], says: "10.0.0.23:8443" },
+      { evictedDeckId: "unknown", gone: [], says: "more Decks than the phone keeps" },
+      { evictedDeckId: "new", gone: [], says: "more Decks than the phone keeps" },
+      { gone: [], says: "more Decks than the phone keeps" },
+    ];
+    for (const { evictedDeckId, gone, says } of cases) {
+      const prefs = savedDecks(COMPANION_MAX_DECKS);
+      const before = deckIds(prefs);
+      const forgotten: unknown[] = [];
+      const shell = {
+        pairDeck: async () => ({ ...admitted("new"), ...(evictedDeckId ? { evictedDeckId } : {}) }),
+        forgetDeck: async (o: unknown) => void forgotten.push(o),
+      };
+      await onDevice(
+        prefs,
+        "",
+        async ({ press, shown }) => {
+          await press("Scan a Deck QR");
+          expect(deckIds(prefs), String(evictedDeckId)).toEqual([...before.filter((id) => !gone.includes(id)), "new"]);
+          expect(shown()).toContain(says);
+          expect(forgotten, "the native side already dropped it").toEqual([]);
+        },
+        { native: scanning(code("new", "https://10.0.0.99:8443"), shell) }
+      );
+    }
+  });
+
+  test("a code conflicting with the saved Deck never reaches the native screen", async () => {
+    let calls = 0;
+    await onDevice(
+      savedDecks(1),
+      "",
+      async ({ press, shown }) => {
+        await press("Scan a Deck QR");
+        expect(calls).toBe(0);
+        expect(shown()).toContain("does not match");
+      },
+      { native: scanning(code("deck-0", "https://10.0.0.99:8443"), { pairDeck: async () => void calls++ }) }
+    );
+  });
+});
+
+describe("a paired Deck", () => {
+  test("is opened by deckId and armEpoch alone", async () => {
+    await onDevice(savedDecks(1), "", async ({ opened, press }) => {
+      await press("Open");
+      expect(opened).toEqual([{ deckId: "deck-0", armEpoch: "arm1" }]);
+    });
+  });
+
+  test("is forgotten only when the native side dropped it", async () => {
+    const prefs = savedDecks(1);
+    let fails = true;
+    const forgetDeck = async () => {
+      if (fails) throw rejection("unexpected");
+    };
+    await onDevice(
+      prefs,
+      "",
+      async ({ press, shown }) => {
+        await press("Forget");
+        expect(deckIds(prefs)).toEqual(["deck-0"]);
+        expect(shown()).toContain("Could not forget");
+        fails = false;
+        await press("Forget");
+        expect(deckIds(prefs)).toEqual([]);
+      },
+      { native: () => ({ shell: { forgetDeck } }) }
+    );
+  });
+
+  test("the key is deleted only on the second confirmation, and the list with it only on success", async () => {
+    const prefs = savedDecks(2);
+    let resets = 0;
+    let fails = true;
+    const resetDeviceKey = async () => {
+      resets++;
+      if (fails) throw rejection("identity");
+    };
+    await onDevice(
+      prefs,
+      "",
+      async ({ press, shown }) => {
+        await press("Reset this phone's key");
+        expect(resets).toBe(0);
+        await press("Cancel");
+        expect(resets).toBe(0);
+
+        await press("Reset this phone's key");
+        await press("Delete the key");
+        expect(resets).toBe(1);
+        expect(deckIds(prefs)).toHaveLength(2);
+        expect(shown()).toContain("Could not delete the key");
+
+        fails = false;
+        await press("Reset this phone's key");
+        await press("Delete the key");
+        expect(deckIds(prefs)).toEqual([]);
+      },
+      { native: () => ({ shell: { resetDeviceKey } }) }
+    );
+  });
+
+  test("a browser offers no Deck action and never navigates", async () => {
+    await onDevice(
+      savedDecks(1),
+      "",
+      async ({ labels, location }) => {
+        expect(labels()).toEqual(["Companion", "Approvals"]);
+        await expect(openHost({ deckId: "deck-0", armEpoch: "arm1" })).rejects.toThrow();
+        expect(location.href).toBe("");
+      },
+      { browser: true }
+    );
+  });
+});
+
+/** Preferences over `prefs`, recording writes, where `broken()` names the call that fails. */
+function preferences(prefs: Record<string, string>, broken: () => string = () => "") {
+  const removed: string[] = [];
+  const written: string[] = [];
+  const fail = (call: string) => {
+    if (broken() === call) throw new Error("storage down");
+  };
+  const Preferences = {
+    get: async ({ key }: { key: string }) => {
+      fail(`get ${key}`);
+      return { value: prefs[key] ?? null };
+    },
+    set: async ({ key, value }: { key: string; value: string }) => {
+      written.push(key);
+      prefs[key] = value;
+    },
+    remove: async ({ key }: { key: string }) => {
+      fail(`remove ${key}`);
+      removed.push(key);
+      written.push(key);
+      delete prefs[key];
+    },
+  };
+  return { removed, written, native: () => ({ plugins: { Preferences } }) };
+}
+
+describe("a storage read that fails is not an absence", () => {
+  test("the feature it belongs to stays off and writes nothing there until Retry reads it", async () => {
+    const approvals = new MemoryStore();
+    adoptPairing(approvals, APPROVALS_QR, T0, "phone");
+    const realWarn = console.warn;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (() => new Promise(() => {})) as unknown as typeof fetch;
+    try {
+      for (const [key, feature] of [
+        [DECKS_KEY, "Companion"],
+        [SELECTED_DECK_KEY, "Companion"],
+        [APPROVAL_KEY, "Approvals"],
+        [INBOX_KEY, "Approvals"],
+      ] as const) {
+        const warnings: string[] = [];
+        console.warn = (message: unknown) => void warnings.push(String(message));
+        const prefs: Record<string, string> = {
+          ...savedDecks(2),
+          [APPROVAL_KEY]: approvals.get(APPROVAL_KEY)!,
+          [INBOX_KEY]: "[]",
+        };
+        const before: Record<string, string> = { ...prefs };
+        const other = feature === "Companion" ? "Approvals" : "Companion";
+        let broken = `get ${key}`;
+        let started = 0;
+        const { written, native } = preferences(prefs, () => broken);
+        const shell = { startApprovalService: async () => void started++, stopApprovalService: async () => {} };
+        await onDevice(
+          prefs,
+          "approval-1",
+          async ({ opened, labels, shown, press, tap }) => {
+            expect(warnings.join(), "the failed read is traced with its key").toContain(key);
+
+            await press(other);
+            expect(labels(), key).toContain(other === "Approvals" ? "Unpair" : "Scan a Deck QR");
+
+            await press(feature);
+            expect(shown(), key).toContain("could not be read");
+            expect(labels(), key).toEqual(["Companion", "Approvals", "Retry"]);
+            if (feature === "Companion") {
+              await tap("approval-2");
+              expect(opened, "nothing opens while the list is unknown").toEqual([]);
+            } else {
+              expect(started, "no listening while the pairing is unknown").toBe(0);
+            }
+
+            await press("Retry");
+            expect(labels(), "a second failure leaves it off").toContain("Retry");
+            expect(written.filter((k) => k === key)).toEqual([]);
+
+            broken = "";
+            await press("Retry");
+            expect(shown(), key).not.toContain("could not be read");
+            expect(labels(), key).toContain(feature === "Companion" ? "Open" : "Unpair");
+            expect(prefs[key]).toBe(before[key]!);
+            expect(started).toBe(1);
+          },
+          { native: () => ({ shell, ...native() }) }
+        );
+      }
+    } finally {
+      console.warn = realWarn;
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  test("the key takes no write until it is read, and an absent key takes them at once", async () => {
+    const prefs = savedDecks(1);
+    let broken = `get ${DECKS_KEY}`;
+    const { written, native } = preferences(prefs, () => broken);
+    const g = globalThis as { window?: unknown };
+    const saved = g.window;
+    const realWarn = console.warn;
+    console.warn = () => undefined;
+    g.window = { Capacitor: { Plugins: native().plugins } };
+    try {
+      const store = await openStore(() => undefined);
+      store.set(DECKS_KEY, "[]");
+      store.remove(DECKS_KEY);
+      store.set(INBOX_KEY, "[]");
+      expect(written).toEqual([INBOX_KEY]);
+
+      broken = "";
+      await store.load(store.unread);
+      expect(store.get(DECKS_KEY)).toBe(prefs[DECKS_KEY]!);
+      store.remove(DECKS_KEY);
+      expect(written).toEqual([INBOX_KEY, DECKS_KEY]);
+    } finally {
+      g.window = saved;
+      console.warn = realWarn;
+    }
+  });
+});
+
+describe("a phone upgraded from the URL pairing", () => {
+  test("loses the old keys and every secret in them, is told once, and keeps approvals", async () => {
+    const approvals = new MemoryStore();
+    adoptPairing(approvals, APPROVALS_QR, T0, "phone");
+    const approvalPairing = approvals.get(APPROVAL_KEY)!;
+    const prefs: Record<string, string> = {
+      "koryphaios.companion.hosts": JSON.stringify([
+        { url: ORIGIN, credential: "cred-1" },
+        { url: "https://10.0.0.30:8443", credential: "cred-2" },
+      ]),
+      "koryphaios.companion.selected": ORIGIN,
+      "koryphaios.companion.lastcred": JSON.stringify({ url: ORIGIN, credential: "cred-3" }),
+      "koryphaios.companion.lastpin": JSON.stringify({ url: ORIGIN, fingerprint: FP }),
+      [APPROVAL_KEY]: approvalPairing,
+    };
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (() => new Promise(() => {})) as unknown as typeof fetch;
+    try {
+      const shell = { startApprovalService: async () => {} };
+      await onDevice(
+        prefs,
+        "",
+        ({ shown }) => {
+          expect(shown()).toContain("2 saved Deck(s)");
+          expect(prefs).toEqual({ [APPROVAL_KEY]: approvalPairing });
+        },
+        { native: () => ({ shell }) }
+      );
+      await onDevice(prefs, "", ({ shown }) => expect(shown()).toBe(""), { native: () => ({ shell }) });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  const V1 = [
+    "koryphaios.companion.hosts",
+    "koryphaios.companion.selected",
+    "koryphaios.companion.lastcred",
+    "koryphaios.companion.lastpin",
+  ];
+
+  test("every old key is removed, including those that hold nothing", async () => {
+    const prefs: Record<string, string> = {};
+    const { removed, native } = preferences(prefs);
+    await onDevice(
+      prefs,
+      "",
+      ({ shown }) => {
+        expect(removed).toEqual(V1);
+        expect(shown()).toBe("");
+      },
+      { native }
+    );
+  });
+
+  test("any trace of the old pairing is announced at one start only", async () => {
+    for (const left of [
+      { "koryphaios.companion.lastcred": JSON.stringify({ url: ORIGIN, credential: "cred-3" }) },
+      { "koryphaios.companion.lastpin": JSON.stringify({ url: ORIGIN, fingerprint: FP }) },
+      { "koryphaios.companion.hosts": '{"credential":"cred-1' },
+      { "koryphaios.companion.hosts": "[]" },
+    ] as Record<string, string>[]) {
+      const prefs = { ...left };
+      await onDevice(prefs, "", ({ shown }) => {
+        expect(shown(), Object.keys(left)[0]).toContain("the old pairing was removed");
+        expect(prefs).toEqual({});
+      });
+      await onDevice(prefs, "", ({ shown }) => expect(shown()).toBe(""));
+    }
+  });
+
+  test("Companion stays off while an old key cannot be read or erased, until a retry clears it", async () => {
+    const realWarn = console.warn;
+    try {
+      for (const key of V1) {
+        for (const operation of ["get", "remove"]) {
+          const call = `${operation} ${key}`;
+          const warnings: string[] = [];
+          console.warn = (message: unknown) => void warnings.push(String(message));
+          const prefs: Record<string, string> = { ...savedDecks(1), [key]: "[]" };
+          let broken = call;
+          const { native } = preferences(prefs, () => broken);
+          await onDevice(
+            prefs,
+            "approval-1",
+            async ({ opened, labels, shown, press, tap }) => {
+              expect(shown(), call).toContain("could not be erased");
+              expect(warnings.join(), "the failure is traced with its key").toContain(key);
+              expect(labels(), call).toEqual(["Companion", "Approvals", "Retry"]);
+              await tap("approval-2");
+              expect(opened, "nothing opens while blocked").toEqual([]);
+
+              broken = "";
+              await press("Retry");
+              expect(prefs[key]).toBeUndefined();
+              expect(labels()).toContain("Scan a Deck QR");
+              expect(shown()).not.toContain("could not be erased");
+              expect(shown()).toContain("Deck pairing changed");
+            },
+            { native }
+          );
+        }
+      }
+    } finally {
+      console.warn = realWarn;
+    }
+  });
+
+  test("a later write the phone refuses is shown", async () => {
+    const prefs = savedDecks(2);
+    const { native } = preferences(prefs);
+    const Preferences = {
+      ...native().plugins.Preferences,
+      set: async () => {
+        throw new Error("disk full");
+      },
+    };
+    await onDevice(
+      prefs,
+      "",
+      async ({ press, shown }) => {
+        await press("Open");
+        expect(shown()).toContain('Could not update "koryphaios.companion.deck"');
+      },
+      { native: () => ({ plugins: { Preferences } }) }
+    );
+  });
+});
+
+describe("a tapped notification opens its request on the selected Deck", () => {
+  const ID = "0bc8cbab-3a77-440d-b5ea-d1bc649e2907";
+  const target = { deckId: "deck-1", armEpoch: "arm1" };
 
   test("at launch, then again while the app is already open", async () => {
-    await onDevice(pairedPrefs("cred-1"), ID, async ({ opened, tap }) => {
-      expect(opened).toEqual([`${SELECTED}/#a=${ID}`]);
+    await onDevice(savedDecks(2), ID, async ({ opened, tap }) => {
+      expect(opened).toEqual([{ ...target, approvalId: ID }]);
       await tap("second-request");
-      expect(opened).toEqual([`${SELECTED}/#a=${ID}`, `${SELECTED}/#a=second-request`]);
-    });
-  });
-
-  test("a credential the viewer harvested since launch is used", async () => {
-    const prefs = pairedPrefs("");
-    await onDevice(prefs, "", async ({ opened, tap }) => {
-      prefs[PENDING_CRED_KEY] = JSON.stringify({ url: SELECTED, credential: "cred-2" });
-      await tap(ID);
-      expect(opened).toEqual([`${SELECTED}/#a=${ID}`]);
+      expect(opened).toEqual([
+        { ...target, approvalId: ID },
+        { ...target, approvalId: "second-request" },
+      ]);
     });
   });
 
   test("an id from an Intent that the Deck would refuse opens nothing", async () => {
-    await onDevice(pairedPrefs("cred-1"), "a&t=forged", async ({ opened, tap, shown }) => {
+    await onDevice(savedDecks(2), "a&t=forged", async ({ opened, tap, shown }) => {
       await tap("x".repeat(65));
       expect(opened).toEqual([]);
       expect(shown()).toBe("");
     });
   });
 
-  test("with no paired host nothing opens and nothing is reported", async () => {
+  test("with no paired Deck nothing opens and nothing is reported", async () => {
     await onDevice({}, ID, ({ opened, shown }) => {
       expect(opened).toEqual([]);
       expect(shown()).toBe("");
@@ -386,7 +771,7 @@ describe("a tapped notification opens its request on the selected host", () => {
 
   test("a native failure is shown in the shell", async () => {
     await onDevice(
-      pairedPrefs("cred-1"),
+      savedDecks(2),
       ID,
       ({ shown }) => {
         expect(shown()).toContain("bridge down");
@@ -397,13 +782,6 @@ describe("a tapped notification opens its request on the selected host", () => {
 
   describe("a listening service Android refused to start", () => {
     const REFUSED = "refused to start background listening";
-    const APPROVALS_QR = encodePairingPayload({
-      server: "https://ntfy.example",
-      topic_notif: "n".repeat(48),
-      topic_replies: "r".repeat(48),
-      token: "tk_secret",
-      code: "code-1",
-    });
 
     async function withFetch(fake: typeof fetch, body: () => Promise<void>): Promise<void> {
       const real = globalThis.fetch;
@@ -456,9 +834,9 @@ describe("a tapped notification opens its request on the selected host", () => {
           });
         },
         {
-          native: () => ({
-            shell: { startApprovalService: async () => {}, stopApprovalService: async () => {} },
-            plugins: { CapacitorBarcodeScanner: { scanBarcode: async () => ({ ScanResult: APPROVALS_QR }) } },
+          native: scanning(APPROVALS_QR, {
+            startApprovalService: async () => {},
+            stopApprovalService: async () => {},
           }),
         }
       );
@@ -470,7 +848,9 @@ describe("a tapped notification opens its request on the selected host", () => {
 // it, so a rename on one side would otherwise be silent.
 describe("the Android side, read as text", () => {
   const read = (path: string) => readFileSync(new URL(`../desktop/mobile-shell/${path}`, import.meta.url), "utf8");
-  const kotlin = (name: string) => read(`android-src/java/io/koryphaios/parastates/${name}.kt`);
+  // Commented-out code must not satisfy a scan.
+  const kotlin = (name: string) =>
+    read(`android-src/java/io/koryphaios/parastates/${name}.kt`).replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
   const plugin = kotlin("ParastatesShellPlugin");
   const platform = read("src/platform.ts");
 
@@ -486,9 +866,23 @@ describe("the Android side, read as text", () => {
     return extractBracedBody(source, source.indexOf("{", at));
   }
 
-  test("the plugin method the shell calls exists", () => {
-    const methods = [...plugin.matchAll(/@PluginMethod\s+fun (\w+)\(/g)].map((m) => m[1]);
-    expect(methods).toContain(only(platform, /const res = await plugins\(\)\.ParastatesShell\?\.(\w+)\(\);/g));
+  test("every plugin method the shell declares exists", () => {
+    const declared = [...bodyAfter(platform, "ParastatesShell?: {").matchAll(/^\s+(\w+)\(/gm)].map((m) => m[1]!);
+    const exposed = [...bodyAfter(plugin, "class ParastatesShellPlugin").matchAll(/@PluginMethod\s+fun (\w+)\(/g)].map(
+      (m) => m[1]!
+    );
+    expect(declared).toContain("pairDeck");
+    for (const method of declared) expect(exposed, `ParastatesShellPlugin must expose ${method}`).toContain(method);
+  });
+
+  test("the messages cover the native failure codes, no more and no fewer", () => {
+    const body = bodyAfter(kotlin("CompanionEnrollment"), "enum class EnrollmentFailure");
+    const names = body.match(/\b[A-Z][A-Z_]+\b/g) ?? [];
+    expect(names).toContain("SERVER_PIN");
+    const codes = names.map((name) => name.toLowerCase().replaceAll("_", "-"));
+    // The pairing screen and the plugin add these to the enum's.
+    codes.push("cancelled", "expired", "rejected", "not-admitted", "unsupported-webview");
+    expect(Object.keys(NATIVE_ERROR_MESSAGES).sort()).toEqual(codes.sort());
   });
 
   test("the key the plugin resolves is the one the shell reads", () => {
@@ -594,152 +988,5 @@ describe("the Android side, read as text", () => {
       kotlin("MainActivity"),
       "MainActivity is exported: an approval id read from its Intent can come from any app"
     ).not.toMatch(/\bget\w*Extras?\b|\bextras\b/);
-  });
-});
-
-describe("the resume credential", () => {
-  test("the native drop box is folded into the host list", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    // What the native viewer leaves behind after harvesting it from the page.
-    store.set(
-      PENDING_CRED_KEY,
-      JSON.stringify({ url: "https://10.0.0.20:8443", credential: "cred-1" })
-    );
-    const state = absorbPendingCredential(store, T0 + 1);
-    expect(state.hosts[0]!.credential).toBe("cred-1");
-    // Consumed: absorbing twice must not resurrect a stale value later.
-    expect(store.get(PENDING_CRED_KEY)).toBeNull();
-  });
-
-  test("restarting the app does not ask for a new QR", () => {
-    // The whole point of the drop box, expressed as the operator sees it.
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    store.set(
-      PENDING_CRED_KEY,
-      JSON.stringify({ url: "https://10.0.0.20:8443", credential: "cred-1" })
-    );
-    absorbPendingCredential(store, T0 + 1);
-
-    // App killed and relaunched: nothing in memory, everything from storage.
-    const afterRestart = loadHosts(store);
-    const host = selectedHost(afterRestart)!;
-    expect(navigationUrl(host)).toBe("https://10.0.0.20:8443/");
-    expect(companionResumeScript(host)).toContain('"cred-1"');
-  });
-
-  test("but a Deck restart does: its credentials are wiped, so the QR is back", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    rememberCredential(store, "https://10.0.0.20:8443", "cred-1", T0);
-    // The host refused the resume — `CompanionAuth.arm()` cleared it.
-    const state = forgetCredential(store, "https://10.0.0.20:8443");
-    expect(navigationUrl(selectedHost(state)!)).toBeNull();
-  });
-
-  test("a credential for a forgotten host is discarded, not resurrected", () => {
-    const store = new MemoryStore();
-    store.set(
-      PENDING_CRED_KEY,
-      JSON.stringify({ url: "https://10.0.0.9:8443", credential: "cred-1" })
-    );
-    expect(absorbPendingCredential(store, T0).hosts).toHaveLength(0);
-  });
-
-  test("a corrupted or empty drop box changes nothing and is cleared", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    for (const junk of ["{oops", "[]", JSON.stringify({ url: "https://10.0.0.20:8443" })]) {
-      store.set(PENDING_CRED_KEY, junk);
-      expect(absorbPendingCredential(store, T0).hosts[0]!.credential).toBe("");
-      expect(store.get(PENDING_CRED_KEY)).toBeNull();
-    }
-  });
-
-  test("an absent drop box is not an error", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    expect(absorbPendingCredential(store, T0).hosts).toHaveLength(1);
-  });
-
-  test("a refused credential is dropped but the entry survives", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    rememberCredential(store, "https://10.0.0.20:8443", "cred-1", T0);
-    const state = forgetCredential(store, "https://10.0.0.20:8443");
-    expect(state.hosts).toHaveLength(1);
-    expect(state.hosts[0]!.credential).toBe("");
-    // The address and the pin are still right: only a fresh QR is needed.
-    expect(state.hosts[0]!.fingerprint).toBe(FP);
-  });
-
-  test("remembering against an unknown host changes nothing", () => {
-    const store = new MemoryStore();
-    expect(rememberCredential(store, "https://10.0.0.9:8443", "c", T0).hosts).toHaveLength(0);
-  });
-
-  test("a fresh token wins over a stored credential", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    rememberCredential(store, "https://10.0.0.20:8443", "cred-1", T0);
-    const host = selectedHost(loadHosts(store))!;
-    expect(navigationUrl(host, "fresh")).toBe("https://10.0.0.20:8443/#t=fresh");
-    // The token rides in the fragment, so it never reaches the server by HTTP.
-    expect(navigationUrl(host, "fresh")).toContain("#t=");
-  });
-
-  test("a resume needs no fragment at all, and no credential means no URL", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    expect(navigationUrl(selectedHost(loadHosts(store))!)).toBeNull();
-    rememberCredential(store, "https://10.0.0.20:8443", "cred-1", T0);
-    expect(navigationUrl(selectedHost(loadHosts(store))!)).toBe("https://10.0.0.20:8443/");
-  });
-
-  test("an approval id rides in the fragment beside the token, and alone on a resume", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    rememberCredential(store, "https://10.0.0.20:8443", "cred-1", T0);
-    const host = selectedHost(loadHosts(store))!;
-    const id = "0bc8cbab-3a77-440d-b5ea-d1bc649e2907";
-    expect(navigationUrl(host, "fresh", id)).toBe(`https://10.0.0.20:8443/#t=fresh&a=${id}`);
-    expect(navigationUrl(host, "", id)).toBe(`https://10.0.0.20:8443/#a=${id}`);
-  });
-
-  test("an approval id the Deck would refuse is dropped, the host still opens", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    rememberCredential(store, "https://10.0.0.20:8443", "cred-1", T0);
-    const host = selectedHost(loadHosts(store))!;
-    expect(navigationUrl(host, "", "a&t=forged")).toBe("https://10.0.0.20:8443/");
-    expect(navigationUrl(host, "fresh", "x".repeat(65))).toBe("https://10.0.0.20:8443/#t=fresh");
-  });
-
-  test("the seeding script targets the key the web app actually reads", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    rememberCredential(store, "https://10.0.0.20:8443", "cred-1", T0);
-    const script = companionResumeScript(selectedHost(loadHosts(store))!);
-    expect(script).toContain(JSON.stringify(COMPANION_CRED_STORAGE_KEY));
-    expect(script).toContain('"cred-1"');
-    // It must never throw inside the WebView: a private-mode storage error
-    // would otherwise abort the page before the app boots.
-    expect(script.startsWith("try{")).toBe(true);
-  });
-
-  test("the seeding script escapes a hostile credential", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    rememberCredential(store, "https://10.0.0.20:8443", '</script><script>alert(1)//', T0);
-    const script = companionResumeScript(selectedHost(loadHosts(store))!);
-    expect(script).not.toContain("</script>");
-    expect(script).toContain("<\\/script>");
-  });
-
-  test("no credential means no script to run", () => {
-    const store = new MemoryStore();
-    addHost(store, parseCompanionQr(qr("https://10.0.0.20:8443"))!, T0);
-    expect(companionResumeScript(selectedHost(loadHosts(store))!)).toBe("");
   });
 });

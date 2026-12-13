@@ -5,6 +5,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -20,6 +21,7 @@ import java.security.KeyStore
 import java.security.PrivateKey
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.KeyManagerFactory
@@ -185,8 +187,60 @@ class CompanionEnrollmentTest {
         val store = admissions()
         assertEquals(StatusOutcome.Failed(EnrollmentFailure.MALFORMED), statusAnswered(store, admitted("short")))
         assertNull(store.get("deck1", "epoch1"))
-        assertEquals(StatusOutcome.Admitted, statusAnswered(store, admitted(CREDENTIAL)))
-        assertEquals(CREDENTIAL, store.get("deck1", "epoch1"))
+        val outcome = statusAnswered(store, admitted(CREDENTIAL)) as StatusOutcome.Admitted
+        assertNull("nothing may be stored before the result is delivered", store.get("deck1", "epoch1"))
+        assertNull(outcome.commit())
+        val stored = store.get("deck1", "epoch1")!!
+        assertEquals(CREDENTIAL, stored.credential)
+        assertEquals(deck.origin, stored.deck.origin)
+        assertEquals(deck.serverCertFingerprint, stored.deck.serverCertFingerprint)
+    }
+
+    @Test fun anAdmissionNamesTheOneItEvicted() {
+        var now = 0L
+        val store = CompanionAdmissionStore(File(tmp.root, "full.json"), { ++now })
+        (1..12).forEach {
+            store.save(CompanionDeck.of("old$it", "epoch1", deck.origin, deck.serverCertFingerprint)!!, CREDENTIAL)
+        }
+        assertEquals("old1", (statusAnswered(store, admitted(CREDENTIAL)) as StatusOutcome.Admitted).commit())
+    }
+
+    @Test fun theOutcomeReachesTheCallerOnlyThroughTheMainThreadDispatcher() {
+        val posted = LinkedBlockingQueue<() -> Unit>()
+        var received: ProposeOutcome? = null
+        CompanionEnrollment(deck, admissions()) { posted.add(it) }.propose("t".repeat(32)) { received = it }
+        val task = posted.poll(5, TimeUnit.SECONDS)
+        assertNotNull("nothing was posted to the main thread", task)
+        assertNull(received)
+        task!!()
+        assertEquals(ProposeOutcome.Failed(EnrollmentFailure.IDENTITY), received)
+    }
+
+    @Test fun aDeckDescriptorThatIsNotAnHttpsOriginIsRefused() {
+        fun of(origin: String, pin: String = "b".repeat(64)) = CompanionDeck.of("deck1", "epoch1", origin, pin)
+        assertNotNull(of("https://127.0.0.1:1"))
+        assertNull(of("http://127.0.0.1:1"))
+        assertNull(of("https://127.0.0.1:1/path"))
+        assertNull(of("https://user@127.0.0.1:1"))
+        assertNull(of("https://*.example.com"))
+        assertNull(of("https://*"))
+        assertNull(of("https://10.0.0.1:" + "0".repeat(300) + "8443"))
+        assertNull(of("https://127.0.0.1:1", pin = "B".repeat(64)))
+    }
+
+    @Test fun onlyAPrivateIpLiteralIsADeckAddress() {
+        fun of(host: String) = CompanionDeck.of("deck1", "epoch1", "https://$host:8443", "b".repeat(64))
+        val private = listOf(
+            "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.20", "100.64.0.25", "100.127.0.1",
+            "127.0.0.1", "169.254.1.1", "[::1]", "[fc00::1]", "[fdff::1]", "[fe80::1]", "[febf::1]"
+        )
+        for (host in private) assertNotNull(host, of(host))
+        val others = listOf(
+            "10.evil.com", "127.0.0.1.nip.io", "localhost", "deck.local", "8.8.8.8", "11.0.0.1",
+            "172.15.0.1", "172.32.0.1", "192.169.0.1", "100.63.0.1", "100.128.0.1", "169.253.0.1",
+            "010.0.0.1", "192.168.01.20", "[2001:db8::1]", "[fec0::1]", "[::ffff:10.0.0.1]", "[fe80::1%25eth0]"
+        )
+        for (host in others) assertNull(host, of(host))
     }
 
     @Test fun aBodyThatIsNotJsonIsAFailure() {

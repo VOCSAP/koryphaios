@@ -265,7 +265,8 @@ manifest level, before `<application>`. `INTERNET` is already there — do not
 add it twice.
 
 An existing local `android/` needs the `.kt` files copied again AND the
-`ApprovalTapActivity` manifest block merged before its next build.
+`ApprovalTapActivity` and `CompanionPairingActivity` manifest blocks merged
+before its next build.
 
 ### 5.3 Why `android/` is copied into rather than committed
 
@@ -275,10 +276,10 @@ and is gitignored. What the repo keeps is the part Capacitor cannot generate —
 upgrade regenerates a clean project and the copy step is repeated, instead of a
 generated tree rotting in git.
 
-### 5.4 Verifying without an Android SDK
+### 5.4 Verifying without a phone
 
 The app's decision logic is deliberately in TypeScript so it can be checked on
-any machine, including CI:
+any machine, including CI, with no Android SDK:
 
 ```bash
 bun test tests/mobile-shell-*.test.ts                    # no device needed
@@ -295,9 +296,9 @@ in months. Treat a green TypeScript suite as saying nothing at all about the
 Kotlin;
 `BACKLOG.md` §3.2 lists what to expect and the field checks that need a phone.
 
-The companion enrolment Kotlin also has JVM unit tests, in `android-src/test/`.
-They need the SDK and the `android/` project of §5.2, and a first run online to
-fetch junit and org.json. From `desktop/mobile-shell`:
+The companion Kotlin also has JVM unit tests, in `android-src/test/`. Unlike the
+commands above, they need the SDK and the `android/` project of §5.2, and a
+first run online to fetch junit and org.json. From `desktop/mobile-shell`:
 
 ```bash
 cp -r android-src/java/* android/app/src/main/java/

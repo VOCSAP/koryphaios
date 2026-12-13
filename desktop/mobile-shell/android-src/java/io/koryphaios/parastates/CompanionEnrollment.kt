@@ -36,6 +36,30 @@ private val SHA256_HEX = Regex("^[0-9a-f]{64}$")
 private const val PROPOSE_PATH = "/companion/v2/propose"
 private const val STATUS_PATH = "/companion/v2/status"
 private const val MAX_RESPONSE_BYTES = 4096
+/** Far longer than any `https://[IPv6]:port`: only a port padded with zeros gets there. */
+private const val MAX_ORIGIN_LENGTH = 267
+private val IPV4 = Regex("^(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$")
+
+/**
+ * A Deck lives on a private address, written as an IP literal: a name is refused
+ * because what it resolves to is decided by whoever answers the DNS query.
+ */
+private fun isPrivateLiteral(host: String): Boolean {
+    if (host.startsWith("[")) {
+        val address = host.removeSurrounding("[", "]")
+        if (address == "::1") return true
+        if ('%' in address) return false
+        val head = address.substringBefore(':').toIntOrNull(16) ?: return false
+        return head and 0xfe00 == 0xfc00 || head and 0xffc0 == 0xfe80
+    }
+    if (!IPV4.matches(host)) return false
+    val (first, second) = host.split('.').map { it.toInt() }
+    return first == 10 || first == 127 ||
+        first == 172 && second in 16..31 ||
+        first == 192 && second == 168 ||
+        first == 100 && second in 64..127 ||
+        first == 169 && second == 254
+}
 private const val TIMEOUT_MS = 10_000
 
 private fun JSONObject.hasExactKeys(vararg names: String): Boolean =
@@ -65,7 +89,8 @@ class CompanionDeck private constructor(
 
         private fun isOrigin(text: String): Boolean = try {
             val uri = URI(text)
-            uri.scheme == "https" && uri.host != null && uri.rawUserInfo == null &&
+            text.length <= MAX_ORIGIN_LENGTH && uri.scheme == "https" &&
+                uri.host?.let { isPrivateLiteral(it) } == true && uri.rawUserInfo == null &&
                 uri.rawPath.isNullOrEmpty() && uri.rawQuery == null && uri.rawFragment == null
         } catch (_: URISyntaxException) {
             false
@@ -100,10 +125,15 @@ sealed class ProposeOutcome {
     data class Failed(val reason: EnrollmentFailure) : ProposeOutcome()
 }
 
-/** `Admitted` carries no credential: it is in [CompanionAdmissionStore], and only there. */
+/** No outcome exposes a credential: it is stored in [CompanionAdmissionStore], and only there. */
 sealed class StatusOutcome {
     data class Pending(val expiresAtEpochMs: Long) : StatusOutcome()
-    object Admitted : StatusOutcome()
+    /**
+     * Nothing is stored yet: [commit] does it and returns the deckId it had to
+     * evict. Left to the receiver, so that a pairing cancelled meanwhile leaves
+     * no trace.
+     */
+    class Admitted(val commit: () -> String?) : StatusOutcome()
     object Gone : StatusOutcome()
     data class Failed(val reason: EnrollmentFailure) : StatusOutcome()
 }
@@ -193,8 +223,8 @@ internal fun proposeOutcomeOf(code: Int, body: String, deck: CompanionDeck, fing
     return ProposeOutcome.Proposed(ref, expires)
 }
 
-/** A status answer, and the credential to store when, and only when, it admits the key. */
-internal class StatusReading(val outcome: StatusOutcome, val credential: String?)
+/** A status answer: an outcome, or, when it admits the key, the credential and no outcome. */
+internal class StatusReading(val outcome: StatusOutcome?, val credential: String?)
 
 /**
  * What a status answer means. The answer names no Deck and no key: the ref sent
@@ -212,7 +242,7 @@ internal fun statusOutcomeOf(code: Int, body: String): StatusReading {
         "admitted" -> {
             val credential = json.opt("credential") as? String
             if (!json.hasExactKeys("state", "credential") || credential == null || !TOKEN_PATTERN.matches(credential)) malformed
-            else StatusReading(StatusOutcome.Admitted, credential)
+            else StatusReading(null, credential)
         }
         "gone" -> if (json.hasExactKeys("state")) StatusReading(StatusOutcome.Gone, null) else malformed
         else -> malformed
@@ -320,8 +350,8 @@ internal fun statusExchange(
     )
     val answer = post(STATUS_PATH, body)
     val reading = statusOutcomeOf(answer.code, answer.body)
-    reading.credential?.let { admissions.save(deck.deckId, deck.armEpoch, it) }
-    val outcome = reading.outcome
+    reading.credential?.let { credential -> return StatusOutcome.Admitted { admissions.save(deck, credential) } }
+    val outcome = checkNotNull(reading.outcome)
     if (outcome is StatusOutcome.Failed) Log.w("parastates", "companion status refused (${outcome.reason}, HTTP ${answer.code})")
     return outcome
 }
@@ -336,7 +366,11 @@ internal fun <T> outcomeOf(work: () -> T, failed: (EnrollmentFailure) -> T): T =
     failed(EnrollmentFailure.UNEXPECTED)
 }
 
-class CompanionEnrollment(private val deck: CompanionDeck, private val admissions: CompanionAdmissionStore) {
+class CompanionEnrollment(
+    private val deck: CompanionDeck,
+    private val admissions: CompanionAdmissionStore,
+    private val toMain: (() -> Unit) -> Unit = { MAIN.post(it) }
+) {
 
     companion object {
         private val EXECUTOR = Executors.newSingleThreadExecutor()
@@ -359,7 +393,7 @@ class CompanionEnrollment(private val deck: CompanionDeck, private val admission
     private fun <T> submit(work: () -> T, failed: (EnrollmentFailure) -> T, done: (T) -> Unit) {
         EXECUTOR.execute {
             val outcome = outcomeOf(work, failed)
-            MAIN.post { done(outcome) }
+            toMain { done(outcome) }
         }
     }
 

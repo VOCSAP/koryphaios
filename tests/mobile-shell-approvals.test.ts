@@ -38,7 +38,7 @@ import {
   saveInbox,
   type PendingApproval,
 } from "../desktop/mobile-shell/src/approval-inbox.ts";
-import { addHost, HOSTS_KEY, loadHosts, parseCompanionQr } from "../desktop/mobile-shell/src/paired-hosts.ts";
+import { clearDecks, loadDecks, recordDeck } from "../desktop/mobile-shell/src/paired-hosts.ts";
 import { MemoryStore } from "../desktop/mobile-shell/src/storage.ts";
 import {
   approvalClickUrl,
@@ -50,6 +50,14 @@ import {
 } from "../notify/ntfy-protocol.ts";
 
 const T0 = 1_700_000_000_000;
+const DECK = {
+  mode: "companion" as const,
+  v: 2 as const,
+  deckId: "desk",
+  armEpoch: "arm1",
+  endpoints: [{ origin: "https://10.0.0.20:8443", serverCertFingerprint: "a".repeat(64) }],
+  token: "t".repeat(32),
+};
 
 const request = (id: string, withButtons = true): Record<string, unknown> => ({
   id: `m-${id}`,
@@ -110,35 +118,35 @@ describe("adopting the approvals pairing", () => {
 });
 
 describe("the two pairings are independent (the N5 split)", () => {
-  test("forgetting every companion host leaves approvals paired", () => {
+  test("forgetting every paired Deck leaves approvals paired", () => {
     const store = new MemoryStore();
-    addHost(store, parseCompanionQr("https://10.0.0.20:8443/#t=tok")!, T0);
+    recordDeck(store, DECK, T0);
     adoptPairing(store, PAYLOAD, T0, "Pixel 8");
-    store.remove(HOSTS_KEY);
-    expect(loadHosts(store).hosts).toHaveLength(0);
+    clearDecks(store);
+    expect(loadDecks(store).decks).toHaveLength(0);
     // A phone with no Deck in reach must still be able to answer.
     expect(loadPairing(store)).not.toBeNull();
   });
 
-  test("unpairing approvals leaves the companion hosts alone", () => {
+  test("unpairing approvals leaves the paired Decks alone", () => {
     const store = new MemoryStore();
-    addHost(store, parseCompanionQr("https://10.0.0.20:8443/#t=tok")!, T0);
+    recordDeck(store, DECK, T0);
     adoptPairing(store, PAYLOAD, T0, "Pixel 8");
     forgetPairing(store);
     expect(loadPairing(store)).toBeNull();
-    expect(loadHosts(store).hosts).toHaveLength(1);
+    expect(loadDecks(store).decks).toHaveLength(1);
   });
 
   test("the inbox is emptied with the pairing, not with the Decks", () => {
     const store = new MemoryStore();
-    addHost(store, parseCompanionQr("https://10.0.0.20:8443/#t=tok")!, T0);
+    recordDeck(store, DECK, T0);
     adoptPairing(store, PAYLOAD, T0, "Pixel 8");
     saveInbox(store, applyEffect([], classify(request("appr-1"), T0), T0));
     expect(loadInbox(store, T0)).toHaveLength(1);
 
     // Forgetting a Deck must leave the waiting requests alone: they came from
     // the broker, not from that Deck, and may not concern it at all.
-    store.remove(HOSTS_KEY);
+    clearDecks(store);
     expect(loadInbox(store, T0)).toHaveLength(1);
     expect(loadPairing(store)).not.toBeNull();
   });

@@ -56,6 +56,13 @@
       android:taskAffinity=""
       android:theme="@android:style/Theme.NoDisplay" />
 
+    <!-- Companion pairing: shows this phone's key fingerprint while the Deck
+         operator confirms it. -->
+    <activity
+      android:name=".CompanionPairingActivity"
+      android:exported="false"
+      android:configChanges="orientation|screenSize|keyboardHidden" />
+
     <!-- Companion mode's viewer. Its own task so backing out returns to the
          host picker rather than leaving the app. -->
     <activity

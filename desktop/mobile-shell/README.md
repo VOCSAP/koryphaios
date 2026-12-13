@@ -24,7 +24,7 @@ Building needs the Android SDK + Gradle, which are not present in the CI/dev
 container. What *is* verified here is everything that decides anything:
 
 ```bash
-bun test tests/mobile-shell-*.test.ts       # 71 cases, no device needed
+bun test tests/mobile-shell-*.test.ts       # no device needed
 bunx tsc --noEmit -p desktop/mobile-shell/tsconfig.json
 cd desktop/mobile-shell && npm run build    # proves the bundle builds
 ```
@@ -41,11 +41,11 @@ Node builtin.
 ```
 src/            decision logic — pure, under `bun test`
   storage.ts          the persistence seam (Preferences / localStorage / Map)
-  paired-hosts.ts     COMPANION: the multi-host registry + QR parsing
+  paired-hosts.ts     COMPANION: the Deck registry, code filter and error texts
   approval-pairing.ts APPROVALS: the ntfy pairing
   approval-inbox.ts   APPROVALS: the reducer over received messages
   ntfy-client.ts      the phone's two legs to ntfy (foreground)
-  platform.ts         the native seam, with a browser fallback for each call
+  platform.ts         the native seam, with a fallback where a browser has one
   app.ts              DOM wiring only
 www/            index.html + the built bundle (www/dist is gitignored)
 android-src/    the Kotlin Capacitor does not generate — see its README
@@ -53,32 +53,34 @@ android-src/    the Kotlin Capacitor does not generate — see its README
 
 ## Companion mode: several Decks
 
-Successive QR scans build a list of `{url, label, certificate fingerprint,
-resume credential}` with a selector. Nothing changes on the desktop side —
-each Deck keeps serving its own companion server, and it does not know or care
-that the phone knows others.
+Pairing starts from the v2 code the Deck shows. A native screen proposes this
+phone's device key over mutual TLS, the operator types one group of the key's
+fingerprint on the Deck, and the Deck admits the key. The shell keeps only the
+public description of each Deck (`deckId`, `armEpoch`, endpoints, date). What
+the Deck grants stays in a native file that is not exposed through Preferences
+or a PluginCall; only the native admission store and viewer read it. The shell
+opens a Deck by `{deckId, armEpoch}`.
 
-Two details that are easy to get wrong:
+What is easy to get wrong:
 
-- **Re-scanning a known Deck refreshes it, it does not duplicate it.** The QR
-  is how you get a fresh token after the desktop app restarted; that is the
-  common case, not a new pairing.
-- **Restarting the APP does not ask for a new QR; restarting the DECK does.**
-  That asymmetry is not an accident: the desktop's `CompanionAuth.arm()` wipes
-  every credential each time the companion server starts, and the QR token is
-  single use. So closing the Deck genuinely ends the remote session. Killing
-  the app does not — the credential lives on, and the entry keeps its address
-  and its pin.
-
-  Making that true takes a round trip worth knowing about, because it spans
-  the one boundary that is not under test. The credential is minted by the
-  host into the WebView's `sessionStorage`, which dies with the app. The
-  native viewer therefore copies it out (polling briefly — it appears during
-  the WebSocket handshake, not at page load) and leaves it in a flat drop box,
-  `koryphaios.companion.lastcred`. The shell folds it into its list on boot
-  and on every resume (`absorbPendingCredential`). The Kotlin writes one
-  value and knows nothing about the list; every rule about the list stays in
-  TypeScript, under test.
+- **An entry is a `deckId`, not an address.** Two Decks may answer at the same
+  address, and a `deckId` lasts one run of the desktop app.
+- **Restarting the APP does not ask for a new code; restarting the companion
+  server does.** Each start is a new arm that ends every admission. After a
+  restart of the desktop app the port and the `deckId` change too, so the old
+  entry is dead: forget it, or let the phone drop its oldest pairing when it is
+  full. The native side alone picks it, and the shell names it.
+- **Opening reports only what fails before the viewer starts.** `openHost`
+  resolves once the viewer is launched. A certificate that does not match the
+  pin then closes the viewer without a message, and an unreachable Deck shows
+  the WebView's own error page.
+- **Only a private IP literal is accepted from a code.** A host name is refused
+  even when it looks local.
+- **The device key is one per phone.** "Reset this phone's key" deletes it and
+  every admission.
+- **A phone that paired by URL loses that pairing at first start** and is told
+  to scan each Deck again. Companion stays off until the old keys are erased.
+  The approvals pairing is untouched.
 
 ## Approvals mode: reachable anywhere
 
@@ -106,14 +108,15 @@ a delivered one.
 | Foreground service (`connectedDevice`) | Doze suspends network access and ignores wakelocks. `dataSync` is capped at 6 h/24 h since Android 15 — it would die overnight, silently |
 | Notification actions | the app is not running when the request arrives |
 | Certificate pinning | the WebView's only hook is `onReceivedSslError`, and its default is to cancel |
+| Device key and mutual TLS | a page cannot hold an AndroidKeyStore key |
 | Hidden recent-apps thumbnail (`FLAG_SECURE` below API 33) + biometric gate | a terminal leaks paths and sometimes secrets into the recent-apps thumbnail |
 | Battery-optimisation exemption | OEM skins kill beyond AOSP rules (dontkillmyapp.com) |
 | QR scanning | camera access |
 
-Each has a documented degradation when the plugin is absent, so the whole flow
-can be walked through in a plain browser: `scanQr` falls back to a prompt,
-`startApprovalService` returns false (foreground-only operation),
-`openHost` navigates without pinning.
+Without the plugin, the approvals flow can still be walked through in a plain
+browser: `scanQr` falls back to a prompt and `startApprovalService` returns
+false (foreground-only operation). Companion mode only explains that it needs
+the Android app.
 
 ## Building it
 
@@ -121,4 +124,5 @@ The toolchain (JDK 21, Android SDK, the two Gradle dependencies Capacitor does
 not bring) and the step-by-step are in **[`BUILDING.md`](../../BUILDING.md) §5**
 — one place, so they cannot drift from the desktop instructions next to them.
 
-Field checks that need a real phone are listed in `BACKLOG.md` §3.2.
+Field checks that need a real phone are listed in `BACKLOG.md` §3.2; the
+companion pairing campaign is `runbooks/companion-mtls-validation.md`.

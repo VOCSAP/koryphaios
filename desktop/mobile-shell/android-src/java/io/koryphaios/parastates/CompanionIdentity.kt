@@ -48,6 +48,13 @@ object CompanionIdentity {
         return store
     }
 
+    /** Deletes the key without going through [store], which refuses an unusable one. */
+    @Synchronized
+    fun reset() {
+        KeyStore.getInstance(KEYSTORE).apply { load(null) }.deleteEntry(ALIAS)
+        servesTls = null
+    }
+
     private fun inspect(store: KeyStore): Boolean {
         val key = store.getKey(ALIAS, null) as PrivateKey
         val info = KeyFactory.getInstance(key.algorithm, KEYSTORE).getKeySpec(key, KeyInfo::class.java)

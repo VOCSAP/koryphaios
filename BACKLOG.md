@@ -613,11 +613,9 @@ Validation app Koryphaios / ntfy (lot N5) :
       dépassement — chaque approbation coûte 1 message + 1 clôture.
 
 Validation Android (aucun test possible ici — pas de SDK) :
-- [ ] **Le pinning refuse bien un certificat qui change.** Ouvrir un Deck
-      appairé (pin enregistré), puis effacer l'état applicatif du Deck pour
-      qu'il régénère un certificat : la connexion doit être **refusée**, pas
-      acceptée en silence. C'est le test du write-back TOFU — sans lui, une
-      entrée sans empreinte acceptait n'importe quel certificat, indéfiniment.
+- [ ] **Appairage companion v2** (certificat client, saisie du groupe
+      d'empreinte, reprise sans scan, pin, reset de clé, mise à jour depuis
+      l'appairage par URL) : campagne `runbooks/companion-mtls-validation.md`.
 - [ ] **Un lien hors hôte quitte la WebView compagnon** (ouverture dans le
       navigateur système) et n'emporte pas le credential : taper un lien
       externe depuis le renderer servi par le Deck.
@@ -636,23 +634,8 @@ Validation Android (aucun test possible ici — pas de SDK) :
       récentes est masquée ET une capture d'écran réussit ; sous l'API 33
       (API 29 à 32, `FLAG_SECURE`), vignette noire et capture refusée.
 - [ ] Verrou biométrique au retour d'arrière-plan ; refus ⇒ l'app se ferme.
-- [ ] **Pinning** : ouvrir un Deck appairé passe sans avertissement ; le même
-      Deck après effacement de son état applicatif (nouveau certificat) doit
-      être **refusé** et non accepté silencieusement.
-- [ ] Multi-hôtes : deux Decks appairés, le sélecteur ouvre le bon ; re-scan
-      d'un Deck connu ne crée pas de doublon.
-- [ ] **Reprise sans QR — le tour complet, qui traverse la seule frontière non
-      testée.** Ouvrir un Deck, **tuer l'app**, la relancer, rouvrir le même
-      Deck ⇒ **aucun scan demandé**. C'est le test de la récupération du
-      credential côté natif (`CompanionWebView.harvestCredential`, sondage
-      après la poignée de main WebSocket) et de son réamorçage
-      (`addDocumentStartJavaScript`). En cas d'échec, regarder d'abord si
-      `koryphaios.companion.lastcred` est écrit dans les préférences.
-- [ ] Inversement : **redémarrer le Deck** ⇒ re-scan bien demandé. Attendu,
-      pas un bug : `arm()` invalide tous les credentials, donc fermer le Deck
-      coupe réellement la session distante.
-- [ ] Appareil sans `DOCUMENT_START_SCRIPT` (WebView ancienne) : le repli
-      `onPageStarted` amorce-t-il encore à temps ?
+- [ ] Appareil sans `DOCUMENT_START_SCRIPT` (WebView ancienne) : l'ouverture
+      d'un Deck est-elle bien refusée avec le message de mise à jour ?
 - [ ] Les deux appairages sont bien indépendants **sur l'appareil** : oublier
       tous les Decks n'ôte pas les approbations, et inversement.
 

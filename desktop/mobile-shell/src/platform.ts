@@ -1,13 +1,29 @@
-// The seam between the shell's logic and the device (PLAN N5 / MB6).
+// The seam between the shell's logic and the device.
 //
-// Everything native is reached through this file, and everything in it has a
-// browser fallback, for one practical reason: the Android SDK is not present
-// in the CI/dev container, so the whole flow has to be exercisable in a plain
-// browser. What cannot be faked (a foreground service surviving Doze) is
-// declared here as a capability the app reads, and degraded gracefully.
+// Everything native is reached through this file. The Android SDK is not present
+// in the CI/dev container, so what a plain browser can do has a fallback here.
+// What it cannot (holding the device key for a Deck, a foreground service
+// surviving Doze) is a capability the app reads, and degraded gracefully.
 
+import { countV1Hosts, DECKS_KEY, SELECTED_DECK_KEY, V1_HOSTS_KEY, V1_KEYS } from "./paired-hosts.ts";
 import type { KeyValueStore } from "./storage.ts";
 import { MemoryStore } from "./storage.ts";
+
+/** What a scanned code says about the Deck to enrol at. */
+export interface PairDeckRequest {
+  deckId: string;
+  armEpoch: string;
+  origin: string;
+  serverCertFingerprint: string;
+  token: string;
+}
+
+/** The Deck that admitted this phone, and the one the phone dropped to make room for it. */
+export interface PairDeckAnswer {
+  deckId: string;
+  armEpoch: string;
+  evictedDeckId?: string;
+}
 
 interface CapacitorPlugins {
   Preferences?: {
@@ -31,7 +47,10 @@ interface CapacitorPlugins {
   ParastatesShell?: {
     startApprovalService(o: { server: string; topic: string; token: string }): Promise<void>;
     stopApprovalService(): Promise<void>;
-    openHost(o: { url: string; fingerprint: string; seedScript: string }): Promise<void>;
+    pairDeck(o: PairDeckRequest): Promise<PairDeckAnswer>;
+    openHost(o: { deckId: string; armEpoch: string; approvalId?: string }): Promise<void>;
+    forgetDeck(o: { deckId: string }): Promise<void>;
+    resetDeviceKey(): Promise<void>;
     deviceName(): Promise<{ name: string }>;
     takeApprovalId(): Promise<{ approvalId: string }>;
   };
@@ -54,15 +73,31 @@ function plugins(): CapacitorPlugins {
  * and writes through afterwards. Keeping the seam synchronous is what lets the
  * state modules be plain functions over a snapshot instead of a chain of
  * awaits — and what makes them testable with a Map.
+ *
+ * A key whose read failed is not an absent key: it takes no write until it has
+ * been read, or the first write would replace what the device still holds.
  */
 export class WriteThroughStore implements KeyValueStore {
-  private readonly memory: MemoryStore;
+  private readonly memory = new MemoryStore();
+  /** Keys whose value on the device is unknown. */
+  readonly unread = new Set<string>();
 
   constructor(
-    initial: Record<string, string>,
+    private readonly read: (key: string) => Promise<string | null>,
     private readonly flush: (key: string, value: string | null) => void
-  ) {
-    this.memory = new MemoryStore(initial);
+  ) {}
+
+  async load(keys: Iterable<string>): Promise<void> {
+    for (const key of [...keys]) {
+      try {
+        const value = await this.read(key);
+        if (value !== null) this.memory.set(key, value);
+        this.unread.delete(key);
+      } catch (e) {
+        this.unread.add(key);
+        console.warn(`parastates: could not read "${key}"`, e);
+      }
+    }
   }
 
   get(key: string): string | null {
@@ -70,95 +105,98 @@ export class WriteThroughStore implements KeyValueStore {
   }
 
   set(key: string, value: string): void {
+    if (this.unread.has(key)) return;
     this.memory.set(key, value);
     this.flush(key, value);
   }
 
   remove(key: string): void {
+    if (this.unread.has(key)) return;
     this.memory.remove(key);
     this.flush(key, null);
-  }
-
-  /**
-   * Adopt a value written OUTSIDE this store, without echoing it back.
-   *
-   * The native viewer writes the harvested credential straight to the
-   * preferences while the shell is backgrounded, so the in-memory copy is
-   * stale on resume. Flushing here would just write back what we read.
-   */
-  hydrate(key: string, value: string | null): void {
-    if (value === null) this.memory.remove(key);
-    else this.memory.set(key, value);
   }
 }
 
 const KNOWN_KEYS = [
-  "koryphaios.companion.hosts",
-  "koryphaios.companion.selected",
-  // Written by the NATIVE viewer between two runs of this code, so it has to
-  // be hydrated like the rest — the app reads it on boot and on every resume.
-  "koryphaios.companion.lastcred",
-  "koryphaios.companion.lastpin",
+  DECKS_KEY,
+  SELECTED_DECK_KEY,
   "koryphaios.approvals.pairing",
   "koryphaios.approvals.inbox",
 ];
 
 /** Hydrate the store: Capacitor Preferences on device, localStorage in a browser. */
-export async function openStore(): Promise<KeyValueStore> {
+export async function openStore(onWriteError: (key: string) => void): Promise<WriteThroughStore> {
+  const storage = rawStorage();
+  const store = storage
+    ? new WriteThroughStore(storage.get, (key, value) => {
+        void (value === null ? storage.remove(key) : storage.set(key, value)).catch(() => onWriteError(key));
+      })
+    : new WriteThroughStore(
+        async () => null,
+        () => undefined
+      );
+  await store.load(KNOWN_KEYS);
+  return store;
+}
+
+/** The device's storage itself, where a failure rejects instead of being absorbed. */
+function rawStorage(): {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string): Promise<void>;
+  remove(key: string): Promise<void>;
+} | null {
   const prefs = plugins().Preferences;
   if (prefs) {
-    const initial: Record<string, string> = {};
-    for (const key of KNOWN_KEYS) {
-      try {
-        const { value } = await prefs.get({ key });
-        if (value !== null) initial[key] = value;
-      } catch {
-        /* a missing key is not an error */
-      }
-    }
-    return new WriteThroughStore(initial, (key, value) => {
-      void (value === null ? prefs.remove({ key }) : prefs.set({ key, value })).catch(() => undefined);
-    });
+    return {
+      get: async (key) => (await prefs.get({ key })).value,
+      set: (key, value) => prefs.set({ key, value }),
+      remove: (key) => prefs.remove({ key }),
+    };
   }
+  if (typeof localStorage === "undefined") return null;
+  return {
+    get: async (key) => localStorage.getItem(key),
+    set: async (key, value) => localStorage.setItem(key, value),
+    remove: async (key) => localStorage.removeItem(key),
+  };
+}
 
-  if (typeof localStorage !== "undefined") {
-    const initial: Record<string, string> = {};
-    for (const key of KNOWN_KEYS) {
-      const value = localStorage.getItem(key);
-      if (value !== null) initial[key] = value;
-    }
-    return new WriteThroughStore(initial, (key, value) => {
-      try {
-        if (value === null) localStorage.removeItem(key);
-        else localStorage.setItem(key, value);
-      } catch {
-        /* private mode / quota: the session still works, it just forgets */
-      }
-    });
-  }
-  return new MemoryStore();
+export interface V1Erasure {
+  /** At least one v1 key held a value, or could not be read to tell. */
+  found: boolean;
+  /** Decks the v1 list named, or null when that is not known. */
+  hosts: number | null;
+  /** A key could not be read or removed: a secret may remain. */
+  failed: boolean;
 }
 
 /**
- * Re-read one key that something outside this process may have changed.
- *
- * Only the native viewer's credential drop box needs this today; it is written
- * while the shell is backgrounded, so the shell must go back to the source on
- * resume rather than trust its snapshot.
+ * Erase the URL pairing. Its values are secrets, so every key is removed and
+ * awaited, whether or not it could be seen.
  */
-export async function reloadKey(store: KeyValueStore, key: string): Promise<void> {
-  if (!(store instanceof WriteThroughStore)) return;
-  const prefs = plugins().Preferences;
-  if (prefs) {
+export async function eraseV1Pairing(): Promise<V1Erasure> {
+  const storage = rawStorage();
+  const erasure: V1Erasure = { found: false, hosts: null, failed: false };
+  if (!storage) return erasure;
+  for (const key of V1_KEYS) {
     try {
-      const { value } = await prefs.get({ key });
-      store.hydrate(key, value);
-    } catch {
-      /* a missing key is not an error */
+      const value = await storage.get(key);
+      if (value !== null) erasure.found = true;
+      if (key === V1_HOSTS_KEY) erasure.hosts = countV1Hosts(value);
+    } catch (e) {
+      erasure.failed = true;
+      // It may have held the old pairing, and the removal below loses the evidence.
+      erasure.found = true;
+      console.warn(`companion: could not read "${key}"`, e);
     }
-    return;
+    try {
+      await storage.remove(key);
+    } catch (e) {
+      erasure.failed = true;
+      console.warn(`companion: could not erase "${key}"`, e);
+    }
   }
-  if (typeof localStorage !== "undefined") store.hydrate(key, localStorage.getItem(key));
+  return erasure;
 }
 
 /**
@@ -257,32 +295,29 @@ export async function stopApprovalService(): Promise<void> {
   }
 }
 
+/** A Deck only admits a device key, which a plain browser cannot hold. */
+export function hasNativeShell(): boolean {
+  return plugins().ParastatesShell !== undefined;
+}
+
+/** Runs the native pairing screen; rejects with a `code` unless the Deck admitted this phone. */
+export async function pairDeck(o: PairDeckRequest): Promise<PairDeckAnswer> {
+  return plugins().ParastatesShell!.pairDeck(o);
+}
+
 /**
- * Open a paired Deck.
- *
- * Native: the shell installs a TrustManager pinned to `fingerprint`, seeds the
- * resume credential, and navigates. Browser: a plain navigation, which is
- * enough to exercise the flow but trusts the cert the browser trusts.
+ * Show an admitted Deck. Resolves once the viewer is launched: what goes wrong
+ * after that (certificate, unreachable Deck) is not reported back.
  */
-export async function openHost(o: {
-  url: string;
-  fingerprint: string;
-  seedScript: string;
-}): Promise<void> {
-  const shell = plugins().ParastatesShell;
-  if (shell) {
-    await shell.openHost(o);
-    return;
-  }
-  if (o.seedScript && typeof sessionStorage !== "undefined") {
-    // Same-origin only in a browser, so this is best effort: the host page
-    // will simply ask for a fresh QR when it cannot resume.
-    try {
-      // eslint-disable-next-line no-new-func
-      new Function(o.seedScript)();
-    } catch {
-      /* ignore */
-    }
-  }
-  window.location.href = o.url;
+export async function openHost(o: { deckId: string; armEpoch: string; approvalId?: string }): Promise<void> {
+  await plugins().ParastatesShell!.openHost(o);
+}
+
+export async function forgetDeck(deckId: string): Promise<void> {
+  await plugins().ParastatesShell!.forgetDeck({ deckId });
+}
+
+/** Deletes the device key and every admission: each Deck has to be paired again. */
+export async function resetDeviceKey(): Promise<void> {
+  await plugins().ParastatesShell!.resetDeviceKey();
 }

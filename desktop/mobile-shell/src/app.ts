@@ -1,6 +1,6 @@
 // Deliberately tiny and framework-free: this shell embeds no application UI
-// itself. Companion mode navigates to the Deck-served renderer, so only what
-// cannot come from a host lives here — the host picker and the approvals
+// itself. The native viewer shows the Deck-served renderer, so only what
+// cannot come from a host lives here: the Deck picker and the approvals
 // screen, which must work with no Deck reachable at all.
 // The free-text answer box exists because an ntfy action button carries a fixed
 // body, so approve/reject work as buttons but a free-form reply cannot.
@@ -11,6 +11,7 @@ import {
   acceptsFreeText,
   answerRequest,
   awaitingBroker,
+  INBOX_KEY,
   loadInbox,
   nextGraceDelay,
   receive,
@@ -21,6 +22,7 @@ import {
 import {
   adoptPairing,
   answerBody,
+  APPROVAL_KEY,
   confirmPairing,
   forgetPairing,
   loadPairing,
@@ -29,38 +31,45 @@ import {
 } from "./approval-pairing.ts";
 import { publish, subscribe, type Subscription } from "./ntfy-client.ts";
 import {
-  absorbPendingCredential,
-  absorbPendingPin,
-  addHost,
-  companionResumeScript,
-  loadHosts,
-  navigationUrl,
-  parseCompanionQr,
-  PENDING_CRED_KEY,
-  PENDING_PIN_KEY,
-  removeHost,
-  selectedHost,
-  selectHost,
-  type PairedHost,
+  clearDecks,
+  conflictsWithSaved,
+  deckLabel,
+  DECKS_KEY,
+  SELECTED_DECK_KEY,
+  loadDecks,
+  NATIVE_ERROR_MESSAGES,
+  nativeErrorText,
+  readCompanionCode,
+  recordDeck,
+  removeDeck,
+  selectDeck,
+  selectedDeck,
+  type CompanionCode,
+  type PairedDeck,
 } from "./paired-hosts.ts";
 import {
   deviceName,
+  eraseV1Pairing,
+  forgetDeck,
+  hasNativeShell,
   onApprovalServiceRefused,
   onApprovalTap,
   openHost,
   openStore,
-  reloadKey,
+  pairDeck,
+  resetDeviceKey,
   scanQr,
   startApprovalService,
   stopApprovalService,
   takeApprovalId,
+  type WriteThroughStore,
 } from "./platform.ts";
-import type { KeyValueStore } from "./storage.ts";
 import { isDeepLinkApprovalId } from "../../src/shared/companion.ts";
+import { COMPANION_MAX_DECKS } from "../../src/shared/companion-pairing.ts";
 
 type Mode = "companion" | "approvals";
 
-let store: KeyValueStore;
+let store: WriteThroughStore;
 let mode: Mode = "companion";
 let pending: PendingApproval[] = [];
 let pairing: ApprovalPairing | null = null;
@@ -70,8 +79,14 @@ let notice = "";
 /** Set by the native refusal, which can land while a later step is still awaiting a notice of its own. */
 let approvalServiceRefused = false;
 let graceTimer: ReturnType<typeof setTimeout> | undefined;
-/** URL -> fresh QR token, held in memory only: it is single use. */
-const tokens = new Map<string, string>();
+/** Set once the v1 pairing is gone; kept until a Deck is paired. */
+let upgradeNotice = "";
+/** True while a v1 key may still hold a secret: Companion stays off until a retry clears it. */
+let v1Blocked = false;
+let v1Found = false;
+let v1Hosts: number | null = null;
+let pairingInFlight = false;
+let resetAsked = false;
 
 const $ = (id: string): HTMLElement => document.getElementById(id)!;
 
@@ -80,49 +95,142 @@ function setNotice(text: string): void {
   render();
 }
 
+// A feature whose stored state could not be read is off: acting on it would take
+// that state for empty.
+const COMPANION_KEYS = [DECKS_KEY, SELECTED_DECK_KEY];
+const APPROVAL_KEYS = [APPROVAL_KEY, INBOX_KEY];
+const unread = (keys: string[]): boolean => keys.some((key) => store.unread.has(key));
+const companionOff = (): boolean => v1Blocked || unread(COMPANION_KEYS);
+const approvalsOff = (): boolean => unread(APPROVAL_KEYS);
+
+/** Try again what storage refused, and resume what was waiting on it. */
+async function retryStorage(): Promise<void> {
+  const approvalsWereOff = approvalsOff();
+  if (v1Blocked) await eraseV1();
+  await store.load(store.unread);
+  if (approvalsWereOff && !approvalsOff()) {
+    pairing = loadPairing(store);
+    await startStream();
+  }
+  render();
+}
+
 // ---------------------------------------------------------------------------
 // Companion mode
 // ---------------------------------------------------------------------------
 
-async function scanCompanion(): Promise<void> {
-  const raw = await scanQr("Host URL (https://<lan-ip>:<port>/#t=<token>)");
-  if (!raw) return;
-  const qr = parseCompanionQr(raw);
-  if (!qr) {
-    setNotice("That QR is not a Parastates companion code.");
-    return;
-  }
-  tokens.set(qr.url, qr.token);
-  addHost(store, qr, Date.now());
-  setNotice("");
+const V1_BLOCKED = "The old Deck pairing could not be erased from this phone, so Companion is off.";
+
+async function eraseV1(): Promise<void> {
+  const erasure = await eraseV1Pairing();
+  v1Found ||= erasure.found;
+  v1Hosts ??= erasure.hosts;
+  v1Blocked = erasure.failed;
+  if (v1Blocked || !v1Found) return;
+  upgradeNotice = v1Hosts
+    ? `Deck pairing changed: ${v1Hosts} saved Deck(s) were removed. Scan each one again.`
+    : "Deck pairing changed: the old pairing was removed. Scan each Deck again.";
 }
 
-async function open(host: PairedHost, approvalId = ""): Promise<void> {
-  const token = tokens.get(host.url) ?? "";
-  const url = navigationUrl(host, token, approvalId);
-  if (!url) {
-    setNotice("This Deck needs a fresh QR: scan it again from the Companion dialog.");
+const CODE_REFUSALS: Record<Extract<CompanionCode, { ok: false }>["reason"], string> = {
+  outdated: "This Deck shows an old-style code. Update Koryphaios on the computer, then scan again.",
+  invalid: "That QR is not a Parastates companion code.",
+  "not-private": "That code points outside your private network. It was not used.",
+};
+
+async function pairScanned(raw: string): Promise<void> {
+  const code = readCompanionCode(raw);
+  if (!code.ok) {
+    setNotice(CODE_REFUSALS[code.reason]);
     return;
   }
-  selectHost(store, host.url);
-  // The token is single use: drop it so a second attempt does not reuse a
-  // consumed one and land on the re-scan screen with no explanation.
-  tokens.delete(host.url);
-  await openHost({
-    url,
-    fingerprint: host.fingerprint,
-    seedScript: token ? "" : companionResumeScript(host),
+  const { qr } = code;
+  if (conflictsWithSaved(loadDecks(store), qr)) {
+    setNotice("This code does not match the Deck already saved. Forget that Deck, then scan again.");
+    return;
+  }
+  const endpoint = qr.endpoints[0]!;
+  const admitted = await pairDeck({
+    deckId: qr.deckId,
+    armEpoch: qr.armEpoch,
+    origin: endpoint.origin,
+    serverCertFingerprint: endpoint.serverCertFingerprint,
+    token: qr.token,
   });
+  if (admitted.deckId !== qr.deckId || admitted.armEpoch !== qr.armEpoch) {
+    notice = NATIVE_ERROR_MESSAGES.mismatch!;
+    return;
+  }
+  const evicted = recordDeck(store, qr, Date.now(), admitted.evictedDeckId);
+  upgradeNotice = "";
+  notice = [
+    evicted ? `The phone dropped its oldest Deck (${deckLabel(evicted)}) to make room.` : "",
+    loadDecks(store).decks.length > COMPANION_MAX_DECKS
+      ? "This list holds more Decks than the phone keeps. Forget the ones you no longer use."
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+async function scanCompanion(): Promise<void> {
+  if (pairingInFlight) return;
+  pairingInFlight = true;
+  render();
+  try {
+    const raw = await scanQr("Paste the companion code shown by the Deck");
+    if (raw) await pairScanned(raw);
+  } catch (e) {
+    const text = nativeErrorText(e);
+    if (text) notice = text;
+  } finally {
+    pairingInFlight = false;
+    render();
+  }
+}
+
+async function open(deck: PairedDeck, approvalId = ""): Promise<void> {
+  if (companionOff()) return;
+  selectDeck(store, deck.deckId);
+  try {
+    await openHost({
+      deckId: deck.deckId,
+      armEpoch: deck.armEpoch,
+      ...(isDeepLinkApprovalId(approvalId) ? { approvalId } : {}),
+    });
+    render();
+  } catch (e) {
+    setNotice(nativeErrorText(e));
+  }
+}
+
+async function forget(deck: PairedDeck): Promise<void> {
+  try {
+    await forgetDeck(deck.deckId);
+    removeDeck(store, deck.deckId);
+    render();
+  } catch (e) {
+    setNotice(`Could not forget this Deck. ${nativeErrorText(e)}`);
+  }
+}
+
+async function resetKey(): Promise<void> {
+  resetAsked = false;
+  try {
+    await resetDeviceKey();
+    clearDecks(store);
+    setNotice("Key deleted. Scan each Deck again.");
+  } catch (e) {
+    setNotice(`Could not delete the key. ${nativeErrorText(e)}`);
+  }
 }
 
 async function openTappedApproval(): Promise<void> {
   try {
     const approvalId = await takeApprovalId();
     if (!isDeepLinkApprovalId(approvalId)) return;
-    // The viewer may have left the resume credential after the last collection.
-    await collectFromViewer();
-    const host = selectedHost(loadHosts(store));
-    if (host) await open(host, approvalId);
+    const deck = selectedDeck(loadDecks(store));
+    if (deck) await open(deck, approvalId);
   } catch (e) {
     setNotice(`Could not open the request: ${e instanceof Error ? e.message : String(e)}`);
   }
@@ -224,13 +332,54 @@ function el(tag: string, className = "", text = ""): HTMLElement {
   return node;
 }
 
+function renderKeyReset(root: HTMLElement): void {
+  if (!resetAsked) {
+    const ask = el("button", "danger", "Reset this phone's key") as HTMLButtonElement;
+    ask.onclick = () => {
+      resetAsked = true;
+      render();
+    };
+    root.append(ask);
+    return;
+  }
+  root.append(el("p", "hint", "Every Deck will have to be paired again."));
+  const row = el("div", "row");
+  const confirm = el("button", "danger", "Delete the key") as HTMLButtonElement;
+  confirm.onclick = () => void resetKey();
+  const cancel = el("button", "", "Cancel") as HTMLButtonElement;
+  cancel.onclick = () => {
+    resetAsked = false;
+    render();
+  };
+  row.append(confirm, cancel);
+  root.append(row);
+}
+
+function renderRetry(root: HTMLElement): void {
+  const retry = el("button", "primary", "Retry") as HTMLButtonElement;
+  retry.onclick = () => void retryStorage();
+  root.append(retry);
+}
+
 function renderCompanion(root: HTMLElement): void {
-  const state = loadHosts(store);
+  if (companionOff()) {
+    renderRetry(root);
+    return;
+  }
+  if (!hasNativeShell()) {
+    root.append(
+      el("p", "hint", "Showing a Deck needs the Parastatès Android app: a browser cannot hold this phone's key.")
+    );
+    return;
+  }
+
+  const state = loadDecks(store);
   const scan = el("button", "primary", "Scan a Deck QR") as HTMLButtonElement;
+  scan.disabled = pairingInFlight;
   scan.onclick = () => void scanCompanion();
   root.append(scan);
 
-  if (state.hosts.length === 0) {
+  if (state.decks.length === 0) {
     root.append(
       el(
         "p",
@@ -238,36 +387,35 @@ function renderCompanion(root: HTMLElement): void {
         "No Deck paired yet. Open the Companion dialog on the desktop app and scan the code — on the same Wi-Fi."
       )
     );
-    return;
+  } else {
+    const list = el("ul", "list");
+    for (const deck of state.decks) {
+      const row = el("li", deck.deckId === state.selected ? "row is-selected" : "row");
+      const name = el("div", "grow");
+      name.append(el("strong", "", deckLabel(deck)));
+      name.append(el("small", "", `Paired ${new Date(deck.addedAt).toLocaleString()}`));
+      row.append(name);
+
+      const openBtn = el("button", "", "Open") as HTMLButtonElement;
+      openBtn.onclick = () => void open(deck);
+      row.append(openBtn);
+
+      const forgetBtn = el("button", "danger", "Forget") as HTMLButtonElement;
+      forgetBtn.onclick = () => void forget(deck);
+      row.append(forgetBtn);
+      list.append(row);
+    }
+    root.append(list);
   }
 
-  const list = el("ul", "list");
-  for (const host of state.hosts) {
-    const row = el("li", host.url === state.selected ? "row is-selected" : "row");
-    const name = el("div", "grow");
-    name.append(el("strong", "", host.label));
-    const bits = [host.fingerprint ? "pinned" : "not pinned"];
-    if (tokens.has(host.url)) bits.push("fresh code");
-    else if (host.credential) bits.push("can resume");
-    name.append(el("small", "", `${host.url} · ${bits.join(" · ")}`));
-    row.append(name);
-
-    const openBtn = el("button", "", "Open") as HTMLButtonElement;
-    openBtn.onclick = () => void open(host);
-    row.append(openBtn);
-
-    const forget = el("button", "danger", "Forget") as HTMLButtonElement;
-    forget.onclick = () => {
-      removeHost(store, host.url);
-      render();
-    };
-    row.append(forget);
-    list.append(row);
-  }
-  root.append(list);
+  renderKeyReset(root);
 }
 
 function renderApprovals(root: HTMLElement): void {
+  if (approvalsOff()) {
+    renderRetry(root);
+    return;
+  }
   if (!pairing) {
     const scan = el("button", "primary", "Scan the approvals QR") as HTMLButtonElement;
     scan.onclick = () => void scanApprovals();
@@ -300,14 +448,14 @@ function renderApprovals(root: HTMLElement): void {
   const list = el("ul", "list");
   const now = Date.now();
   // The phone never answers in the Deck (companion floor): this only shows it there.
-  const host = selectedHost(loadHosts(store));
+  const deck = selectedDeck(loadDecks(store));
   for (const approval of pending) {
     const card = el("li", "card");
     card.append(el("strong", "", approval.title));
     card.append(el("pre", "body", approval.body));
-    if (host) {
+    if (deck) {
       const show = el("button", "", "Open in the Courrier") as HTMLButtonElement;
-      show.onclick = () => void open(host, approval.id);
+      show.onclick = () => void open(deck, approval.id);
       card.append(show);
     }
 
@@ -357,6 +505,7 @@ function render(): void {
     const tab = el("button", m === mode ? "tab is-active" : "tab", m === "companion" ? "Companion" : "Approvals");
     tab.onclick = () => {
       mode = m;
+      resetAsked = false;
       render();
     };
     tabs.append(tab);
@@ -364,6 +513,14 @@ function render(): void {
 
   const root = $("view");
   root.replaceChildren();
+  if (v1Blocked) root.append(el("p", "notice", V1_BLOCKED));
+  if (unread(COMPANION_KEYS)) {
+    root.append(el("p", "notice", "This phone's Deck list could not be read, so Companion is off."));
+  }
+  if (approvalsOff()) {
+    root.append(el("p", "notice", "This phone's approvals pairing could not be read, so Approvals is off."));
+  }
+  if (upgradeNotice) root.append(el("p", "notice", upgradeNotice));
   if (notice) root.append(el("p", "notice", notice));
   if (mode === "companion") renderCompanion(root);
   else renderApprovals(root);
@@ -373,27 +530,10 @@ function render(): void {
   graceTimer = delay === null ? undefined : setTimeout(render, delay);
 }
 
-/**
- * Collect whatever the native viewer harvested while we were backgrounded.
- *
- * Two things travel this way, both learned inside the WebView and both useless
- * if they die with it: the resume credential (which makes "restarting the app
- * does not ask for a new QR" true) and the certificate digest observed on a
- * first connection (which is what turns trust-on-first-use into a real pin).
- */
-async function collectFromViewer(): Promise<void> {
-  await reloadKey(store, PENDING_CRED_KEY);
-  absorbPendingCredential(store, Date.now());
-  // Trust-on-first-use only bounds the risk if the first use is REMEMBERED;
-  // an entry left without a pin accepts any certificate on every later visit.
-  await reloadKey(store, PENDING_PIN_KEY);
-  absorbPendingPin(store, Date.now());
-}
-
 export async function boot(): Promise<void> {
-  store = await openStore();
+  store = await openStore((key) => setNotice(`Could not update "${key}" on this phone.`));
   device = await deviceName();
-  await collectFromViewer();
+  await eraseV1();
   pairing = loadPairing(store);
   pending = loadInbox(store, Date.now());
   // Approvals is the mode that works everywhere; open on it when it is set up.
@@ -402,17 +542,8 @@ export async function boot(): Promise<void> {
     approvalServiceRefused = true;
     setNotice("Android refused to start background listening: approvals only arrive while this app is open.");
   });
-  if (pairing) await startStream();
+  if (pairing && !approvalsOff()) await startStream();
   render();
-
-  // Backing out of a Deck returns here without reloading the page, so the
-  // boot-time collection alone would miss the credential just harvested.
-  if (typeof document !== "undefined") {
-    document.addEventListener("visibilitychange", () => {
-      if (document.hidden) return;
-      void collectFromViewer().then(render);
-    });
-  }
 
   onApprovalTap(() => void openTappedApproval());
   await openTappedApproval();
