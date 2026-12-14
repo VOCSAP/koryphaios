@@ -253,33 +253,49 @@ function currentEnv(): Record<string, string> {
   return childEnv(process.env, TMP, extraPath);
 }
 
-export async function run(argv: string[], cwd: string, log: string, timeoutMs?: number, watch: { errLog?: string; onTimeout?: () => void } = {}): Promise<number> {
+export async function run(
+  argv: string[],
+  cwd: string,
+  log: string,
+  timeoutMs?: number,
+  watch: { errLog?: string; onTimeout?: () => void } = {},
+  io: { open?: typeof openSync; spawn?: typeof Bun.spawn } = {},
+): Promise<number> {
   if (stopping) return never<number>();
-  const fd = openSync(log, "a");
-  const errFd = watch.errLog ? openSync(watch.errLog, "a") : fd;
-  const proc = Bun.spawn(argv, { cwd, env: currentEnv(), stdout: fd, stderr: errFd, detached: !IS_WIN });
-  live.add(proc);
-  let expiry: ReturnType<typeof setTimeout> | undefined;
-  let lastWait: ReturnType<typeof setTimeout> | undefined;
-  // A kill can be refused and a child can outlive it: a timed out step still ends.
-  const overdue = new Promise<"overdue">((done) => {
-    if (!timeoutMs) return;
-    expiry = setTimeout(() => {
-      watch.onTimeout?.();
-      void killTree(proc.pid);
-      lastWait = setTimeout(() => done("overdue"), STOP_DEADLINE_MS);
-    }, timeoutMs);
-  });
-  const outcome = await Promise.race([proc.exited, overdue]);
-  clearTimeout(expiry);
-  clearTimeout(lastWait);
-  if (outcome === "overdue") {
-    console.error(`[ci-replay] pid ${proc.pid} still running ${STOP_DEADLINE_MS} ms after its timeout`);
-    // It stays in `live` for the last stop, without holding the replay open.
-    proc.unref();
-  } else live.delete(proc);
-  closeSync(fd);
-  if (errFd !== fd) closeSync(errFd);
+  const open = io.open ?? openSync;
+  const spawn = io.spawn ?? Bun.spawn;
+  // An fd left open blocks the removal of the replay folder on Windows.
+  const opened: number[] = [];
+  let outcome: number | "overdue";
+  try {
+    const fd = open(log, "w");
+    opened.push(fd);
+    const errFd = watch.errLog ? open(watch.errLog, "w") : fd;
+    if (errFd !== fd) opened.push(errFd);
+    const proc = spawn(argv, { cwd, env: currentEnv(), stdout: fd, stderr: errFd, detached: !IS_WIN });
+    live.add(proc);
+    let expiry: ReturnType<typeof setTimeout> | undefined;
+    let lastWait: ReturnType<typeof setTimeout> | undefined;
+    // A kill can be refused and a child can outlive it: a timed out step still ends.
+    const overdue = new Promise<"overdue">((done) => {
+      if (!timeoutMs) return;
+      expiry = setTimeout(() => {
+        watch.onTimeout?.();
+        void killTree(proc.pid);
+        lastWait = setTimeout(() => done("overdue"), STOP_DEADLINE_MS);
+      }, timeoutMs);
+    });
+    outcome = await Promise.race([proc.exited, overdue]);
+    clearTimeout(expiry);
+    clearTimeout(lastWait);
+    if (outcome === "overdue") {
+      console.error(`[ci-replay] pid ${proc.pid} still running ${STOP_DEADLINE_MS} ms after its timeout`);
+      // It stays in `live` for the last stop, without holding the replay open.
+      proc.unref();
+    } else live.delete(proc);
+  } finally {
+    for (const fd of opened) closeSync(fd);
+  }
   // The finaliser owns what happens to a child it stopped.
   return stopping ? never<number>() : outcome === "overdue" ? 1 : outcome;
 }
@@ -368,7 +384,7 @@ async function ensurePinnedBun(): Promise<Row> {
   return { label: "toolchain", ok: true, sec: (Date.now() - start) / 1000, note, logs: [] };
 }
 
-async function plainStep(step: WorkflowStep, idx: number, pure = false): Promise<Row> {
+export async function plainStep(step: WorkflowStep, idx: number, pure = false, write: typeof writeFileSync = writeFileSync): Promise<Row> {
   const start = Date.now();
   const log = join(LOGS, `${String(idx).padStart(2, "0")}-${step.name.replace(/[^A-Za-z0-9]+/g, "-").slice(0, 40)}.log`);
   const cwd = join(ROOT, step.workingDirectory ?? ".");
@@ -380,9 +396,19 @@ async function plainStep(step: WorkflowStep, idx: number, pure = false): Promise
     read: { cwd: step.workingDirectory },
     expect: pure ? (reading) => everyInvocationRecapped(log, reading) : undefined,
   };
-  const ran = await runLeaf([bash(), "-c", expandExpressions(step.run!, { runnerTemp: TMP })], leaf, stepTimeoutMs(step));
-  absorbGithubPath();
-  return { label: step.name, ok: ran.ok, sec: (Date.now() - start) / 1000, note: despiteExit(ran), logs: ran.logs };
+  const script = join(TMP, `step-${idx}.sh`);
+  try {
+    if (step.shell !== undefined && step.shell !== "bash") throw new Error(`step "${step.name}": shell "${step.shell}" is not replayed, only bash is`);
+    // GitHub gives Bash a file, so profile startup and -c parsing cannot diverge locally.
+    write(script, `${expandExpressions(step.run!, { runnerTemp: TMP }).replace(/\r\n/g, "\n")}\n`);
+    // Unset shell runs as `bash -e` on a Linux runner; only an explicit `shell: bash` adds pipefail.
+    const flags = step.shell === undefined ? ["-e"] : ["--noprofile", "--norc", "-eo", "pipefail"];
+    const ran = await runLeaf([bash(), ...flags, script], leaf, stepTimeoutMs(step));
+    absorbGithubPath();
+    return { label: step.name, ok: ran.ok, sec: (Date.now() - start) / 1000, note: despiteExit(ran), logs: ran.logs };
+  } finally {
+    if (existsSync(script)) unlinkSync(script);
+  }
 }
 
 function weightsCache(): string {

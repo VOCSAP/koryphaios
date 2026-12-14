@@ -1,5 +1,5 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import { existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -200,7 +200,12 @@ describe("child environment", () => {
 
 describe("the replay script's own wiring", () => {
   const work = mkdtempSync(join(tmpdir(), "kory-replay-wiring-"));
-  afterAll(() => rmSync(work, { recursive: true, force: true }));
+  const inheritedTmp = process.env.CI_REPLAY_TMP;
+  afterAll(() => {
+    if (inheritedTmp === undefined) delete process.env.CI_REPLAY_TMP;
+    else process.env.CI_REPLAY_TMP = inheritedTmp;
+    rmSync(work, { recursive: true, force: true });
+  });
 
   test("importing the script starts nothing: no signal handler, no temp folder", () => {
     expect(after).toEqual(before);
@@ -234,6 +239,138 @@ describe("the replay script's own wiring", () => {
       }
     }
   });
+
+  test("run captures Bash builtin output", async () => {
+    process.env.CI_REPLAY_TMP = join(work, "builtin");
+    replay.setup([]);
+    const log = join(work, "builtin.log");
+    const errLog = join(work, "builtin.stderr.log");
+    // Appending keeps this text on every system; on Windows it also loses builtin output.
+    for (const file of [log, errLog]) writeFileSync(file, "stale\n");
+    const code = await replay.run(["bash", "-c", "echo ready; echo warned >&2"], work, log, undefined, { errLog });
+    expect([code, readFileSync(log, "utf8").trim(), readFileSync(errLog, "utf8").trim()]).toEqual([0, "ready", "warned"]);
+  });
+
+  const bashFlags = ["--noprofile", "--norc", "-eo", "pipefail"];
+  for (const [label, shell, flags] of [
+    ["no shell gets bash -e", undefined, ["-e"]],
+    ["shell: bash gets errexit and pipefail", "bash", bashFlags],
+  ] as const) {
+    test(`plainStep hands Bash a LF script file: ${label}`, async () => {
+      const tmp = join(work, `argv-${shell ?? "none"}`);
+      process.env.CI_REPLAY_TMP = tmp;
+      replay.setup([]);
+      const spawn = Bun.spawn;
+      const spawned: { argv: string[]; script: string }[] = [];
+      const spy = spyOn(Bun, "spawn").mockImplementation(((argv: string[], options: Parameters<typeof Bun.spawn>[1]) => {
+        const last = argv.at(-1)!;
+        spawned.push({ argv, script: existsSync(last) ? readFileSync(last, "utf8") : "" });
+        return spawn(argv, options);
+      }) as typeof Bun.spawn);
+      try {
+        await replay.plainStep({ name: "argv", shell, run: "echo one\r\necho two\r\necho three" } as any, 92);
+      } finally {
+        spy.mockRestore();
+      }
+      const argv = [replay.findBash(), ...flags, join(tmp, "step-92.sh")];
+      expect(spawned).toEqual([{ argv, script: "echo one\necho two\necho three\n" }]);
+      expect(existsSync(join(tmp, "step-92.sh"))).toBe(false);
+    });
+  }
+
+  test("plainStep refuses a shell it does not model and leaves no script", async () => {
+    const tmp = join(work, "refuse-shell");
+    process.env.CI_REPLAY_TMP = tmp;
+    replay.setup([]);
+    const spawn = spyOn(Bun, "spawn");
+    const written: string[] = [];
+    const record = ((path: string) => void written.push(path)) as typeof writeFileSync;
+    try {
+      await expect(replay.plainStep({ name: "ps", shell: "pwsh", run: "echo x" } as any, 95, false, record)).rejects.toThrow(/pwsh/);
+      expect(written).toEqual([]);
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      spawn.mockRestore();
+    }
+    expect(existsSync(join(tmp, "step-95.sh"))).toBe(false);
+  });
+
+  test("plainStep removes a partly written script when the write throws", async () => {
+    const tmp = join(work, "write-throws");
+    process.env.CI_REPLAY_TMP = tmp;
+    replay.setup([]);
+    const script = join(tmp, "step-94.sh");
+    const partial = ((path: string) => {
+      writeFileSync(path, "echo par");
+      throw new Error("disk full");
+    }) as typeof writeFileSync;
+    await expect(replay.plainStep({ name: "write", run: "echo x" } as any, 94, false, partial)).rejects.toThrow("disk full");
+    expect(existsSync(script)).toBe(false);
+  });
+
+  describe("run closes the fds it opened", () => {
+    const track = () => {
+      const fds: number[] = [];
+      const open = ((path: string, flags: string) => {
+        const fd = openSync(path, flags);
+        fds.push(fd);
+        return fd;
+      }) as typeof openSync;
+      const isOpen = (fd: number) => {
+        try {
+          fstatSync(fd);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      return { fds, open, isOpen };
+    };
+
+    test("when Bun.spawn throws", async () => {
+      process.env.CI_REPLAY_TMP = join(work, "spawn-throws");
+      replay.setup([]);
+      const { fds, open, isOpen } = track();
+      const log = join(work, "spawn-throws.log");
+      const spawn = (() => {
+        throw new Error("no spawn");
+      }) as unknown as typeof Bun.spawn;
+      await expect(replay.run(["x"], work, log, undefined, { errLog: join(work, "spawn-throws.stderr.log") }, { open, spawn })).rejects.toThrow("no spawn");
+      expect([fds.length, fds.filter(isOpen)]).toEqual([2, []]);
+      rmSync(log);
+    });
+
+    test("when the stderr log cannot be opened", async () => {
+      process.env.CI_REPLAY_TMP = join(work, "stderr-throws");
+      replay.setup([]);
+      const { fds, open, isOpen } = track();
+      const log = join(work, "stderr-throws.log");
+      const errLog = join(work, "missing-dir", "x.stderr.log");
+      await expect(replay.run(["x"], work, log, undefined, { errLog }, { open })).rejects.toThrow();
+      expect([fds.length, fds.filter(isOpen)]).toEqual([1, []]);
+      rmSync(log);
+    });
+  });
+
+  test("plainStep removes its script when it throws after writing it", async () => {
+    const tmp = join(work, "thrown");
+    process.env.CI_REPLAY_TMP = tmp;
+    replay.setup([]);
+    // The replay reads GITHUB_PATH once the step ends, so a step that deletes it makes plainStep throw.
+    await expect(replay.plainStep({ name: "thrown", run: 'rm "$GITHUB_PATH"' } as any, 93)).rejects.toThrow("github_path");
+    expect(existsSync(join(tmp, "step-93.sh"))).toBe(false);
+  });
+
+  for (const [name, run] of [["errexit", "false; true"], ["pipefail", "false | true"]] as const) {
+    test(`plainStep turns ${name} failures red and cleans its script`, async () => {
+      const tmp = join(work, name);
+      process.env.CI_REPLAY_TMP = tmp;
+      replay.setup([]);
+      const row = await replay.plainStep({ name, run, shell: "bash" } as any, 91);
+      expect(row.ok).toBe(false);
+      expect(existsSync(join(tmp, "step-91.sh"))).toBe(false);
+    });
+  }
 
   test("dockerJob gives docker run the replay folder and the output folder, and no other mount", async () => {
     const calls: string[] = [];
