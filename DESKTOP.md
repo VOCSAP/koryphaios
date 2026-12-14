@@ -708,7 +708,16 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
   explanatory page and nothing else; `isCurrentlyAdmitted` runs on every GET and
   upgrade, `isSessionLive` on every frame sent or received after the hello.
   Revocation blocks the next message; it does not undo an effect already inside
-  `invokeRemote`. `companion:changed` and `companion:device-connected` are
+  `invokeRemote`, so a verdict already dispatched is applied.
+  An admitted companion holds the operator's authority over verdicts: the
+  `approvals:*` channels of `VERDICT_CHANNELS` are off the remote-blocked floor,
+  and what stands for the operator is the confirmed device key, its credential
+  and a live admission. `dispatch` journals each remote verdict
+  (`requested`, then `settled`, `not settled` or `failed`) with the channel, the
+  approval id, the admission id and the address, never the answer. On a failure
+  the phone receives the fixed code `verdict-failed` and the detail stays in the
+  log file, since a paired phone reads the journal.
+  `companion:changed` and `companion:device-connected` are
   host-only events. When adding a DeckApi method, touch ALL of: the `DeckApi` type
   (`shared/types.ts`), `COMPANION_MANIFEST` (a `satisfies` clause makes a miss a
   compile error), `CHANNEL_TIERS` (every invoke/send channel needs a tier), the

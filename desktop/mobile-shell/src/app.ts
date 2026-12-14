@@ -448,7 +448,6 @@ function renderApprovals(root: HTMLElement): void {
 
   const list = el("ul", "list");
   const now = Date.now();
-  // The phone never answers in the Deck (companion floor): this only shows it there.
   const deck = selectedDeck(loadDecks(store));
   for (const approval of pending) {
     const card = el("li", "card");

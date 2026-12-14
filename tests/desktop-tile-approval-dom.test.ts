@@ -242,11 +242,10 @@ test("only a pending hook row declared for THIS tile opens the panel", () => {
   expect(panel(), "an expired notification still waits on the operator").not.toBeNull();
 });
 
-test("on a remote companion whose verdict channels are blocked, the tile offers no verdict", () => {
-  expect(VERDICT_BLOCKED_REMOTELY, "precondition: the companion floor blocks the verdict channels").toBe(true);
+test("on a remote companion the tile offers the same verdicts as the Deck", () => {
+  expect(VERDICT_BLOCKED_REMOTELY, "no verdict channel is on the companion floor").toBe(false);
   mount([row({})], true);
-  expect(panel()).toBeNull();
-  expect(container.querySelectorAll("button")).toHaveLength(0);
+  expect(actions()).toEqual(["inbox.handback", "inbox.permissionDeny", "inbox.permissionAllow"]);
 });
 
 test("folding holds for that row only: a newer row opens the panel again", async () => {

@@ -5,10 +5,10 @@ on a private network, either the LAN or a VPN installed on both devices.
 It does not publish the Deck on the Internet.
 
 > **Not to be confused with remote approvals.** Companion shows the Deck's
-> window and requires a reachable, running Deck. Answering a waiting session
-> through remote approvals is a different feature with a different pairing;
-> see [notifications.md](notifications.md). Parastatès pairs for each
-> separately: unpairing one never affects the other.
+> window and requires a reachable, running Deck. Remote approvals reach a phone
+> that is not connected to the Deck; they are a different feature with a
+> different pairing, see [notifications.md](notifications.md). Parastatès pairs
+> for each separately: unpairing one never affects the other.
 
 ## Pairing
 
@@ -84,6 +84,21 @@ physical-presence actions; a remote client cannot perform them.
 
 The phone gets a touch-oriented view of the window: session/agent status, the
 roadmap as swimlane columns (drag cards between statuses, with undo), and
-basic interactions (paste into a session prompt, move cards). It is a
-companion for monitoring and light triage, not a full replacement for the
-desktop window.
+basic interactions (paste into a session prompt, move cards, answer the
+inbox). It is not a full replacement for the desktop window.
+
+## Answering from the phone
+
+A paired phone settles the same requests as the Deck: it answers a question
+(an offered option or free text), allows or denies a permission, hands a
+request back to the terminal, or acknowledges it, from the inbox or from the
+panel on the session's terminal. The first answer wins: if another surface
+answered first, the phone is told so.
+
+This gives the phone your authority over what agents are allowed to do,
+including letting the supervisor spawn sessions. Admit only a phone you
+control, and **Revoke** it as soon as it is lost. A revocation stops the next
+message; it cannot take back an answer already received by the Deck.
+
+Each answer sent from a phone is recorded in the Deck's journal with the
+device, its address and the request, never the text of the answer.

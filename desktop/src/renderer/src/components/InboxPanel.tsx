@@ -78,9 +78,6 @@ export function InboxPanel(): React.JSX.Element {
       closeInboxAfterFinalSuccessfulApproval(ok)
       return 'settled'
     } catch (e) {
-      // Defense in depth: the controls are already hidden on a remote client,
-      // so this branch means the refusal came from somewhere else — still say
-      // WHY in the operator's language instead of leaking 'remote-blocked'.
       const msg = errorText(e)
       window.api.reportError('inbox', `answer '${action.kind}' on ${approval.id} failed: ${msg}`)
       if (msg.includes('remote-blocked')) showToast('inbox.verdictRemoteBlocked', 'error')
@@ -89,9 +86,7 @@ export function InboxPanel(): React.JSX.Element {
     }
   }
 
-  // On a remote companion the verdict controls are not rendered at all: the
-  // call is refused by design, so offering the button would promise an action
-  // that can never land.
+  // Hide controls that the remote floor would refuse, rather than promise an action that cannot land.
   const reclame: InboxReclameCapability | null = verdictAllowed(remote) ? { answer } : null
 
   const courrier: InboxCourrierCapability = {

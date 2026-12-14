@@ -547,7 +547,7 @@ test("a hook row offers neither option chips nor a free reply: the module would 
   ).toEqual({ chips: true, composer: true, form: false });
 });
 
-test("on a remote companion a hook row offers no verdict, only the blocked note", () => {
+test("on a remote companion a hook row offers its verdict, with no blocked note", () => {
   renderPanel(approval({ id: "hook-remote", kind: "permission", reply_route: "hook", options: ["Allow", "Deny"] }), []);
   act(() => {
     fakeUseDeck.setState({ remote: true });
@@ -556,9 +556,9 @@ test("on a remote companion a hook row offers no verdict, only the blocked note"
     (container.querySelector(".inbox-entry") as HTMLElement).click();
   });
   const labels = [...container.querySelectorAll("button")].map((b) => b.textContent);
-  expect(labels, "Allow would be refused remote-blocked by construction").not.toContain("inbox.permissionAllow");
-  expect(labels).not.toContain("inbox.handback");
-  expect([...container.querySelectorAll(".inbox-modal-note")].map((n) => n.textContent)).toContain(
+  expect(labels, "an admitted phone answers like the Deck").toContain("inbox.permissionAllow");
+  expect(labels).toContain("inbox.handback");
+  expect([...container.querySelectorAll(".inbox-modal-note")].map((n) => n.textContent)).not.toContain(
     "inbox.verdictRemoteBlocked"
   );
 });

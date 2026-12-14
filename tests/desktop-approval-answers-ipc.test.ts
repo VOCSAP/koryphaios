@@ -110,11 +110,11 @@ test("a well-formed answers payload passes and keeps a __proto__ question as an 
   expect(({} as Record<string, unknown>).One).toBeUndefined();
 });
 
-test("both channels are in the manifest, tier 2, and refused to a remote companion", () => {
+test("both channels are in the manifest, tier 2, and open to a remote companion", () => {
   expect(COMPANION_MANIFEST.approvalAnswers).toEqual({ kind: "invoke", channel: "approvals:answers" });
   expect(COMPANION_MANIFEST.approvalHandback).toEqual({ kind: "invoke", channel: "approvals:handback" });
   for (const ch of ["approvals:answers", "approvals:handback"]) {
     expect(CHANNEL_TIERS[ch]).toBe(2);
-    expect(REMOTE_BLOCKED_CHANNELS.has(ch), `${ch} must be remote-blocked`).toBe(true);
+    expect(REMOTE_BLOCKED_CHANNELS.has(ch), `${ch} must be remote-callable`).toBe(false);
   }
 });

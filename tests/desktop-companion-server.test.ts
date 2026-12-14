@@ -252,6 +252,89 @@ test('a resumed remote client is refused the candidate list and the local decisi
   })
 })
 
+const VERDICTS = ['approvals:reply', 'approvals:decline', 'approvals:ack', 'approvals:allow', 'approvals:answers', 'approvals:handback']
+const APPROVAL = '3f2b9c1e-7a4d-4e0b-9c55-1d2e3f4a5b6c'
+const ANSWER = 'answer-text-that-stays-out'
+
+async function request(session: Session, id: number, ch: string, args: unknown[]): Promise<unknown> {
+  session.send({ t: 'req', id, ch, args })
+  await until(() => session.frames.some((f) => f.t === 'res' && f.id === id), ch)
+  return session.frames.find((f) => f.t === 'res' && f.id === id)
+}
+
+const verdictLines = () => journal.filter((line) => line.includes('verdict'))
+
+test('an admitted device reaches each verdict channel, and the journal names the device but not what it answered', async () => {
+  const reached: string[] = []
+  for (const ch of VERDICTS) regHandle(ch, () => (reached.push(ch), true))
+  await withServer(async (s) => {
+    const credential = admitKey(s.server, s.info.pairingToken!, KEY_A)
+    const session = await resumedSession(s, KEY_A, credential)
+    const device = s.server.listDevices()[0]!.id
+    for (const [index, ch] of VERDICTS.entries()) {
+      const args = ch === 'approvals:answers' ? [APPROVAL, { 'Which?': [ANSWER] }] : [APPROVAL, ANSWER]
+      expect(await request(session, index + 1, ch, args)).toEqual({ t: 'res', id: index + 1, ok: true, value: true })
+    }
+    expect(reached).toEqual(VERDICTS)
+    expect(verdictLines()).toEqual(
+      VERDICTS.flatMap((ch) =>
+        ['requested', 'settled'].map((step) => `companion: verdict ${step}: ${ch} ${APPROVAL} by device ${device} at 127.0.0.1`)
+      )
+    )
+    expect(journal.join('\n')).not.toContain(ANSWER)
+    expect(journal.join('\n')).not.toContain(credential)
+  })
+})
+
+test('a lost or failed verdict is journaled as such, and neither a broker error nor a malformed id is copied', async () => {
+  regHandle('approvals:allow', () => false)
+  regHandle('approvals:decline', () => Promise.reject(new Error(`broker said: ${ANSWER}`)))
+  regHandle('approvals:ack', () => true)
+  const consoleError = spyOn(console, 'error').mockImplementation(() => undefined)
+  try {
+    await withServer(async (s) => {
+      const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+      const device = s.server.listDevices()[0]!.id
+      const line = (step: string, ch: string, id: string) => `companion: verdict ${step}: ${ch} ${id} by device ${device} at 127.0.0.1`
+      await request(session, 1, 'approvals:allow', [APPROVAL])
+      expect(await request(session, 2, 'approvals:decline', [APPROVAL])).toEqual({ t: 'res', id: 2, ok: false, error: 'verdict-failed' })
+      expect(journal.join('\n')).not.toContain(ANSWER)
+      const malformed: unknown[][] = [[`${ANSWER}\n${APPROVAL}`], [`${APPROVAL} ${ANSWER}`], [[APPROVAL]], []]
+      for (const [index, args] of malformed.entries()) await request(session, 3 + index, 'approvals:ack', args)
+      expect(verdictLines()).toEqual([
+        line('requested', 'approvals:allow', APPROVAL),
+        line('not settled', 'approvals:allow', APPROVAL),
+        line('requested', 'approvals:decline', APPROVAL),
+        line('failed', 'approvals:decline', APPROVAL),
+        ...malformed.flatMap(() => [line('requested', 'approvals:ack', '(invalid id)'), line('settled', 'approvals:ack', '(invalid id)')])
+      ])
+    })
+    expect(consoleError.mock.calls.flat().join('\n'), 'the failure reaches the log').toContain('remote verdict failed')
+    expect(events, 'a reported error would put the broker text in the journal').toEqual([])
+  } finally {
+    consoleError.mockRestore()
+  }
+})
+
+test('a token-only hello, a key that is not admitted and a revoked session reach no verdict handler', async () => {
+  let reached = 0
+  for (const ch of VERDICTS) regHandle(ch, () => (reached += 1))
+  await withServer(async (s) => {
+    const credential = admitKey(s.server, s.info.pairingToken!, KEY_A)
+    const byToken = await connect(s.wsUrl, KEY_A)
+    byToken.send({ t: 'hello', token: s.info.pairingToken })
+    byToken.send({ t: 'req', id: 1, ch: 'approvals:allow', args: [APPROVAL] })
+    expect(await reachedWithin(byToken.closed, 'close', 1500)).toBe(4401)
+    await expect(connect(s.wsUrl, KEY_B)).rejects.toThrow('closed before open')
+    const session = await resumedSession(s, KEY_A, credential)
+    s.server.auth.revoke(KEY_A)
+    session.send({ t: 'req', id: 1, ch: 'approvals:allow', args: [APPROVAL] })
+    expect(await reachedWithin(session.closed, 'close', 1500)).toBe(4403)
+    expect(reached).toBe(0)
+    expect(verdictLines()).toEqual([])
+  })
+})
+
 test('once the admission ends, a broadcast event and a late async result are not sent and the socket closes', async () => {
   let release!: (v: string) => void
   const gate = new Promise<string>((resolve) => (release = resolve))

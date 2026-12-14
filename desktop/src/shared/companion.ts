@@ -296,6 +296,19 @@ export const COMPANION_MANIFEST = {
 export type CompanionMethodName = keyof typeof COMPANION_MANIFEST
 
 /**
+ * The approvals:* verdict channels are deliberately off the remote-block floor
+ * although each releases a stopped agent: by operator decision an admitted
+ * companion holds the operator's authority. It rests on the mTLS device key
+ * confirmed at the machine, its credential and a live admission, all checked
+ * before a frame reaches a handler; the pairing token alone admits nothing.
+ */
+export const VERDICT_CHANNELS: ReadonlySet<string> = new Set(
+  (['approvalReply', 'approvalDecline', 'approvalAck', 'approvalAllow', 'approvalAnswers', 'approvalHandback'] as const).map(
+    (method) => COMPANION_MANIFEST[method].channel
+  )
+)
+
+/**
  * Invoke channels a remote client may never call: native dialogs,
  * browser/design captures, and companion control all require physical presence
  * at the host.
@@ -366,24 +379,6 @@ export const EXPLICIT_REMOTE_BLOCKED_CHANNELS: readonly string[] = [
   'shell:open-link',
   // A read, but of a host file chosen by text an agent wrote: tier 0 would leave it reachable from a paired phone.
   'shell:preview-image',
-  // ask_operator lot: these three don't relay a message, they RENDER A HUMAN
-  // VERDICT. An agent is stopped, doing nothing, specifically because its
-  // safety model requires a human to decide -- what comes back is consumed
-  // as the operator's own decision and acted on directly. Unlike inbox:reply
-  // (a message; the recipient keeps judgement) or roadmap:assign (an
-  // existing accepted risk class), a remote companion answering here
-  // MANUFACTURES the human consent that was the only thing stopping the
-  // agent. Tier 2 alone (see CHANNEL_TIERS) does not block remote access,
-  // so this floor is what actually does. approvals:allow is the same
-  // verdict-rendering primitive as approvals:decline, just the other
-  // outcome (card c7df3781) -- same floor, same reasoning. approvals:ack
-  // releases the waiting agent too, so it sits on the same floor.
-  'approvals:reply',
-  'approvals:decline',
-  'approvals:ack',
-  'approvals:allow',
-  'approvals:answers',
-  'approvals:handback',
   // A READ, and still host-only: the summary describes which broker every
   // agent on the HOST machine talks to -- its URL, whether a bearer token is
   // configured, which environment variables are forcing it. That is host
@@ -467,18 +462,13 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   'inbox:ack': 1,
   // Deletes SHARED broker state (any Deck attached to the group, not just
   // this window) -- worse blast radius than a local read-state flag, but it
-  // is a destructive MANAGEMENT action, not a verdict an agent consumes and
-  // acts on (unlike the approvals:* floor below): closer to workspace:delete
-  // (2, destructive-but-not-verdict-rendering) than to approvals:decline (2 +
-  // explicit remote-block). Not added to EXPLICIT_REMOTE_BLOCKED_CHANNELS.
+  // is a destructive MANAGEMENT action, like workspace:delete, not a verdict
+  // an agent consumes and acts on.
   'inbox:delete': 2,
   // Targeted, operator-authority actions reaching one NAMED peer/agent --
   // same class as roadmap:assign (2), not announce:send's group broadcast
-  // (1). 'inbox:reply' stays here (a message; the recipient keeps
-  // judgement, matching roadmap:assign's already-accepted risk). The three
-  // approval channels below carry a stricter risk (they render a human
-  // VERDICT an agent acts on directly) and are additionally on the explicit
-  // remote-block floor -- see EXPLICIT_REMOTE_BLOCKED_CHANNELS' comment.
+  // (1). 'inbox:reply' is a message: the recipient keeps judgement. The
+  // approvals:* channels below render a VERDICT an agent acts on directly.
   'inbox:reply': 2,
   'approvals:reply': 2,
   'approvals:decline': 2,

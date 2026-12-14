@@ -19,6 +19,7 @@ import {
   COMPANION_HEARTBEAT_MS,
   COMPANION_MAX_PAYLOAD_BYTES,
   REMOTE_BLOCKED_CHANNELS,
+  VERDICT_CHANNELS,
   shouldForwardEvent,
   isPrivateAddress,
   parseClientFrame,
@@ -36,7 +37,7 @@ import {
   type CompanionTransportIdentity
 } from '../shared/companion-pairing'
 import { invokeRemote, sendRemote, addEventSink } from './api-registry'
-import { reportError } from './log'
+import { logWarn, reportError } from './log'
 import { generate as generateCert } from 'selfsigned'
 import { buildCertRequest, COMPANION_CERT_VERSION, loadOrCreateCert } from './companion-cert'
 import {
@@ -138,6 +139,9 @@ const CONTENT_TYPES: Record<string, string> = {
 
 /** Backpressure cap per client: beyond this, pty:data frames are dropped. */
 const MAX_BUFFERED = 4 * 1024 * 1024
+
+/** Approval ids are UUIDs: anything else a client sends stays out of the journal. */
+const APPROVAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**
  * SHA-256 of the certificate, in the form a pinning TrustManager compares
@@ -538,15 +542,26 @@ export class CompanionServer {
           this.send(ctx, { t: 'res', id: frame.id, ok: false, error: 'remote-blocked' })
           return
         }
+        const trace = VERDICT_CHANNELS.has(frame.ch) ? this.verdictTrace(ctx, frame.ch, frame.args[0]) : null
+        trace?.('requested')
         invokeRemote(frame.ch, frame.args).then(
-          (value) => this.send(ctx, { t: 'res', id: frame.id, ok: true, value }),
-          (err: unknown) =>
+          (value) => {
+            trace?.(value === true ? 'settled' : 'not settled')
+            this.send(ctx, { t: 'res', id: frame.id, ok: true, value })
+          },
+          (err: unknown) => {
+            if (trace) {
+              trace('failed')
+              // A phone reads the journal and reports reply errors into it: broker text stays in the log file.
+              logWarn('companion', 'remote verdict failed', err)
+            }
             this.send(ctx, {
               t: 'res',
               id: frame.id,
               ok: false,
-              error: err instanceof Error ? err.message : String(err)
+              error: trace ? 'verdict-failed' : err instanceof Error ? err.message : String(err)
             })
+          }
         )
         return
       }
@@ -559,6 +574,13 @@ export class CompanionServer {
       case 'hello':
         return // already admitted; ignore
     }
+  }
+
+  /** Journals each step of one verdict under the admitted device; never the answer. */
+  private verdictTrace(ctx: ClientCtx, channel: string, id: unknown): (outcome: string) => void {
+    const approval = typeof id === 'string' && APPROVAL_ID.test(id) ? id : '(invalid id)'
+    const device = `device ${ctx.admission!.admissionId} at ${ctx.addr}`
+    return (outcome) => this.deps.journal(`companion: verdict ${outcome}: ${channel} ${approval} by ${device}`)
   }
 
   private forward(ctx: ClientCtx, channel: string, payload: unknown): void {

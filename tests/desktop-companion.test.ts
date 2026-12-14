@@ -31,6 +31,7 @@ import {
   parseClientFrame,
   parseDeepLinkApproval,
   REMOTE_BLOCKED_CHANNELS,
+  VERDICT_CHANNELS,
   REMOTE_BLOCKED_EVENTS,
   shouldForwardEvent
 } from '../desktop/src/shared/companion.ts'
@@ -239,26 +240,19 @@ test('agents:exit, which ends agent sessions, is remote-blocked', () => {
   expect(REMOTE_BLOCKED_CHANNELS.has('agents:exit'), 'a paired phone must not type /exit into the tiles').toBe(true)
 })
 
-// approvals:reply, decline, ack and allow release a stopped agent directly,
-// unlike inbox:reply where the recipient keeps judgement -- a remote companion
-// answering here manufactures the consent that was the only thing stopping
-// the agent.
-// All four are tier 2, below the tier>=3 threshold REMOTE_BLOCKED_CHANNELS
-// auto-unions, so they are blocked only because
-// EXPLICIT_REMOTE_BLOCKED_CHANNELS hand-lists them; another channel with this
-// property must be added to both by hand.
-test('the approval channels that release a stopped agent stay on the remote-block floor', () => {
-  expect(REMOTE_BLOCKED_CHANNELS.has('approvals:reply')).toBe(true)
-  expect(REMOTE_BLOCKED_CHANNELS.has('approvals:decline')).toBe(true)
-  expect(REMOTE_BLOCKED_CHANNELS.has('approvals:ack'), 'approvals:ack releases a waiting agent').toBe(true)
-  expect(REMOTE_BLOCKED_CHANNELS.has('approvals:allow'), 'approvals:allow renders a verdict').toBe(true)
+test('a paired phone may render every verdict: the six channels are tier 2 and off the remote-block floor', () => {
+  const channels = ['approvals:reply', 'approvals:decline', 'approvals:ack', 'approvals:allow', 'approvals:answers', 'approvals:handback']
+  expect([...VERDICT_CHANNELS].sort(), 'a channel left out of the set is not journaled').toEqual([...channels].sort())
+  for (const channel of channels) {
+    expect(CHANNEL_TIERS[channel], channel).toBe(2)
+    expect(REMOTE_BLOCKED_CHANNELS.has(channel), `${channel} is remote-callable`).toBe(false)
+  }
 })
 
-test('a paired phone reads the pending list it is already pushed, and still cannot answer it', () => {
+test('a paired phone reads the pending list it is already pushed', () => {
   expect(CHANNEL_TIERS['approvals:pending-list']).toBe(0)
   expect(REMOTE_BLOCKED_CHANNELS.has('approvals:pending-list'), 'a deep-linked phone must read the list').toBe(false)
   expect(shouldForwardEvent('approvals:pending', 'full'), 'the read returns nothing the push withholds').toBe(true)
-  expect(REMOTE_BLOCKED_CHANNELS.has('approvals:allow')).toBe(true)
 })
 
 const UUID = '0bc8cbab-3a77-440d-b5ea-d1bc649e2907'
