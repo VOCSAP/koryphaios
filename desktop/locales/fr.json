@@ -1670,7 +1670,7 @@
   "companion.hint": "Accède à cette fenêtre depuis l'app Parastatès de ton téléphone, par ton réseau local ou un VPN que tu choisis ci-dessous. Le QR code n'est valable que pour ce lancement de l'app : la fermer coupe l'accès.",
   "companion.start": "Démarrer l'accès mobile",
   "companion.stop": "Arrêter",
-  "companion.scanHint": "Scanne ce QR code avec l'app Parastatès, depuis l'un des réseaux listés ci-dessous.",
+  "companion.scanHint": "Scanne ce QR code avec l'app Parastatès, le téléphone connecté au Wi-Fi local. Si tu as choisi un VPN, il permet ensuite de rouvrir cette fenêtre hors de chez toi.",
   "companion.lan": "Réseau local (LAN)",
   "companion.vpn": "VPN (facultatif)",
   "companion.vpnNone": "Aucun",

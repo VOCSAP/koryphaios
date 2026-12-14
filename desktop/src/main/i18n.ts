@@ -1955,7 +1955,8 @@ export const EN_DEFAULTS: Record<string, string> = {
     'Access this window from the Parastatès app on your phone, over your local network or a VPN you choose below. The QR code is only valid for this app launch: closing the app cuts the access.',
   'companion.start': 'Start mobile access',
   'companion.stop': 'Stop',
-  'companion.scanHint': 'Scan this QR code with the Parastatès app, from one of the networks listed below.',
+  'companion.scanHint':
+    'Scan this QR code with the Parastatès app while the phone is on your local Wi-Fi. If you chose a VPN, it then lets you reopen this window away from home.',
   'companion.lan': 'Local network (LAN)',
   'companion.vpn': 'VPN (optional)',
   'companion.vpnNone': 'None',
