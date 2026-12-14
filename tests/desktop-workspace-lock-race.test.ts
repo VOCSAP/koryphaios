@@ -96,12 +96,13 @@ async function holdInChild(projectDir: string, id = 'ws1') {
   const barrier = join(projectDir, 'barrier')
   mkdirSync(barrier, { recursive: true })
   const child = spawnChild(writeChildScript(barrier), ['hold', projectDir, barrier, 'H'])
+  const heldPath = join(barrier, 'held')
   const deadline = Date.now() + 10_000
-  while (!existsSync(join(barrier, 'held'))) {
+  while (!existsSync(heldPath) || readFileSync(heldPath, 'utf8') !== 'true') {
     if (Date.now() > deadline) throw new Error('timed out waiting for the holder')
     await Bun.sleep(10)
   }
-  expect(readFileSync(join(barrier, 'held'), 'utf8'), 'the holder process must have acquired the lock').toBe('true')
+  expect(readFileSync(heldPath, 'utf8'), 'the holder process must have acquired the lock').toBe('true')
   return child
 }
 
