@@ -1,0 +1,99 @@
+schema = 1
+requires = ">=0.1, <0.2"
+pin = "0.1.0"
+toolchain = [
+  { name = "bun", probe = ["bun", "--version"], equals_file = ".bun-version" },
+  { name = "node", probe = ["node", "--version"], matches = "^v24\\." },
+  # The channel of the tile launcher's rust-toolchain.toml.
+  { name = "rust", probe = ["cargo", "+1.94.0", "--version"], matches = "^cargo 1\\.94\\.0 " },
+]
+
+[env]
+# The Deck identity and control token must not reach an install script or a test.
+# NODEFAULTCURRENTDIRECTORYINEXEPATH and MSYS_NO_PATHCONV change how Windows and MSYS
+# resolve paths, and RUSTUP_TOOLCHAIN would override the tile launcher's toolchain file.
+# AGENT, REPL_ID and FORCE_COLOR change what `bun test` prints.
+purge_prefixes = ["CLAUDE", "KORY", "ANTHROPIC", "DECK_CONTROL_"]
+purge_exact = ["NODEFAULTCURRENTDIRECTORYINEXEPATH", "MSYS_NO_PATHCONV", "RUSTUP_TOOLCHAIN", "AGENT", "REPL_ID", "FORCE_COLOR"]
+set = { CI = "true" }
+
+[gate]
+timeout_min = 45
+# ci-replay balances its test processes from this file of the git dir; a fresh clone has none.
+carry_git_paths = ["ci-replay-weights.json"]
+rerun_argv = ["bun", "test", "--timeout", "30000", "{files}"]
+# The dependency installs and typechecks are steps of the replayed workflow job.
+steps = [
+  { name = "ci-replay", argv = ["bun", "scripts/ci-replay.ts", "--all-steps", "--json", "{work}/ci-replay.json"], env = { CI_REPLAY_TMP = "{work}/ci-replay" }, report = "ci-replay-json" },
+  { name = "smoke build", argv = ["bun", "build", "--target=bun", "broker.ts", "server.ts", "cli.ts", "--outdir={work}/smoke"], rerun_on_base = true },
+  { name = "tile launcher tests", argv = ["cargo", "test", "--locked"], cwd = "desktop/tile-launcher", rerun_on_base = true },
+]
+
+[mirror]
+stamp_files = [
+  "bun.lock", "package.json", ".bun-version", "desktop/package-lock.json", "desktop/package.json",
+  "desktop/tile-launcher/Cargo.toml", "desktop/tile-launcher/Cargo.lock",
+  "desktop/tile-launcher/rust-toolchain.toml", "desktop/tile-launcher/.cargo/config.toml",
+]
+# Reused only while its content manifest is unchanged.
+reuse_dirs = ["node_modules", "desktop/node_modules"]
+# Without install scripts node-pty is not rebuilt for Electron.
+install = [
+  { name = "root deps", argv = ["bun", "install", "--backend=copyfile"] },
+  { name = "desktop deps", argv = ["npm", "ci", "--ignore-scripts"], cwd = "desktop" },
+]
+
+[mutate]
+test_argv = ["bun", "test", "--timeout", "30000"]
+test_arg_pattern = "^\\./tests/[^/]+\\.test\\.ts$"
+timeout_s = 300
+weak_kill_patterns = ["Cannot find module", "Export named .* not found", "SyntaxError", "Unhandled error between tests"]
+
+[affected]
+tests = ["tests/*.test.ts"]
+helpers = ["tests/_*.ts", "desktop/tests-support/**"]
+sources = ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.mjs", "**/*.cjs", "**/*.json"]
+exclude = ["**/node_modules/**", "desktop/out/**", "desktop/dist/**"]
+tsconfig = ["desktop/tsconfig.node.json", "desktop/tsconfig.web.json"]
+text_read_calls = ["readFileSync", "readFile", "Bun.file"]
+# Tests that enumerate a repository folder; selected only with --wide.
+wide_readers = [
+  "tests/broker-operator-inbox.test.ts",
+  "tests/desktop-approval-scope-discipline.test.ts",
+  "tests/desktop-ci-*.test.ts",
+  "tests/desktop-code-lang.test.ts",
+  "tests/desktop-commit-closure-check.test.ts",
+  "tests/desktop-css-tokens.test.ts",
+  "tests/desktop-deckapi-producer-coverage.test.ts",
+  "tests/desktop-docs.test.ts",
+  "tests/desktop-happy-dom-teardown.test.ts",
+  "tests/desktop-i18n.test.ts",
+  "tests/desktop-idle-lock-wiring-sweep.test.ts",
+  "tests/desktop-serve-ipc.test.ts",
+  "tests/desktop-test-hygiene.test.ts",
+  "tests/desktop-tsconfig-flags.test.ts",
+  "tests/desktop-ttsr-rules.test.ts",
+  "tests/mcp-instructions-registry.test.ts",
+  "tests/store-mock-guard.test.ts",
+  "tests/tmp-canonical-discipline.test.ts",
+]
+run_argv = ["bun", "test", "--timeout", "30000", "{files}"]
+timeout_s = 600
+rules = [
+  # Manifests, the runtime pin and the bunfig preload reach every test.
+  { when = ["bun.lock", "package.json", ".bun-version", "bunfig.toml", "**/tsconfig*.json", "dokimasia.toml", "tests/_mock-module-guard.ts", "desktop/package.json", "desktop/package-lock.json"], verdict = "gate" },
+  # Only the gate runs the Rust tests.
+  { when = ["desktop/tile-launcher/**"], verdict = "gate" },
+  { when = ["broker.ts"], add = ["tests/*discipline*.test.ts"] },
+  { when = [".github/workflows/**", "scripts/*partition*", "scripts/ci-replay.ts", "scripts/ci-replay/**"], add = ["tests/desktop-ci-*.test.ts"] },
+]
+
+[ci]
+provider = "github"
+workflows = ["desktop-build"]
+
+[hooks]
+push_reminder = true
+redirect = [
+  { match = "\\bbun\\s+(run\\s+)?scripts/ci-replay\\.ts\\b", message = "Native ci-replay replays on the shared tree and installs into it. Use: dokimasia gate --manifest <lot> (run_in_background)." },
+]
