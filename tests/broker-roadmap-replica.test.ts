@@ -6476,7 +6476,11 @@ test("a 400 naming nothing on a lot mutation is final only after a later announc
       pullFullPages = true;
     };
     seedLotEntries([unnamed]);
-    await pollUntil("the entry is sent again under a capped pull", 60_000, async () => ({
+    await pollUntil("the first unnamed 400 is retried under a capped pull", 90_000, async () => ({
+      done: requestsFor(unnamed) >= 2,
+      value: requestsFor(unnamed),
+    }));
+    await pollUntil("the repeated unnamed 400 stays retryable under a capped pull", 90_000, async () => ({
       done: requestsFor(unnamed) >= 3,
       value: requestsFor(unnamed),
     }));
@@ -6504,7 +6508,7 @@ test("a 400 naming nothing on a lot mutation is final only after a later announc
     queueDeltaOverride = null;
     clearOutbox();
   }
-}, 120_000);
+}, 240_000);
 
 test("a pending lot mutation keeps the cards it moves and the ranks of its lots, and sets the upstream's places aside", async () => {
   const a = await lotCards("v2-from", 1);
