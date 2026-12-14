@@ -25,6 +25,20 @@ import javax.security.auth.x500.X500Principal
 internal fun sha256Hex(bytes: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
+/**
+ * The number this phone shows and the operator types on the Deck. Each side
+ * computes it, it is never sent. The candidate id makes it differ at every
+ * pairing, and whoever proposes another key from a copy of the QR code does not
+ * know this one. The prefix keeps this digest distinct from any other hash of
+ * the same two values. The Deck computes it the same way in TypeScript.
+ */
+internal fun companionDeviceCode(fingerprint: String, candidateId: String): String {
+    val input = "koryphaios-companion-code-v1\n$fingerprint\n$candidateId".toByteArray(Charsets.UTF_8)
+    val digest = MessageDigest.getInstance("SHA-256").digest(input)
+    val value = BigInteger(1, digest.copyOf(8)).mod(BigInteger.valueOf(1_000_000))
+    return value.toString().padStart(6, '0')
+}
+
 /** A TLS client key signs both raw digests and SHA-256 ones. */
 internal fun keyServesTls(digests: Array<out String>, purposes: Int): Boolean =
     KeyProperties.DIGEST_NONE in digests && KeyProperties.DIGEST_SHA256 in digests &&
@@ -88,7 +102,7 @@ object CompanionIdentity {
     /** SHA-256 of the key's SubjectPublicKeyInfo DER, lowercase hex: what the Deck computes. */
     fun fingerprint(): String = sha256Hex(certificateChain()[0].publicKey.encoded)
 
-    /** The 16 groups of 4 the operator reads here and types on the Deck. */
+    /** The 16 groups of 4 the operator compares with the Deck's. */
     fun groups(fingerprint: String = fingerprint()): List<String> = fingerprint.lowercase().chunked(GROUP_LENGTH)
 
     /** Presents the device key whatever the server asks for; the server is the one that decides. */

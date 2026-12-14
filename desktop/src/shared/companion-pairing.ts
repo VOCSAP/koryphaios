@@ -236,6 +236,19 @@ export interface CompanionCandidateView {
   expiresAtEpochMs: number
 }
 
+/**
+ * The number the phone shows and the operator types on the Deck. Each side
+ * computes it, it is never sent. The candidate id makes it differ at every
+ * pairing, and whoever proposes another key from a copy of the QR code does not
+ * know the phone's one. The prefix keeps this digest distinct from any other
+ * hash of the same two values. The phone computes it the same way in Kotlin.
+ */
+export async function companionDeviceCode(fingerprint: string, candidateId: string): Promise<string> {
+  const input = new TextEncoder().encode(`koryphaios-companion-code-v1\n${fingerprint}\n${candidateId}`)
+  const digest = await crypto.subtle.digest('SHA-256', input)
+  return (new DataView(digest).getBigUint64(0) % 1_000_000n).toString().padStart(6, '0')
+}
+
 export interface CompanionPairingBudget {
   /** Bootstrap failures per address within the window before it is locked. */
   bootstrapMaxFailures: number

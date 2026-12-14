@@ -156,14 +156,19 @@ d'essai et son second serveur.
 - Attendu : le premier serveur reçoit la clé du téléphone, le second ne reçoit
   aucun certificat client.
 
-### 12. Les seize groupes
+### 12. Les seize groupes et le numéro
 
+- Préparation : le Deck et l'APK viennent du même build. Un APK qui n'affiche
+  pas de numéro ne peut pas être confirmé.
 - Geste : scanner un code du Deck et comparer, avant de taper quoi que ce soit,
-  les seize groupes numérotés du téléphone avec ceux de la demande affichée par
-  le Deck. Taper d'abord un autre groupe que celui demandé, puis le bon.
-- Attendu à l'écran : les seize groupes sont identiques et dans le même ordre ;
-  avec le mauvais groupe, **Confirmer ce téléphone** reste inactif ; avec le
-  bon, l'appairage aboutit.
+  les seize groupes du téléphone avec ceux de la demande affichée par le Deck.
+  Taper d'abord un numéro faux, puis celui affiché en haut du téléphone. Une fois
+  appairé, révoquer le téléphone et recommencer.
+- Attendu à l'écran : les seize groupes sont identiques, dans le même ordre et
+  sans numérotation ; le Deck n'affiche le numéro nulle part ; avec le numéro
+  faux, **Confirmer ce téléphone** reste inactif ; avec le bon, l'appairage
+  aboutit ; le second appairage affiche un autre numéro.
+- Avec TalkBack, le numéro est lu chiffre par chiffre.
 
 ### 13. Certificat changé après l'appairage
 

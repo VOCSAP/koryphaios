@@ -9241,8 +9241,8 @@ body:has(.rm-modal) .rm-conflict-modal {
   color: var(--fg-dim);
   font-variant-numeric: tabular-nums;
 }
-/* 16 groups of 4 in a 4x4 grid: the same layout the phone shows, so the
-   operator finds group N by position rather than by counting a 64-char run. */
+/* 16 groups of 4 in a 4x4 grid: the same layout the phone shows, so the two are
+   compared position by position rather than as a 64-char run. */
 .companion-fp {
   display: grid;
   grid-template-columns: repeat(4, auto);
@@ -9259,12 +9259,7 @@ body:has(.rm-modal) .rm-conflict-modal {
 .companion-fp-group {
   padding: 1px 4px;
   border-radius: 4px;
-  color: var(--fg-dim);
-}
-.companion-fp-group.is-target {
   color: var(--fg);
-  font-weight: 600;
-  outline: 1px solid var(--accent);
 }
 .companion-compare {
   display: flex;

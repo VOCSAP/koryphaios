@@ -20,13 +20,82 @@ class CompanionPairingActivityTest {
 
     @get:Rule val tmp = TemporaryFolder()
 
-    @Test fun theSixteenGroupsAreNumberedFromOneInTheDecksOrder() {
-        val fingerprint = "0123456789abcdef".repeat(4)
-        val cells = numberedGroups(fingerprint)
-        assertEquals(16, cells.size)
-        assertEquals(1 to "0123", cells[0])
-        assertEquals(6 to "4567", cells[5])
-        assertEquals(16 to "cdef", cells[15])
+    @Test fun theSixteenGroupsAreTheKeyInTheDecksOrder() {
+        val groups = CompanionIdentity.groups("0123456789abcdef".repeat(4))
+        assertEquals(16, groups.size)
+        assertEquals("0123", groups[0])
+        assertEquals("4567", groups[5])
+        assertEquals("cdef", groups[15])
+    }
+
+    // The Deck's tests read these lines and hold the same list: each side must give these numbers.
+    private val deviceCodeVectors = listOf(
+        Triple("0000000000000000000000000000000000000000000000000000000000000000", "AAAAAAAAAAAAAAAA", "315604"),
+        Triple("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "AAAAAAAAAAAAAAAA", "566879"),
+        Triple("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "AAAAAAAAAAAAAAAA", "435209"),
+        Triple("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "AAAAAAAAAAAAAAAA", "367105"),
+        Triple("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "candidate-3", "079383"),
+    )
+
+    @Test fun theDeviceCodeIsTheOneTheDeckComputes() {
+        for ((fingerprint, candidateId, code) in deviceCodeVectors) {
+            assertEquals(code, companionDeviceCode(fingerprint, candidateId))
+        }
+    }
+
+    @Test fun theCodeIsShownInTwoBlocksAndSpokenDigitByDigit() {
+        assertEquals("079 383", codeShown("079383"))
+        assertEquals("0 7 9 3 8 3", codeSpoken("079383"))
+    }
+
+    /** The activity's statements, trimmed, without blank lines and line comments. */
+    private fun screenStatements(): List<String> =
+        File("../../android-src/java/io/koryphaios/parastates/CompanionPairingActivity.kt").readLines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("//") }
+
+    /** One unbroken run: a condition or another value slipped between these lines breaks it. */
+    private fun assertRun(screen: List<String>, vararg lines: String) {
+        assertTrue(lines.joinToString("\n"), screen.joinToString("\n").contains(lines.joinToString("\n")))
+    }
+
+    @Test fun theScreenRefusesCapturesOnEveryAndroidVersion() {
+        val screen = screenStatements()
+        assertRun(screen, "super.onCreate(savedInstanceState)", "window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)")
+        assertEquals(1, screen.count { "FLAG_SECURE" in it })
+        assertEquals(listOf("setRecentsScreenshotEnabled(false)"), screen.filter { "setRecentsScreenshotEnabled(" in it })
+    }
+
+    // The activity cannot be built on the JVM: what it puts on screen is read as text.
+    @Test fun theScreenShowsThisPhonesCodeAndNoGroupNumber() {
+        val screen = screenStatements()
+        assertRun(
+            screen,
+            "is ProposeOutcome.Proposed -> {",
+            "proposedAtMs = SystemClock.elapsedRealtime()",
+            "showCode(companionDeviceCode(fingerprint, outcome.ref.candidateId))",
+            "status.text = \"Waiting for the Deck to confirm.\""
+        )
+        assertRun(
+            screen,
+            "private fun showCode(code: String) {",
+            "codeView.text = codeShown(code)",
+            "codeView.contentDescription = codeSpoken(code)",
+            "}"
+        )
+        assertEquals(
+            listOf("showCode(companionDeviceCode(fingerprint, outcome.ref.candidateId))", "private fun showCode(code: String) {"),
+            screen.filter { "showCode(" in it }
+        )
+        assertEquals(
+            listOf("codeView.text = codeShown(code)", "codeView.contentDescription = codeSpoken(code)"),
+            screen.filter { it.startsWith("codeView.") }
+        )
+        assertEquals(listOf("addView(codeView)"), screen.filter { it == "addView(codeView)" })
+        assertEquals(
+            listOf("grid.addView(text(group, 20f).apply { typeface = Typeface.MONOSPACE })"),
+            screen.filter { "grid.addView(" in it }
+        )
     }
 
     @Test fun aPendingAnswerKeepsPollingUntilThePhoneGivesUp() {

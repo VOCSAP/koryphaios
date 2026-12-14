@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import qrcode from 'qrcode-generator'
 import type { CompanionDecisionResult, CompanionDevice, CompanionInfo } from '@shared/types'
-import type { CompanionCandidateView } from '@shared/companion-pairing'
+import { companionDeviceCode, type CompanionCandidateView } from '../../../shared/companion-pairing'
 import { GLYPHS, GLYPH_ACTIONS } from './icons'
 import { useDeck } from '../store'
 import { useT } from '../i18n'
@@ -37,13 +37,6 @@ const SYSTEM_CLOCK: CompanionClock = {
   }
 }
 
-/** 2^32 is a multiple of 16, so the modulo keeps every group equally likely. */
-function drawGroupIndex(groups: number): number {
-  const out = new Uint32Array(1)
-  crypto.getRandomValues(out)
-  return out[0]! % groups
-}
-
 export function fingerprintGroups(fingerprint: string): string[] {
   const hex = fingerprint.toLowerCase()
   const groups: string[] = []
@@ -51,9 +44,9 @@ export function fingerprintGroups(fingerprint: string): string[] {
   return groups
 }
 
-/** Case and whitespace carry no meaning in a hex group read off another screen. */
-export function normalizeGroupInput(text: string): string {
-  return text.replace(/\s+/g, '').toLowerCase()
+/** The phone spaces the number to make it readable. */
+export function normalizeCodeInput(text: string): string {
+  return text.replace(/\s+/g, '')
 }
 
 function qrSvg(text: string): string {
@@ -70,15 +63,16 @@ const candidateKey = (c: CompanionCandidateView): string => `${c.ref.armEpoch}:$
 interface CandidateRowProps {
   view: CompanionCandidateView
   now: number
-  draw: (groups: number) => number
   onDecided: () => void
   onError: (msg: string) => void
 }
 
-function CandidateRow({ view, now, draw, onDecided, onError }: CandidateRowProps): React.JSX.Element {
+function CandidateRow({ view, now, onDecided, onError }: CandidateRowProps): React.JSX.Element {
   const t = useT()
-  const groups = fingerprintGroups(view.ref.clientKeyFingerprint)
-  const [target] = useState(() => draw(groups.length))
+  const { clientKeyFingerprint, candidateId } = view.ref
+  const groups = fingerprintGroups(clientKeyFingerprint)
+  // Compared with what is typed and never rendered: the phone is where it is read.
+  const [code, setCode] = useState<string | null>(null)
   const [typed, setTyped] = useState('')
   const [refusal, setRefusal] = useState<Refusal | null>(null)
   const [busy, setBusy] = useState(false)
@@ -86,7 +80,17 @@ function CandidateRow({ view, now, draw, onDecided, onError }: CandidateRowProps
   const remainingMs = view.expiresAtEpochMs - now
   const expired = remainingMs <= 0
   const locked = refusal === 'locked'
-  const matches = groups[target] !== undefined && normalizeGroupInput(typed) === groups[target]
+  const matches = code !== null && normalizeCodeInput(typed) === code
+
+  useEffect(() => {
+    void companionDeviceCode(clientKeyFingerprint, candidateId)
+      .then(setCode)
+      .catch((e: unknown) => {
+        const msg = e instanceof Error ? e.message : String(e)
+        onError(msg)
+        window.api.reportError('companion', `device code failed: ${msg}`)
+      })
+  }, [clientKeyFingerprint, candidateId])
 
   const decide = async (kind: 'confirm' | 'reject'): Promise<void> => {
     setBusy(true)
@@ -117,15 +121,16 @@ function CandidateRow({ view, now, draw, onDecided, onError }: CandidateRowProps
       </div>
       <code className="companion-fp" aria-label={t('companion.fingerprint')}>
         {groups.map((g, i) => (
-          <span key={i} className={`companion-fp-group${i === target ? ' is-target' : ''}`}>
+          <span key={i} className="companion-fp-group">
             {g}
           </span>
         ))}
       </code>
       <label className="companion-compare">
-        <span className="companion-compare-hint">{t('companion.compareHint', { n: String(target + 1) })}</span>
+        <span className="companion-compare-hint">{t('companion.compareHint')}</span>
         <input
           type="text"
+          inputMode="numeric"
           className="companion-compare-input"
           value={typed}
           maxLength={16}
@@ -158,13 +163,9 @@ function CandidateRow({ view, now, draw, onDecided, onError }: CandidateRowProps
 
 export interface CompanionDialogProps {
   clock?: CompanionClock
-  drawGroup?: (groups: number) => number
 }
 
-export function CompanionDialog({
-  clock = SYSTEM_CLOCK,
-  drawGroup = drawGroupIndex
-}: CompanionDialogProps = {}): React.JSX.Element {
+export function CompanionDialog({ clock = SYSTEM_CLOCK }: CompanionDialogProps = {}): React.JSX.Element {
   const t = useT()
   const openCompanion = useDeck((s) => s.openCompanion)
   const [info, setInfo] = useState<CompanionInfo | null>(null)
@@ -373,7 +374,6 @@ export function CompanionDialog({
                     key={candidateKey(c)}
                     view={c}
                     now={now}
-                    draw={drawGroup}
                     onDecided={onDecided}
                     onError={setError}
                   />

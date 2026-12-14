@@ -2,8 +2,8 @@ package io.koryphaios.parastates
 
 // Companion pairing, native from end to end: shows the fingerprint of this
 // phone's own key, proposes that key to the Deck, and waits while the operator
-// types one of its groups there. The credential goes straight to the native
-// store.
+// types there the number shown for this request. The credential goes straight to
+// the native store.
 
 import android.app.Activity
 import android.content.Context
@@ -41,9 +41,11 @@ private const val CODE_REJECTED = "rejected"
 /** The code the shell's JavaScript receives for a failure. */
 internal val EnrollmentFailure.code: String get() = name.lowercase().replace('_', '-')
 
-/** The groups in the Deck's order, numbered from 1 as its "Read group n" hint counts them. */
-internal fun numberedGroups(fingerprint: String): List<Pair<Int, String>> =
-    CompanionIdentity.groups(fingerprint).mapIndexed { index, group -> index + 1 to group }
+/** The device code as displayed: two blocks of three are easier to copy. */
+internal fun codeShown(code: String): String = code.chunked(3).joinToString(" ")
+
+/** Spelled digit by digit, or a screen reader announces one large number. */
+internal fun codeSpoken(code: String): String = code.toList().joinToString(" ")
 
 internal sealed class PairingStep {
     object Poll : PairingStep()
@@ -117,6 +119,7 @@ class CompanionPairingActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private var proposedAtMs = 0L
     private var networkFailures = 0
+    private lateinit var codeView: TextView
     private lateinit var grid: GridLayout
     private lateinit var status: TextView
 
@@ -124,10 +127,10 @@ class CompanionPairingActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // The number here must be read off this phone: no capture or screen share may carry it.
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             setRecentsScreenshotEnabled(false)
-        } else {
-            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
 
         val deck = CompanionDeck.of(
@@ -158,7 +161,7 @@ class CompanionPairingActivity : Activity() {
                     return@runOnUiThread
                 }
                 show(fingerprint)
-                propose(CompanionEnrollment(deck, CompanionAdmissionStore.of(this)), token)
+                propose(CompanionEnrollment(deck, CompanionAdmissionStore.of(this)), token, fingerprint)
             }
         }
     }
@@ -168,7 +171,7 @@ class CompanionPairingActivity : Activity() {
         super.onDestroy()
     }
 
-    private fun propose(enrollment: CompanionEnrollment, token: String) {
+    private fun propose(enrollment: CompanionEnrollment, token: String, fingerprint: String) {
         status.text = "Asking the Deck..."
         enrollment.propose(token) { outcome ->
             if (closing) return@propose
@@ -176,6 +179,7 @@ class CompanionPairingActivity : Activity() {
                 is ProposeOutcome.Failed -> fail(outcome.reason.code)
                 is ProposeOutcome.Proposed -> {
                     proposedAtMs = SystemClock.elapsedRealtime()
+                    showCode(companionDeviceCode(fingerprint, outcome.ref.candidateId))
                     status.text = "Waiting for the Deck to confirm."
                     pollLater(enrollment, outcome.ref)
                 }
@@ -219,6 +223,7 @@ class CompanionPairingActivity : Activity() {
     }
 
     private fun buildContent(): View {
+        codeView = text("", 40f).apply { typeface = Typeface.MONOSPACE }
         grid = GridLayout(this).apply { columnCount = 4 }
         status = text("Reading this phone's key...", 14f)
         // Back and Cancel both finish without a result, which reads as cancelled.
@@ -231,7 +236,8 @@ class CompanionPairingActivity : Activity() {
             gravity = Gravity.CENTER
             fitsSystemWindows = true
             setPadding(dp(16), dp(16), dp(16), dp(16))
-            addView(text("On the Deck, type the group it asks for.", 16f))
+            addView(text("Compare the groups with the Deck's, then type this number there. If the groups differ or the number is not accepted, reject on the Deck.", 16f))
+            addView(codeView)
             addView(grid, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             addView(status)
             addView(cancel, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
@@ -239,8 +245,13 @@ class CompanionPairingActivity : Activity() {
     }
 
     private fun show(fingerprint: String) {
-        for ((number, group) in numberedGroups(fingerprint)) {
-            grid.addView(text("$number\n$group", 20f).apply { typeface = Typeface.MONOSPACE })
+        for (group in CompanionIdentity.groups(fingerprint)) {
+            grid.addView(text(group, 20f).apply { typeface = Typeface.MONOSPACE })
         }
+    }
+
+    private fun showCode(code: String) {
+        codeView.text = codeShown(code)
+        codeView.contentDescription = codeSpoken(code)
     }
 }

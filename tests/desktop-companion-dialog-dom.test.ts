@@ -2,7 +2,7 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 
 GlobalRegistrator.register();
 
-import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import type { Root } from "../desktop/tests-support/react-test-harness";
 import { mockStore, storeMockStubs } from "./_store-mock";
 import { buildCompanionQrV2 } from "../desktop/src/shared/companion-pairing";
@@ -36,7 +36,7 @@ const opens: boolean[] = [];
 
 const fakeUseDeck = create<FakeDeckState>(() => ({
   dict: {
-    "companion.compareHint": "group {n}",
+    "companion.compareHint": "compare",
     "companion.expiresIn": "{seconds}s",
   },
   openCompanion: (open) => {
@@ -68,6 +68,10 @@ const view = (r: CompanionCandidateRef, addr: string): CompanionCandidateView =>
 });
 const REF_A = ref("cand-a", FP_A);
 const REF_B = ref("cand-b", FP_B);
+// The device codes of (FP_A, cand-a), (FP_B, cand-b) and (FP_B, cand-a2).
+const CODE_A = "091543";
+const CODE_B = "328184";
+const CODE_A2 = "979857";
 
 const ORIGIN = "https://192.168.1.5:4000";
 const SERVER_FP = "f".repeat(64);
@@ -97,8 +101,7 @@ let rejectResult: CompanionDecisionResult;
 let confirms: CompanionCandidateRef[];
 let rejects: CompanionCandidateRef[];
 let changed: Set<(i: CompanionInfo) => void>;
-let drawQueue: number[];
-let drawCalls: number[];
+let reported: string[];
 let nowMs: number;
 let timers: { at: number; fn: () => void; live: boolean }[];
 
@@ -111,11 +114,6 @@ const clock: CompanionClock = {
       timer.live = false;
     };
   },
-};
-
-const drawGroup = (groups: number): number => {
-  drawCalls.push(groups);
-  return drawQueue.shift() ?? 0;
 };
 
 function installApi(): void {
@@ -141,7 +139,9 @@ function installApi(): void {
       return () => changed.delete(cb);
     },
     onCompanionDeviceConnected: () => () => {},
-    reportError: () => {},
+    reportError: (_scope: string, message: string) => {
+      reported.push(message);
+    },
   };
 }
 
@@ -156,8 +156,7 @@ beforeEach(() => {
   confirms = [];
   rejects = [];
   changed = new Set();
-  drawQueue = [];
-  drawCalls = [];
+  reported = [];
   nowMs = T0;
   timers = [];
   qrTexts.length = 0;
@@ -177,7 +176,7 @@ afterEach(async () => {
 
 async function mount(): Promise<void> {
   await act(async () => {
-    root.render(React.createElement(CompanionDialog, { clock, drawGroup }));
+    root.render(React.createElement(CompanionDialog, { clock }));
   });
   await act(async () => {});
 }
@@ -245,11 +244,56 @@ async function key(init: KeyboardEventInit): Promise<KeyboardEvent> {
   return event;
 }
 
-function target(row: HTMLElement): { index: number; text: string } {
-  const groups = [...row.querySelectorAll(".companion-fp-group")];
-  const index = groups.findIndex((g) => g.classList.contains("is-target"));
-  expect(groups.filter((g) => g.classList.contains("is-target")), "exactly one group is highlighted").toHaveLength(1);
-  return { index, text: groups[index]!.textContent ?? "" };
+/**
+ * Types `code` and waits for the row to accept it. The digest resolves off the
+ * microtask queue, so a refusal asserted before this would prove nothing.
+ */
+async function unlock(row: HTMLElement, code: string): Promise<void> {
+  await type(row, code);
+  const confirm = rowButton(row, "companion.confirm");
+  for (let round = 0; round < 200 && confirm.disabled; round += 1) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+  expect(confirm.disabled, `the number ${code} must unlock Confirm`).toBe(false);
+}
+
+/** Holds the next `count` digests back until [release] lets them through. */
+function holdDigests(count: number): { release(): Promise<void>; restore(): void } {
+  const real = crypto.subtle.digest.bind(crypto.subtle);
+  const held: (() => Promise<void>)[] = [];
+  const spy = spyOn(crypto.subtle, "digest");
+  for (let i = 0; i < count; i += 1) {
+    spy.mockImplementationOnce(((algorithm: "SHA-256", data: Uint8Array<ArrayBuffer>) =>
+      new Promise<ArrayBuffer>((resolve) => {
+        held.push(async () => resolve(await real(algorithm, data)));
+      })) as typeof crypto.subtle.digest);
+  }
+  return {
+    release: async () => {
+      expect(held, "every held digest was asked for").toHaveLength(count);
+      await act(async () => {
+        for (const let_through of held) await let_through();
+      });
+      await act(async () => {});
+    },
+    restore: () => spy.mockRestore(),
+  };
+}
+
+/**
+ * The page's text and its attribute values joined in DOM order, reduced to their
+ * digits: the runs that hold `code`. Joined, so a code split across attributes or
+ * elements still reads; data-* and aria-* are also joined alone, so a native
+ * number such as maxlength cannot break the run.
+ */
+function digitRunsHolding(code: string): string[] {
+  const attributes = [...document.body.querySelectorAll("*")].flatMap((el) => [...el.attributes]);
+  const added = attributes.filter((a) => a.name.startsWith("data-") || a.name.startsWith("aria-"));
+  return [document.body.textContent ?? "", ...[attributes, added].map((list) => list.map((a) => a.value).join(""))]
+    .map((shown) => shown.replace(/\D/g, ""))
+    .filter((digits) => digits.includes(code));
 }
 
 test("the QR encodes the full v2 text and neither its token nor its JSON reaches the DOM", async () => {
@@ -277,26 +321,6 @@ test("an accented project name is handed to the QR library as UTF-8 bytes", asyn
   await mount();
   // The library keeps one byte per character.
   expect(Array.from(qrTexts.at(-1)!, (c) => c.charCodeAt(0))).toEqual([...new TextEncoder().encode(text)]);
-});
-
-test("without an injected draw, the group comes from crypto.getRandomValues", async () => {
-  const realGetRandomValues = crypto.getRandomValues;
-  const requested: string[] = [];
-  crypto.getRandomValues = (<T extends ArrayBufferView | null>(array: T): T => {
-    requested.push(`${array?.constructor.name}:${(array as unknown as Uint32Array).length}`);
-    (array as unknown as Uint32Array)[0] = 0xfffffff6;
-    return array;
-  }) as typeof crypto.getRandomValues;
-  try {
-    await act(async () => {
-      root.render(React.createElement(CompanionDialog, { clock }));
-    });
-    await act(async () => {});
-    expect(requested).toEqual(["Uint32Array:1"]);
-    expect(target(rows()[0]!)).toEqual({ index: 6, text: "a006" });
-  } finally {
-    crypto.getRandomValues = realGetRandomValues;
-  }
 });
 
 test("the dialog focuses its close button, keeps Tab inside, and closes on Escape", async () => {
@@ -390,64 +414,117 @@ test("the disabled input of an expired row never enters the Tab ring", async () 
   });
 });
 
-test("Confirm stays disabled until the highlighted group is typed, and a wrong group never confirms", async () => {
-  drawQueue = [5];
+test("Confirm stays disabled until the number of that phone is typed, and a wrong number never confirms", async () => {
   await mount();
   const [row] = rows();
   const confirm = rowButton(row!, "companion.confirm");
   expect(confirm.disabled).toBe(true);
+  await unlock(row!, CODE_A);
 
-  await type(row!, "a004");
-  expect(confirm.disabled, "a neighbouring group is not the drawn one").toBe(true);
+  await type(row!, "091544");
+  expect(confirm.disabled, "a number off by one is not the phone's").toBe(true);
   await click(confirm);
   expect(confirms).toEqual([]);
 
-  await type(row!, "a005");
-  expect(confirm.disabled).toBe(false);
+  await type(row!, CODE_A);
   await click(confirm);
   expect(confirms).toEqual([REF_A]);
 });
 
-test("each candidate highlights the group drawn for it, and its hint names that group", async () => {
-  drawQueue = [3, 12];
+test("the number shown by another phone does not unlock a row", async () => {
   candidates = [view(REF_A, "192.168.1.20"), view(REF_B, "192.168.1.21")];
   await mount();
   const [rowA, rowB] = rows();
-  expect(drawCalls).toEqual([16, 16]);
-  expect(target(rowA!)).toEqual({ index: 3, text: "a003" });
-  expect(target(rowB!)).toEqual({ index: 12, text: "b00c" });
-  expect(rowA!.querySelector(".companion-compare-hint")?.textContent).toBe("group 4");
-  expect(rowB!.querySelector(".companion-compare-hint")?.textContent).toBe("group 13");
+  await unlock(rowA!, CODE_A);
+  await unlock(rowB!, CODE_B);
 
-  await type(rowA!, "a000");
-  expect(rowButton(rowA!, "companion.confirm").disabled, "group 1 is not the drawn group").toBe(true);
-  await type(rowA!, "b00c");
-  expect(rowButton(rowA!, "companion.confirm").disabled, "the other row's group does not unlock this one").toBe(true);
-  await type(rowA!, "a003");
-  expect(rowButton(rowA!, "companion.confirm").disabled).toBe(false);
+  await type(rowA!, CODE_B);
+  expect(rowButton(rowA!, "companion.confirm").disabled).toBe(true);
+  await type(rowB!, CODE_A);
+  expect(rowButton(rowB!, "companion.confirm").disabled).toBe(true);
 });
 
-test("the typed group ignores case and whitespace, and nothing else", async () => {
-  drawQueue = [5];
+test("each row shows the sixteen groups of its key, none singled out, and never the number", async () => {
+  candidates = [view(REF_A, "192.168.1.20"), view(REF_B, "192.168.1.21")];
+  const digests = holdDigests(2);
+  try {
+    await mount();
+    // Nothing else on screen spells either number, so a later hit is the number itself.
+    for (const code of [CODE_A, CODE_B]) expect(digitRunsHolding(code)).toEqual([]);
+    await digests.release();
+  } finally {
+    digests.restore();
+  }
+  const [rowA, rowB] = rows();
+  await unlock(rowA!, CODE_A);
+  await unlock(rowB!, CODE_B);
+  await type(rowA!, "");
+  await type(rowB!, "");
+
+  for (const [row, fp] of [[rowA!, FP_A], [rowB!, FP_B]] as const) {
+    const groups = [...row.querySelectorAll(".companion-fp-group")];
+    expect(groups.map((g) => g.textContent)).toEqual(fp.match(/.{4}/g)!);
+    expect(new Set(groups.map((g) => g.getAttribute("class"))).size).toBe(1);
+  }
+  for (const code of [CODE_A, CODE_B]) {
+    expect(digitRunsHolding(code), `the number ${code} must be nowhere in the dialog`).toEqual([]);
+  }
+});
+
+test("a number computed for a replaced candidate never unlocks its successor", async () => {
+  const digests = holdDigests(1);
+  try {
+    await mount();
+    candidates = [view(ref("cand-a2", FP_B), "192.168.1.20")];
+    await fireChanged();
+    await unlock(rows()[0]!, CODE_A2);
+
+    await digests.release();
+    await type(rows()[0]!, CODE_A);
+    expect(rowButton(rows()[0]!, "companion.confirm").disabled).toBe(true);
+    await type(rows()[0]!, CODE_A2);
+    expect(rowButton(rows()[0]!, "companion.confirm").disabled).toBe(false);
+  } finally {
+    digests.restore();
+  }
+});
+
+test("the typed number ignores whitespace, and nothing else", async () => {
   await mount();
   const [row] = rows();
   const confirm = rowButton(row!, "companion.confirm");
-  for (const accepted of ["A005", " a0 05 ", "a\t0\n05"]) {
+  await unlock(row!, CODE_A);
+  for (const accepted of ["091 543", " 09 15 43 ", "091\t5\n43"]) {
     await type(row!, accepted);
     expect(confirm.disabled, `"${accepted}" must unlock Confirm`).toBe(false);
   }
-  for (const refused of ["a00", "a0055", "a-005", "0a05"]) {
+  for (const refused of ["09154", "0915430", "091-543", "91543"]) {
     await type(row!, refused);
     expect(confirm.disabled, `"${refused}" must not unlock Confirm`).toBe(true);
   }
 });
 
+test("a number that cannot be computed leaves Confirm disabled and is reported", async () => {
+  const digest = spyOn(crypto.subtle, "digest").mockImplementation((() =>
+    Promise.reject(new Error("no digest"))) as typeof crypto.subtle.digest);
+  try {
+    await mount();
+    const [row] = rows();
+    for (const typed of ["", CODE_A]) {
+      await type(row!, typed);
+      expect(rowButton(row!, "companion.confirm").disabled).toBe(true);
+    }
+    expect(reported).toEqual(["device code failed: no digest"]);
+  } finally {
+    digest.mockRestore();
+  }
+});
+
 test("Confirm sends exactly the ref of the row clicked, never the first row's", async () => {
-  drawQueue = [0, 7];
   candidates = [view(REF_A, "192.168.1.20"), view(REF_B, "192.168.1.21")];
   await mount();
   const [, rowB] = rows();
-  await type(rowB!, "b007");
+  await unlock(rowB!, CODE_B);
   candidates = [];
   await click(rowButton(rowB!, "companion.confirm"));
   expect(confirms).toEqual([REF_B]);
@@ -455,40 +532,34 @@ test("Confirm sends exactly the ref of the row clicked, never the first row's", 
   expect(rows(), "a successful confirmation refetches the candidates").toHaveLength(0);
 });
 
-test("the same candidateId under a new arming is a new row: typed group cleared, group drawn again", async () => {
-  drawQueue = [2, 9];
+test("the same candidateId under a new arming is a new row: the typed number is cleared", async () => {
   await mount();
-  await type(rows()[0]!, "a002");
+  await unlock(rows()[0]!, CODE_A);
   candidates = [view({ ...REF_A, armEpoch: "epoch-2" }, "192.168.1.20")];
   await fireChanged();
   const [row] = rows();
-  expect(drawCalls).toHaveLength(2);
   expect(input(row!).value).toBe("");
-  expect(target(row!)).toEqual({ index: 9, text: "a009" });
+  expect(rowButton(row!, "companion.confirm").disabled).toBe(true);
 });
 
-test("a candidate replaced at the same position resets the typed group and draws again", async () => {
-  drawQueue = [2, 9];
+test("a candidate replaced at the same position gets its own number", async () => {
   await mount();
-  await type(rows()[0]!, "a002");
-  expect(rowButton(rows()[0]!, "companion.confirm").disabled).toBe(false);
+  await unlock(rows()[0]!, CODE_A);
 
   candidates = [view(ref("cand-a2", FP_B), "192.168.1.20")];
   await fireChanged();
   const [row] = rows();
-  expect(drawCalls).toHaveLength(2);
   expect(input(row!).value).toBe("");
-  expect(target(row!)).toEqual({ index: 9, text: "b009" });
+  await unlock(row!, CODE_A2);
+  await type(row!, CODE_A);
   expect(rowButton(row!, "companion.confirm").disabled).toBe(true);
 });
 
 test("a change event with the same candidates keeps what the operator typed", async () => {
-  drawQueue = [2];
   await mount();
-  await type(rows()[0]!, "a002");
+  await unlock(rows()[0]!, CODE_A);
   await fireChanged();
-  expect(drawCalls).toHaveLength(1);
-  expect(input(rows()[0]!).value).toBe("a002");
+  expect(input(rows()[0]!).value).toBe(CODE_A);
   expect(rowButton(rows()[0]!, "companion.confirm").disabled).toBe(false);
 });
 
@@ -502,11 +573,10 @@ test("Reject sends the row's ref, never confirms, and the row leaves after the r
 });
 
 test("a refused decision is shown in its row, and locked disables both buttons", async () => {
-  drawQueue = [1];
   await mount();
   const [row] = rows();
   confirmResult = { ok: false, reason: "expired" };
-  await type(row!, "a001");
+  await unlock(row!, CODE_A);
   await click(rowButton(row!, "companion.confirm"));
   expect(row!.querySelector(".companion-candidate-refusal")?.textContent).toBe("companion.refusal.expired");
 
@@ -518,12 +588,10 @@ test("a refused decision is shown in its row, and locked disables both buttons",
 });
 
 test("at its expiry the row is marked expired and Confirm is disabled", async () => {
-  drawQueue = [4];
   await mount();
   const [row] = rows();
   expect(row!.querySelector(".companion-candidate-expiry")?.textContent).toBe("120s");
-  await type(row!, "a004");
-  expect(rowButton(row!, "companion.confirm").disabled).toBe(false);
+  await unlock(row!, CODE_A);
 
   await advance(TTL - 1000);
   expect(rows()[0]!.querySelector(".companion-candidate-expiry")?.textContent).toBe("1s");

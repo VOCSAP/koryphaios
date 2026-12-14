@@ -41,6 +41,7 @@ import {
   companionQrLabel,
   COMPANION_QR_MAX_CHARS,
   COMPANION_QR_MAX_ENDPOINTS,
+  companionDeviceCode,
   buildCompanionQrV2,
   CompanionPairingAuth,
   normalizeCompanionOrigin,
@@ -1710,4 +1711,27 @@ test('a decision with a malformed reference is a counted mismatch, not an except
   expect(r.ipc.confirm(r.LOCAL, null as never)).toEqual({ ok: false, reason: 'mismatch' })
   expect(r.ipc.reject(r.LOCAL, { ...ref, deckId: 7 } as never)).toEqual({ ok: false, reason: 'mismatch' })
   expect(r.ipc.confirm(r.LOCAL, ref)).toEqual({ ok: false, reason: 'locked' })
+})
+
+const DEVICE_CODE_VECTORS = [
+  ['0000000000000000000000000000000000000000000000000000000000000000', 'AAAAAAAAAAAAAAAA', '315604'],
+  ['ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', 'AAAAAAAAAAAAAAAA', '566879'],
+  ['0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 'AAAAAAAAAAAAAAAA', '435209'],
+  ['a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 'AAAAAAAAAAAAAAAA', '367105'],
+  ['a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 'candidate-3', '079383']
+]
+
+test('the device code derives from the key fingerprint and the candidate id', async () => {
+  const codes = await Promise.all(DEVICE_CODE_VECTORS.map(([fp, id]) => companionDeviceCode(fp!, id!)))
+  expect(codes).toEqual(DEVICE_CODE_VECTORS.map((v) => v[2]!))
+})
+
+// The phone's tests need the Android SDK, so their vectors are read as text here.
+test('the phone tests pin the same device code vectors as the Deck', () => {
+  const kotlin = readFileSync(
+    join(import.meta.dir, '..', 'desktop', 'mobile-shell', 'android-src', 'test', 'java', 'io', 'koryphaios', 'parastates', 'CompanionPairingActivityTest.kt'),
+    'utf8'
+  )
+  const pinned = [...kotlin.matchAll(/Triple\("([0-9a-f]{64})", "([A-Za-z0-9_-]+)", "(\d{6})"\)/g)].map((m) => m.slice(1))
+  expect(pinned).toEqual(DEVICE_CODE_VECTORS)
 })

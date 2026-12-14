@@ -1678,7 +1678,7 @@
   "companion.expiresIn": "Expire dans {seconds} s",
   "companion.expired": "Expirée",
   "companion.fingerprint": "Empreinte de la clé de l'appareil",
-  "companion.compareHint": "Lis le groupe {n} sur le téléphone et tape-le ici. S'il diffère, rejette.",
+  "companion.compareHint": "Compare la séquence avec celle du téléphone, puis recopie ici le numéro qu'il affiche. Si la séquence diffère ou si le numéro n'est pas accepté, rejette.",
   "companion.confirm": "Confirmer ce téléphone",
   "companion.reject": "Rejeter",
   "companion.refusal.mismatch": "Cette demande ne correspond plus à la clé du téléphone. Scanne à nouveau le QR code depuis le téléphone.",

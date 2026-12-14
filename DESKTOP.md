@@ -753,6 +753,14 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
     4403: the admission is lost.
   - The native client must check `deckId`, `armEpoch` and `ref` against the QR
     and against the fingerprint it computes locally from its own Keystore key.
+  - Confirmation code, computed on both sides and never sent: the first 8 bytes
+    of `SHA-256(UTF-8("koryphaios-companion-code-v1\n" + clientKeyFingerprint +
+    "\n" + candidateId))` read as an unsigned big-endian integer, modulo 10^6,
+    on 6 digits (`companionDeviceCode`, one in TypeScript and one in Kotlin,
+    identical by test vectors). The phone shows it above the 16 groups; the
+    operator compares the groups and types the code on the Deck, which never
+    displays it. A QR code that sends the phone to another server lets that
+    server choose the `candidateId`: only comparing the groups covers it.
 - **The Android shell (`mobile-shell/`, N5)** carries TWO features that must
   not be merged: *companion* (this LAN mirror, now a LIST of paired Decks with
   a selector — nothing changes here, each Deck keeps its own server) and

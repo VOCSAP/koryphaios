@@ -1964,7 +1964,8 @@ export const EN_DEFAULTS: Record<string, string> = {
   'companion.expiresIn': 'Expires in {seconds} s',
   'companion.expired': 'Expired',
   'companion.fingerprint': 'Device key fingerprint',
-  'companion.compareHint': 'Read group {n} on the phone and type it here. If it differs, reject.',
+  'companion.compareHint':
+    'Compare the sequence with the one on the phone, then type the number the phone shows. If the sequence differs or the number is not accepted, reject.',
   'companion.confirm': 'Confirm this phone',
   'companion.reject': 'Reject',
   'companion.refusal.mismatch': "This request no longer matches the phone's key. Scan the QR code again from the phone.",
