@@ -455,10 +455,17 @@ test('COMPANION_MAX_PAYLOAD_BYTES is pinned to 1 MiB', () => {
 test('companion sources still wire maxPayload and the local-caller predicate (weak guard)', () => {
   const main = join(import.meta.dir, '..', 'desktop', 'src', 'main')
   expect(readFileSync(join(main, 'companion-server.ts'), 'utf8')).toContain('maxPayload: COMPANION_MAX_PAYLOAD_BYTES')
+  const index = readFileSync(join(main, 'index.ts'), 'utf8')
   expect(
-    readFileSync(join(main, 'index.ts'), 'utf8'),
+    index,
     'index.ts must hand isLocalIpcEvent to createCompanionIpc: it is the local-caller guard of the companion confirm/reject handlers'
   ).toContain('isLocal: isLocalIpcEvent')
+  for (const handler of [
+    "regHandle('companion:start', (e, selection) => companionIpc.start(e, selection))",
+    "regHandle('companion:interfaces', (e) => companionIpc.interfaces(e))"
+  ]) {
+    expect(index, 'the handler must pass through the local-caller guard, not reach the server').toContain(handler)
+  }
 })
 
 test('a Deck goes by the folder it runs in, under either separator, and by its machine', () => {
@@ -1647,15 +1654,36 @@ function ipcRig(maxFailures?: number) {
   const journal: string[] = []
   const LOCAL = { sender: {} }
   const REMOTE = { remote: true }
+  const started: unknown[] = []
   const ipc = createCompanionIpc({
     auth: rig.auth,
     isLocal: (e) => e === LOCAL,
     onChange: () => changes.push(1),
     journal: (m) => journal.push(m),
+    start: async (selection) => {
+      started.push(selection)
+      return { running: true } as never
+    },
+    listInterfaces: async () => [{ iface: 'Wi-Fi', address: '192.168.10.100', isDefault: true }],
     maxFailures
   })
-  return { rig, ipc, LOCAL, REMOTE, changes, journal }
+  return { rig, ipc, LOCAL, REMOTE, changes, journal, started }
 }
+
+test('only a local caller lists the interfaces or starts on a selection, and neither channel is remote', async () => {
+  const r = ipcRig()
+  const selection = { lan: { iface: 'Wi-Fi', address: '192.168.10.100' } }
+  expect(() => r.ipc.start(r.REMOTE, selection)).toThrow('companion:start refused')
+  expect(() => r.ipc.interfaces(r.REMOTE)).toThrow('companion:interfaces refused')
+  expect(r.started).toEqual([])
+  expect(await r.ipc.start(r.LOCAL, selection)).toEqual({ running: true } as never)
+  expect(r.started).toEqual([selection])
+  expect(await r.ipc.interfaces(r.LOCAL)).toEqual([{ iface: 'Wi-Fi', address: '192.168.10.100', isDefault: true }])
+  for (const channel of ['companion:start', 'companion:interfaces']) {
+    expect(EXPLICIT_REMOTE_BLOCKED_CHANNELS, `${channel} is on the explicit floor`).toContain(channel)
+    expect(CHANNEL_TIERS[channel], channel).toBe(3)
+  }
+})
 
 test('a call relayed from a companion client lists and decides nothing', () => {
   const r = ipcRig()

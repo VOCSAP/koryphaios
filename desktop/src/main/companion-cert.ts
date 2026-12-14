@@ -22,7 +22,7 @@ import type { CertificateExtension, CertificateField, SelfsignedOptions, Subject
  * Bump whenever buildCertRequest's output, or generation parameters in general,
  * change in a way that must invalidate an already-persisted cert.
  */
-export const COMPANION_CERT_VERSION = 2
+export const COMPANION_CERT_VERSION = 3
 
 export interface CertMaterial {
   key: string
@@ -36,14 +36,17 @@ interface StoredCert extends CertMaterial {
    */
   version?: number
   /**
-   * The LAN address the cert's SAN was generated for.
-   * A cert whose version still matches but whose SAN carries an address the
-   * server does not currently bind to (LAN change, DHCP renewal) is just as
-   * stale as a version mismatch -- both leave the browser warning permanent.
-   * Absent on a cert generated before this field existed, treated the same as a
-   * missing version.
+   * The address set the cert's SAN was generated for, sorted and comma-joined.
+   * A cert whose version still matches but whose SAN misses an address the
+   * server binds (LAN change, DHCP renewal, a VPN added) is just as stale as a
+   * version mismatch.
    */
-  addr?: string
+  addrs?: string
+}
+
+/** The identity of an address set: neither its order nor a repeat changes it. */
+function addressSet(addresses: readonly string[]): string[] {
+  return [...new Set(addresses)].sort()
 }
 
 /** The subset of node:fs this module needs, injected so callers can stub it
@@ -56,7 +59,7 @@ export interface CertFs {
 
 /**
  * Regenerates when the file is absent, unreadable, or its stored
- * version/address does not match the current one; required params have no
+ * version or address set does not match the current one; required params have no
  * defaults since this is a security-relevant gate.
  * Non-fatal: an unreadable or corrupt stored file falls through to generation
  * (reported via onError), and a persistence failure after successful generation
@@ -68,14 +71,15 @@ export async function loadOrCreateCert(
   file: string,
   generate: () => Promise<CertMaterial> | CertMaterial,
   currentVersion: number,
-  currentAddr: string,
+  currentAddresses: readonly string[],
   fs: CertFs,
   onError: (msg: string, err: unknown) => void
 ): Promise<CertMaterial> {
+  const addrs = addressSet(currentAddresses).join(',')
   try {
     if (fs.existsSync(file)) {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as StoredCert
-      if (parsed.key && parsed.cert && parsed.version === currentVersion && parsed.addr === currentAddr) {
+      if (parsed.key && parsed.cert && parsed.version === currentVersion && parsed.addrs === addrs) {
         return { key: parsed.key, cert: parsed.cert }
       }
     }
@@ -83,7 +87,7 @@ export async function loadOrCreateCert(
     onError('persisted cert unreadable — regenerating', err)
   }
   const material = await generate()
-  const stored: StoredCert = { ...material, version: currentVersion, addr: currentAddr }
+  const stored: StoredCert = { ...material, version: currentVersion, addrs }
   try {
     fs.writeFileSync(file, JSON.stringify(stored), { mode: 0o600 })
   } catch (err) {
@@ -108,13 +112,13 @@ export interface CertGenerateOptions extends SelfsignedOptions {
 /**
  * A non-empty user `extensions` array replaces selfsigned's own defaults
  * wholesale rather than merging with them, so this replicates the full default
- * set explicitly (basicConstraints/keyUsage/extKeyUsage) and adds the IP SAN
- * entry unconditionally.
+ * set explicitly (basicConstraints/keyUsage/extKeyUsage) and adds one IP SAN
+ * entry per address unconditionally.
  * selfsigned also marks basicConstraints and keyUsage critical by default and
  * the other two not; every entry below states its `critical` value explicitly
  * rather than relying on the field's own default.
  */
-export function buildCertRequest(lanAddr: string): { attrs: CertAttr[]; options: CertGenerateOptions } {
+export function buildCertRequest(addresses: readonly string[]): { attrs: CertAttr[]; options: CertGenerateOptions } {
   const commonName = 'koryphaios-companion'
   return {
     attrs: [{ name: 'commonName', value: commonName }],
@@ -130,7 +134,7 @@ export function buildCertRequest(lanAddr: string): { attrs: CertAttr[]; options:
           critical: false,
           altNames: [
             { type: 2, value: commonName },
-            { type: 7, ip: lanAddr }
+            ...addressSet(addresses).map((ip) => ({ type: 7 as const, ip }))
           ]
         }
       ]

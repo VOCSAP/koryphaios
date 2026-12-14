@@ -1,6 +1,9 @@
 package io.koryphaios.parastates
 
 import android.app.Activity
+import com.getcapacitor.JSArray
+import com.getcapacitor.JSObject
+import com.getcapacitor.PluginCall
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -108,14 +111,47 @@ class CompanionPairingActivityTest {
         assertEquals("old", step.commit())
     }
 
-    private val deck = CompanionDeck.of("deck1", "epoch1", "https://10.0.0.2:8443", "b".repeat(64))!!
+    private val deck = CompanionDeck.of(
+        "deck1", "epoch1", listOf(CompanionEndpoint("https://10.0.0.2:8443", "b".repeat(64)))
+    )!!
     private val key = "a1".repeat(32)
+
+    private val both = CompanionDeck.of(
+        "deck1", "epoch1",
+        listOf(
+            CompanionEndpoint("https://10.0.0.2:8443", "b".repeat(64)),
+            CompanionEndpoint("https://100.64.0.7:9443", "b".repeat(64))
+        )
+    )!!
+
+    @Test fun aPairDeckCallCarriesEveryEndpointToTheNativeDeck() {
+        val endpoints = JSArray()
+        for (endpoint in both.endpoints) {
+            endpoints.put(JSObject().put("origin", endpoint.origin).put("serverCertFingerprint", endpoint.serverCertFingerprint))
+        }
+        val data = JSObject().put("deckId", "deck1").put("armEpoch", "epoch1").put("endpoints", endpoints)
+        val deck = deckOfCall(PluginCall(null, "ParastatesShell", "1", "pairDeck", data))!!
+        assertEquals("deck1", deck.deckId)
+        assertEquals("epoch1", deck.armEpoch)
+        assertEquals(both.endpoints, deck.endpoints)
+        assertNull(deckOfCall(PluginCall(null, "ParastatesShell", "2", "pairDeck", JSObject().put("deckId", "deck1"))))
+    }
+
+    @Test fun thePairingScreenReceivesEveryEndpointInOrder() {
+        val extras = pairingExtras(both)
+        val received = pairingDeck { extras[it] }!!
+        assertEquals("deck1", received.deckId)
+        assertEquals("epoch1", received.armEpoch)
+        assertEquals(both.endpoints, received.endpoints)
+        assertNull(pairingDeck { if (it == "endpoints") null else extras[it] })
+        assertNull(pairingDeck { if (it == "endpoints") "{}" else extras[it] })
+    }
 
     private fun fullStore(): CompanionAdmissionStore {
         var now = 0L
         val store = CompanionAdmissionStore(File(tmp.root, "full.json"), { ++now })
         (1..12).forEach {
-            store.save(CompanionDeck.of("old$it", "epoch1", deck.origin, deck.serverCertFingerprint)!!, "k".repeat(32))
+            store.save(CompanionDeck.of("old$it", "epoch1", deck.endpoints)!!, "k".repeat(32))
         }
         return store
     }

@@ -5,6 +5,7 @@
 // What it cannot (holding the device key for a Deck, a foreground service
 // surviving Doze) is a capability the app reads, and degraded gracefully.
 
+import type { CompanionQrEndpoint } from "../../src/shared/companion-pairing.ts";
 import { countV1Hosts, DECKS_KEY, SELECTED_DECK_KEY, V1_HOSTS_KEY, V1_KEYS } from "./paired-hosts.ts";
 import type { KeyValueStore } from "./storage.ts";
 import { MemoryStore } from "./storage.ts";
@@ -13,8 +14,7 @@ import { MemoryStore } from "./storage.ts";
 export interface PairDeckRequest {
   deckId: string;
   armEpoch: string;
-  origin: string;
-  serverCertFingerprint: string;
+  endpoints: CompanionQrEndpoint[];
   token: string;
 }
 

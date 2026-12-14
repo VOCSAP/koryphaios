@@ -203,6 +203,7 @@ export const COMPANION_MANIFEST = {
   // companion control (desktop window only — a remote must never manage its
   // own bridge: starting/stopping the server is a physical-presence action)
   companionStart: { kind: 'invoke', channel: 'companion:start' },
+  companionInterfaces: { kind: 'invoke', channel: 'companion:interfaces' },
   companionStop: { kind: 'invoke', channel: 'companion:stop' },
   companionStatus: { kind: 'invoke', channel: 'companion:status' },
   companionDevices: { kind: 'invoke', channel: 'companion:devices' },
@@ -333,6 +334,7 @@ export const EXPLICIT_REMOTE_BLOCKED_CHANNELS: readonly string[] = [
   'companion:start',
   'companion:stop',
   'companion:status',
+  'companion:interfaces',
   // Lot 2: device management is a host-only, trust-changing action — a paired
   // device must never be able to list or revoke devices (incl. itself/others).
   'companion:devices',
@@ -647,6 +649,7 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   'rules:test': 3,
   'companion:start': 3,
   'companion:stop': 3,
+  'companion:interfaces': 3,
   'companion:devices': 3,
   'companion:revoke': 3,
   'companion:revoke-all': 3,

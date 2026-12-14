@@ -719,10 +719,77 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
   (menu:*, design:pick, session:focus, inbox:open) stay on the window.
   `CompanionInfo.certFingerprint` (SHA-256 of the served certificate) rides in
   the QR beside the endpoint origin so the Android shell can PIN this host.
-- **Companion v2 wire contract** (normative; the reference of the native
-  client). The clients delivered before it (the dialog's v1 QR, the mobile
-  shell) have no usable pairing path; a compatible mTLS client confirmed
-  locally works by design, and no token-only fallback exists.
+- **Companion v2 wire contract** (normative; the reference for the Deck and
+  native client). Access requires an admitted device key over mTLS; there is
+  no token-only or ordinary-browser fallback.
+  - **Endpoint descriptor:** the producer emits one LAN endpoint followed by
+    an optional VPN endpoint, at most 2. Parsers accept 1 through 4 endpoints
+    in descriptor order. Each is `{origin, serverCertFingerprint}`: a normalized
+    HTTPS origin with a private IP literal and the SHA-256 pin of its server
+    certificate. Duplicate origins or any invalid endpoint refuse the whole
+    descriptor. The ordered list, origins, ports and pins are immutable within
+    an `armEpoch`; another list requires a new arming and QR. Origins identify
+    transports, never separate Decks or admissions.
+  - **Local selection:** the operator chooses LAN and optional VPN interfaces
+    for this start, without persisting the choice. A VPN need not be Tailscale.
+    Main must re-enumerate and validate each selected interface/address at
+    Start: present, private, non-internal IPv4, distinct and explicitly bound.
+    A stale or invalid choice fails visibly, without substituting an interface
+    or binding a wildcard. Selection and Start are local-only operations.
+  - **Listener ownership:** one `CompanionServer` owns all listeners, one
+    `deckId`, one `armEpoch` and one admission machine. Each listener obtains an
+    ephemeral port. All serve the same certificate, whose SAN contains every
+    selected IP; its cache identity includes the normalized address set, not
+    its order or ports. Bind all selected listeners before arming or publishing
+    the QR. If any bind fails, close every partially created listener and
+    associated resource; leave no arming or partial QR. Serialize lifecycle
+    changes so an abandoned start or rebind cannot reopen a stopped server.
+  - **Interface changes:** disappearance closes only that endpoint's listener
+    and sockets, retaining the descriptor and admissions. Return of its exact
+    address permits rebinding only the same port, with the same certificate
+    and epoch. If that port cannot be rebound, report the endpoint unavailable;
+    do not allocate another silently. A new address or added interface requires
+    an explicit Start and new QR. Never regenerate the certificate or expand
+    the descriptor during an epoch. Stop cancels pending rebinds, closes all
+    resources and disarms once, even when every endpoint is unavailable.
+  - **Native Open:** enrolment uses the first, LAN endpoint and saves the full
+    confirmed descriptor. Open receives only `deckId`, `armEpoch` and an
+    optional validated navigation target from the shell; it reads origins,
+    pins and the credential exclusively from the native admission store. Try
+    endpoints sequentially in descriptor order, with a bounded deadline per
+    attempt and a fresh WebView and `ViewerGate` for each. Keep JavaScript and
+    DOM storage disabled until that endpoint's pin is verified. Only then seed
+    the credential into that exact HTTPS origin, including its port; never use
+    wildcard or multi-origin seed rules, or pass the credential to shell JS.
+    Before another attempt, destroy the old view and cancel or invalidate all
+    its callbacks and timers. Only a qualified main-document transport failure
+    before seeding permits fallback. A recoverable self-signed certificate
+    warning may proceed only after its pin matches. A failed TLS handshake,
+    wrong pin, invalid device identity, admission refusal or unpinned document
+    terminates Open visibly; an unclassified TLS error must not become a
+    retryable network error.
+    Sub-resource errors never select another endpoint. After seeding, no
+    automatic endpoint switch or command replay is permitted. **Reopen with
+    Open without a new QR while the admission lives; transparent handover of
+    an already open page is outside this contract.**
+  - **Native admissions:** keep `companion-admissions.json` under
+    `noBackupFilesDir`, keyed by `deckId`. Each new entry is
+    `{version: 2, armEpoch, endpoints, credential, lastUsedEpochMs}`; its
+    endpoints follow the descriptor validation above. Keep one credential per
+    admission and the shared device key, not one per origin. Read an unversioned
+    legacy `origin`/`serverCertFingerprint` entry as a validated singleton;
+    never enrich it from the shell's JS registry. Upgrade entries on write,
+    atomically, not as a side effect of reading. Refuse unknown versions or
+    invalid entries without silently dropping endpoints. Preserve native
+    eviction and deletion semantics, including interrupted-write files.
+    Derive the file byte bound from the maximum permitted entry count,
+    endpoint count and serialized field sizes. Check the complete serialized
+    store against that bound before writing; a successful write must remain
+    readable at those maxima. Oversize or failed migration must leave the
+    prior store intact and report failure, never acknowledge a partial save.
+  - **Network setup:** VPN installation, reachability and access policy are
+    external prerequisites. This contract changes neither Tailscale settings
+    nor firewall rules and requires no fixed port or router forwarding.
   - Transport: HTTPS, a client certificate requested, TLS 1.2 or later. The
     identity is the SHA-256 of the client certificate's SPKI (DER) plus the
     socket address, never a header or a JSON field. The native client checks the
@@ -762,15 +829,18 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
     displays it. A QR code that sends the phone to another server lets that
     server choose the `candidateId`: only comparing the groups covers it.
 - **The Android shell (`mobile-shell/`, N5)** carries TWO features that must
-  not be merged: *companion* (this LAN mirror, now a LIST of paired Decks with
-  a selector — nothing changes here, each Deck keeps its own server) and
+  not be merged: *companion* (the mirror of a Deck over Wi-Fi or a VPN, a LIST
+  of paired Decks with a selector, each Deck keeping its own server) and
   *approvals* (ntfy, reachable anywhere, tied to an operator identity, and it
   must work with no Deck reachable at all). Separate storage, separate
-  lifecycles, separate threat models. Its decision logic is pure TypeScript
-  under `bun test`; the Kotlin in `android-src/` is uncompiled here (no SDK)
-  and therefore decides nothing. Resuming a host needs no change on this side:
-  `connectRemoteApi` already boots from a stored credential, so the shell
-  seeds `COMPANION_CRED_STORAGE_KEY` before navigating.
+  lifecycles, separate threat models. The shell's logic is pure TypeScript
+  under `bun test`; it keeps the public descriptor of each Deck and hands the
+  native side a `deckId` and an `armEpoch`. The companion Kotlin in
+  `android-src/` decides the rest (enrolment, the admission store, endpoint
+  order, pins, the client key) and has its own JVM tests. Resuming a host needs
+  no change on this side: `connectRemoteApi` boots from a stored credential,
+  which the native viewer seeds into the pinned page under
+  `COMPANION_CRED_STORAGE_KEY`; the shell never holds it.
 - **Guard rules (TTSR, `docs/DESIGN-TTSR-RULES.md`)**: a `PreToolUse`/
   `PostToolUse` hook (`desktop/hooks/ttsr-hook.ts`) matches a tool call's
   input against a regex and denies it or injects the rule's message, paid in

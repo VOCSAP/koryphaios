@@ -11,12 +11,17 @@ import java.nio.file.StandardCopyOption
 /** A Deck as it was when it admitted this phone, and the credential it granted. */
 class Admission(val deck: CompanionDeck, val credential: String)
 
+private const val VERSION = 2
+
 /**
  * Each admission, by deckId, bound to the armEpoch it was granted under, with
- * the origin and pin to reach that Deck. A file under noBackupFilesDir rather
- * than SharedPreferences: the Capacitor Preferences plugin opens any
+ * the endpoints to reach that Deck. A file under noBackupFilesDir rather than
+ * SharedPreferences: the Capacitor Preferences plugin opens any
  * SharedPreferences file whose name the page passes to `configure({group})`, and
  * no installed plugin reaches this file.
+ *
+ * An entry without a version holds one `origin` and one `serverCertFingerprint`:
+ * it reads as a single endpoint and takes the current form at the next write.
  */
 class CompanionAdmissionStore internal constructor(
     private val file: File,
@@ -27,28 +32,31 @@ class CompanionAdmissionStore internal constructor(
     companion object {
         /** The one bound on the Deck list: a Deck restart mints a new deckId, so old entries pile up. */
         private const val MAX_ENTRIES = 12
-        /** [MAX_ENTRIES] entries with every field at its longest stay well under this. */
-        private const val MAX_FILE_BYTES = 16 * 1024
+
+        // Each field at its longest; the two slashes of an origin cost one more
+        // byte each because Android's JSONStringer escapes them.
+        private val MAX_ENDPOINT_BYTES =
+            """{"origin":"","serverCertFingerprint":""},""".length + MAX_ORIGIN_LENGTH + 2 + FINGERPRINT_LENGTH
+        private val MAX_ENTRY_BYTES =
+            """"":{"version":2,"armEpoch":"","endpoints":[],"credential":"","lastUsedEpochMs":},""".length +
+                2 * ID_MAX_LENGTH + TOKEN_MAX_LENGTH + Long.MIN_VALUE.toString().length +
+                CompanionDeck.MAX_ENDPOINTS * MAX_ENDPOINT_BYTES
+        internal val MAX_FILE_BYTES = 2 + MAX_ENTRIES * MAX_ENTRY_BYTES
         private val LOCK = Any()
 
         fun of(context: Context): CompanionAdmissionStore =
             CompanionAdmissionStore(File(context.applicationContext.noBackupFilesDir, "companion-admissions.json"))
     }
 
-    /** Returns the deckId of the least recently used admission when one had to make room. */
+    /**
+     * Returns the deckId of the least recently used admission when one had to
+     * make room. Throws, writing nothing, when the store on disk cannot be read.
+     */
     fun save(deck: CompanionDeck, credential: String): String? {
         require(TOKEN_PATTERN.matches(credential))
         return synchronized(LOCK) {
-            val all = read()
-            all.put(
-                deck.deckId,
-                JSONObject()
-                    .put("armEpoch", deck.armEpoch)
-                    .put("origin", deck.origin)
-                    .put("serverCertFingerprint", deck.serverCertFingerprint)
-                    .put("credential", credential)
-                    .put("lastUsedEpochMs", nowMs())
-            )
+            val all = stored() ?: throw IOException("companion admission store refused, nothing saved")
+            all.put(deck.deckId, entryOf(deck, credential, nowMs()))
             var evicted: String? = null
             while (all.length() > MAX_ENTRIES) {
                 // Never the one just granted, whatever the wall clock says.
@@ -74,12 +82,36 @@ class CompanionAdmissionStore internal constructor(
     /** The admission of this deckId under this armEpoch, or null. */
     fun get(deckId: String, armEpoch: String): Admission? = synchronized(LOCK) {
         val entry = read().optJSONObject(deckId) ?: return null
-        if (entry.opt("armEpoch") != armEpoch) return null
-        val origin = entry.optString("origin")
-        val deck = CompanionDeck.of(deckId, armEpoch, origin, entry.optString("serverCertFingerprint")) ?: return null
-        val credential = entry.opt("credential") as? String
-        if (credential == null || !TOKEN_PATTERN.matches(credential)) null else Admission(deck, credential)
+        admissionOf(deckId, entry)?.takeIf { it.deck.armEpoch == armEpoch }
     }
+
+    /** Null for an entry of another version, or with anything invalid: no endpoint is dropped to save the rest. */
+    private fun admissionOf(deckId: String, entry: JSONObject): Admission? {
+        val armEpoch = entry.opt("armEpoch") as? String ?: return null
+        val deck = when {
+            entry.has("version") ->
+                if (entry.opt("version") != VERSION || entry.epochMs("lastUsedEpochMs") == null ||
+                    !entry.hasExactKeys("version", "armEpoch", "endpoints", "credential", "lastUsedEpochMs")
+                ) null
+                else CompanionDeck.of(deckId, armEpoch, entry.optJSONArray("endpoints"))
+            entry.has("endpoints") -> null
+            else -> CompanionDeck.of(
+                deckId,
+                armEpoch,
+                listOf(CompanionEndpoint(entry.optString("origin"), entry.optString("serverCertFingerprint")))
+            )
+        } ?: return null
+        val credential = entry.opt("credential") as? String
+        return if (credential == null || !TOKEN_PATTERN.matches(credential)) null else Admission(deck, credential)
+    }
+
+    private fun entryOf(deck: CompanionDeck, credential: String, lastUsedEpochMs: Long): JSONObject =
+        JSONObject()
+            .put("version", VERSION)
+            .put("armEpoch", deck.armEpoch)
+            .put("endpoints", deck.endpointsJson())
+            .put("credential", credential)
+            .put("lastUsedEpochMs", lastUsedEpochMs)
 
     /** Throws when the admissions stay on disk: a caller must not report them erased. */
     fun clear() {
@@ -120,9 +152,19 @@ class CompanionAdmissionStore internal constructor(
     /** Holds every credential of an interrupted write until something deletes it. */
     private fun pending() = File(file.parentFile, "${file.name}.tmp")
 
+    /** Throws, leaving the file as it was, when the result could not be read back. */
     private fun write(all: JSONObject) {
+        for (deckId in all.keys().asSequence().toList()) {
+            val entry = all.optJSONObject(deckId) ?: continue
+            if (entry.has("version")) continue
+            val legacy = admissionOf(deckId, entry) ?: continue
+            // A current entry needs a positive date; an undated one stays the oldest.
+            all.put(deckId, entryOf(legacy.deck, legacy.credential, maxOf(1L, entry.optLong("lastUsedEpochMs"))))
+        }
+        val bytes = all.toString().toByteArray(Charsets.UTF_8)
+        if (bytes.size > MAX_FILE_BYTES) throw IOException("companion admission store would exceed $MAX_FILE_BYTES bytes")
         val tmp = pending()
-        tmp.writeText(all.toString(), Charsets.UTF_8)
+        tmp.writeBytes(bytes)
         Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
 }

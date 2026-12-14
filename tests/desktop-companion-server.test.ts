@@ -1,9 +1,10 @@
-// CompanionServer.start(): the address it binds comes from detectLan.
+// CompanionServer.start(): it binds the selected (interface, address) pairs and nothing else.
 
-import { test, expect, mock, beforeAll, afterAll, beforeEach } from 'bun:test'
+import { test, expect, mock, spyOn, beforeAll, afterAll, beforeEach } from 'bun:test'
 import { createHash, X509Certificate } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { request as httpsRequest } from 'node:https'
+import { createServer as httpsCreateServer, request as httpsRequest, type Server as HttpsServer } from 'node:https'
+import { connect as netConnect, createServer as netServer, type AddressInfo } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
 import { tmpdir, type NetworkInterfaceInfo } from 'node:os'
 import { join } from 'node:path'
@@ -66,14 +67,15 @@ const serverWith = (lan: LanDeps, label?: { project: string; host: string }) =>
   })
 
 const loopbackOnly: LanDeps['interfaces'] = () => ({ 'test-iface': [nic('127.0.0.1')] })
+const ONLY = { lan: { iface: 'test-iface', address: '127.0.0.1' } }
 
-test('start() binds the address detectLan retains and names its interface, and stop() clears both', async () => {
+test('start() binds the selected pair and names its interface, and stop() clears both', async () => {
   const server = serverWith({
     probe: async () => '127.0.0.1',
     interfaces: () => ({ decoy: [nic('10.255.255.1')], 'test-iface': [nic('127.0.0.1')] })
   })
   try {
-    const info = await reachedWithin(server.start(), 'start()')
+    const info = await reachedWithin(server.start(ONLY), 'start()')
     expect(info.url?.startsWith('https://127.0.0.1:')).toBe(true)
     expect(info.lanInterface).toBe('test-iface')
     expect(server.info.lanInterface).toBe('test-iface')
@@ -84,19 +86,14 @@ test('start() binds the address detectLan retains and names its interface, and s
   expect(server.info.lanInterface).toBeNull()
 })
 
-test('a failing probe still starts on the fallback address and traces the failure with its own literal message', async () => {
+test('a failing probe still marks the fallback as the default and traces the failure with its own literal message', async () => {
   const server = serverWith({
     probe: async () => {
       throw Object.assign(new Error('connect ENETUNREACH'), { code: 'ENETUNREACH' })
     },
     interfaces: loopbackOnly
   })
-  try {
-    const info = await reachedWithin(server.start(), 'start()')
-    expect(info.lanInterface).toBe('test-iface')
-  } finally {
-    await reachedWithin(server.stop(true), 'stop()')
-  }
+  expect(await reachedWithin(server.interfaces(), 'interfaces()')).toEqual([{ ...ONLY.lan, isDefault: true }])
   expect(events.length).toBe(1)
   expect(events[0]?.scope).toBe('companion')
   expect(events[0]?.text).toContain('probe failed')
@@ -104,22 +101,11 @@ test('a failing probe still starts on the fallback address and traces the failur
 
 test('an unusable probe address is traced with its own literal message that does not quote the address', async () => {
   const server = serverWith({ probe: async () => '10.9.9.9', interfaces: loopbackOnly })
-  try {
-    await reachedWithin(server.start(), 'start()')
-  } finally {
-    await reachedWithin(server.stop(true), 'stop()')
-  }
+  await reachedWithin(server.interfaces(), 'interfaces()')
   expect(events.length).toBe(1)
   expect(events[0]?.scope).toBe('companion')
   expect(events[0]?.text).toContain('not a usable LAN address')
   expect(events[0]?.text).not.toContain('10.9.9.9')
-})
-
-test('start() refuses to start when no interface qualifies and leaves no interface name behind', async () => {
-  const server = serverWith({ probe: async () => '127.0.0.1', interfaces: () => ({}) })
-  await expect(reachedWithin(server.start(), 'start()')).rejects.toThrow('no private LAN interface detected')
-  expect(server.info.running).toBe(false)
-  expect(server.info.lanInterface).toBeNull()
 })
 
 // ----- the device-key listener: who is served, and what a revoked session still gets -----
@@ -152,7 +138,7 @@ async function withServer<T>(fn: (s: Started) => Promise<T>, extra: { httpTimeou
     mintCredential: () => `credential-${++minted}-0123456789`,
     ...extra
   })
-  const info = await reachedWithin(server.start(), 'start()')
+  const info = await reachedWithin(server.start(ONLY), 'start()')
   try {
     return await fn({ server, info, wsUrl: `${info.url!.replace('https', 'wss')}/ws` })
   } finally {
@@ -389,7 +375,7 @@ test('the QR carries the Deck names cleaned, and a name that cannot be written i
   const labelOf = async (label?: { project: string; host: string }) => {
     const server = serverWith({ probe: async () => '127.0.0.1', interfaces: loopbackOnly }, label)
     try {
-      const info = await reachedWithin(server.start(), 'start()')
+      const info = await reachedWithin(server.start(ONLY), 'start()')
       const parsed = parseCompanionQrV2Json(info.qr!)
       if (!parsed.ok) throw new Error(`QR refused: ${parsed.reason}`)
       return parsed.qr.label
@@ -418,7 +404,7 @@ test('the QR names this Deck, this arming, this address and this certificate unt
   })
   const server = serverWith({ probe: async () => '127.0.0.1', interfaces: loopbackOnly })
   const qrOfNextStart = async () => {
-    const info = await reachedWithin(server.start(), 'start()')
+    const info = await reachedWithin(server.start(ONLY), 'start()')
     const parsed = parseCompanionQrV2Json(info.qr!)
     if (!parsed.ok) throw new Error(`QR refused: ${parsed.reason}`)
     return parsed.qr
@@ -438,7 +424,7 @@ test('the QR names this Deck, this arming, this address and this certificate unt
 test('a stopped server publishes no QR', async () => {
   const server = serverWith({ probe: async () => '127.0.0.1', interfaces: loopbackOnly })
   expect(server.info.qr).toBeNull()
-  await reachedWithin(server.start(), 'start()')
+  await reachedWithin(server.start(ONLY), 'start()')
   expect(server.info.qr).not.toBeNull()
   await reachedWithin(server.stop(true), 'stop()')
   expect(server.info.qr).toBeNull()
@@ -474,6 +460,357 @@ test('over the real listener, a browser reads the explainer, an admitted key the
     expect(status.headers['cache-control']).toBe('no-store')
     const bundle = await httpsCall(s.info.url!, 'GET', '/')
     expect(bundle.body).toBe('<!doctype html>')
+  })
+})
+
+// ----- two listeners, one Deck -----
+
+const LAN_IP = '127.0.0.1'
+const VPN_IP = '127.0.0.2'
+// macOS answers only 127.0.0.1 on loopback unless an alias is added.
+const secondLoopback = await new Promise<boolean>((resolve) => {
+  const probe = netServer()
+  probe.once('error', () => resolve(false))
+  probe.listen(0, VPN_IP, () => probe.close(() => resolve(true)))
+})
+
+type Nets = NonNullable<LanDeps['interfaces']> extends () => infer R ? R : never
+const bothNics = (): Nets => ({ Ethernet: [nic(LAN_IP)], WireGuard: [nic(VPN_IP)] })
+const BOTH = { lan: { iface: 'Ethernet', address: LAN_IP }, vpn: { iface: 'WireGuard', address: VPN_IP } }
+
+interface Rig {
+  server: InstanceType<typeof CompanionServer>
+  nets: Nets
+  /** Every listener ever created, listening or not, in creation order. */
+  listeners: HttpsServer[]
+  /** The port of each successful bind, in order. */
+  ports: number[]
+  /** Stands for the interface timer; returns once the lifecycle queue has drained. */
+  check: () => Promise<void>
+  unwatched: number
+}
+
+function rig(nets: Nets = bothNics()): Rig {
+  let check: () => void = () => {
+    throw new Error('the interfaces are not watched')
+  }
+  const r = { nets, listeners: [] as HttpsServer[], ports: [] as number[], unwatched: 0 } as Rig
+  r.server = new CompanionServer({
+    staticDir: join(root, 'static'),
+    stateDir: join(root, 'state'),
+    journal: (m) => journal.push(m),
+    onStatus: () => undefined,
+    lan: { probe: async () => LAN_IP, interfaces: () => r.nets },
+    identityOf: () => who,
+    mintCredential: () => `credential-${++minted}-0123456789`,
+    watchInterfaces: (tick) => {
+      check = tick
+      return () => {
+        r.unwatched += 1
+      }
+    },
+    createServer: ((...args: Parameters<typeof httpsCreateServer>) => {
+      const created = httpsCreateServer(...args)
+      r.listeners.push(created as HttpsServer)
+      created.on('listening', () => r.ports.push((created.address() as AddressInfo).port))
+      return created
+    }) as typeof httpsCreateServer
+  })
+  r.check = async () => {
+    check()
+    await reachedWithin(r.server.settled(), 'interface check')
+  }
+  return r
+}
+
+async function withRig(fn: (r: Rig) => Promise<void>, nets?: Nets): Promise<void> {
+  journal = []
+  const r = rig(nets)
+  try {
+    await fn(r)
+  } finally {
+    who = null
+    await reachedWithin(r.server.stop(true), 'stop()')
+  }
+}
+
+const startBoth = (r: Rig) => reachedWithin(r.server.start(BOTH), 'start()')
+const wsOf = (url: string) => `${url.replace('https', 'wss')}/ws`
+const listening = (r: Rig) => r.listeners.filter((s) => s.listening)
+const boundAddress = (s: HttpsServer) => s.address() as AddressInfo
+
+function refusedOrAccepted(url: string): Promise<string> {
+  const { hostname, port } = new URL(url)
+  return reachedWithin(
+    new Promise<string>((resolve) => {
+      const socket = netConnect(Number(port), hostname, () => {
+        socket.destroy()
+        resolve('accepted')
+      })
+      socket.on('error', (e: NodeJS.ErrnoException) => resolve(e.code ?? 'error'))
+    }),
+    `connect ${url}`,
+    3000
+  )
+}
+
+function servedCertificate(url: string): Promise<{ sha256: string; names: string }> {
+  const { hostname, port } = new URL(url)
+  return reachedWithin(
+    new Promise((resolve, reject) => {
+      const socket = tlsConnect({ host: hostname, port: Number(port), rejectUnauthorized: false }, () => {
+        const peer = socket.getPeerCertificate()
+        socket.destroy()
+        resolve({ sha256: peer.fingerprint256.replace(/:/g, '').toLowerCase(), names: peer.subjectaltname ?? '' })
+      })
+      socket.on('error', reject)
+    }),
+    `certificate of ${url}`,
+    3000
+  )
+}
+
+test.skipIf(!secondLoopback)('a key enrolled on the LAN listener resumes on the VPN one, and revoking cuts both (needs a second loopback address)', async () => {
+  await withRig(async (r) => {
+    const info = await startBoth(r)
+    const [lan, vpn] = info.endpoints
+    expect(info.endpoints.map((e) => [e.role, e.iface, e.state, new URL(e.url).hostname])).toEqual([
+      ['lan', 'Ethernet', 'listening', LAN_IP],
+      ['vpn', 'WireGuard', 'listening', VPN_IP]
+    ])
+    expect([info.url, info.lanInterface]).toEqual([lan!.url, 'Ethernet'])
+    const qr = parseCompanionQrV2Json(info.qr!)
+    if (!qr.ok) throw new Error(`QR refused: ${qr.reason}`)
+    expect(qr.qr.endpoints).toEqual([
+      { origin: lan!.url, serverCertFingerprint: info.certFingerprint },
+      { origin: vpn!.url, serverCertFingerprint: info.certFingerprint }
+    ])
+
+    const credential = admitKey(r.server, info.pairingToken!, KEY_A)
+    const onLan = await resumedSession({ wsUrl: wsOf(lan!.url) } as Started, KEY_A, credential)
+    const onVpn = await resumedSession({ wsUrl: wsOf(vpn!.url) } as Started, KEY_A, credential)
+    expect(r.server.info.clients).toBe(2)
+
+    expect(r.server.revokeDevice(r.server.listDevices()[0]!.id)).toBe(true)
+    expect(await reachedWithin(onLan.closed, 'LAN close', 1500)).toBe(4403)
+    expect(await reachedWithin(onVpn.closed, 'VPN close', 1500)).toBe(4403)
+    for (const endpoint of [lan!, vpn!]) {
+      await expect(connect(wsOf(endpoint.url), KEY_A), endpoint.role).rejects.toThrow('closed before open')
+    }
+  })
+})
+
+test.skipIf(!secondLoopback)('both listeners serve the certificate the QR pins, naming both addresses (needs a second loopback address)', async () => {
+  await withRig(async (r) => {
+    const info = await startBoth(r)
+    for (const endpoint of info.endpoints) {
+      const served = await servedCertificate(endpoint.url)
+      expect(served.sha256, endpoint.role).toBe(info.certFingerprint)
+      expect(served.names).toContain(`IP Address:${LAN_IP}`)
+      expect(served.names).toContain(`IP Address:${VPN_IP}`)
+    }
+  })
+})
+
+test('a second listener that cannot bind closes the first, arms nothing and publishes no QR', async () => {
+  await withRig(
+    async (r) => {
+      const armed = spyOn(r.server.auth, 'arm')
+      const start = r.server.start({ lan: BOTH.lan, vpn: { iface: 'WireGuard', address: '10.255.255.1' } })
+      await expect(reachedWithin(start, 'start()')).rejects.toThrow('companion-bind-failed')
+      expect(r.ports, 'the first listener did bind before the second failed').toHaveLength(1)
+      expect(listening(r)).toEqual([])
+      expect(await refusedOrAccepted(`https://${LAN_IP}:${r.ports[0]}`)).toBe('ECONNREFUSED')
+      expect(armed).not.toHaveBeenCalled()
+      expect([r.server.info.running, r.server.info.qr, r.server.info.endpoints]).toEqual([false, null, []])
+      expect(events.map((e) => e.text).join('\n')).toContain('could not bind')
+    },
+    { Ethernet: [nic(LAN_IP)], WireGuard: [nic('10.255.255.1')] }
+  )
+})
+
+test('a missing, malformed or unenumerated selection is refused and nothing is bound in its place', async () => {
+  await withRig(
+    async (r) => {
+      const table: Array<[unknown, string]> = [
+        [undefined, 'companion-selection-invalid'],
+        [null, 'companion-selection-invalid'],
+        [{ lan: { iface: 'Ethernet', address: '10.9.9.9' } }, 'companion-interface-unavailable'],
+        [{ lan: { iface: 'WireGuard', address: LAN_IP } }, 'companion-interface-unavailable'],
+        [{ lan: { iface: 'Ethernet', address: '0.0.0.0' } }, 'companion-interface-unavailable'],
+        [{ lan: { iface: 'Public', address: '8.8.8.8' } }, 'companion-interface-unavailable'],
+        [{ lan: BOTH.lan, vpn: { iface: 'WireGuard', address: '10.9.9.9' } }, 'companion-interface-unavailable'],
+        [{ lan: BOTH.lan, vpn: BOTH.lan }, 'companion-selection-invalid'],
+        [{ vpn: BOTH.vpn }, 'companion-selection-invalid'],
+        [{ lan: LAN_IP }, 'companion-selection-invalid'],
+        ['Ethernet', 'companion-selection-invalid']
+      ]
+      for (const [selection, code] of table) {
+        await expect(reachedWithin(r.server.start(selection), 'start()'), JSON.stringify(selection)).rejects.toThrow(code)
+      }
+      expect(r.listeners).toEqual([])
+      expect(r.server.info.running).toBe(false)
+    },
+    { ...bothNics(), Public: [nic('8.8.8.8')] }
+  )
+})
+
+test.skipIf(!secondLoopback)('only the selected pairs are bound, however many private cards there are (needs a second loopback address)', async () => {
+  await withRig(
+    async (r) => {
+      await startBoth(r)
+      expect(listening(r).map((s) => boundAddress(s).address)).toEqual([LAN_IP, VPN_IP])
+      await reachedWithin(r.server.start({ lan: BOTH.lan }), 'start() on the LAN only')
+      expect(listening(r).map((s) => boundAddress(s).address)).toEqual([LAN_IP])
+      expect(r.server.info.endpoints.map((e) => e.role)).toEqual(['lan'])
+    },
+    { ...bothNics(), 'vEthernet (WSL)': [nic('172.31.64.1')] }
+  )
+})
+
+test.skipIf(!secondLoopback)('losing the VPN closes its listener and sockets only, and the same address returns on the same port (needs a second loopback address)', async () => {
+  await withRig(async (r) => {
+    const info = await startBoth(r)
+    const [lan, vpn] = info.endpoints
+    const epoch = r.server.auth.currentEpoch
+    r.nets = { Ethernet: [nic(LAN_IP)] }
+    await r.check()
+    expect(r.server.info.qr, 'the descriptor is frozen for the arming').toBe(info.qr)
+    r.nets = bothNics()
+    await r.check()
+
+    const credential = admitKey(r.server, info.pairingToken!, KEY_A)
+    const onLan = await resumedSession({ wsUrl: wsOf(lan!.url) } as Started, KEY_A, credential)
+    const onVpn = await resumedSession({ wsUrl: wsOf(vpn!.url) } as Started, KEY_A, credential)
+    r.nets = { Ethernet: [nic(LAN_IP)] }
+    await r.check()
+    await reachedWithin(onVpn.closed, 'VPN close', 1500)
+    expect(await refusedOrAccepted(vpn!.url)).toBe('ECONNREFUSED')
+    expect(onLan.ws.readyState).toBe(WebSocket.OPEN)
+    expect(r.server.info.endpoints.map((e) => [e.url, e.state])).toEqual([
+      [lan!.url, 'listening'],
+      [vpn!.url, 'interface-lost']
+    ])
+    expect([r.server.info.running, r.server.auth.currentEpoch, r.server.listDevices().length]).toEqual([true, epoch, 1])
+
+    r.nets = bothNics()
+    await r.check()
+    expect(r.server.info.endpoints.map((e) => [e.url, e.state])).toEqual([
+      [lan!.url, 'listening'],
+      [vpn!.url, 'listening']
+    ])
+    await resumedSession({ wsUrl: wsOf(vpn!.url) } as Started, KEY_A, credential)
+  })
+})
+
+test.skipIf(!secondLoopback)('a new VPN address adds nothing: the endpoint stays lost until another start (needs a second loopback address)', async () => {
+  await withRig(async (r) => {
+    const info = await startBoth(r)
+    r.nets = { Ethernet: [nic(LAN_IP)], WireGuard: [nic('127.0.0.3')] }
+    await r.check()
+    expect(r.listeners).toHaveLength(2)
+    expect(r.server.info.endpoints.map((e) => [e.url, e.state])).toEqual([
+      [info.endpoints[0]!.url, 'listening'],
+      [info.endpoints[1]!.url, 'interface-lost']
+    ])
+    expect(r.server.info.qr).toBe(info.qr)
+  })
+})
+
+test.skipIf(!secondLoopback)('the VPN address moving to another card loses the endpoint and is not rebound (needs a second loopback address)', async () => {
+  await withRig(async (r) => {
+    const info = await startBoth(r)
+    r.nets = { Ethernet: [nic(LAN_IP)], Decoy: [nic(VPN_IP)] }
+    await r.check()
+    await r.check()
+    expect(r.server.info.endpoints.map((e) => [e.iface, e.state])).toEqual([
+      ['Ethernet', 'listening'],
+      ['WireGuard', 'interface-lost']
+    ])
+    expect(await refusedOrAccepted(info.endpoints[1]!.url)).toBe('ECONNREFUSED')
+    expect(r.listeners, 'no listener was created after the start').toHaveLength(2)
+  })
+})
+
+const ambiguousVpn = (): Nets => ({ ...bothNics(), Decoy: [nic(VPN_IP)] })
+
+test.skipIf(!secondLoopback)('an address a second card starts carrying loses the endpoint and closes its listener (needs a second loopback address)', async () => {
+  await withRig(async (r) => {
+    const info = await startBoth(r)
+    r.nets = ambiguousVpn()
+    await r.check()
+    await r.check()
+    expect(r.server.info.endpoints.map((e) => [e.iface, e.state])).toEqual([
+      ['Ethernet', 'listening'],
+      ['WireGuard', 'interface-lost']
+    ])
+    expect(await refusedOrAccepted(info.endpoints[1]!.url)).toBe('ECONNREFUSED')
+    expect(r.listeners, 'no listener was created after the start').toHaveLength(2)
+  })
+})
+
+test.skipIf(!secondLoopback)('once the chosen card alone carries the address again, the endpoint is rebound on the same port (needs a second loopback address)', async () => {
+  await withRig(async (r) => {
+    const vpn = (await startBoth(r)).endpoints[1]!
+    r.nets = ambiguousVpn()
+    await r.check()
+    expect(r.server.info.endpoints[1]).toEqual({ ...vpn, state: 'interface-lost' })
+    r.nets = bothNics()
+    await r.check()
+    expect(r.server.info.endpoints[1]).toEqual(vpn)
+    expect(listening(r)).toHaveLength(2)
+  })
+})
+
+test.skipIf(!secondLoopback)('a saved port taken meanwhile leaves the endpoint unavailable, on no other port (needs a second loopback address)', async () => {
+  await withRig(async (r) => {
+    const vpn = (await startBoth(r)).endpoints[1]!
+    r.nets = { Ethernet: [nic(LAN_IP)] }
+    await r.check()
+    const squatter = netServer()
+    await new Promise<void>((resolve) => squatter.listen(Number(new URL(vpn.url).port), VPN_IP, resolve))
+    try {
+      r.nets = bothNics()
+      await r.check()
+      await r.check()
+      expect(r.server.info.endpoints[1]).toEqual({ ...vpn, state: 'port-unavailable' })
+      expect(listening(r)).toHaveLength(1)
+      expect(events.filter((e) => e.text.includes('rebind')), 'traced once, not at every check').toHaveLength(1)
+    } finally {
+      await new Promise<void>((resolve) => squatter.close(() => resolve()))
+    }
+    await r.check()
+    expect(r.server.info.endpoints[1]).toEqual(vpn)
+  })
+})
+
+test.skipIf(!secondLoopback)('Stop cancels a rebind in flight and a check arriving afterwards (needs a second loopback address)', async () => {
+  await withRig(async (r) => {
+    await startBoth(r)
+    r.nets = { Ethernet: [nic(LAN_IP)] }
+    await r.check()
+    r.nets = bothNics()
+    const rebind = r.check()
+    await reachedWithin(r.server.stop(true), 'stop()')
+    await rebind
+    expect(listening(r)).toEqual([])
+    await r.check()
+    expect(listening(r)).toEqual([])
+    expect([r.server.info.running, r.unwatched]).toEqual([false, 1])
+  })
+})
+
+test.skipIf(!secondLoopback)('with every endpoint lost the server still runs, and Stop disarms once (needs a second loopback address)', async () => {
+  await withRig(async (r) => {
+    await startBoth(r)
+    r.nets = {}
+    await r.check()
+    expect([r.server.info.running, ...r.server.info.endpoints.map((e) => e.state)]).toEqual([true, 'interface-lost', 'interface-lost'])
+    const disarmed = spyOn(r.server.auth, 'disarm')
+    await reachedWithin(r.server.stop(true), 'stop()')
+    await reachedWithin(r.server.stop(true), 'stop() again')
+    expect(disarmed).toHaveBeenCalledTimes(1)
+    expect(r.server.info.endpoints).toEqual([])
   })
 })
 

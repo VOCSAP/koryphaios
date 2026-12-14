@@ -5,8 +5,10 @@ import { EventEmitter } from 'node:events'
 import type { NetworkInterfaceInfo } from 'node:os'
 import {
   detectLan,
+  listCompanionInterfaces,
   pickLanChoice,
   probeDefaultRouteAddress,
+  resolveSelection,
   ROUTE_PROBE_TARGET,
   type ProbeSocket
 } from '../desktop/src/main/companion-lan'
@@ -134,6 +136,40 @@ test('a probe address that is not a usable LAN address is traced and falls back'
 test('detectLan resolves to null when there is no candidate, still without throwing', async () => {
   const lan = await detectLan({ probe: async () => null as unknown as string, interfaces: () => ({}), report: () => undefined })
   expect(lan).toBeNull()
+})
+
+test('a selectable interface is each non-internal private pair, the default one marked', async () => {
+  const listed = await listCompanionInterfaces({
+    probe: async () => '192.168.10.100',
+    interfaces: () => ({ ...workstation(), Public: [nic('8.8.8.8')] }),
+    report: () => undefined
+  })
+  expect(listed).toEqual([
+    { iface: WIFI, address: '192.168.10.100', isDefault: true },
+    { iface: HYPERV, address: '172.31.64.1', isDefault: false }
+  ].sort((a, b) => (a.iface < b.iface ? -1 : 1)))
+})
+
+test('a selection resolves to the chosen pairs only, LAN then VPN', () => {
+  const nets: Nets = { ...workstation(), WireGuard: [nic('100.64.0.7')] }
+  const lan = { iface: WIFI, address: '192.168.10.100' }
+  expect(resolveSelection(nets, { lan, vpn: { iface: 'WireGuard', address: '100.64.0.7' }, extra: { iface: HYPERV } })).toEqual({
+    ok: true,
+    endpoints: [
+      { role: 'lan', ...lan },
+      { role: 'vpn', iface: 'WireGuard', address: '100.64.0.7' }
+    ]
+  })
+  expect(resolveSelection(nets, { lan })).toEqual({ ok: true, endpoints: [{ role: 'lan', ...lan }] })
+})
+
+test('an address a second card also carries is refused in either position', () => {
+  const nets: Nets = { ...workstation(), WireGuard: [nic('100.64.0.7')], Decoy: [nic('100.64.0.7')] }
+  const lan = { iface: WIFI, address: '192.168.10.100' }
+  const shared = { iface: 'WireGuard', address: '100.64.0.7' }
+  const refused = { ok: false, error: 'companion-selection-invalid' } as const
+  expect(resolveSelection(nets, { lan: shared })).toEqual(refused)
+  expect(resolveSelection(nets, { lan, vpn: shared })).toEqual(refused)
 })
 
 class FakeSocket extends EventEmitter {

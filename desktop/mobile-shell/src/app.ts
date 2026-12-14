@@ -150,12 +150,10 @@ async function pairScanned(raw: string): Promise<void> {
     setNotice("This code does not match the Deck already saved. Forget that Deck, then scan again.");
     return;
   }
-  const endpoint = qr.endpoints[0]!;
   const admitted = await pairDeck({
     deckId: qr.deckId,
     armEpoch: qr.armEpoch,
-    origin: endpoint.origin,
-    serverCertFingerprint: endpoint.serverCertFingerprint,
+    endpoints: qr.endpoints,
     token: qr.token,
   });
   if (admitted.deckId !== qr.deckId || admitted.armEpoch !== qr.armEpoch) {

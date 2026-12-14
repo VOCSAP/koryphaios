@@ -1,5 +1,5 @@
 import type { CompanionCandidateRef, CompanionCandidateView, CompanionPairingAuth } from '../shared/companion-pairing'
-import type { CompanionDecisionResult } from '../shared/types'
+import type { CompanionDecisionResult, CompanionInfo, CompanionInterface } from '../shared/types'
 
 export const COMPANION_LOCAL_FAILURE_BOUND = 5
 
@@ -10,6 +10,9 @@ export interface CompanionIpcDeps {
   onChange: () => void
   journal: (msg: string) => void
   maxFailures?: number
+  /** The server validates the selection; this layer only decides who may ask. */
+  start: (selection: unknown) => Promise<CompanionInfo>
+  listInterfaces: () => Promise<CompanionInterface[]>
 }
 
 function copyRef(value: unknown): CompanionCandidateRef | null {
@@ -58,6 +61,14 @@ export function createCompanionIpc(deps: CompanionIpcDeps) {
   }
 
   return {
+    start(event: unknown, selection: unknown): Promise<CompanionInfo> {
+      requireLocal(event, 'companion:start')
+      return deps.start(selection)
+    },
+    interfaces(event: unknown): Promise<CompanionInterface[]> {
+      requireLocal(event, 'companion:interfaces')
+      return deps.listInterfaces()
+    },
     candidates(event: unknown): CompanionCandidateView[] {
       requireLocal(event, 'companion:candidates')
       return deps.auth.pendingCandidates()

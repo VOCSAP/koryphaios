@@ -14,8 +14,8 @@ parsing, the host registry, the inbox reducer and the wire format all live in
 The approvals side of the Kotlin here is deliberately thin for that reason: it
 moves bytes and manages Android lifecycles. The companion files are the
 exception. The device key and the credential never pass through the shell's
-JavaScript, and an admitted Deck's origin and pin are read from the native store,
-so those files decide, and their decisions have JVM tests under `test/`
+JavaScript, and an admitted Deck's endpoints and pins are read from the native
+store, so those files decide, and their decisions have JVM tests under `test/`
 (command in [`BUILDING.md`](../../../BUILDING.md) §5.4).
 
 The shell's own JavaScript can destroy the device key: `resetDeviceKey` asks for
@@ -51,15 +51,19 @@ here are copied into it and the manifest blocks merged.
 | `java/io/koryphaios/parastates/ApprovalService.kt` | the foreground service that keeps listening in Doze |
 | `java/io/koryphaios/parastates/CompanionIdentity.kt` | the device key every Deck enrols, its fingerprint, and the check that an existing key can serve TLS |
 | `java/io/koryphaios/parastates/CompanionEnrollment.kt` | `propose` and `status` over pinned mTLS, and the validation of every answer |
-| `java/io/koryphaios/parastates/CompanionPairingActivity.kt` | the pairing screen: the 16 numbered fingerprint groups, then polling until the Deck confirms |
-| `java/io/koryphaios/parastates/CompanionAdmissionStore.kt` | what each Deck granted (origin, pin, credential), bound to its `armEpoch`; keeps the 12 most recently used |
-| `java/io/koryphaios/parastates/CompanionWebView.kt` | the admitted-Deck viewer: certificate pin, client key, credential seeded into the pinned page alone |
+| `java/io/koryphaios/parastates/CompanionPairingActivity.kt` | the pairing screen: the number to type on the Deck and the 16 fingerprint groups, then polling until the Deck confirms |
+| `java/io/koryphaios/parastates/CompanionAdmissionStore.kt` | what each Deck granted (endpoints with their pins, credential), bound to its `armEpoch`; keeps the 12 most recently used |
+| `java/io/koryphaios/parastates/CompanionWebView.kt` | the admitted-Deck viewer: endpoints tried in order, certificate pin, client key, credential seeded into the pinned page alone |
 | `AndroidManifest-additions.xml` | permissions, the service type declaration and the non-exported activities |
 | `jvm-test.init.gradle` | adds `test/` to the generated project's unit tests |
 
 The server pin is enforced twice, once per TLS client: `CompanionEnrollment`
 pins its own `HttpsURLConnection` with a trust manager, and `CompanionWebView`
 pins in `onReceivedSslError`, the only trust hook a WebView offers.
+
+The admission file is versioned. An entry written by an earlier build, with one
+`origin` and one pin, reads as a single endpoint and is rewritten at the next
+write; the device key is untouched, so no Deck has to be paired again.
 
 ## The two traps these files exist to avoid
 

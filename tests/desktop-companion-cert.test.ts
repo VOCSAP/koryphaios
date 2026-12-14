@@ -28,7 +28,7 @@ function memFs(initial?: string): CertFs & { written: string[] } {
 
 const ADDR = '10.0.0.5'
 
-test('fresh stateDir (no file): generate() is called and its result persisted with the current version + address', async () => {
+test('fresh stateDir (no file): generate() is called and its result persisted with the current version + address set', async () => {
   const fs = memFs(undefined)
   let calls = 0
   const generate = () => {
@@ -36,13 +36,13 @@ test('fresh stateDir (no file): generate() is called and its result persisted wi
     return { key: 'k1', cert: 'c1' } satisfies CertMaterial
   }
   const errors: unknown[] = []
-  const result = await loadOrCreateCert('/x/companion-cert.json', generate, 7, ADDR, fs, (msg, err) => errors.push([msg, err]))
+  const result = await loadOrCreateCert('/x/companion-cert.json', generate, 7, [ADDR], fs, (msg, err) => errors.push([msg, err]))
 
   expect(calls).toBe(1)
   expect(result).toEqual({ key: 'k1', cert: 'c1' })
   expect(errors).toEqual([])
   expect(fs.written).toHaveLength(1)
-  expect(JSON.parse(fs.written[0]!)).toEqual({ key: 'k1', cert: 'c1', version: 7, addr: ADDR })
+  expect(JSON.parse(fs.written[0]!)).toEqual({ key: 'k1', cert: 'c1', version: 7, addrs: ADDR })
 })
 
 // This is the acceptance criterion's core: a legacy stateDir (a real machine
@@ -54,7 +54,7 @@ test('legacy on-disk cert with NO version field is treated as stale and regenera
     calls++
     return { key: 'new-key', cert: 'new-cert' } satisfies CertMaterial
   }
-  const result = await loadOrCreateCert('/x/companion-cert.json', generate, COMPANION_CERT_VERSION, ADDR, fs, () => {})
+  const result = await loadOrCreateCert('/x/companion-cert.json', generate, COMPANION_CERT_VERSION, [ADDR], fs, () => {})
 
   expect(calls).toBe(1)
   expect(result).toEqual({ key: 'new-key', cert: 'new-cert' })
@@ -64,13 +64,13 @@ test('legacy on-disk cert with NO version field is treated as stale and regenera
 })
 
 test('on-disk cert with an OLDER (but present) version number is also regenerated', async () => {
-  const fs = memFs(JSON.stringify({ key: 'v1-key', cert: 'v1-cert', version: 1, addr: ADDR }))
+  const fs = memFs(JSON.stringify({ key: 'v1-key', cert: 'v1-cert', version: 1, addrs: ADDR }))
   let calls = 0
   const generate = () => {
     calls++
     return { key: 'v2-key', cert: 'v2-cert' } satisfies CertMaterial
   }
-  const result = await loadOrCreateCert('/x/companion-cert.json', generate, 2, ADDR, fs, () => {})
+  const result = await loadOrCreateCert('/x/companion-cert.json', generate, 2, [ADDR], fs, () => {})
 
   expect(calls).toBe(1)
   expect(result).toEqual({ key: 'v2-key', cert: 'v2-cert' })
@@ -82,13 +82,13 @@ test('on-disk cert with an OLDER (but present) version number is also regenerate
 // browser warning goes permanent again for the same reason. Same model as
 // the version tests above.
 test('on-disk cert with a matching version but a DIFFERENT stored address is regenerated', async () => {
-  const fs = memFs(JSON.stringify({ key: 'old-addr-key', cert: 'old-addr-cert', version: 9, addr: '192.0.2.1' }))
+  const fs = memFs(JSON.stringify({ key: 'old-addr-key', cert: 'old-addr-cert', version: 9, addrs: '192.0.2.1' }))
   let calls = 0
   const generate = () => {
     calls++
     return { key: 'new-addr-key', cert: 'new-addr-cert' } satisfies CertMaterial
   }
-  const result = await loadOrCreateCert('/x/companion-cert.json', generate, 9, '192.0.2.99', fs, () => {})
+  const result = await loadOrCreateCert('/x/companion-cert.json', generate, 9, ['192.0.2.99'], fs, () => {})
 
   expect(calls).toBe(1)
   expect(result).toEqual({ key: 'new-addr-key', cert: 'new-addr-cert' })
@@ -96,7 +96,7 @@ test('on-disk cert with a matching version but a DIFFERENT stored address is reg
     key: 'new-addr-key',
     cert: 'new-addr-cert',
     version: 9,
-    addr: '192.0.2.99'
+    addrs: '192.0.2.99'
   })
 })
 
@@ -110,20 +110,20 @@ test('on-disk cert with a matching version but NO stored address at all is regen
     calls++
     return { key: 'fresh-key', cert: 'fresh-cert' } satisfies CertMaterial
   }
-  const result = await loadOrCreateCert('/x/companion-cert.json', generate, 3, ADDR, fs, () => {})
+  const result = await loadOrCreateCert('/x/companion-cert.json', generate, 3, [ADDR], fs, () => {})
 
   expect(calls).toBe(1)
   expect(result).toEqual({ key: 'fresh-key', cert: 'fresh-cert' })
 })
 
 test('on-disk cert matching the current version AND address is served from cache: generate() is never called', async () => {
-  const fs = memFs(JSON.stringify({ key: 'cached-key', cert: 'cached-cert', version: 5, addr: ADDR }))
+  const fs = memFs(JSON.stringify({ key: 'cached-key', cert: 'cached-cert', version: 5, addrs: ADDR }))
   let calls = 0
   const generate = () => {
     calls++
     return { key: 'should-not-be-used', cert: 'should-not-be-used' } satisfies CertMaterial
   }
-  const result = await loadOrCreateCert('/x/companion-cert.json', generate, 5, ADDR, fs, () => {})
+  const result = await loadOrCreateCert('/x/companion-cert.json', generate, 5, [ADDR], fs, () => {})
 
   expect(calls).toBe(0)
   expect(result).toEqual({ key: 'cached-key', cert: 'cached-cert' })
@@ -138,7 +138,7 @@ test('corrupted JSON on disk falls through to generate(), reported via onError, 
     return { key: 'k', cert: 'c' } satisfies CertMaterial
   }
   const errors: string[] = []
-  const result = await loadOrCreateCert('/x/companion-cert.json', generate, 1, ADDR, fs, (msg) => errors.push(msg))
+  const result = await loadOrCreateCert('/x/companion-cert.json', generate, 1, [ADDR], fs, (msg) => errors.push(msg))
 
   expect(calls).toBe(1)
   expect(result).toEqual({ key: 'k', cert: 'c' })
@@ -161,7 +161,7 @@ test('writeFileSync failure after a successful regenerate is non-fatal: material
     '/x/companion-cert.json',
     () => ({ key: 'k', cert: 'c' }),
     1,
-    ADDR,
+    [ADDR],
     fs,
     (msg) => errors.push(msg)
   )
@@ -180,7 +180,7 @@ test('generate() rejecting propagates the rejection, no corrupt material is retu
         throw err
       },
       1,
-      ADDR,
+      [ADDR],
       fs,
       () => {}
     )
@@ -194,15 +194,45 @@ test('generate() rejecting propagates the rejection, no corrupt material is retu
 // package (its own correctness is out of scope -- only OUR call-site
 // discipline is under test here).
 
+test('a certificate is reused for the same address set in any order, and regenerated when an address is added or gone', async () => {
+  const seeded = (addrs: string) => memFs(JSON.stringify({ key: 'k', cert: 'c', version: 9, addrs }))
+  let calls = 0
+  const generate = () => {
+    calls++
+    return { key: 'new-key', cert: 'new-cert' } satisfies CertMaterial
+  }
+  const load = (fs: ReturnType<typeof memFs>, addresses: string[]) =>
+    loadOrCreateCert('/x/companion-cert.json', generate, 9, addresses, fs, () => {})
+
+  expect(await load(seeded('10.0.0.5,100.64.0.7'), ['100.64.0.7', '10.0.0.5'])).toEqual({ key: 'k', cert: 'c' })
+  expect(calls).toBe(0)
+  for (const [stored, asked] of [
+    ['10.0.0.5', ['10.0.0.5', '100.64.0.7']],
+    ['10.0.0.5,100.64.0.7', ['10.0.0.5']],
+    ['10.0.0.5,100.64.0.7', ['10.0.0.5', '100.64.0.8']]
+  ] as const) {
+    const fs = seeded(stored)
+    expect(await load(fs, [...asked]), `${stored} -> ${asked}`).toEqual({ key: 'new-key', cert: 'new-cert' })
+    expect(JSON.parse(fs.written[0]!).addrs).toBe([...asked].sort().join(','))
+  }
+})
+
+test('buildCertRequest SAN carries one IP entry per address, each once', () => {
+  const { options } = buildCertRequest(['100.64.0.7', '10.0.0.5', '100.64.0.7'])
+  const san = options.extensions.find((e) => e.name === 'subjectAltName')
+  if (san?.name !== 'subjectAltName') throw new Error('unreachable')
+  expect(san.altNames.filter((a) => a.type === 7).map((a) => (a.type === 7 ? a.ip : ''))).toEqual(['10.0.0.5', '100.64.0.7'])
+})
+
 test('buildCertRequest always requests SHA-256, regardless of the LAN address', () => {
   for (const addr of ['192.168.1.50', '10.0.0.7', '172.16.9.9']) {
-    const { options } = buildCertRequest(addr)
+    const { options } = buildCertRequest([addr])
     expect(options.algorithm).toBe('sha256')
   }
 })
 
 test('buildCertRequest SAN always carries the given LAN IP as a type-7 (IP) altName', () => {
-  const { options } = buildCertRequest('10.20.30.40')
+  const { options } = buildCertRequest(['10.20.30.40'])
   const san = options.extensions.find((e) => e.name === 'subjectAltName')
   expect(san).toBeDefined()
   if (san?.name !== 'subjectAltName') throw new Error('unreachable')
@@ -217,7 +247,7 @@ test('buildCertRequest SAN always carries the given LAN IP as a type-7 (IP) altN
 // with no `critical` field silently becomes critical=false, diverging from
 // selfsigned's own per-extension defaults.
 test('buildCertRequest replicates the full default extension set INCLUDING each extension\'s critical flag, matching selfsigned\'s own defaults exactly (selfsigned override trap)', () => {
-  const { options } = buildCertRequest('192.0.2.1')
+  const { options } = buildCertRequest(['192.0.2.1'])
   const pairs = options.extensions
     .map((e) => [e.name, e.critical ?? false] as const)
     .sort(([a], [b]) => a.localeCompare(b))
@@ -230,7 +260,7 @@ test('buildCertRequest replicates the full default extension set INCLUDING each 
 })
 
 test('buildCertRequest SAN also keeps a DNS entry for the commonName (unchanged from prior behaviour)', () => {
-  const { attrs, options } = buildCertRequest('192.0.2.1')
+  const { attrs, options } = buildCertRequest(['192.0.2.1'])
   const cn = attrs.find((a) => a.name === 'commonName')?.value
   expect(cn).toBeDefined()
   const san = options.extensions.find((e) => e.name === 'subjectAltName')
@@ -251,14 +281,14 @@ test('buildCertRequest SAN also keeps a DNS entry for the commonName (unchanged 
 function callSiteWired(companionServerSrc: string): boolean {
   const callStart = companionServerSrc.indexOf('await loadOrCreateCert(')
   if (callStart === -1) return false
-  const callEnd = companionServerSrc.indexOf('this.fingerprint = certFingerprint(cert)', callStart)
+  const callEnd = companionServerSrc.indexOf('const fingerprint = certFingerprint(cert)', callStart)
   if (callEnd === -1) return false
   const call = companionServerSrc.slice(callStart, callEnd)
   return (
     call.includes("'companion-cert.json'") &&
     call.includes('generateCert(attrs, options)') &&
     call.includes('COMPANION_CERT_VERSION,') &&
-    call.includes('lanAddr,') &&
+    call.includes('addresses,') &&
     call.includes('{ existsSync, readFileSync, writeFileSync }')
   )
 }
@@ -266,7 +296,7 @@ function callSiteWired(companionServerSrc: string): boolean {
 test('companion-server.ts source still wires buildCertRequest + loadOrCreateCert + COMPANION_CERT_VERSION at the actual call site (weak guard, see comment)', () => {
   const src = readFileSync(join(import.meta.dir, '..', 'desktop', 'src', 'main', 'companion-server.ts'), 'utf8')
   expect(src).toContain("import { buildCertRequest, COMPANION_CERT_VERSION, loadOrCreateCert } from './companion-cert'")
-  expect(src).toContain('const { attrs, options } = buildCertRequest(lanAddr)')
+  expect(src).toContain('const { attrs, options } = buildCertRequest(addresses)')
   expect(callSiteWired(src)).toBe(true)
 })
 
@@ -275,7 +305,7 @@ test('companion-server.ts source still wires buildCertRequest + loadOrCreateCert
 // a literal (disables version invalidation forever), the SHA-256/SAN
 // options dropped (restores both original defects), existsSync stubbed to
 // always report "no file" (breaks the persisted-cert / Android pinning
-// reuse), lanAddr swapped for a literal string (disables address
+// reuse), the addresses swapped for a literal (disables address
 // invalidation, card 3776ae19's second review round), the persisted file
 // path swapped for an unrelated one (breaks on-disk caching, third review
 // round) -- replayed through the SAME callSiteWired() the real guard test
@@ -311,10 +341,8 @@ test('mutation proof: the call-site-scoped wiring guard reddens on the review-ro
   )
   expect(callSiteWired(m3)).toBe(false)
 
-  // First occurrence within the call slice is the argument itself (verified
-  // -- the only other 'lanAddr,' in this file is server.listen(0, lanAddr,
-  // ...), further down and untouched by a first-match .replace()).
-  const m4 = mutate('lanAddr,', "'0.0.0.0',")
+  // The first 'addresses,' of the call slice is the argument itself.
+  const m4 = mutate('addresses,', "['0.0.0.0'],")
   expect(callSiteWired(m4)).toBe(false)
 
   // M5 (third review round): the persisted file path swapped for an

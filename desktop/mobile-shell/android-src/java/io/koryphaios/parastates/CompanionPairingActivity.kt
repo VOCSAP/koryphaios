@@ -23,6 +23,8 @@ import android.widget.Button
 import android.widget.GridLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONException
 import java.io.IOException
 import java.security.GeneralSecurityException
 import kotlin.concurrent.thread
@@ -93,6 +95,19 @@ internal fun admit(closing: Boolean, step: PairingStep.Admitted, delivered: (Str
     delivered(evicted)
 }
 
+/** The Deck as the pairing screen receives it, every endpoint included. */
+internal fun pairingExtras(deck: CompanionDeck): Map<String, String> =
+    mapOf("deckId" to deck.deckId, "armEpoch" to deck.armEpoch, "endpoints" to deck.endpointsJson().toString())
+
+internal fun pairingDeck(extra: (String) -> String?): CompanionDeck? {
+    val endpoints = try {
+        JSONArray(extra("endpoints").orEmpty())
+    } catch (_: JSONException) {
+        return null
+    }
+    return CompanionDeck.of(extra("deckId").orEmpty(), extra("armEpoch").orEmpty(), endpoints)
+}
+
 /** What `pairDeck` resolves; `evictedDeckId` only when an admission was dropped. */
 internal fun pairingAnswer(deckId: String, armEpoch: String, evictedDeckId: String?): Map<String, String> =
     buildMap {
@@ -108,12 +123,10 @@ class CompanionPairingActivity : Activity() {
         const val EXTRA_EVICTED = "evictedDeckId"
 
         fun intent(ctx: Context, deck: CompanionDeck, token: String): Intent =
-            Intent(ctx, CompanionPairingActivity::class.java)
-                .putExtra("deckId", deck.deckId)
-                .putExtra("armEpoch", deck.armEpoch)
-                .putExtra("origin", deck.origin)
-                .putExtra("serverCertFingerprint", deck.serverCertFingerprint)
-                .putExtra("token", token)
+            Intent(ctx, CompanionPairingActivity::class.java).also { intent ->
+                pairingExtras(deck).forEach { (key, value) -> intent.putExtra(key, value) }
+                intent.putExtra("token", token)
+            }
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -133,12 +146,7 @@ class CompanionPairingActivity : Activity() {
             setRecentsScreenshotEnabled(false)
         }
 
-        val deck = CompanionDeck.of(
-            intent.getStringExtra("deckId").orEmpty(),
-            intent.getStringExtra("armEpoch").orEmpty(),
-            intent.getStringExtra("origin").orEmpty(),
-            intent.getStringExtra("serverCertFingerprint").orEmpty()
-        )
+        val deck = pairingDeck(intent::getStringExtra)
         if (deck == null) {
             fail(EnrollmentFailure.BAD_REQUEST.code)
             return

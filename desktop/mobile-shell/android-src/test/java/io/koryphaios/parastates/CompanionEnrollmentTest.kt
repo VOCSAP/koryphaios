@@ -1,6 +1,7 @@
 package io.koryphaios.parastates
 
 import android.security.keystore.KeyProperties
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -35,6 +36,9 @@ import kotlin.concurrent.thread
 private const val OWN_KEY = "a1"
 private val FINGERPRINT = OWN_KEY.repeat(32)
 private val CREDENTIAL = "k".repeat(32)
+
+private fun deckOf(deckId: String, origin: String, pin: String = "b".repeat(64)) =
+    CompanionDeck.of(deckId, "epoch1", listOf(CompanionEndpoint(origin, pin)))
 
 class CompanionEnrollmentTest {
 
@@ -83,7 +87,7 @@ class CompanionEnrollmentTest {
 
     @get:Rule val tmp = TemporaryFolder()
 
-    private val deck = CompanionDeck.of("deck1", "epoch1", "https://127.0.0.1:1", "b".repeat(64))!!
+    private val deck = deckOf("deck1", "https://127.0.0.1:1")!!
 
     /** Accepts one client-authenticated connection and reads its request before [reply] runs. */
     private class OneShotDeck(reply: (SSLSocket) -> Unit) : Closeable {
@@ -192,15 +196,28 @@ class CompanionEnrollmentTest {
         assertNull(outcome.commit())
         val stored = store.get("deck1", "epoch1")!!
         assertEquals(CREDENTIAL, stored.credential)
-        assertEquals(deck.origin, stored.deck.origin)
-        assertEquals(deck.serverCertFingerprint, stored.deck.serverCertFingerprint)
+        assertEquals(deck.endpoints, stored.deck.endpoints)
+    }
+
+    @Test fun aConfirmedAdmissionStoresEveryEndpointOfTheDeck() {
+        val both = CompanionDeck.of(
+            "deck1", "epoch1",
+            listOf(
+                CompanionEndpoint("https://127.0.0.1:1", "b".repeat(64)),
+                CompanionEndpoint("https://100.64.0.7:2", "b".repeat(64))
+            )
+        )!!
+        val store = admissions()
+        val outcome = statusExchange(ref(), both, FINGERPRINT, store) { _, _ -> Answer(200, admitted(CREDENTIAL)) }
+        (outcome as StatusOutcome.Admitted).commit()
+        assertEquals(both.endpoints, store.get("deck1", "epoch1")!!.deck.endpoints)
     }
 
     @Test fun anAdmissionNamesTheOneItEvicted() {
         var now = 0L
         val store = CompanionAdmissionStore(File(tmp.root, "full.json"), { ++now })
         (1..12).forEach {
-            store.save(CompanionDeck.of("old$it", "epoch1", deck.origin, deck.serverCertFingerprint)!!, CREDENTIAL)
+            store.save(CompanionDeck.of("old$it", "epoch1", deck.endpoints)!!, CREDENTIAL)
         }
         assertEquals("old1", (statusAnswered(store, admitted(CREDENTIAL)) as StatusOutcome.Admitted).commit())
     }
@@ -217,7 +234,7 @@ class CompanionEnrollmentTest {
     }
 
     @Test fun aDeckDescriptorThatIsNotAnHttpsOriginIsRefused() {
-        fun of(origin: String, pin: String = "b".repeat(64)) = CompanionDeck.of("deck1", "epoch1", origin, pin)
+        fun of(origin: String, pin: String = "b".repeat(64)) = deckOf("deck1", origin, pin)
         assertNotNull(of("https://127.0.0.1:1"))
         assertNull(of("http://127.0.0.1:1"))
         assertNull(of("https://127.0.0.1:1/path"))
@@ -228,8 +245,49 @@ class CompanionEnrollmentTest {
         assertNull(of("https://127.0.0.1:1", pin = "B".repeat(64)))
     }
 
+    @Test fun oneToFourEndpointsAreTakenAndOneBadOneRefusesThemAll() {
+        fun at(vararg origins: String) =
+            CompanionDeck.of("deck1", "epoch1", origins.map { CompanionEndpoint(it, "b".repeat(64)) })
+        assertNull(at())
+        assertEquals(4, at("https://10.0.0.1:1", "https://10.0.0.2:1", "https://10.0.0.3:1", "https://10.0.0.4:1")!!.endpoints.size)
+        assertNull(at("https://10.0.0.1:1", "https://10.0.0.2:1", "https://10.0.0.3:1", "https://10.0.0.4:1", "https://10.0.0.5:1"))
+        assertNull(at("https://10.0.0.1:1", "https://8.8.8.8:1"))
+        assertNull(at("https://10.0.0.1:1", "https://10.0.0.1:1"))
+        assertNull(at("https://10.0.0.1", "https://10.0.0.1:443"))
+        assertNull(at("https://[FE80::1]:1", "https://[fe80::1]:1"))
+        assertNotNull(at("https://10.0.0.1:1", "https://10.0.0.1:2"))
+    }
+
+    // Only the first endpoint proves itself at enrolment: another certificate is another server.
+    @Test fun endpointsWithDifferentPinsRefuseTheDeck() {
+        fun of(vararg pins: Char) = CompanionDeck.of(
+            "deck1", "epoch1",
+            pins.mapIndexed { i, pin -> CompanionEndpoint("https://10.0.0.${i + 1}:1", pin.toString().repeat(64)) }
+        )
+        assertNotNull(of('b', 'b', 'b'))
+        assertNull(of('b', 'c'))
+        assertNull(of('b', 'b', 'c'))
+    }
+
+    @Test fun theEndpointsSurviveTheirWireFormAndAnyOtherShapeIsRefused() {
+        fun parsed(text: String) = CompanionDeck.of("deck1", "epoch1", JSONArray(text))
+        val good = """{"origin":"https://10.0.0.1:1","serverCertFingerprint":"${"b".repeat(64)}"}"""
+        val second = """{"origin":"https://100.64.0.7:2","serverCertFingerprint":"${"b".repeat(64)}"}"""
+        val deck = parsed("[$good,$second]")!!
+        assertEquals(listOf("https://10.0.0.1:1", "https://100.64.0.7:2"), deck.endpoints.map { it.origin })
+        assertEquals(listOf("b".repeat(64), "b".repeat(64)), deck.endpoints.map { it.serverCertFingerprint })
+        assertNull(parsed("[$good,${second.replace("b".repeat(64), "c".repeat(64))}]"))
+        assertEquals(deck.endpoints, CompanionDeck.of("deck1", "epoch1", deck.endpointsJson())!!.endpoints)
+        assertNull(parsed("[]"))
+        assertNull(parsed("""[$good,"https://10.0.0.2:1"]"""))
+        assertNull(parsed("""[$good,{"origin":"https://10.0.0.2:1"}]"""))
+        assertNull(parsed("""[$good,${second.dropLast(1)},"extra":1}]"""))
+        assertNull(parsed("""[$good,{"origin":"https://10.0.0.2:1","serverCertFingerprint":1}]"""))
+        assertNull(CompanionDeck.of("deck1", "epoch1", null as JSONArray?))
+    }
+
     @Test fun onlyAPrivateIpLiteralIsADeckAddress() {
-        fun of(host: String) = CompanionDeck.of("deck1", "epoch1", "https://$host:8443", "b".repeat(64))
+        fun of(host: String) = deckOf("deck1", "https://$host:8443")
         val private = listOf(
             "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.20", "100.64.0.25", "100.127.0.1",
             "127.0.0.1", "169.254.1.1", "[::1]", "[fc00::1]", "[fdff::1]", "[fe80::1]", "[febf::1]"

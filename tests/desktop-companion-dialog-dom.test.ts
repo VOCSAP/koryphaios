@@ -7,7 +7,12 @@ import type { Root } from "../desktop/tests-support/react-test-harness";
 import { mockStore, storeMockStubs } from "./_store-mock";
 import { buildCompanionQrV2 } from "../desktop/src/shared/companion-pairing";
 import type { CompanionCandidateRef, CompanionCandidateView } from "../desktop/src/shared/companion-pairing";
-import type { CompanionDecisionResult, CompanionInfo } from "../desktop/src/shared/types";
+import type {
+  CompanionDecisionResult,
+  CompanionInfo,
+  CompanionInterface,
+  CompanionSelection,
+} from "../desktop/src/shared/types";
 import type { CompanionClock } from "../desktop/src/renderer/src/components/CompanionDialog";
 
 afterAll(async () => {
@@ -17,14 +22,22 @@ afterAll(async () => {
 const { act, React, createRoot, create } = await import("../desktop/tests-support/react-test-harness");
 
 const qrTexts: string[] = [];
+const qrLevels: string[] = [];
+const svgOptions: { cellSize: number; margin: number }[] = [];
 mock.module("qrcode-generator", () => ({
-  default: () => ({
-    addData: (text: string) => {
-      qrTexts.push(text);
-    },
-    make: () => {},
-    createSvgTag: () => '<svg class="fake-qr"></svg>',
-  }),
+  default: (_type: number, level: string) => {
+    qrLevels.push(level);
+    return {
+      addData: (text: string) => {
+        qrTexts.push(text);
+      },
+      make: () => {},
+      createSvgTag: (opts: { cellSize: number; margin: number }) => {
+        svgOptions.push(opts);
+        return '<svg class="fake-qr"></svg>';
+      },
+    };
+  },
 }));
 
 interface FakeDeckState {
@@ -88,11 +101,28 @@ const RUNNING: CompanionInfo = {
   running: true,
   url: ORIGIN,
   lanInterface: "eth0",
+  endpoints: [{ role: "lan", iface: "eth0", url: ORIGIN, state: "listening" }],
   pairingToken: PAIRING_VALUE,
   certFingerprint: SERVER_FP,
   qr: QR_TEXT,
   clients: 0,
 };
+
+const STOPPED: CompanionInfo = {
+  running: false,
+  url: null,
+  lanInterface: null,
+  endpoints: [],
+  pairingToken: null,
+  certFingerprint: SERVER_FP,
+  qr: null,
+  clients: 0,
+};
+
+const ETH: CompanionInterface = { iface: "eth0", address: "192.168.1.5", isDefault: true };
+const WLAN: CompanionInterface = { iface: "wlan0", address: "192.168.1.9", isDefault: false };
+const TAILNET: CompanionInterface = { iface: "tailscale0", address: "100.101.1.2", isDefault: false };
+const pair = (i: CompanionInterface): { iface: string; address: string } => ({ iface: i.iface, address: i.address });
 
 let info: CompanionInfo;
 let candidates: CompanionCandidateView[];
@@ -104,6 +134,10 @@ let changed: Set<(i: CompanionInfo) => void>;
 let reported: string[];
 let nowMs: number;
 let timers: { at: number; fn: () => void; live: boolean }[];
+let interfaces: () => Promise<CompanionInterface[]>;
+// Each call's argument, `undefined` included: "sent no selection" must stay visible.
+let starts: (CompanionSelection | undefined)[];
+let startOutcome: () => Promise<CompanionInfo>;
 
 const clock: CompanionClock = {
   now: () => nowMs,
@@ -130,7 +164,11 @@ function installApi(): void {
       rejects.push(r);
       return rejectResult;
     },
-    companionStart: async () => info,
+    companionStart: async (selection?: CompanionSelection) => {
+      starts.push(selection);
+      return startOutcome();
+    },
+    companionInterfaces: () => interfaces(),
     companionStop: async () => info,
     companionRevoke: async () => true,
     companionRevokeAll: async () => 0,
@@ -161,6 +199,9 @@ beforeEach(() => {
   timers = [];
   qrTexts.length = 0;
   opens.length = 0;
+  interfaces = async () => [ETH, WLAN, TAILNET];
+  starts = [];
+  startOutcome = async () => info;
   installApi();
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -606,4 +647,314 @@ test("at its expiry the row is marked expired and Confirm is disabled", async ()
   candidates = [];
   await advance(1000);
   expect(rows(), "an expired row is refetched away").toHaveLength(0);
+});
+
+// ----- interface selection and listener status -----
+
+function fields(): HTMLSelectElement[] {
+  return [...container.querySelectorAll<HTMLSelectElement>(".companion-setup select")];
+}
+
+const valueOf = (i: CompanionInterface): string => JSON.stringify([i.iface, i.address]);
+
+async function pick(select: HTMLSelectElement, value: string): Promise<void> {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(select, value);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+function startButton(): HTMLButtonElement {
+  const found = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent === "companion.start"
+  );
+  expect(found, "the stopped dialog carries Start").toBeDefined();
+  return found!;
+}
+
+async function mountStopped(): Promise<void> {
+  info = STOPPED;
+  candidates = [];
+  await mount();
+}
+
+test("LAN is prefilled with the default pair and VPN with the lone CGNAT pair", async () => {
+  await mountStopped();
+  const [lan, vpn] = fields();
+  expect(lan!.value).toBe(valueOf(ETH));
+  expect(vpn!.value).toBe(valueOf(TAILNET));
+});
+
+test("two CGNAT pairs leave the VPN at None rather than guessing", async () => {
+  const other = { iface: "wg0", address: "100.70.0.3", isDefault: false };
+  interfaces = async () => [ETH, TAILNET, other];
+  await mountStopped();
+  expect(fields()[1]!.value).toBe("");
+});
+
+test("Start sends the pairs the operator picked, not the default one", async () => {
+  await mountStopped();
+  const [lan] = fields();
+  await pick(lan!, valueOf(WLAN));
+  await click(startButton());
+  expect(starts).toEqual([{ lan: pair(WLAN), vpn: pair(TAILNET) }]);
+});
+
+test("the VPN pair is sent whenever one is selected, and left out only for None", async () => {
+  await mountStopped();
+  startOutcome = async () => {
+    throw new Error("companion-bind-failed");
+  };
+  await click(startButton());
+  await pick(fields()[1]!, "");
+  await click(startButton());
+  expect(starts).toEqual([{ lan: pair(ETH), vpn: pair(TAILNET) }, { lan: pair(ETH) }]);
+  expect("vpn" in starts[1]!, "None sends no vpn key at all").toBe(false);
+});
+
+test("a VPN on the LAN's own address is refused before Start", async () => {
+  await mountStopped();
+  const [, vpn] = fields();
+  await pick(vpn!, valueOf(ETH));
+  expect(vpn!.getAttribute("aria-invalid")).toBe("true");
+  expect(container.querySelector(".companion-setup .field-error")?.textContent).toBe("companion.sameAddress");
+  const start = startButton();
+  expect(start.disabled).toBe(true);
+  await click(start);
+  expect(starts).toEqual([]);
+});
+
+test("a chosen pair that vanished stays selected and flagged, and Start waits for another choice", async () => {
+  await mountStopped();
+  await pick(fields()[0]!, valueOf(WLAN));
+  startOutcome = async () => {
+    throw new Error("Error invoking remote method 'companion:start': Error: companion-interface-unavailable");
+  };
+  interfaces = async () => [ETH, TAILNET];
+  await click(startButton());
+  await act(async () => {});
+
+  const [lan] = fields();
+  expect(lan!.value, "the vanished pair is still the selected one").toBe(valueOf(WLAN));
+  expect(lan!.selectedOptions[0]!.textContent).toBe("companion.ifaceUnavailable");
+  expect(lan!.getAttribute("aria-invalid")).toBe("true");
+  expect(container.querySelector(".companion-error")?.textContent).toBe("companion.startError.interfaceUnavailable");
+  expect(startButton().disabled).toBe(true);
+  expect(starts).toHaveLength(1);
+
+  await pick(lan!, valueOf(ETH));
+  expect(startButton().disabled).toBe(false);
+});
+
+test("each start error code is read by inclusion, and any other message is shown as is", async () => {
+  await mountStopped();
+  for (const [thrown, shown] of [
+    ["x: Error: companion-selection-invalid", "companion.startError.selectionInvalid"],
+    ["x: Error: companion-bind-failed", "companion.startError.bindFailed"],
+    ["no private LAN interface detected", "no private LAN interface detected"],
+  ] as const) {
+    startOutcome = async () => {
+      throw new Error(thrown);
+    };
+    await click(startButton());
+    expect(container.querySelector(".companion-error")?.textContent).toBe(shown);
+  }
+});
+
+test("with no interface listed, Start never fires without a selection", async () => {
+  interfaces = async () => [];
+  await mountStopped();
+  expect(fields()).toHaveLength(0);
+  expect(container.textContent).toContain("companion.noInterfaces");
+  expect(startButton().disabled).toBe(true);
+  await click(startButton());
+  expect(starts).toEqual([]);
+});
+
+test("the prefilled pair is still sent explicitly", async () => {
+  interfaces = async () => [ETH];
+  await mountStopped();
+  await click(startButton());
+  expect(starts).toEqual([{ lan: pair(ETH) }]);
+});
+
+test("an address two interfaces carry is refused before Start", async () => {
+  const twin = { iface: "vEthernet", address: ETH.address, isDefault: false };
+  interfaces = async () => [ETH, twin, TAILNET];
+  await mountStopped();
+  const [lan] = fields();
+  expect(lan!.getAttribute("aria-invalid")).toBe("true");
+  expect(container.querySelector(".companion-setup .field-error")?.textContent).toBe("companion.sharedAddress");
+  expect(startButton().disabled).toBe(true);
+  await pick(lan!, valueOf(TAILNET));
+  await pick(fields()[1]!, "");
+  expect(startButton().disabled).toBe(false);
+});
+
+test("a re-read that fails is reported and does not mark the chosen pair as gone", async () => {
+  await mountStopped();
+  interfaces = async () => {
+    throw new Error("enumeration broke");
+  };
+  const reread = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent === "companion.rereadInterfaces"
+  )!;
+  await click(reread);
+  expect(reported).toEqual(["interface list failed: enumeration broke"]);
+  expect(container.querySelector(".companion-setup .field-error")?.textContent ?? null).toBeNull();
+  expect(startButton().disabled).toBe(false);
+});
+
+test("reading the interfaces again lists a VPN that came up and keeps the operator's choice", async () => {
+  interfaces = async () => [ETH, WLAN];
+  await mountStopped();
+  await pick(fields()[0]!, valueOf(WLAN));
+  expect(fields()[1]!.options).toHaveLength(3);
+  interfaces = async () => [ETH, WLAN, TAILNET];
+  const reread = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent === "companion.rereadInterfaces"
+  )!;
+  await click(reread);
+  const [lan, vpn] = fields();
+  expect(lan!.value).toBe(valueOf(WLAN));
+  expect(vpn!.value, "a re-read never picks a VPN for the operator").toBe("");
+  expect([...vpn!.options].map((o) => o.value)).toContain(valueOf(TAILNET));
+});
+
+test("the status shows every listener on its own row, so one lost listener is not hidden", async () => {
+  info = {
+    ...RUNNING,
+    endpoints: [
+      { role: "lan", iface: "eth0", url: ORIGIN, state: "listening" },
+      { role: "vpn", iface: "tailscale0", url: "https://100.101.1.2:4001", state: "interface-lost" },
+    ],
+  };
+  await mount();
+  const listed = [...container.querySelectorAll<HTMLLIElement>(".companion-endpoint")];
+  expect(listed.map((li) => li.querySelector(".companion-endpoint-state")?.textContent)).toEqual([
+    "companion.state.listening",
+    "companion.state.interfaceLost",
+  ]);
+  expect(listed[1]!.textContent).toContain("https://100.101.1.2:4001");
+  expect(container.querySelector(".companion-endpoints [role='status']")?.textContent).toBe("companion.endpointLost");
+
+  info = { ...info, endpoints: [{ role: "lan", iface: "eth0", url: ORIGIN, state: "listening" }] };
+  await fireChanged();
+  expect(container.querySelector(".companion-endpoints [role='status']")).toBeNull();
+});
+
+test("the QR encodes info.qr as given when it lists two endpoints", async () => {
+  const text = buildCompanionQrV2({
+    mode: "companion",
+    v: 2,
+    deckId: "deck-1",
+    armEpoch: "epoch-1",
+    endpoints: [
+      { origin: ORIGIN, serverCertFingerprint: SERVER_FP },
+      { origin: "https://100.101.1.2:4001", serverCertFingerprint: SERVER_FP },
+    ],
+    token: PAIRING_VALUE,
+  });
+  info = { ...RUNNING, qr: text };
+  await mount();
+  expect(qrTexts.at(-1)).toBe(text);
+  expect(text).toContain("100.101.1.2");
+  expect(qrLevels.at(-1), "a longer descriptor never trades error correction for size").toBe("M");
+  const { cellSize, margin } = svgOptions.at(-1)!;
+  expect(margin / cellSize, "the SVG carries the four-module quiet zone itself").toBe(4);
+});
+
+function deferred<T>(): { promise: Promise<T>; resolve(v: T): void; reject(e: Error): void } {
+  let resolve!: (v: T) => void;
+  let reject!: (e: Error) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("a slower earlier re-read never overwrites the answer of the latest one", async () => {
+  await mountStopped();
+  const slow = deferred<CompanionInterface[]>();
+  const fast = deferred<CompanionInterface[]>();
+  const answers = [slow.promise, fast.promise];
+  interfaces = () => answers.shift()!;
+  const reread = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent === "companion.rereadInterfaces"
+  )!;
+  await click(reread);
+  await click(reread);
+  await act(async () => {
+    fast.resolve([ETH, TAILNET]);
+  });
+  await act(async () => {
+    slow.resolve([ETH, WLAN, TAILNET]);
+  });
+  await act(async () => {});
+  const offered = [...fields()[0]!.options].map((o) => o.value);
+  expect(offered, "the latest inventory has no wlan0").not.toContain(valueOf(WLAN));
+  expect(offered).toEqual([valueOf(ETH), valueOf(TAILNET)]);
+});
+
+test("an older re-read that fails after the latest succeeded is reported and leaves the latest list", async () => {
+  await mountStopped();
+  const old = deferred<CompanionInterface[]>();
+  const latest = deferred<CompanionInterface[]>();
+  const answers = [old.promise, latest.promise];
+  interfaces = () => answers.shift()!;
+  const reread = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent === "companion.rereadInterfaces"
+  )!;
+  await click(reread);
+  await click(reread);
+  await act(async () => {
+    latest.resolve([ETH, TAILNET]);
+  });
+  await act(async () => {
+    old.reject(new Error("stale enumeration broke"));
+  });
+  await act(async () => {});
+  expect(reported, "the stale failure still reaches the log").toEqual([
+    "interface list failed: stale enumeration broke",
+  ]);
+  expect([...fields()[0]!.options].map((o) => o.value)).toEqual([valueOf(ETH), valueOf(TAILNET)]);
+  expect(container.querySelector(".companion-setup .field-error")?.textContent ?? null).toBeNull();
+});
+
+async function mountWithEndpoints(states: ("listening" | "interface-lost" | "port-unavailable")[]): Promise<void> {
+  const roles = ["lan", "vpn"] as const;
+  info = {
+    ...RUNNING,
+    endpoints: states.map((state, i) => ({ role: roles[i]!, iface: `if${i}`, url: `https://192.168.1.${i + 5}:4000`, state })),
+  };
+  await mount();
+}
+
+const notice = (): string | null =>
+  container.querySelector(".companion-endpoints [role='status']")?.textContent ?? null;
+
+test("a lone listener that is lost is not told that others keep serving", async () => {
+  await mountWithEndpoints(["interface-lost"]);
+  expect(notice()).toBe("companion.endpointsAllLost");
+});
+
+test("when every listener is lost the notice says none serves", async () => {
+  await mountWithEndpoints(["interface-lost", "port-unavailable"]);
+  expect(notice()).toBe("companion.endpointsAllLost");
+});
+
+test("a field error is described on its select and lives in an announced region", async () => {
+  await mountStopped();
+  const [, vpn] = fields();
+  const region = vpn!.parentElement!.querySelector("[role='status']");
+  expect(region, "the live region exists before any error, so its text is announced").not.toBeNull();
+  expect(vpn!.hasAttribute("aria-describedby")).toBe(false);
+
+  await pick(vpn!, valueOf(ETH));
+  const id = vpn!.getAttribute("aria-describedby");
+  expect(id).not.toBeNull();
+  const described = document.getElementById(id!);
+  expect(described === region, "the select points at its own live region").toBe(true);
+  expect(described!.textContent).toBe("companion.sameAddress");
 });

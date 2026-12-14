@@ -14,7 +14,9 @@ companion, et le parcours d'appairage tient d'un bout à l'autre.
   `desktop/mobile-shell/android/`.
 - Deck construit depuis la même branche, serveur companion démarré depuis son
   dialogue Companion. Le journal du Deck est la preuve côté serveur.
-- Téléphone et Deck sur le même réseau (Wi-Fi, ou Tailscale). Le serveur
+- Téléphone et Deck sur le même réseau Wi-Fi pour appairer. Les cas 15 à 20
+  demandent en plus un VPN (Tailscale ou autre) sur le PC et sur le téléphone,
+  et l'interface VPN choisie dans le dialogue Companion avant Start. Le serveur
   écoute sur un port choisi à chaque démarrage : le pare-feu de l'hôte doit
   laisser passer le programme, pas un port fixe.
 - Installer par `adb install -r`. Si Android répond
@@ -178,9 +180,11 @@ d'essai.
 - Préparation : appairer avec le Deck d'essai, puis le relancer sur le même port
   avec un autre certificat autosigné.
 - Geste : **Open**.
-- Attendu à l'écran : le viewer se ferme sans message. `logcat` :
+- Attendu à l'écran : le viewer se ferme avec « This connection could not be
+  verified as your Deck. ». `logcat` :
   `viewer certificate error <n>, pinned before=false` puis
-  `companion Deck not verified against its pin, viewer closed`.
+  `companion Deck not verified against its pin, viewer closed`. Avec un Deck à
+  deux adresses, aucune autre n'est essayée.
 
 ### 14. Deux Decks, le bon s'ouvre
 
@@ -191,15 +195,74 @@ d'essai.
   correspondant. Journal : `companion: device resumed from <adresse>` seulement
   chez le Deck ouvert.
 
-### 15. Passage du Wi-Fi à Tailscale
+### 15. Code à deux adresses, Open en Wi-Fi
 
-- Préparation : appairer en Wi-Fi ; Tailscale actif sur le téléphone, avec une
-  route vers le réseau du Deck.
-- Geste : couper le Wi-Fi, **Open**.
-- Attendu à l'écran : le Deck s'affiche sans nouveau scan. Journal :
-  `companion: device resumed from <adresse>` ; si la passerelle Tailscale
-  traduit les adresses, c'est la sienne qui apparaît. Sans route, la WebView
-  montre sa page d'erreur réseau : le noter.
+- Préparation : VPN actif sur le PC et le téléphone, Wi-Fi et interface VPN
+  choisis dans le dialogue Companion, puis Start.
+- Geste : scanner le code, confirmer, **Open** en Wi-Fi.
+- Attendu à l'écran : le code se lit, une seule entrée, le Deck s'affiche.
+  Journal : `companion: device resumed from <adresse Wi-Fi du téléphone>`.
+  `logcat` : aucun `viewer load error`.
+
+### 16. Même run en 4G par le VPN
+
+- Préparation : cas 15, sans redémarrer le serveur.
+- Geste : couper le Wi-Fi, VPN actif, **Open**.
+- Attendu à l'écran : le Deck s'affiche sans nouveau scan, après environ trois
+  secondes. Journal : `companion: device resumed from <adresse VPN du
+  téléphone>`.
+
+### 17. VPN coupé puis rétabli, puis nouvelle adresse du PC
+
+- Geste : en 4G, couper le VPN, **Open**.
+- Attendu à l'écran : « This Deck could not be reached. », retour à la liste.
+  `logcat` : `companion viewer closed: unreachable`.
+- Geste : rétablir le VPN à la même adresse, **Open**.
+- Attendu : le Deck s'affiche sans nouveau code.
+- Geste : changer l'adresse Wi-Fi du PC sans redémarrer le serveur, puis, VPN
+  actif, **Open** en Wi-Fi.
+- Attendu : le Deck s'affiche par l'adresse VPN. La nouvelle adresse Wi-Fi n'est
+  servie qu'après Start et un nouveau code, dont le scan met à jour la même
+  entrée.
+
+### 18. Faux certificat sur la première adresse
+
+**Non exécutable tant que l'outillage n'est pas livré** : il manque le Deck
+d'essai.
+
+- Préparation : appairer avec le Deck d'essai à deux adresses, puis le relancer
+  avec, sur la première adresse au même port, un autre certificat autosigné.
+- Geste : **Open**.
+- Attendu à l'écran : « This connection could not be verified as your Deck. ».
+  Côté Deck d'essai, aucune connexion sur la seconde adresse.
+
+### 19. Révocation pendant une connexion VPN
+
+- Préparation : cas 16, Deck affiché en 4G.
+- Geste : révoquer l'appareil depuis le dialogue Companion, puis revenir à la
+  liste et **Open**.
+- Attendu à l'écran : la session s'arrête ; la réouverture ne montre que la page
+  explicative.
+
+### 20. Deux Decks à deux adresses
+
+- Préparation : cas 14 avec le VPN choisi dans les deux Kory.
+- Geste : en 4G, **Open** sur la première entrée, revenir, **Open** sur la
+  seconde.
+- Attendu : chaque entrée ouvre son Deck ; journal chez le seul Deck ouvert.
+
+### 21. Mise à jour de l'APK avec des Decks déjà appairés
+
+- Préparation : un Deck appairé avec l'APK précédente, serveur non redémarré.
+- Geste : `adb install -r` de l'APK à valider, **Open**, sans reset de clé.
+- Attendu : le Deck s'affiche sans nouveau scan. Puis appairer un second Deck :
+  les deux entrées s'ouvrent.
+
+### 22. Les approbations ne changent pas
+
+- Geste : après la mise à jour du cas 21, provoquer une demande d'approbation en
+  4G, VPN coupé.
+- Attendu : la notification arrive et se traite comme avant.
 
 ## Nettoyage
 

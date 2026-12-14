@@ -296,7 +296,8 @@ const api: DeckApi = {
   inboxDelete: (ids: number[]) => ipcRenderer.invoke('inbox:delete', ids),
   inboxArchive: () => ipcRenderer.invoke('inbox:archive'),
 
-  companionStart: () => ipcRenderer.invoke('companion:start'),
+  companionStart: (selection) => ipcRenderer.invoke('companion:start', selection),
+  companionInterfaces: () => ipcRenderer.invoke('companion:interfaces'),
   companionStop: () => ipcRenderer.invoke('companion:stop'),
   companionStatus: () => ipcRenderer.invoke('companion:status'),
   approvalChannels: () => ipcRenderer.invoke('approvals:channels'),

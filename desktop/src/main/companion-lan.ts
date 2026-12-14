@@ -1,11 +1,12 @@
-// Which LAN address the companion server binds to and pins in its certificate.
-// No electron import, so bun can collect it. The OS routing table decides: a UDP
-// socket connected toward a reserved address reports the source address the OS
-// would use, without sending a packet.
+// Which addresses the companion server binds to and pins in its certificate.
+// No electron import, so bun can collect it. The OS routing table names the
+// default choice: a UDP socket connected toward a reserved address reports the
+// source address the OS would use, without sending a packet.
 
 import { createSocket } from 'node:dgram'
 import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os'
 import { isPrivateAddress } from '../shared/companion'
+import type { CompanionEndpoint, CompanionInterface, CompanionStartError } from '../shared/types'
 
 /** RFC 5737 TEST-NET-1: never routed, so no host can answer. */
 export const ROUTE_PROBE_TARGET = '192.0.2.1'
@@ -74,6 +75,19 @@ export function probeDefaultRouteAddress(deps: ProbeDeps = {}): Promise<string> 
 
 const compare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
 
+/** Every pair a listener may bind, ordered by interface name then address. */
+export function lanCandidates(nets: NodeJS.Dict<NetworkInterfaceInfo[]>): Array<{ iface: string; address: string }> {
+  const candidates: Array<{ iface: string; address: string }> = []
+  for (const [iface, entries] of Object.entries(nets)) {
+    for (const net of entries ?? []) {
+      if (net.family === 'IPv4' && !net.internal && isPrivateAddress(net.address)) {
+        candidates.push({ iface, address: net.address })
+      }
+    }
+  }
+  return candidates.sort((a, b) => compare(a.iface, b.iface) || compare(a.address, b.address))
+}
+
 /**
  * The route address wins when a non-internal private IPv4 carries it. Otherwise
  * the first candidate by interface name then address: arbitrary, but it never
@@ -83,15 +97,7 @@ export function pickLanChoice(
   nets: NodeJS.Dict<NetworkInterfaceInfo[]>,
   routeAddr: string | null
 ): LanChoice | null {
-  const candidates: Array<{ iface: string; address: string }> = []
-  for (const [iface, entries] of Object.entries(nets)) {
-    for (const net of entries ?? []) {
-      if (net.family === 'IPv4' && !net.internal && isPrivateAddress(net.address)) {
-        candidates.push({ iface, address: net.address })
-      }
-    }
-  }
-  candidates.sort((a, b) => compare(a.iface, b.iface) || compare(a.address, b.address))
+  const candidates = lanCandidates(nets)
   const viaRoute = routeAddr === null ? undefined : candidates.find((c) => c.address === routeAddr)
   if (viaRoute) return { ...viaRoute, viaRoute: true }
   const first = candidates[0]
@@ -110,4 +116,63 @@ export async function detectLan(deps: LanDeps): Promise<LanChoice | null> {
     deps.report('probe-unusable')
   }
   return choice
+}
+
+/** What the operator may select, with the pair to offer first. */
+export async function listCompanionInterfaces(deps: LanDeps): Promise<CompanionInterface[]> {
+  const nets = (deps.interfaces ?? networkInterfaces)()
+  const fallback = await detectLan({ ...deps, interfaces: () => nets })
+  return lanCandidates(nets).map((c) => ({
+    ...c,
+    isDefault: c.iface === fallback?.iface && c.address === fallback.address
+  }))
+}
+
+export interface LanEndpoint {
+  role: CompanionEndpoint['role']
+  iface: string
+  address: string
+}
+
+export type SelectionResult =
+  | { ok: true; endpoints: LanEndpoint[] }
+  | { ok: false; error: Exclude<CompanionStartError, 'companion-bind-failed'> }
+
+function choiceOf(value: unknown): { iface: string; address: string } | null {
+  if (typeof value !== 'object' || value === null) return null
+  const { iface, address } = value as Record<string, unknown>
+  return typeof iface === 'string' && typeof address === 'string' ? { iface, address } : null
+}
+
+/**
+ * HOSTILE INPUT: a selection comes from the renderer. Each pair must be one the
+ * OS enumerates now, so a wildcard, a public or a vanished address never reaches
+ * a bind, and nothing is substituted for it.
+ */
+export function resolveSelection(nets: NodeJS.Dict<NetworkInterfaceInfo[]>, selection: unknown): SelectionResult {
+  const { lan, vpn } = (typeof selection === 'object' && selection !== null ? selection : {}) as Record<string, unknown>
+  const chosen = vpn === undefined ? [choiceOf(lan)] : [choiceOf(lan), choiceOf(vpn)]
+  const candidates = lanCandidates(nets)
+  const endpoints: LanEndpoint[] = []
+  for (const [i, pair] of chosen.entries()) {
+    if (!pair) return { ok: false, error: 'companion-selection-invalid' }
+    if (!candidates.some((c) => c.iface === pair.iface && c.address === pair.address)) {
+      return { ok: false, error: 'companion-interface-unavailable' }
+    }
+    // A bind names an address only: one that two cards carry cannot be tied to the chosen card.
+    if (candidates.some((c) => c.address === pair.address && c.iface !== pair.iface)) {
+      return { ok: false, error: 'companion-selection-invalid' }
+    }
+    if (endpoints.some((e) => e.address === pair.address)) return { ok: false, error: 'companion-selection-invalid' }
+    endpoints.push({ role: i === 0 ? 'lan' : 'vpn', ...pair })
+  }
+  return { ok: true, endpoints }
+}
+
+export const COMPANION_INTERFACE_POLL_MS = 5_000
+
+/** Node raises no event for an interface coming or going: the caller re-reads on a timer. */
+export function pollInterfaces(check: () => void): () => void {
+  const timer = setInterval(check, COMPANION_INTERFACE_POLL_MS)
+  return () => clearInterval(timer)
 }

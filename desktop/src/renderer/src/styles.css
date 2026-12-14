@@ -9140,11 +9140,12 @@ body:has(.rm-modal) .rm-conflict-modal {
 .companion-warn {
   font-size: 12px;
 }
+/* padding: 0 because the SVG draws the quiet zone itself. */
 .companion-qr {
-  width: 220px;
-  height: 220px;
+  width: 280px;
+  height: 280px;
   background: #fff;
-  padding: 8px;
+  padding: 0;
   border-radius: 8px;
 }
 .companion-qr svg {
@@ -9156,6 +9157,95 @@ body:has(.rm-modal) .rm-conflict-modal {
   color: #ff6b6b;
   font-size: 13px;
   text-align: center;
+}
+
+.companion-setup {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.companion-setup .field {
+  margin-bottom: 0;
+  gap: 0;
+}
+.companion-setup .field > span {
+  margin-bottom: 4px;
+}
+.companion-field-status {
+  display: block;
+}
+.companion-setup .field-error {
+  margin-top: 8px;
+}
+.companion-start-row {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+/* border-color only: the element-level select rule owns the background and its chevron. */
+.companion-setup select[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+.companion-endpoints {
+  width: 100%;
+}
+.companion-endpoints h3 {
+  font-size: 13px;
+  margin: 0 0 6px;
+}
+.companion-endpoint-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.companion-endpoint {
+  display: grid;
+  grid-template-columns: auto 34px minmax(0, 1fr) auto;
+  grid-template-areas:
+    'dot role iface state'
+    'dot role url url';
+  align-items: center;
+  gap: 2px 8px;
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.companion-endpoint .dot {
+  grid-area: dot;
+}
+.companion-endpoint-role {
+  grid-area: role;
+  font-weight: 500;
+}
+.companion-endpoint-iface {
+  grid-area: iface;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.companion-endpoint-url {
+  grid-area: url;
+  font-family: var(--mono);
+  color: var(--fg-dim);
+  overflow-wrap: anywhere;
+}
+.companion-endpoint-state {
+  grid-area: state;
+  color: var(--fg-dim);
+}
+.companion-endpoint:not(.is-listening) .companion-endpoint-state {
+  color: var(--fg);
+  font-weight: 500;
+}
+.companion-endpoints .companion-warn {
+  margin-top: 6px;
 }
 
 .companion-devices {

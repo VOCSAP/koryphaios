@@ -1,6 +1,16 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import qrcode from 'qrcode-generator'
-import type { CompanionDecisionResult, CompanionDevice, CompanionInfo } from '@shared/types'
+import type {
+  CompanionDecisionResult,
+  CompanionDevice,
+  CompanionEndpoint,
+  CompanionEndpointState,
+  CompanionInfo,
+  CompanionInterface,
+  CompanionInterfaceChoice,
+  CompanionSelection,
+  CompanionStartError
+} from '@shared/types'
 import { companionDeviceCode, type CompanionCandidateView } from '../../../shared/companion-pairing'
 import { GLYPHS, GLYPH_ACTIONS } from './icons'
 import { useDeck } from '../store'
@@ -21,6 +31,56 @@ const REFUSAL_TEXT: Record<Refusal, string> = {
   expired: 'companion.refusal.expired',
   'bad-credential': 'companion.refusal.badCredential',
   locked: 'companion.refusal.locked'
+}
+
+const START_ERROR_TEXT: Record<CompanionStartError, string> = {
+  'companion-selection-invalid': 'companion.startError.selectionInvalid',
+  'companion-interface-unavailable': 'companion.startError.interfaceUnavailable',
+  'companion-bind-failed': 'companion.startError.bindFailed'
+}
+
+/** The code is the Error message, but an invoke rejection arrives prefixed, so it is matched by inclusion. */
+export function startErrorKey(message: string): string | null {
+  const code = (Object.keys(START_ERROR_TEXT) as CompanionStartError[]).find((c) => message.includes(c))
+  return code ? START_ERROR_TEXT[code] : null
+}
+
+const ENDPOINT_STATE_TEXT: Record<CompanionEndpointState, string> = {
+  listening: 'companion.state.listening',
+  'interface-lost': 'companion.state.interfaceLost',
+  'port-unavailable': 'companion.state.portUnavailable'
+}
+
+const ROLE_TEXT: Record<CompanionEndpoint['role'], string> = {
+  lan: 'companion.role.lan',
+  vpn: 'companion.role.vpn'
+}
+
+/** 100.64.0.0/10, the shared range overlay VPNs such as Tailscale hand out. */
+export function isCgnatAddress(address: string): boolean {
+  const [a, b] = address.split('.').map(Number)
+  return a === 100 && b !== undefined && b >= 64 && b <= 127
+}
+
+const choiceValue = (c: CompanionInterfaceChoice): string => JSON.stringify([c.iface, c.address])
+const sameChoice = (a: CompanionInterfaceChoice, b: CompanionInterfaceChoice): boolean =>
+  a.iface === b.iface && a.address === b.address
+
+/**
+ * LAN takes the pair a start without selection would bind. VPN takes the lone
+ * CGNAT candidate only: with two of them, guessing would pick a network for the
+ * operator.
+ */
+export function prefillSelection(list: CompanionInterface[]): {
+  lan: CompanionInterfaceChoice | null
+  vpn: CompanionInterfaceChoice | null
+} {
+  const lanItem = list.find((i) => i.isDefault) ?? list[0]
+  const lan = lanItem ? { iface: lanItem.iface, address: lanItem.address } : null
+  const cgnat = list.filter((i) => isCgnatAddress(i.address))
+  const only = cgnat.length === 1 ? cgnat[0]! : null
+  const vpn = only && only.address !== lan?.address ? { iface: only.iface, address: only.address } : null
+  return { lan, vpn }
 }
 
 export interface CompanionClock {
@@ -49,13 +109,17 @@ export function normalizeCodeInput(text: string): string {
   return text.replace(/\s+/g, '')
 }
 
+const QR_CELL = 5
+/** The quiet zone the QR spec requires; the library's `margin` counts viewBox units, not modules. */
+const QR_QUIET_MODULES = 4
+
 function qrSvg(text: string): string {
   const qr = qrcode(0, 'M')
   // The library keeps the low byte of each character, so it is handed the UTF-8
   // bytes as characters. Its byte function would do it, but every code in the app shares it.
   qr.addData(String.fromCharCode(...new TextEncoder().encode(text)))
   qr.make()
-  return qr.createSvgTag({ cellSize: 5, margin: 2, scalable: true })
+  return qr.createSvgTag({ cellSize: QR_CELL, margin: QR_QUIET_MODULES * QR_CELL, scalable: true })
 }
 
 const candidateKey = (c: CompanionCandidateView): string => `${c.ref.armEpoch}:${c.ref.candidateId}`
@@ -161,6 +225,84 @@ function CandidateRow({ view, now, onDecided, onError }: CandidateRowProps): Rea
   )
 }
 
+interface InterfaceFieldProps {
+  label: string
+  list: CompanionInterface[]
+  choice: CompanionInterfaceChoice | null
+  /** Shown as the first option and sent as null; absent for a required field. */
+  noneLabel?: string
+  error: string | null
+  disabled: boolean
+  onChange: (choice: CompanionInterfaceChoice | null) => void
+}
+
+function InterfaceField({ label, list, choice, noneLabel, error, disabled, onChange }: InterfaceFieldProps): React.JSX.Element {
+  const t = useT()
+  const errorId = useId()
+  // A pair that left the enumeration stays the selected option, flagged, so a
+  // vanished interface is never swapped for another one behind the operator.
+  const missing = choice !== null && !list.some((i) => sameChoice(i, choice))
+  return (
+    <label className="field">
+      <span>{label}</span>
+      <select
+        value={choice ? choiceValue(choice) : ''}
+        disabled={disabled}
+        aria-invalid={error !== null}
+        aria-describedby={error !== null ? errorId : undefined}
+        onChange={(e) => {
+          const picked = list.find((i) => choiceValue(i) === e.target.value)
+          onChange(picked ? { iface: picked.iface, address: picked.address } : null)
+        }}
+      >
+        {noneLabel !== undefined && <option value="">{noneLabel}</option>}
+        {missing && (
+          <option value={choiceValue(choice)}>
+            {t('companion.ifaceUnavailable', { iface: choice.iface, address: choice.address })}
+          </option>
+        )}
+        {list.map((i) => (
+          <option key={choiceValue(i)} value={choiceValue(i)}>
+            {t('companion.ifaceOption', { iface: i.iface, address: i.address })}
+          </option>
+        ))}
+      </select>
+      {/* Always mounted: a live region inserted together with its text is not reliably announced. */}
+      <small id={errorId} className={`companion-field-status${error !== null ? ' field-error' : ''}`} role="status">
+        {error}
+      </small>
+    </label>
+  )
+}
+
+function EndpointList({ endpoints }: { endpoints: CompanionEndpoint[] }): React.JSX.Element {
+  const t = useT()
+  const listening = endpoints.filter((e) => e.state === 'listening').length
+  const notice =
+    listening === 0 ? 'companion.endpointsAllLost' : listening < endpoints.length ? 'companion.endpointLost' : null
+  return (
+    <section className="companion-endpoints">
+      <h3>{t('companion.endpoints')}</h3>
+      <ul className="companion-endpoint-list">
+        {endpoints.map((e) => (
+          <li key={e.role} className={`companion-endpoint is-${e.state}`}>
+            <span className={`dot ${e.state === 'listening' ? 'dot-running' : 'dot-exited'}`} aria-hidden="true" />
+            <span className="companion-endpoint-role">{t(ROLE_TEXT[e.role])}</span>
+            <span className="companion-endpoint-iface">{e.iface}</span>
+            <span className="companion-endpoint-state">{t(ENDPOINT_STATE_TEXT[e.state])}</span>
+            <span className="companion-endpoint-url">{e.url}</span>
+          </li>
+        ))}
+      </ul>
+      {notice !== null && (
+        <p className="companion-hint companion-warn" role="status">
+          {t(notice)}
+        </p>
+      )}
+    </section>
+  )
+}
+
 export interface CompanionDialogProps {
   clock?: CompanionClock
 }
@@ -174,6 +316,12 @@ export function CompanionDialog({ clock = SYSTEM_CLOCK }: CompanionDialogProps =
   const [devices, setDevices] = useState<CompanionDevice[]>([])
   const [candidates, setCandidates] = useState<CompanionCandidateView[]>([])
   const [now, setNow] = useState(() => clock.now())
+  // null until the first enumeration answers; empty when it failed or found nothing, and Start then stays disabled.
+  const [ifaces, setIfaces] = useState<CompanionInterface[] | null>(null)
+  const [lanChoice, setLanChoice] = useState<CompanionInterfaceChoice | null>(null)
+  const [vpnChoice, setVpnChoice] = useState<CompanionInterfaceChoice | null>(null)
+  const prefilled = useRef(false)
+  const interfaceRequest = useRef(0)
   const clockRef = useRef(clock)
   clockRef.current = clock
   const modalRef = useRef<HTMLDivElement>(null)
@@ -234,7 +382,30 @@ export function CompanionDialog({ clock = SYSTEM_CLOCK }: CompanionDialogProps =
       })
   }
 
+  // A re-read keeps the operator's choice: only the first list fills the fields.
+  // Only the latest request may write: a slow earlier answer is an older inventory.
+  const refreshInterfaces = (): void => {
+    const request = ++interfaceRequest.current
+    void window.api
+      .companionInterfaces()
+      .then((list) => {
+        if (request !== interfaceRequest.current) return
+        setIfaces(list)
+        if (prefilled.current) return
+        prefilled.current = true
+        const seed = prefillSelection(list)
+        setLanChoice(seed.lan)
+        setVpnChoice(seed.vpn)
+      })
+      .catch((e: unknown) => {
+        // A failed re-read keeps the last list: emptying it would mark the operator's choice as gone.
+        if (request === interfaceRequest.current && !prefilled.current) setIfaces([])
+        window.api.reportError('companion', `interface list failed: ${e instanceof Error ? e.message : String(e)}`)
+      })
+  }
+
   useEffect(() => {
+    refreshInterfaces()
     void window.api
       .companionStatus()
       .then(setInfo)
@@ -288,15 +459,34 @@ export function CompanionDialog({ clock = SYSTEM_CLOCK }: CompanionDialogProps =
     }
   }
 
+  const list = ifaces ?? []
+  const missing = (c: CompanionInterfaceChoice | null): boolean => c !== null && !list.some((i) => sameChoice(i, c))
+  // The main process refuses an address two interfaces carry: it cannot tell which one the operator meant.
+  const shared = (c: CompanionInterfaceChoice | null): boolean =>
+    c !== null && list.filter((i) => i.address === c.address).length > 1
+  const sameAddress = lanChoice !== null && vpnChoice !== null && lanChoice.address === vpnChoice.address
+  const fieldError = (c: CompanionInterfaceChoice | null): string | null =>
+    missing(c) ? t('companion.choiceUnavailable') : shared(c) ? t('companion.sharedAddress') : null
+  const lanError = fieldError(lanChoice)
+  const vpnError = fieldError(vpnChoice) ?? (sameAddress ? t('companion.sameAddress') : null)
+  const selection: CompanionSelection | null =
+    lanChoice === null ? null : vpnChoice ? { lan: lanChoice, vpn: vpnChoice } : { lan: lanChoice }
+  const canStart = selection !== null && lanError === null && vpnError === null
+
   const start = async (): Promise<void> => {
+    // Main requires an explicit selection, even when the prefill is what it would pick.
+    if (selection === null) return
     setBusy(true)
     setError(null)
     try {
-      setInfo(await window.api.companionStart())
+      setInfo(await window.api.companionStart(selection))
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
-      setError(msg)
+      const key = startErrorKey(msg)
+      setError(key ? t(key) : msg)
       window.api.reportError('companion', `start failed: ${msg}`)
+      // The OS may have changed under the open dialog; the re-read flags what vanished.
+      refreshInterfaces()
     } finally {
       setBusy(false)
     }
@@ -349,9 +539,39 @@ export function CompanionDialog({ clock = SYSTEM_CLOCK }: CompanionDialogProps =
           {!info?.running && (
             <>
               <p className="companion-hint">{t('companion.hint')}</p>
-              <button className="primary" disabled={busy} onClick={() => void start()}>
-                {t('companion.start')}
-              </button>
+              {list.length > 0 || lanChoice !== null ? (
+                <div className="companion-setup">
+                  <InterfaceField
+                    label={t('companion.lan')}
+                    list={list}
+                    choice={lanChoice}
+                    error={lanError}
+                    disabled={busy}
+                    onChange={setLanChoice}
+                  />
+                  <InterfaceField
+                    label={t('companion.vpn')}
+                    list={list}
+                    choice={vpnChoice}
+                    noneLabel={t('companion.vpnNone')}
+                    error={vpnError}
+                    disabled={busy}
+                    onChange={setVpnChoice}
+                  />
+                </div>
+              ) : (
+                ifaces !== null && <p className="companion-hint companion-warn">{t('companion.noInterfaces')}</p>
+              )}
+              <div className="companion-start-row">
+                {ifaces !== null && (
+                  <button className="btn" disabled={busy} onClick={refreshInterfaces}>
+                    {t('companion.rereadInterfaces')}
+                  </button>
+                )}
+                <button className="primary" disabled={busy || !canStart} onClick={() => void start()}>
+                  {t('companion.start')}
+                </button>
+              </div>
             </>
           )}
           {qr && (
@@ -359,12 +579,10 @@ export function CompanionDialog({ clock = SYSTEM_CLOCK }: CompanionDialogProps =
               <p className="companion-hint">{t('companion.scanHint')}</p>
               {/* qrcode-generator emits a self-contained <svg> from our own QR text. */}
               <div className="companion-qr" dangerouslySetInnerHTML={{ __html: qrSvg(qr) }} />
-              {info?.lanInterface && (
-                <p className="companion-hint">{t('companion.interface', { iface: info.lanInterface })}</p>
-              )}
               <p className="companion-hint companion-warn">{t('companion.appOnly')}</p>
             </>
           )}
+          {info?.running && info.endpoints.length > 0 && <EndpointList endpoints={info.endpoints} />}
           {info?.running && candidates.length > 0 && (
             <section className="companion-candidates">
               <h3>{t('companion.candidates')}</h3>

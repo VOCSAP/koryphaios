@@ -1952,12 +1952,38 @@ export const EN_DEFAULTS: Record<string, string> = {
   'settings.addProvider': '＋ Add an endpoint',
   'companion.title': 'Companion',
   'companion.hint':
-    'Access this window from the Parastatès app on your phone, on the local network only. The QR code is only valid for this app launch: closing the app cuts the access.',
+    'Access this window from the Parastatès app on your phone, over your local network or a VPN you choose below. The QR code is only valid for this app launch: closing the app cuts the access.',
   'companion.start': 'Start mobile access',
   'companion.stop': 'Stop',
-  'companion.scanHint': 'Scan this QR code with the Parastatès app (same network).',
-  'companion.interface':
-    'Served on the network interface “{iface}”. If the phone cannot connect, it is not on this network.',
+  'companion.scanHint': 'Scan this QR code with the Parastatès app, from one of the networks listed below.',
+  'companion.lan': 'Local network (LAN)',
+  'companion.vpn': 'VPN (optional)',
+  'companion.vpnNone': 'None',
+  'companion.ifaceOption': '{iface} · {address}',
+  'companion.ifaceUnavailable': '{iface} · {address} (no longer available)',
+  'companion.choiceUnavailable': 'This interface is no longer available. Choose another one.',
+  'companion.sameAddress': 'The VPN must use a different address from the LAN.',
+  'companion.sharedAddress':
+    'Several interfaces carry this address, so the Deck cannot tell which one you mean. Choose another one.',
+  'companion.noInterfaces':
+    'No private network interface was found, so mobile access cannot start. Connect to a network, then read the interfaces again.',
+  'companion.rereadInterfaces': 'Read the interfaces again',
+  'companion.startError.selectionInvalid':
+    'This choice of interfaces was refused: the LAN is missing, the VPN repeats the LAN, or an address is carried by several interfaces. Choose again.',
+  'companion.startError.interfaceUnavailable':
+    'A chosen interface is no longer available. The list was read again: choose another one.',
+  'companion.startError.bindFailed':
+    'Mobile access could not listen on a chosen interface, so nothing was started. Try again or choose another interface.',
+  'companion.endpoints': 'Listening on',
+  'companion.role.lan': 'LAN',
+  'companion.role.vpn': 'VPN',
+  'companion.state.listening': 'Listening',
+  'companion.state.interfaceLost': 'Interface lost',
+  'companion.state.portUnavailable': 'Port unavailable',
+  'companion.endpointsAllLost':
+    'No listener is serving the phone any more. Stop and start again, then scan the new QR code.',
+  'companion.endpointLost':
+    'A listener is down; the others keep serving. To use another interface, stop and start again, then scan the new QR code.',
   'companion.appOnly': 'Only the Parastatès app can pair. A regular browser gets an explanation page and nothing else.',
   'companion.candidates': 'Waiting for your confirmation',
   'companion.candidateFrom': 'Phone at {addr}',

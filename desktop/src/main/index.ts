@@ -3530,10 +3530,6 @@ app.whenReady().then(async () => {
     onStatus: (info) => broadcast('companion:changed', info),
     onDeviceConnected: (addr, kind) => broadcast('companion:device-connected', { addr, kind })
   })
-  regHandle('companion:start', async () => {
-    const info = await companionServer!.start()
-    return info
-  })
   regHandle('companion:stop', async () => {
     await companionServer!.stop()
     return companionServer!.info
@@ -3546,8 +3542,12 @@ app.whenReady().then(async () => {
     auth: companionServer.auth,
     isLocal: isLocalIpcEvent,
     onChange: () => broadcast('companion:changed', companionServer!.info),
-    journal: (msg) => journal.add('session', msg)
+    journal: (msg) => journal.add('session', msg),
+    start: (selection) => companionServer!.start(selection),
+    listInterfaces: () => companionServer!.interfaces()
   })
+  regHandle('companion:start', (e, selection) => companionIpc.start(e, selection))
+  regHandle('companion:interfaces', (e) => companionIpc.interfaces(e))
   regHandle('companion:candidates', (e) => companionIpc.candidates(e))
   regHandle('companion:confirm', (e, ref) => companionIpc.confirm(e, ref))
   regHandle('companion:reject', (e, ref) => companionIpc.reject(e, ref))

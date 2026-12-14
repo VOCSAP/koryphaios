@@ -45,7 +45,7 @@ function legacyStateDirFs(): CertFs {
 
 test('regenerating over a legacy stateDir with the real generateCert() yields a SHA-256 signed cert', async () => {
   const lanAddr = '192.0.2.77'
-  const { attrs, options } = buildCertRequest(lanAddr)
+  const { attrs, options } = buildCertRequest([lanAddr])
   const fs = legacyStateDirFs()
 
   const { cert } = await loadOrCreateCert(
@@ -55,7 +55,7 @@ test('regenerating over a legacy stateDir with the real generateCert() yields a 
       return { key: pems.private, cert: pems.cert }
     },
     COMPANION_CERT_VERSION,
-    lanAddr,
+    [lanAddr],
     fs,
     () => {}
   )
@@ -68,7 +68,7 @@ test('regenerating over a legacy stateDir with the real generateCert() yields a 
 
 test('regenerating over a legacy stateDir with the real generateCert() yields a cert whose SAN carries the LAN IP', async () => {
   const lanAddr = '10.0.0.42'
-  const { attrs, options } = buildCertRequest(lanAddr)
+  const { attrs, options } = buildCertRequest([lanAddr])
   const fs = legacyStateDirFs()
 
   const { cert } = await loadOrCreateCert(
@@ -78,7 +78,7 @@ test('regenerating over a legacy stateDir with the real generateCert() yields a 
       return { key: pems.private, cert: pems.cert }
     },
     COMPANION_CERT_VERSION,
-    lanAddr,
+    [lanAddr],
     fs,
     () => {}
   )
@@ -98,13 +98,13 @@ test('a cert cached for an OLD LAN address is regenerated with the NEW address i
   // Seed the stateDir with a REAL cert generated for the old address, at the
   // current version -- this is the "everything else matches, only the
   // address moved" case, distinct from the legacy/no-version fixtures above.
-  const oldRequest = buildCertRequest(oldAddr)
+  const oldRequest = buildCertRequest([oldAddr])
   const seeded = await generateCert(oldRequest.attrs, oldRequest.options)
   let stored: string | undefined = JSON.stringify({
     key: seeded.private,
     cert: seeded.cert,
     version: COMPANION_CERT_VERSION,
-    addr: oldAddr
+    addrs: oldAddr
   })
   const fs: CertFs = {
     existsSync: () => stored !== undefined,
@@ -114,7 +114,7 @@ test('a cert cached for an OLD LAN address is regenerated with the NEW address i
     }
   }
 
-  const { attrs, options } = buildCertRequest(newAddr)
+  const { attrs, options } = buildCertRequest([newAddr])
   const { cert } = await loadOrCreateCert(
     '/state/companion-cert.json',
     async () => {
@@ -122,7 +122,7 @@ test('a cert cached for an OLD LAN address is regenerated with the NEW address i
       return { key: pems.private, cert: pems.cert }
     },
     COMPANION_CERT_VERSION,
-    newAddr,
+    [newAddr],
     fs,
     () => {}
   )

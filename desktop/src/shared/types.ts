@@ -2631,14 +2631,51 @@ export interface SessionQuotaEvent {
   resumed?: boolean
 }
 
+/** A network interface address a companion listener may be bound to. */
+export interface CompanionInterface {
+  iface: string
+  address: string
+  /** The one the OS routing table prefers: offered first, never bound unasked. */
+  isDefault: boolean
+}
+
+export interface CompanionInterfaceChoice {
+  iface: string
+  address: string
+}
+
+/** What the operator chose for one start; never persisted. */
+export interface CompanionSelection {
+  lan: CompanionInterfaceChoice
+  vpn?: CompanionInterfaceChoice
+}
+
+/** `interface-lost`: the address is gone. `port-unavailable`: it is back, its port is not. */
+export type CompanionEndpointState = 'listening' | 'interface-lost' | 'port-unavailable'
+
+export interface CompanionEndpoint {
+  role: 'lan' | 'vpn'
+  iface: string
+  url: string
+  state: CompanionEndpointState
+}
+
+/** `companionStart` rejects with an Error whose message is one of these. */
+export type CompanionStartError =
+  | 'companion-selection-invalid'
+  | 'companion-interface-unavailable'
+  | 'companion-bind-failed'
+
 /** The typed surface exposed on `window.api` by the preload script. */
 /** Companion LAN bridge status, main to renderer. */
 export interface CompanionInfo {
   running: boolean
-  /** https origin of the served UI; carries no secret. */
+  /** https origin of the served UI on the LAN endpoint; carries no secret. */
   url: string | null
-  /** Name of the network interface the server is bound to; null when stopped. */
+  /** Name of the LAN endpoint's network interface; null when stopped. */
   lanInterface: string | null
+  /** The endpoints of this arming, LAN first; empty when stopped. */
+  endpoints: CompanionEndpoint[]
   /** Pairing token while armed; null once consumed or stopped. */
   pairingToken: string | null
   /**
@@ -3350,7 +3387,9 @@ export interface DeckApi {
 
   // companion LAN bridge (PLAN MB1/MB2) — desktop window only; a remote
   // client gets 'remote-blocked' on all three (physical-presence actions).
-  companionStart(): Promise<CompanionInfo>
+  companionStart(selection: CompanionSelection): Promise<CompanionInfo>
+  /** The addresses a start may select, desktop window only. */
+  companionInterfaces(): Promise<CompanionInterface[]>
   companionStop(): Promise<CompanionInfo>
   companionStatus(): Promise<CompanionInfo>
   /** Remote-approval channels (PLAN N3/N4) and their live state. */

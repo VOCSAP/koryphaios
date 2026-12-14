@@ -41,6 +41,13 @@ internal fun resetFailure(clearAdmissions: () -> Unit, deleteKey: () -> Unit): S
     return null
 }
 
+/** The Deck a `pairDeck` call describes, every endpoint included. */
+internal fun deckOfCall(call: PluginCall): CompanionDeck? = CompanionDeck.of(
+    call.getString("deckId").orEmpty(),
+    call.getString("armEpoch").orEmpty(),
+    call.getArray("endpoints")
+)
+
 @CapacitorPlugin(name = "ParastatesShell")
 class ParastatesShellPlugin : Plugin() {
 
@@ -79,12 +86,7 @@ class ParastatesShellPlugin : Plugin() {
      */
     @PluginMethod
     fun pairDeck(call: PluginCall) {
-        val deck = CompanionDeck.of(
-            call.getString("deckId").orEmpty(),
-            call.getString("armEpoch").orEmpty(),
-            call.getString("origin").orEmpty(),
-            call.getString("serverCertFingerprint").orEmpty()
-        )
+        val deck = deckOfCall(call)
         val token = call.getString("token").orEmpty()
         if (deck == null || !TOKEN_PATTERN.matches(token)) {
             refuse(call, EnrollmentFailure.BAD_REQUEST.code)

@@ -1,5 +1,6 @@
 package io.koryphaios.parastates
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -14,9 +15,24 @@ import java.security.KeyStoreException
 
 private val CREDENTIAL = "k".repeat(32)
 private val PIN = "b".repeat(64)
+private val OTHER_PIN = "d".repeat(64)
+private val VPN = CompanionEndpoint("https://100.64.0.7:9443", PIN)
 
-private fun deck(deckId: String = "deck1", armEpoch: String = "epoch1", origin: String = "https://10.0.0.2:8443") =
-    CompanionDeck.of(deckId, armEpoch, origin, PIN)!!
+private fun endpoint(origin: String = "https://10.0.0.2:8443", pin: String = PIN) = CompanionEndpoint(origin, pin)
+
+private fun deck(deckId: String = "deck1", armEpoch: String = "epoch1", vararg endpoints: CompanionEndpoint) =
+    CompanionDeck.of(deckId, armEpoch, if (endpoints.isEmpty()) listOf(endpoint()) else endpoints.toList())!!
+
+/** An entry as the previous format wrote it. */
+private fun legacy(deckId: String, extra: String = "") =
+    """"$deckId":{"armEpoch":"epoch1","origin":"https://10.0.0.2:8443",""" +
+        """"serverCertFingerprint":"$PIN","credential":"$CREDENTIAL","lastUsedEpochMs":7$extra}"""
+
+private fun versioned(deckId: String, version: String, endpoints: String, rest: String = ""","lastUsedEpochMs":7""") =
+    """"$deckId":{"version":$version,"armEpoch":"epoch1","endpoints":[$endpoints],"credential":"$CREDENTIAL"$rest}"""
+
+private fun endpointText(origin: String = "https://10.0.0.2:8443", pin: String = PIN) =
+    """{"origin":"$origin","serverCertFingerprint":"$pin"}"""
 
 class CompanionAdmissionStoreTest {
 
@@ -33,9 +49,122 @@ class CompanionAdmissionStoreTest {
         store.save(deck(), CREDENTIAL)
         val admission = store.get("deck1", "epoch1")!!
         assertEquals(CREDENTIAL, admission.credential)
-        assertEquals("https://10.0.0.2:8443", admission.deck.origin)
-        assertEquals(PIN, admission.deck.serverCertFingerprint)
+        assertEquals(listOf(endpoint()), admission.deck.endpoints)
         assertNull(store.get("deck1", "epoch2"))
+    }
+
+    @Test fun everyEndpointIsKeptInItsOrder() {
+        store().save(deck("deck1", "epoch1", endpoint(), VPN), CREDENTIAL)
+        assertEquals(listOf(endpoint(), VPN), store().get("deck1", "epoch1")!!.deck.endpoints)
+    }
+
+    @Test fun aNewArmEpochReplacesTheEndpointsWholesale() {
+        val moved = endpoint("https://10.0.0.3:8443")
+        store().save(deck("deck1", "epoch1", endpoint(), VPN), CREDENTIAL)
+        store().save(deck("deck1", "epoch2", moved), CREDENTIAL)
+        assertEquals(listOf(moved), store().get("deck1", "epoch2")!!.deck.endpoints)
+        assertNull(store().get("deck1", "epoch1"))
+    }
+
+    @Test fun twoDecksAtOneOriginAreTwoAdmissions() {
+        store().save(deck("deck1"), "1".repeat(32))
+        store().save(deck("deck2"), "2".repeat(32))
+        assertEquals("1".repeat(32), store().get("deck1", "epoch1")!!.credential)
+        assertEquals("2".repeat(32), store().get("deck2", "epoch1")!!.credential)
+    }
+
+    @Test fun anUnversionedEntryReadsAsOneEndpointWithoutBeingRewritten() {
+        val content = "{${legacy("deck1")}}"
+        file().writeText(content)
+        val admission = store().get("deck1", "epoch1")!!
+        assertEquals(listOf(endpoint()), admission.deck.endpoints)
+        assertEquals(CREDENTIAL, admission.credential)
+        assertEquals(content, file().readText())
+    }
+
+    @Test fun theNextWriteUpgradesAnUnversionedEntryAndKeepsWhatItHeld() {
+        file().writeText("{${legacy("deck1")}}")
+        store().save(deck("deck2"), CREDENTIAL)
+        val upgraded = JSONObject(file().readText()).getJSONObject("deck1")
+        assertEquals(2, upgraded.getInt("version"))
+        assertEquals(setOf("version", "armEpoch", "endpoints", "credential", "lastUsedEpochMs"), upgraded.keys().asSequence().toSet())
+        assertEquals(7L, upgraded.getLong("lastUsedEpochMs"))
+        assertEquals(1, upgraded.getJSONArray("endpoints").length())
+        assertEquals(listOf(endpoint()), store().get("deck1", "epoch1")!!.deck.endpoints)
+    }
+
+    @Test fun anEntryOfAnotherShapeOrVersionIsRefusedAsAWholeAndKeptAsItIs() {
+        val bad = endpointText("https://8.8.8.8:443")
+        val refused = mapOf(
+            "third" to versioned("third", "3", endpointText()),
+            "text" to versioned("text", "\"2\"", endpointText()),
+            "oneBad" to versioned("oneBad", "2", "${endpointText()},$bad"),
+            "twice" to versioned("twice", "2", "${endpointText()},${endpointText()}"),
+            "pins" to versioned("pins", "2", "${endpointText()},${endpointText("https://100.64.0.7:9443", OTHER_PIN)}"),
+            "none" to versioned("none", "2", ""),
+            "mixed" to legacy("mixed", ""","endpoints":[${endpointText("https://100.64.0.7:9443")}]""")
+        )
+        assertRefusedAndKept(refused)
+    }
+
+    @Test fun aCurrentEntryNeedsItsFiveFieldsAndAPositiveDate() {
+        file().writeText("{${versioned("valid", "2", endpointText())}}")
+        assertEquals(CREDENTIAL, store().get("valid", "epoch1")!!.credential)
+        assertRefusedAndKept(
+            mapOf(
+                "extra" to versioned("extra", "2", endpointText(), ""","lastUsedEpochMs":7,"origin":"x""""),
+                "undated" to versioned("undated", "2", endpointText(), ""),
+                "zero" to versioned("zero", "2", endpointText(), ""","lastUsedEpochMs":0"""),
+                "negative" to versioned("negative", "2", endpointText(), ""","lastUsedEpochMs":-7"""),
+                "fraction" to versioned("fraction", "2", endpointText(), ""","lastUsedEpochMs":7.5"""),
+                "spelled" to versioned("spelled", "2", endpointText(), ""","lastUsedEpochMs":"7"""")
+            )
+        )
+    }
+
+    /** Each entry reads as no admission, and a later write leaves it as it is. */
+    private fun assertRefusedAndKept(refused: Map<String, String>) {
+        file().writeText(refused.values.joinToString(",", "{", "}"))
+        for (deckId in refused.keys) assertNull(deckId, store().get(deckId, "epoch1"))
+        val before = JSONObject(file().readText())
+        store().save(deck("deck1"), CREDENTIAL)
+        val after = JSONObject(file().readText())
+        for (deckId in refused.keys) {
+            assertEquals(deckId, before.getJSONObject(deckId).toString(), after.getJSONObject(deckId).toString())
+        }
+    }
+
+    @Test fun anUndatedEntryIsStillReadableOnceUpgraded() {
+        file().writeText("""{"deck1":{"armEpoch":"epoch1","origin":"https://10.0.0.2:8443",""" +
+            """"serverCertFingerprint":"$PIN","credential":"$CREDENTIAL"}}""")
+        store().save(deck("deck2"), CREDENTIAL)
+        assertEquals(1L, JSONObject(file().readText()).getJSONObject("deck1").getLong("lastUsedEpochMs"))
+        assertEquals(listOf(endpoint()), store().get("deck1", "epoch1")!!.deck.endpoints)
+    }
+
+    private fun assertSaveRefusedWithNothingTouched(content: String) {
+        file().writeText(content)
+        leftover().writeText("left by an interrupted write")
+        assertThrows(IOException::class.java) { store().save(deck("deck1"), CREDENTIAL) }
+        assertEquals(content, file().readText())
+        assertEquals("left by an interrupted write", leftover().readText())
+    }
+
+    @Test fun savingOverAnUnreadableStoreFailsAndTouchesNothing() {
+        assertSaveRefusedWithNothingTouched("{not json")
+    }
+
+    @Test fun savingOverAStoreOverTheSizeBoundFailsAndTouchesNothing() {
+        assertSaveRefusedWithNothingTouched("""{"pad":"${"x".repeat(CompanionAdmissionStore.MAX_FILE_BYTES)}"}""")
+    }
+
+    @Test fun aWriteThatCouldNotBeReadBackLeavesTheStoreAsItWas() {
+        // An entry kept verbatim that leaves no room for another one.
+        val content = """{"pad":{"x":"${"x".repeat(CompanionAdmissionStore.MAX_FILE_BYTES - 100)}"}}"""
+        file().writeText(content)
+        assertThrows(IOException::class.java) { store().save(deck("deck1"), CREDENTIAL) }
+        assertEquals(content, file().readText())
+        assertFalse(leftover().exists())
     }
 
     @Test fun theLeastRecentlyUsedDeckMakesRoomForTheThirteenth() {
@@ -121,7 +250,7 @@ class CompanionAdmissionStoreTest {
     }
 
     @Test fun forgettingRefusesAStoreOverTheSizeBound() {
-        val content = """{"pad":"${"x".repeat(16 * 1024)}"}"""
+        val content = """{"pad":"${"x".repeat(CompanionAdmissionStore.MAX_FILE_BYTES)}"}"""
         file().writeText(content)
         assertThrows(IOException::class.java) { store().forget("deck1") }
         assertEquals(content, file().readText())
@@ -170,19 +299,25 @@ class CompanionAdmissionStoreTest {
     @Test fun aFileOverTheSizeBoundIsRefusedWithoutLoggingIt() {
         val entry = """"deck1":{"armEpoch":"epoch1","origin":"https://10.0.0.2:8443",""" +
             """"serverCertFingerprint":"$PIN","credential":"$CREDENTIAL"}"""
-        file().writeText("""{$entry,"pad":"${"x".repeat(16 * 1024)}"}""")
+        file().writeText("""{$entry,"pad":"${"x".repeat(CompanionAdmissionStore.MAX_FILE_BYTES)}"}""")
         assertNull(store().get("deck1", "epoch1"))
         assertEquals(1, logged.size)
         assertFalse(logged.single(), logged.single().contains(CREDENTIAL))
     }
 
     @Test fun aFullStoreOfLongestEntriesStaysReadable() {
-        val store = store()
-        val origin = "https://[fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535"
-        val decks = (1..12).map { deck("d$it".padEnd(64, 'a'), "e".repeat(64), origin) }
+        val store = CompanionAdmissionStore(file(), { Long.MAX_VALUE }) { logged.add(it) }
+        // Four origins at the length limit, the port padded with zeros to reach it.
+        val longest = (0..3).map {
+            val host = "https://[fdff:ffff:ffff:ffff:ffff:ffff:ffff:fff$it]:"
+            endpoint(host + "65535".padStart(267 - host.length, '0'))
+        }
+        val decks = (1..12).map { deck("d$it".padEnd(64, 'a'), "e".repeat(64), *longest.toTypedArray()) }
         val credential = "k".repeat(128)
         decks.forEach { store.save(it, credential) }
-        decks.forEach { assertEquals(credential, store.get(it.deckId, it.armEpoch)!!.credential) }
+        decks.forEach { assertEquals(longest, store.get(it.deckId, it.armEpoch)!!.deck.endpoints) }
         assertTrue(logged.toString(), logged.isEmpty())
+        // Android's JSON writer escapes each of the two slashes of an origin, which this one does not.
+        assertTrue(file().length() + 2 * 4 * 12 <= CompanionAdmissionStore.MAX_FILE_BYTES)
     }
 }

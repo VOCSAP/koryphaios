@@ -54,12 +54,19 @@ android-src/    the Kotlin Capacitor does not generate — see its README
 ## Companion mode: several Decks
 
 Pairing starts from the v2 code the Deck shows. A native screen proposes this
-phone's device key over mutual TLS, the operator types one group of the key's
-fingerprint on the Deck, and the Deck admits the key. The shell keeps only the
-public description of each Deck (`deckId`, `armEpoch`, endpoints, date). What
-the Deck grants stays in a native file that is not exposed through Preferences
-or a PluginCall; only the native admission store and viewer read it. The shell
-opens a Deck by `{deckId, armEpoch}`.
+phone's device key over mutual TLS, the operator compares the key's 16 groups
+and types on the Deck the number the phone shows, and the Deck admits the key.
+The shell keeps only the public description of each Deck (`deckId`, `armEpoch`,
+endpoints, date). What the Deck grants stays in a native file that is not exposed
+through Preferences or a PluginCall; only the native admission store and viewer
+read it. The shell opens a Deck by `{deckId, armEpoch}`.
+
+A code lists one or more endpoints, each an address with its certificate pin
+(one certificate serves them all, and the phone refuses a code saying otherwise):
+the Wi-Fi address first, then optionally the PC's address on a VPN. Pairing uses
+the first. **Open** tries them in order, three seconds each, so a Deck paired at
+home opens from a mobile network through the VPN with no new code. The VPN itself
+is set up outside the app, on the PC and on the phone.
 
 What is easy to get wrong:
 
@@ -75,9 +82,13 @@ What is easy to get wrong:
   entry is dead: forget it, or let the phone drop its oldest pairing when it is
   full. The native side alone picks it, and the shell names it.
 - **Opening reports only what fails before the viewer starts.** `openHost`
-  resolves once the viewer is launched. A certificate that does not match the
-  pin then closes the viewer without a message, and an unreachable Deck shows
-  the WebView's own error page.
+  resolves once the viewer is launched. After that the viewer says why it closes:
+  no address reached, a connection that could not be verified, a refusal, or an
+  unusable key.
+- **Only an address that does not answer leads to the next one.** A certificate
+  that does not match, or a TLS error of any other kind, ends the opening. Once
+  an address is verified the viewer stays on it: losing the network later does
+  not switch to another, so close the viewer and open the Deck again.
 - **Only a private IP literal is accepted from a code.** A host name is refused
   even when it looks local.
 - **The device key is one per phone.** "Reset this phone's key" deletes it and

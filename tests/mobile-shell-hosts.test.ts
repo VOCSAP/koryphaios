@@ -317,7 +317,12 @@ describe("pairing from the shell", () => {
         await press("Scan a Deck QR");
         await press("Scan a Deck QR");
         expect(calls, "a second tap while pairing starts no second pairing").toEqual([
-          { deckId: "desk", armEpoch: "arm1", origin: ORIGIN, serverCertFingerprint: FP, token: TOKEN },
+          {
+            deckId: "desk",
+            armEpoch: "arm1",
+            endpoints: [{ origin: ORIGIN, serverCertFingerprint: FP }],
+            token: TOKEN,
+          },
         ]);
         expect(deckIds(prefs)).toEqual([]);
 
@@ -344,6 +349,34 @@ describe("pairing from the shell", () => {
         expect(shown()).toBe("");
       },
       { native: scanning(code("desk"), { pairDeck }) }
+    );
+  });
+
+  test("a code with two endpoints pairs once, whole and in order, and opens by deckId and armEpoch alone", async () => {
+    const endpoints = [
+      { origin: ORIGIN, serverCertFingerprint: FP },
+      { origin: "https://100.64.0.7:9443", serverCertFingerprint: "c".repeat(64) },
+    ];
+    const prefs: Record<string, string> = {};
+    const calls: unknown[] = [];
+    const credential = "s".repeat(32);
+    await onDevice(
+      prefs,
+      "",
+      async ({ press, opened }) => {
+        await press("Scan a Deck QR");
+        expect(calls).toEqual([{ deckId: "desk", armEpoch: "arm1", endpoints, token: TOKEN }]);
+        expect(registry(prefs).decks.map((d) => [d.deckId, d.endpoints])).toEqual([["desk", endpoints]]);
+        expect(JSON.stringify(prefs), "nothing the answer adds is kept").not.toContain(credential);
+        await press("Open");
+        expect(opened).toEqual([{ deckId: "desk", armEpoch: "arm1" }]);
+      },
+      {
+        native: scanning(
+          JSON.stringify({ mode: "companion", v: 2, deckId: "desk", armEpoch: "arm1", endpoints, token: TOKEN }),
+          { pairDeck: async (o: unknown) => (calls.push(o), { ...admitted(), credential }) }
+        ),
+      }
     );
   });
 

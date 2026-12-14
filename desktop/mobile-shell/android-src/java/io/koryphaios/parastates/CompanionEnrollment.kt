@@ -9,6 +9,7 @@ import android.annotation.SuppressLint
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -29,15 +30,18 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.X509KeyManager
 import javax.net.ssl.X509TrustManager
 
-internal val ID_PATTERN = Regex("^[A-Za-z0-9_-]{1,64}$")
-internal val TOKEN_PATTERN = Regex("^[A-Za-z0-9_-]{16,128}$")
-private val SHA256_HEX = Regex("^[0-9a-f]{64}$")
+internal const val ID_MAX_LENGTH = 64
+internal const val TOKEN_MAX_LENGTH = 128
+internal const val FINGERPRINT_LENGTH = 64
+internal val ID_PATTERN = Regex("^[A-Za-z0-9_-]{1,$ID_MAX_LENGTH}$")
+internal val TOKEN_PATTERN = Regex("^[A-Za-z0-9_-]{16,$TOKEN_MAX_LENGTH}$")
+private val SHA256_HEX = Regex("^[0-9a-f]{$FINGERPRINT_LENGTH}$")
 
 private const val PROPOSE_PATH = "/companion/v2/propose"
 private const val STATUS_PATH = "/companion/v2/status"
 private const val MAX_RESPONSE_BYTES = 4096
 /** Far longer than any `https://[IPv6]:port`: only a port padded with zeros gets there. */
-private const val MAX_ORIGIN_LENGTH = 267
+internal const val MAX_ORIGIN_LENGTH = 267
 private val IPV4 = Regex("^(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$")
 
 /**
@@ -62,30 +66,64 @@ private fun isPrivateLiteral(host: String): Boolean {
 }
 private const val TIMEOUT_MS = 10_000
 
-private fun JSONObject.hasExactKeys(vararg names: String): Boolean =
+internal fun JSONObject.hasExactKeys(vararg names: String): Boolean =
     keys().asSequence().toSet() == names.toSet()
 
 /** Integral JSON number only: org.json hands back Int, Long or Double. */
-private fun JSONObject.epochMs(key: String): Long? = when (val v = opt(key)) {
+internal fun JSONObject.epochMs(key: String): Long? = when (val v = opt(key)) {
     is Int -> v.toLong()
     is Long -> v
     else -> null
 }?.takeIf { it > 0 }
 
-/** A Deck as its QR describes it. */
+/** One way to reach a Deck: an https origin and the pin of the certificate served there. */
+data class CompanionEndpoint(val origin: String, val serverCertFingerprint: String)
+
+private fun endpointsOf(array: JSONArray): List<CompanionEndpoint>? {
+    val endpoints = ArrayList<CompanionEndpoint>()
+    for (index in 0 until array.length()) {
+        val entry = array.opt(index) as? JSONObject ?: return null
+        if (!entry.hasExactKeys("origin", "serverCertFingerprint")) return null
+        val origin = entry.opt("origin") as? String ?: return null
+        val pin = entry.opt("serverCertFingerprint") as? String ?: return null
+        endpoints += CompanionEndpoint(origin, pin)
+    }
+    return endpoints
+}
+
+/** A Deck as its QR describes it, its endpoints in the order they are tried. */
 class CompanionDeck private constructor(
     val deckId: String,
     val armEpoch: String,
-    val origin: String,
-    val serverCertFingerprint: String
+    val endpoints: List<CompanionEndpoint>
 ) {
-    companion object {
-        /** Null for anything the Deck's own QR parser would refuse. */
-        fun of(deckId: String, armEpoch: String, origin: String, serverCertFingerprint: String): CompanionDeck? {
-            if (!ID_PATTERN.matches(deckId) || !ID_PATTERN.matches(armEpoch)) return null
-            if (!SHA256_HEX.matches(serverCertFingerprint) || !isOrigin(origin)) return null
-            return CompanionDeck(deckId, armEpoch, origin, serverCertFingerprint)
+    fun endpointsJson(): JSONArray = JSONArray().also { array ->
+        for (endpoint in endpoints) {
+            array.put(
+                JSONObject()
+                    .put("origin", endpoint.origin)
+                    .put("serverCertFingerprint", endpoint.serverCertFingerprint)
+            )
         }
+    }
+
+    companion object {
+        const val MAX_ENDPOINTS = 4
+
+        /** Null for anything the Deck's own QR parser would refuse: one bad endpoint refuses them all. */
+        fun of(deckId: String, armEpoch: String, endpoints: List<CompanionEndpoint>): CompanionDeck? {
+            if (!ID_PATTERN.matches(deckId) || !ID_PATTERN.matches(armEpoch)) return null
+            if (endpoints.size !in 1..MAX_ENDPOINTS) return null
+            if (!endpoints.all { SHA256_HEX.matches(it.serverCertFingerprint) && isOrigin(it.origin) }) return null
+            if (endpoints.map { addressKey(it.origin) }.toSet().size != endpoints.size) return null
+            // Enrolment authenticates the first endpoint only: the others are the
+            // same Deck only when they serve the same certificate.
+            if (endpoints.map { it.serverCertFingerprint }.toSet().size != 1) return null
+            return CompanionDeck(deckId, armEpoch, endpoints.toList())
+        }
+
+        fun of(deckId: String, armEpoch: String, endpoints: JSONArray?): CompanionDeck? =
+            endpoints?.let { endpointsOf(it) }?.let { of(deckId, armEpoch, it) }
 
         private fun isOrigin(text: String): Boolean = try {
             val uri = URI(text)
@@ -94,6 +132,12 @@ class CompanionDeck private constructor(
                 uri.rawPath.isNullOrEmpty() && uri.rawQuery == null && uri.rawFragment == null
         } catch (_: URISyntaxException) {
             false
+        }
+
+        /** Two spellings of one host and port are one origin. */
+        private fun addressKey(origin: String): String {
+            val uri = URI(origin)
+            return "${uri.host.lowercase()}:${if (uri.port == -1) 443 else uri.port}"
         }
     }
 }
@@ -415,9 +459,10 @@ class CompanionEnrollment(
         throw FailedCall(EnrollmentFailure.IDENTITY)
     }
 
+    /** Enrolment happens beside the Deck: only its first endpoint is used. */
     private fun post(path: String, body: JSONObject): Answer = postPinned(
-        deck.origin + path,
-        deck.serverCertFingerprint,
+        deck.endpoints.first().origin + path,
+        deck.endpoints.first().serverCertFingerprint,
         CompanionIdentity.keyManager(),
         body.toString().toByteArray(Charsets.UTF_8)
     )
