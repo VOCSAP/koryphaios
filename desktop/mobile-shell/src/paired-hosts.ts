@@ -109,8 +109,8 @@ export function deckWhere(deck: PairedDeck): string {
   return label ? `${label.host} · ${addressOf(deck)}` : "";
 }
 
-// isPrivateHost matches string prefixes, so a name such as 10.evil.com passes
-// it: only an IP literal is judged.
+// isPrivateHost also accepts local names, and any host on the LAN can answer for
+// a .local one: a scanned code is judged on an IP literal only.
 function isPrivateIpOrigin(origin: string): boolean {
   const host = new URL(origin).hostname;
   const literal = host.startsWith("[") || /^(\d{1,3}\.){3}\d{1,3}$/.test(host);

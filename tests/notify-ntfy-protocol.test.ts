@@ -90,6 +90,13 @@ describe("normalizeNtfyServer", () => {
     });
   });
 
+  test("refuses plain http towards a public name that starts like a private address", () => {
+    for (const h of ["10.evil.com", "192.168.evil.com", "100.100.evil.com", "127.0.0.1.nip.io"]) {
+      expect(normalizeNtfyServer(`http://${h}/topic`).ok, h).toBe(false);
+      expect(normalizeNtfyServer(`https://${h}/topic`).ok, h).toBe(true);
+    }
+  });
+
   test("refuses a query or fragment, a non-http scheme, and the empty string", () => {
     expect(normalizeNtfyServer("https://ntfy.sh/?x=1").ok).toBe(false);
     expect(normalizeNtfyServer("https://ntfy.sh/#a").ok).toBe(false);
@@ -103,6 +110,55 @@ describe("normalizeNtfyServer", () => {
 });
 
 describe("isPrivateHost", () => {
+  test("judges a range on an IP literal only, never on a name that starts like one", () => {
+    for (const h of [
+      "10.evil.com", "192.168.evil.com", "172.16.evil.com", "169.254.evil.com",
+      "100.100.evil.com", "127.0.0.1.nip.io", "10.0.0.1.evil.com", "fd00.evil.com",
+    ]) {
+      expect(isPrivateHost(h), h).toBe(false);
+    }
+  });
+
+  test("covers each private block to its bounds, bracketed or bare", () => {
+    for (const h of [
+      "172.31.255.255", "169.254.1.1", "100.64.0.1", "100.127.255.255",
+      "[::1]", "[fd12:3456::1]", "[fc00::1]", "[fe80::1]", "[febf::1]",
+      "FE80::1", "[FD12:3456::1]", "0:0:0:0:0:0:0:1",
+    ]) {
+      expect(isPrivateHost(h), h).toBe(true);
+    }
+    for (const h of ["100.128.0.1", "172.15.0.1", "10.0.0.256", "[fec0::1]", "[::ffff:a00:1]"]) {
+      expect(isPrivateHost(h), h).toBe(false);
+    }
+  });
+
+  test("refuses an IPv6 text that is not one complete literal", () => {
+    for (const h of ["fc00:not-ip", "[::1", "::1]", "::1]/x", "fe80::1%eth0"]) {
+      expect(isPrivateHost(h), h).toBe(false);
+    }
+  });
+
+  test("allows an underscore anywhere in a local label, a hyphen only inside, up to 63 characters", () => {
+    for (const h of ["_nas.local", "nas_.local", "my-nas.local", `${"a".repeat(63)}.local`]) {
+      expect(isPrivateHost(h), h).toBe(true);
+    }
+    for (const h of ["-nas.local", "nas-.local", `${"a".repeat(64)}.local`]) {
+      expect(isPrivateHost(h), h).toBe(false);
+    }
+  });
+
+  test("accepts the reserved local names and no other name", () => {
+    for (const h of ["ntfy.localhost", "ntfy.local", "ntfy.home.local", "my_nas.local", "a_b.localhost"]) {
+      expect(isPrivateHost(h), h).toBe(true);
+    }
+    for (const h of [
+      "ntfy.lan", "local", "evil.local.com", "localhost.evil.com",
+      ".local", "..local", "a..local", "my_nas..local", " evil.local",
+    ]) {
+      expect(isPrivateHost(h), h).toBe(false);
+    }
+  });
+
   test("recognises the RFC1918 / loopback / ULA families", () => {
     for (const h of ["127.0.0.1", "10.0.0.1", "192.168.1.1", "172.16.0.1", "::1", "fd00::1", "localhost"]) {
       expect(isPrivateHost(h)).toBe(true);
