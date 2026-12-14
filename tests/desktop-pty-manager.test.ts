@@ -623,6 +623,18 @@ test("PtyManager killAndWait ignores a retired process of another tile", async (
   expect(manager.hasRetired("tile-8")).toBe(true);
 });
 
+test("PtyManager reports the geometry of a live terminal as the last resize left it", () => {
+  const adapter = new FakePtyAdapter();
+  const { manager } = createManager(adapter);
+  expect(manager.size("tile-9")).toBeNull();
+  manager.spawn("tile-9", "C:/work", opts("first"));
+  expect(manager.size("tile-9")).toEqual({ cols: 80, rows: 24 });
+  manager.resize("tile-9", 45, 40);
+  expect(manager.size("tile-9")).toEqual({ cols: 45, rows: 40 });
+  adapter.calls[0]!.proc.emitExit(0);
+  expect(manager.size("tile-9")).toBeNull();
+});
+
 test("PtyManager two killAndWait calls on one tile issue one kill and share the outcome", async () => {
   const adapter = new FakePtyAdapter();
   const { manager } = createManager(adapter);

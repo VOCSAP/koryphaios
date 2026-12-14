@@ -13,6 +13,9 @@ export interface CompanionMethodSpec {
   channel: string
 }
 
+/** Refusal of a `pty:replay` asked while this device has not taken the previous answers: retry later. */
+export const REPLAY_BUSY = 'replay-busy'
+
 /**
  * Every DeckApi method with its transport kind and channel. The `satisfies`
  * clause makes a missing or extra method a COMPILE error the moment DeckApi
@@ -41,6 +44,7 @@ export const COMPANION_MANIFEST = {
   // pty io (fire-and-forget)
   ptyInput: { kind: 'send', channel: 'pty:input' },
   ptyResize: { kind: 'send', channel: 'pty:resize' },
+  ptyReplay: { kind: 'invoke', channel: 'pty:replay' },
 
   // error reporting (fire-and-forget)
   reportError: { kind: 'send', channel: 'app:report-error' },
@@ -490,6 +494,7 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
 
   'pty:input': 1,
   'pty:resize': 1,
+  'pty:replay': 0,
   'app:report-error': 1,
   'notify:sound-ready': 1,
   'sessions:rename': 1,

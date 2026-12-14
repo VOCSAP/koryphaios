@@ -104,6 +104,7 @@ interface FakeDeckState {
   openBrowser: (id: string) => void;
   pendingApprovals: unknown[];
   remote: boolean;
+  remoteResync: number;
   approvalDrafts: Record<string, unknown>;
   setApprovalDraft: () => void;
   clearPendingApproval: () => void;
@@ -133,6 +134,7 @@ function initialFakeDeckState(): FakeDeckState {
     openBrowser: () => {},
     pendingApprovals: [],
     remote: false,
+    remoteResync: 0,
     approvalDrafts: {},
     setApprovalDraft: () => {},
     clearPendingApproval: () => {},
@@ -343,4 +345,140 @@ test("TerminalTile lays its own sequence banner between the head and the termina
   expect(banner !== null, "the tile mounts the banner for its own sequence").toBe(true);
   expect(banner!.previousElementSibling?.classList.contains("tile-head")).toBe(true);
   expect(banner!.nextElementSibling?.classList.contains("tile-body")).toBe(true);
+});
+
+// A companion viewer: the tile fetches the output it was not there to hear.
+function companionTile() {
+  const calls: string[] = [];
+  const typed: string[] = [];
+  const resizes: string[] = [];
+  const live: Array<(e: { id: string; data: string; seq: number }) => void> = [];
+  const api = (globalThis as unknown as { window: { api: Record<string, unknown> } }).window.api;
+  const saved = { ...api };
+  api.onPtyData = (cb: (e: { id: string; data: string; seq: number }) => void) => {
+    calls.push("listen");
+    live.push(cb);
+    return () => {};
+  };
+  api.ptyInput = (_id: string, data: string) => typed.push(data);
+  api.ptyResize = (id: string) => resizes.push(id);
+  // A device status query, which a terminal answers on its input.
+  const page = { segments: [{ cols: 80, rows: 24, data: "\x1b[6n" }], lastSeq: 1, skip: 0, truncated: false, more: false };
+  let held: Promise<void> = Promise.resolve();
+  api.ptyReplay = (id: string, afterSeq: number) => {
+    calls.push(`replay ${id} ${afterSeq}`);
+    return held.then(() => page);
+  };
+  const render = (tiles: Array<[string, boolean]>) =>
+    root.render(
+      React.createElement(
+        React.Fragment,
+        null,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake fixture, real component
+        ...tiles.map(([id, hidden]) => React.createElement(TerminalTile, { key: id, session: session({ id }) as any, hidden }))
+      )
+    );
+  return {
+    calls,
+    typed,
+    resizes,
+    /** Keeps every fetch pending until the returned function is called. */
+    hold: (): (() => void) => {
+      let release!: () => void;
+      held = new Promise<void>((resolve) => (release = resolve));
+      return release;
+    },
+    emit: (data: string, seq: number) => live.forEach((cb) => cb({ id: "tile-a", data, seq })),
+    restore: () => Object.assign(api, saved),
+    mount: (tiles: Array<[string, boolean]>) =>
+      act(async () => {
+        fakeDeck.setState({ ...initialFakeDeckState(), remote: true }, true);
+        render(tiles);
+      }),
+    render: (tiles: Array<[string, boolean]>) => act(async () => render(tiles))
+  };
+}
+
+async function eventually(cond: () => boolean, what: string): Promise<void> {
+  for (let attempt = 0; attempt < 200 && !cond(); attempt++) await act(() => new Promise<void>((done) => setTimeout(done, 5)));
+  expect(cond(), what).toBe(true);
+}
+
+test("a companion tile listens, then fetches its record once shown, and answers no query found in it", async () => {
+  const tile = companionTile();
+  try {
+    await tile.mount([["tile-a", false]]);
+    await eventually(() => tile.calls.length === 2, "the record is fetched");
+    expect(tile.calls).toEqual(["listen", "replay tile-a 0"]);
+    // A different query than the recorded one, so its answer is told apart.
+    tile.emit("\x1b[c", 2);
+    await eventually(() => tile.typed.some((data) => data.endsWith("c")), "the live query is answered");
+    expect(tile.typed, "only the live query is answered").toEqual(["\x1b[?1;2c"]);
+  } finally {
+    tile.restore();
+  }
+});
+
+test("a companion tile that is hidden fetches nothing until it is shown, and again after a return", async () => {
+  const tile = companionTile();
+  const fetched = (id: string) => tile.calls.filter((call) => call.startsWith(`replay ${id} `));
+  try {
+    // Replays take turns in the order asked: once tile-b has fetched, a fetch by tile-a would show.
+    await tile.mount([["tile-a", true], ["tile-b", false]]);
+    await eventually(() => fetched("tile-b").length === 1, "the shown tile fetches");
+    expect(fetched("tile-a")).toEqual([]);
+    await tile.render([["tile-a", false], ["tile-b", false]]);
+    await eventually(() => fetched("tile-a").length === 1, "the record is fetched once shown");
+    await act(async () => fakeDeck.setState({ remoteResync: 1 }));
+    await eventually(() => fetched("tile-a").length === 2, "a return fetches what was missed");
+    expect(fetched("tile-a")).toEqual(["replay tile-a 0", "replay tile-a 1"]);
+  } finally {
+    tile.restore();
+  }
+});
+
+test("a companion tile hidden again asks nothing, even across a gap, until it is shown", async () => {
+  const tile = companionTile();
+  const fetched = (id: string) => tile.calls.filter((call) => call.startsWith(`replay ${id} `));
+  try {
+    await tile.mount([["tile-a", false], ["tile-b", false]]);
+    await eventually(() => fetched("tile-a").length === 1 && fetched("tile-b").length === 1, "both records are fetched");
+    await tile.render([["tile-a", true], ["tile-b", false]]);
+    await act(async () => tile.emit("after a lost frame", 3));
+    // Replays take turns in the order asked: once tile-b has fetched again, a fetch by tile-a would show.
+    await tile.render([["tile-a", true], ["tile-b", true]]);
+    await tile.render([["tile-a", true], ["tile-b", false]]);
+    await eventually(() => fetched("tile-b").length === 2, "the other tile fetches again");
+    expect(fetched("tile-a")).toEqual(["replay tile-a 0"]);
+    await tile.render([["tile-a", false], ["tile-b", false]]);
+    await eventually(() => fetched("tile-a").length === 2, "the record is fetched once shown again");
+  } finally {
+    tile.restore();
+  }
+});
+
+test("a companion tile is not fitted while its record is pending, and is once it is written", async () => {
+  const tile = companionTile();
+  // happy-dom lays nothing out, and a zero-sized host is never fitted. Its own getters are put back:
+  // the prototype outlives this file, so deleting the override would leave every later file without them.
+  const own = ["clientWidth", "clientHeight"].map((key) => [key, Object.getOwnPropertyDescriptor(HTMLElement.prototype, key)] as const);
+  for (const [key] of own) Object.defineProperty(HTMLElement.prototype, key, { configurable: true, get: () => 600 });
+  const release = tile.hold();
+  const frame = () => act(() => new Promise<void>((done) => requestAnimationFrame(() => setTimeout(done, 0))));
+  try {
+    await tile.mount([["tile-a", false]]);
+    await eventually(() => tile.calls.length === 2, "the record is asked for");
+    await act(async () => fakeDeck.setState({ config: { autoResumeQuota: false, fontSize: 15, theme: "dark" } }));
+    await frame();
+    expect(tile.resizes).toEqual([]);
+    release();
+    await eventually(() => tile.resizes.length > 0, "the tile is fitted after the replay");
+  } finally {
+    release();
+    for (const [key, descriptor] of own) {
+      if (descriptor) Object.defineProperty(HTMLElement.prototype, key, descriptor);
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[key];
+    }
+    tile.restore();
+  }
 });

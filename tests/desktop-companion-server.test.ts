@@ -11,6 +11,10 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { generate as generateCert } from 'selfsigned'
 import WebSocket from 'ws'
+import { PtyReplayRing, ptyReplayHandler } from '../desktop/src/main/pty-replay-ring.ts'
+import { REPLAY_BUSY } from '../desktop/src/shared/companion.ts'
+import { createReplayFeed } from '../desktop/src/renderer/src/pty-replay-feed.ts'
+import type { PtyDataEvent, PtyReplayPage } from '../desktop/src/shared/types.ts'
 import { reachedWithin } from './_bounded-await'
 
 // bun freezes a mocked specifier's export list for the whole process: this
@@ -332,6 +336,126 @@ test('a token-only hello, a key that is not admitted and a revoked session reach
     expect(await reachedWithin(session.closed, 'close', 1500)).toBe(4403)
     expect(reached).toBe(0)
     expect(verdictLines()).toEqual([])
+  })
+})
+
+/** A tile's record, its `pty:replay` handler and the live emission, as the Deck wires them. */
+function recordedTile() {
+  const ring = new PtyReplayRing(() => ({ cols: 80, rows: 24 }))
+  ring.open('tile')
+  regHandle('pty:replay', ptyReplayHandler({ ptyReplay: (id, afterSeq, skip) => ring.read(id, afterSeq, skip) }))
+  return (data: string) => {
+    const e: PtyDataEvent = { id: 'tile', data }
+    ring.stamp(e)
+    broadcast('pty:data', e)
+  }
+}
+
+const liveData = (session: Session): string[] =>
+  session.frames.flatMap((f) => (f.t === 'ev' && f.ch === 'pty:data' ? [(f.payload as PtyDataEvent).data] : []))
+
+test('an admitted viewer writes each output of a tile once and in order: recorded before it attached, produced during the replay, and missed in light mode', async () => {
+  const emit = recordedTile()
+  emit('before-attach ')
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    let written = ''
+    let requests = 0
+    let duringFetch = true
+    let settled = 0
+    const feed = createReplayFeed({
+      term: {
+        write: (data, done) => {
+          written += data
+          done?.()
+        },
+        resize: () => undefined,
+        reset: () => undefined
+      },
+      fetch: async (afterSeq, skip) => {
+        const id = ++requests
+        const answer = request(session, id, 'pty:replay', ['tile', afterSeq, skip])
+        if (duringFetch) emit('in-the-snapshot ')
+        const res = (await answer) as { value: PtyReplayPage }
+        if (duringFetch) {
+          duringFetch = false
+          emit('after-the-snapshot ')
+          await until(() => liveData(session).includes('after-the-snapshot '), 'the live frame')
+        }
+        return res.value
+      },
+      onSettled: () => (settled += 1),
+      reportError: (message) => {
+        throw new Error(message)
+      }
+    })
+    session.ws.on('message', (raw) => {
+      const frame = JSON.parse(String(raw)) as { t: string; ch: string; payload: PtyDataEvent }
+      if (frame.t === 'ev' && frame.ch === 'pty:data') feed.live(frame.payload)
+    })
+
+    emit('before-first-shown ')
+    feed.catchUp()
+    await until(() => settled === 1, 'the first replay')
+    expect(written).toBe('before-attach before-first-shown in-the-snapshot after-the-snapshot ')
+
+    session.send({ t: 'mode', mode: 'light' })
+    await request(session, ++requests, 'test:companion-count', [])
+    emit('in-light-mode ')
+    session.send({ t: 'mode', mode: 'full' })
+    feed.catchUp()
+    await until(() => settled === 2, 'the catch up')
+    expect(liveData(session), 'light mode withheld the live frame').not.toContain('in-light-mode ')
+    emit('live-again ')
+    await until(() => liveData(session).includes('live-again '), 'the live frame')
+    expect(written).toBe('before-attach before-first-shown in-the-snapshot after-the-snapshot in-light-mode live-again ')
+  })
+})
+
+test('a replay asked before the hello closes the socket and sends nothing', async () => {
+  recordedTile()('recorded-output')
+  await withServer(async (s) => {
+    admitKey(s.server, s.info.pairingToken!, KEY_A)
+    const session = await connect(s.wsUrl, KEY_A)
+    session.send({ t: 'req', id: 1, ch: 'pty:replay', args: ['tile', 0, 0] })
+    expect(await reachedWithin(session.closed, 'close', 1500)).toBe(4401)
+    expect(session.frames).toEqual([])
+  })
+})
+
+const REPLAY_ARGS = ['tile', 0, 0]
+
+test('a client has one replay pending at a time, whether the last one succeeded or failed', async () => {
+  const gates: { resolve: () => void; reject: () => void }[] = []
+  regHandle('pty:replay', () => new Promise((resolve, reject) => gates.push({ resolve: () => resolve(null), reject: () => reject(new Error('gone')) })))
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    const answered = (id: number) => session.frames.find((f) => f.t === 'res' && f.id === id)
+    for (const [id, settle] of [[1, 'reject'], [3, 'resolve']] as const) {
+      session.send({ t: 'req', id, ch: 'pty:replay', args: REPLAY_ARGS })
+      expect(await request(session, id + 1, 'pty:replay', REPLAY_ARGS)).toEqual({ t: 'res', id: id + 1, ok: false, error: REPLAY_BUSY })
+      expect(await request(session, 100 + id, 'test:companion-count', [])).toMatchObject({ ok: true })
+      expect(gates, 'the refused request produces no page').toHaveLength((id + 1) / 2)
+      gates.at(-1)![settle]()
+      await until(() => answered(id) !== undefined, 'the pending replay')
+    }
+    expect(answered(3)).toEqual({ t: 'res', id: 3, ok: true, value: null })
+  })
+})
+
+test('a client whose socket is at the backpressure cap is refused a replay until it drains', async () => {
+  let produced = 0
+  regHandle('pty:replay', () => ((produced += 1), null))
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    const [ctx] = (s.server as unknown as { clients: Set<{ ws: object }> }).clients
+    let buffered = 4 * 1024 * 1024
+    Object.defineProperty(ctx!.ws, 'bufferedAmount', { configurable: true, get: () => buffered })
+    expect(await request(session, 1, 'pty:replay', REPLAY_ARGS)).toEqual({ t: 'res', id: 1, ok: false, error: REPLAY_BUSY })
+    expect(produced).toBe(0)
+    buffered -= 1
+    expect(await request(session, 2, 'pty:replay', REPLAY_ARGS)).toEqual({ t: 'res', id: 2, ok: true, value: null })
+    expect(produced).toBe(1)
   })
 })
 

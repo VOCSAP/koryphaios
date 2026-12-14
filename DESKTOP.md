@@ -717,6 +717,23 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
   approval id, the admission id and the address, never the answer. On a failure
   the phone receives the fixed code `verdict-failed` and the detail stays in the
   log file, since a paired phone reads the journal.
+  A viewer attaches after most of a tile's output was produced, so the Deck
+  keeps it per tile (`main/pty-replay-ring.ts`): whole output events with the
+  terminal geometry of each, bounded in bytes and in line feeds (the
+  `PTY_REPLAY_*` constants), emptied by a restart, by erase-scrollback and by a
+  full reset, kept after a crash and dropped with the tile. All records share a
+  byte budget, a crashed tile's record giving way first. Only tiles are
+  recorded, never a utility terminal. Each live `pty:data` of a tile carries a
+  `seq`; `pty:replay(id, afterSeq, skip)` (tier 0) returns what follows it in
+  pages, an output larger than a page being cut between two of them. The host
+  answers `replay-busy` while the client has a replay pending or its socket is
+  over the backpressure cap, and the viewer asks again a bounded number of
+  times. The viewer (`renderer/src/pty-replay-feed.ts`) follows
+  only a tile it shows, writes each segment at its recorded geometry before
+  fitting (raw bytes at another width garble), queues live output meanwhile,
+  holds back the terminal's answers to replayed queries, and asks again on a
+  gap, on the return from light mode and after a reconnection. The Deck window
+  never replays.
   `companion:changed` and `companion:device-connected` are
   host-only events. When adding a DeckApi method, touch ALL of: the `DeckApi` type
   (`shared/types.ts`), `COMPANION_MANIFEST` (a `satisfies` clause makes a miss a

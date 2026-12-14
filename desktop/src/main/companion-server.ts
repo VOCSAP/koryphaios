@@ -19,6 +19,7 @@ import {
   COMPANION_HEARTBEAT_MS,
   COMPANION_MAX_PAYLOAD_BYTES,
   REMOTE_BLOCKED_CHANNELS,
+  REPLAY_BUSY,
   VERDICT_CHANNELS,
   shouldForwardEvent,
   isPrivateAddress,
@@ -122,6 +123,8 @@ interface ClientCtx {
    * client, so the overflow is logged once per episode and re-logged after
    * the buffer recovers (not muted server-wide by the first slow client). */
   overflowing: boolean
+  /** A `pty:replay` of this client is not answered yet. */
+  replayPending: boolean
 }
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -137,7 +140,7 @@ const CONTENT_TYPES: Record<string, string> = {
   '.map': 'application/json'
 }
 
-/** Backpressure cap per client: beyond this, pty:data frames are dropped. */
+/** Backpressure cap per client: beyond this, pty:data frames are dropped and replays refused. */
 const MAX_BUFFERED = 4 * 1024 * 1024
 
 /** Approval ids are UUIDs: anything else a client sends stays out of the journal. */
@@ -478,7 +481,8 @@ export class CompanionServer {
       mode: 'full',
       removeSink: null,
       alive: true,
-      overflowing: false
+      overflowing: false,
+      replayPending: false
     }
     this.clients.add(ctx)
     // A socket gets 5 s to present its hello.
@@ -542,6 +546,13 @@ export class CompanionServer {
           this.send(ctx, { t: 'res', id: frame.id, ok: false, error: 'remote-blocked' })
           return
         }
+        const replay = frame.ch === 'pty:replay'
+        // A page is large: at most one of them stands above the cap, however fast a client asks.
+        if (replay && (ctx.replayPending || ctx.ws.bufferedAmount >= MAX_BUFFERED)) {
+          this.send(ctx, { t: 'res', id: frame.id, ok: false, error: REPLAY_BUSY })
+          return
+        }
+        if (replay) ctx.replayPending = true
         const trace = VERDICT_CHANNELS.has(frame.ch) ? this.verdictTrace(ctx, frame.ch, frame.args[0]) : null
         trace?.('requested')
         invokeRemote(frame.ch, frame.args).then(
@@ -562,7 +573,9 @@ export class CompanionServer {
               error: trace ? 'verdict-failed' : err instanceof Error ? err.message : String(err)
             })
           }
-        )
+        ).finally(() => {
+          if (replay) ctx.replayPending = false
+        })
         return
       }
       case 'send':

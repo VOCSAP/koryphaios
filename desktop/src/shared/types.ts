@@ -2584,6 +2584,26 @@ export interface GraphDraftOpenResult {
 export interface PtyDataEvent {
   id: string
   data: string
+  /** Rank of this output in its tile; absent on a terminal whose output is not kept. */
+  seq?: number
+}
+
+/** Output produced at one terminal geometry. */
+export interface PtyReplaySegment {
+  cols: number
+  rows: number
+  data: string
+}
+
+export interface PtyReplayPage {
+  segments: PtyReplaySegment[]
+  /** Rank of the last output included whole, the next call's `afterSeq`. */
+  lastSeq: number
+  /** Bytes already given of the output after `lastSeq`, too large for one page: the next call's `skip`. */
+  skip: number
+  /** Output following `afterSeq` is gone: what the viewer shows does not join this page. */
+  truncated: boolean
+  more: boolean
 }
 
 export interface PtyExitEvent {
@@ -3536,6 +3556,9 @@ export interface DeckApi {
   onServeChanged(cb: (state: ServeChannelState) => void): () => void
   /** The model catalogs a surface holds are stale; refetch on the next need. */
   onModelsChanged(cb: () => void): () => void
+
+  /** Recent output of a tile, for a viewer that was not listening when it was produced. */
+  ptyReplay(id: string, afterSeq: number, skip: number): Promise<PtyReplayPage | null>
 
   // events (return an unsubscribe fn)
   onPtyData(cb: (e: PtyDataEvent) => void): () => void

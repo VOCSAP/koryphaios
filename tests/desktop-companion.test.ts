@@ -58,6 +58,12 @@ import {
   type ResumeResult
 } from '../desktop/src/shared/companion-pairing.ts'
 
+test('an admitted phone may read a tile record: pty:replay is a tier-0 invoke off the remote floor', () => {
+  expect(COMPANION_MANIFEST.ptyReplay).toEqual({ kind: 'invoke', channel: 'pty:replay' })
+  expect(CHANNEL_TIERS['pty:replay']).toBe(0)
+  expect(REMOTE_BLOCKED_CHANNELS.has('pty:replay')).toBe(false)
+})
+
 test('channels are unique within each transport kind', () => {
   // A channel MAY serve both an invoke and an event (e.g. broker:status,
   // workspace:current) -- the frame type disambiguates. But two invokes, or

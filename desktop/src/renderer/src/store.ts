@@ -274,6 +274,8 @@ interface DeckState {
   mobile: boolean
   /** Remote link health (drives the "host disconnected" overlay). */
   remoteLink: RemoteState | null
+  /** Counts the returns of a companion viewer, after which terminal output may be missing. */
+  remoteResync: number
   /** Compagnon dialog visibility (PLAN MB2, desktop window only). */
   companionOpen: boolean
   /** Usage-limits modal visibility (quota gauges of the detected CLIs). */
@@ -673,6 +675,7 @@ export const useDeck = create<DeckState>((set, get) => ({
   remote: false,
   mobile: false,
   remoteLink: null,
+  remoteResync: 0,
   companionOpen: false,
   usageOpen: false,
   companionRunning: false,
@@ -698,6 +701,7 @@ export const useDeck = create<DeckState>((set, get) => ({
       // Light→full resume or reconnect (MB5): re-hydrate what push events may
       // have missed while the stream was down.
       onRemoteRefresh(() => {
+        set((s) => ({ remoteResync: s.remoteResync + 1 }))
         void window.api.listSessions().then((sessions) => set({ sessions }))
         void window.api.getBrokerStatus().then((status) => set({ brokerStatus: status }))
         void window.api.getOperatorTrustStatus().then((status) => set({ operatorTrustStatus: status }))

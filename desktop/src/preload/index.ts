@@ -116,6 +116,8 @@ const api: DeckApi = {
   ptyInput: (id: string, data: string) => ipcRenderer.send('pty:input', id, data),
   ptyResize: (id: string, cols: number, rows: number) =>
     ipcRenderer.send('pty:resize', id, cols, rows),
+  ptyReplay: (id: string, afterSeq: number, skip: number) =>
+    ipcRenderer.invoke('pty:replay', id, afterSeq, skip),
 
   getConfig: () => ipcRenderer.invoke('config:get'),
   setConfig: (patch: Partial<AppConfig>) => ipcRenderer.invoke('config:set', patch),

@@ -4,6 +4,7 @@ import { FitAddon } from '@xterm/addon-fit'
 import type { SessionRuntime, SnippetSummary } from '@shared/types'
 import { GLYPHS, GLYPH_ACTIONS, GLYPH_BADGES } from './icons'
 import { useDeck } from '../store'
+import { createReplayFeed, type ReplayFeed } from '../pty-replay-feed'
 import { formatClock, useT } from '../i18n'
 import { registerTerminal, unregisterTerminal } from '../terminal-registry'
 import { copySelection, handleTerminalContextMenu } from '../terminal-clipboard'
@@ -38,6 +39,8 @@ export function TerminalTile({
   const setMaximized = useDeck((s) => s.setMaximized)
   const setSelected = useDeck((s) => s.setSelected)
   const mobile = useDeck((s) => s.mobile)
+  const remote = useDeck((s) => s.remote)
+  const resync = useDeck((s) => s.remoteResync)
   const restartSession = useDeck((s) => s.restartSession)
   const clearAttention = useDeck((s) => s.clearAttention)
   const removeSession = useDeck((s) => s.removeSession)
@@ -54,6 +57,8 @@ export function TerminalTile({
   const hostRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
+  // Set on a companion viewer only: the Deck window has seen every output of its tiles.
+  const feedRef = useRef<ReplayFeed | null>(null)
   const id = session.id
 
   function doFit(): void {
@@ -61,6 +66,8 @@ export function TerminalTile({
     const fit = fitRef.current
     const host = hostRef.current
     if (!term || !fit || !host) return
+    // A fit during a replay would write recorded output at the wrong width.
+    if (feedRef.current?.replaying) return
     // Skip while collapsed/hidden -- fitting a 0-sized element corrupts dims.
     if (host.clientWidth < 4 || host.clientHeight < 4) return
     fit.fit()
@@ -120,9 +127,24 @@ export function TerminalTile({
       return true
     })
 
-    const onInput = term.onData((d) => window.api.ptyInput(id, d))
+    const feed = remote
+      ? createReplayFeed({
+          term,
+          fetch: (afterSeq, skip) => window.api.ptyReplay(id, afterSeq, skip),
+          onSettled: doFit,
+          reportError: (message) => window.api.reportError('terminal', message)
+        })
+      : null
+    feedRef.current = feed
+
+    // A terminal query replayed from the record must not be answered into the live process.
+    const onInput = term.onData((d) => {
+      if (!feed?.replaying) window.api.ptyInput(id, d)
+    })
     const offData = window.api.onPtyData((e) => {
-      if (e.id === id) term.write(e.data)
+      if (e.id !== id) return
+      if (feed) feed.live(e)
+      else term.write(e.data)
     })
     const offExit = window.api.onPtyExit((e) => {
       if (e.id === id) term.write('\r\n\x1b[2m[peer process exited]\x1b[0m\r\n')
@@ -134,6 +156,8 @@ export function TerminalTile({
       onInput.dispose()
       offData()
       offExit()
+      feed?.dispose()
+      feedRef.current = null
       unregisterTerminal(id, term)
       term.dispose()
       termRef.current = null
@@ -192,6 +216,12 @@ export function TerminalTile({
     if (!hidden) requestAnimationFrame(doFit)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hidden])
+
+  // A companion viewer follows only the tiles it shows. `resync` marks output missed while away.
+  useEffect(() => {
+    if (hidden) feedRef.current?.suspend()
+    else feedRef.current?.catchUp()
+  }, [hidden, resync])
 
   const isMax = maximizedId === id
   const selected = selectedId === id

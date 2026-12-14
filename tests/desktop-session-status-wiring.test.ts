@@ -81,6 +81,7 @@ mock.module(join(import.meta.dir, "..", "desktop", "src", "main", "store.ts"), (
 }));
 
 const { SessionService } = await import("../desktop/src/main/session-service.ts");
+const { PtyReplayRing } = await import("../desktop/src/main/pty-replay-ring.ts");
 const { encodeProjectDir } = await import("../desktop/src/main/session-transcript.ts");
 const { STATUS_FILE_VERSION } = await import("../desktop/src/shared/session-status.ts");
 const { STATUS_SILENCE_MS, STALE_STATUS_FILE_MS } = await import("../desktop/src/main/session-status-file.ts");
@@ -1991,6 +1992,41 @@ test("a tile no renderer has resized reads a screen laid out on the grid its PTY
     [read.snapshot.lines[0]!.length, read.snapshot.lines[1]],
     "a row wraps at the PTY width, as the CLI drew it for that width",
   ).toEqual([pty.cols, "x".repeat(overflow)]);
+});
+
+const recorded = (svc: InstanceType<typeof SessionService>, id: string): string | undefined =>
+  svc.ptyReplay(id, 0, 0)?.segments.map((segment) => segment.data).join("");
+
+test("a tile's output is recorded from its spawn, survives a crash, is emptied by a restart and goes with the tile", async () => {
+  const { svc } = setup();
+  const tile = svc.create({});
+  spawned.at(-1)!.output("first\n");
+  expect(svc.ptyReplay(tile.id, 0, 0)!.segments).toEqual([{ cols: 80, rows: 24, data: "first\n" }]);
+  const markedExited = spyOn(PtyReplayRing.prototype, "exited");
+  spawned.at(-1)!.exit(1);
+  expect(markedExited.mock.calls, "the record of a crashed tile is the first to give way").toEqual([[tile.id]]);
+  markedExited.mockRestore();
+  expect(recorded(svc, tile.id), "a crashed tile stays on screen with its output").toBe("first\n");
+  await svc.restart(tile.id);
+  spawned.at(-1)!.output("second\n");
+  expect(recorded(svc, tile.id)).toBe("second\n");
+  spawned.at(-1)!.exit(0);
+  expect(svc.ptyReplay(tile.id, 0, 0)).toBeNull();
+});
+
+test("closing every tile leaves no record behind", () => {
+  const { svc } = setup();
+  const tile = svc.create({});
+  spawned.at(-1)!.output("first\n");
+  svc.closeAll();
+  expect(svc.ptyReplay(tile.id, 0, 0)).toBeNull();
+});
+
+test("a utility terminal is not recorded", () => {
+  const { svc, cwd } = setup();
+  svc.spawnUtility("sandbox-auth", cwd, { command: "claude", shell: "/bin/sh", interactive: false });
+  spawned.at(-1)!.output("sign-in url\n");
+  expect(svc.ptyReplay("sandbox-auth", 0, 0)).toBeNull();
 });
 
 const MAIN_TURN_DONE = { kind: "turn.complete", turnId: "turn-0", reason: "answer", isAborted: false } as const;

@@ -9,6 +9,7 @@ import type {
   DirectiveOutcome,
   InjectRefusal,
   PeerStatus,
+  PtyReplayPage,
   SessionBackgroundCounts,
   SessionDef,
   SessionLiveStatus,
@@ -22,6 +23,7 @@ import type {
   ThalposStatus
 } from '@shared/types'
 import { PtyManager, validPtyDimensions } from './pty-manager'
+import { PtyReplayRing } from './pty-replay-ring'
 import type { ShellDialect } from './session-argv'
 import { hasEnabledMods, type LaunchAttemptRegistry, type LaunchModCopy, type LaunchModPlan } from './mod-launch-plan'
 import { saveSessions } from './store'
@@ -305,6 +307,7 @@ export class SessionService extends EventEmitter {
   private runtime = new Map<string, RuntimeState>()
   private permissionLeaseHandles = new Map<string, PermissionLeaseHandle>()
   private pty = new PtyManager()
+  private replayRing = new PtyReplayRing((id) => this.pty.size(id))
   private readonly windowsPty = windowsPtyFor(process.platform, release())
   private thinkingDetector = new ThinkingDetector()
   private quotaDetector = new QuotaDetector()
@@ -431,6 +434,7 @@ export class SessionService extends EventEmitter {
 
     this.pty.on('data', (e: { id: string; data: string }) => {
       this.screenGuard.feed(e.id, e.data)
+      this.replayRing.stamp(e)
       this.emit('data', e)
       this.outputAt.set(e.id, Date.now())
       this.thinkingDetector.feed(e.id, e.data)
@@ -445,6 +449,7 @@ export class SessionService extends EventEmitter {
       this.revokePermissionLease(id)
       this.revokeHold(id, 'pty exited')
       this.clearSessionHandoff(id)
+      this.replayRing.exited(id)
       // This listener receives spontaneous exits only.
       const def = this.defs.find((d) => d.id === id)
       void this.cleanupSandbox(id, def?.name ?? id)
@@ -805,10 +810,16 @@ export class SessionService extends EventEmitter {
   private dropTileFeed(id: string): void {
     this.tileFeeds.get(id)?.unsubscribe()
     this.tileFeeds.delete(id)
+    this.replayRing.drop(id)
   }
 
   private dropAllTileFeeds(): void {
     for (const id of [...this.tileFeeds.keys()]) this.dropTileFeed(id)
+    this.replayRing.clear()
+  }
+
+  ptyReplay(id: string, afterSeq: number, skip: number): PtyReplayPage | null {
+    return this.replayRing.read(id, afterSeq, skip)
   }
 
   private hasTurnSignalSource(id: string): boolean {
@@ -2001,6 +2012,7 @@ export class SessionService extends EventEmitter {
     const before = new Set(this.transcriptsOf(def.cwd).map((e) => e.id))
     this.spawnGenerations.set(def.id, (this.spawnGenerations.get(def.id) ?? 0) + 1)
     const idBefore = def.sessionId
+    this.replayRing.open(def.id)
     try {
       this.startPty(def, effectiveMode, modPlan) // INSTANT
     } catch (error) {

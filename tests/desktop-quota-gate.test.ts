@@ -188,6 +188,7 @@ function makeDataHandler(gateActive: boolean) {
     attentionDetector: { feed: () => {} },
     startupAckDetector: { feed: () => {} },
     screenGuard: { feed: () => {} },
+    replayRing: { stamp: () => {} },
     // oscParserFor is stubbed directly; returns a real-shaped snapshot, not {},
     // because the handler reads .titleSeq off it unconditionally.
     oscParserFor: () => ({ feed: () => ({ title: null, progress: null, notify: null, titleSeq: 0 }) }),

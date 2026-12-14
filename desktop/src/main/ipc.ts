@@ -115,6 +115,7 @@ import {
 } from './worktree-service'
 import { resolve as resolvePath } from 'node:path'
 import type { SessionService } from './session-service'
+import { ptyReplayHandler } from './pty-replay-ring'
 import type { CallerAttendance, WorkspaceService } from './workspace-service'
 import type { Journal, JournalKind } from './journal'
 import { listAgents } from './agents'
@@ -443,6 +444,7 @@ export function registerIpc({
   regOn('pty:resize', (_e, id: string, cols: number, rows: number) =>
     service.resize(id, cols, rows)
   )
+  regHandle('pty:replay', ptyReplayHandler(service))
 
   // ----- embedded browser (PLAN D1) -----
   // Absolute path of the guest preload injected into the <webview>. Built as a

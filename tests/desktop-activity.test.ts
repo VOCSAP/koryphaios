@@ -268,11 +268,25 @@ function ptyDataSelf(outputAt: { set: (id: string, at: number) => unknown }, ove
     attentionDetector: { feed: () => {} },
     startupAckDetector: { feed: () => {} },
     screenGuard: { feed: () => {} },
+    replayRing: { stamp: () => {} },
     oscParserFor: (_id: string) => ({ feed: (_data: string) => ({ title: null, progress: null, notify: null, titleSeq: 0 }) }),
     activityTrackerFor: (_id: string) => ({ observe: (_seq: number) => {} }),
     ...overrides
   };
 }
+
+test("pty.on('data') numbers the output before it publishes it", () => {
+  const handler = makePtyDataHandler();
+  const published: Array<number | undefined> = [];
+  const self = ptyDataSelf({ set: () => {} }, {
+    replayRing: { stamp: (e: { seq?: number }) => { e.seq = 7; } },
+    emit: (_name: string, e: { seq?: number }) => published.push(e.seq)
+  });
+
+  handler.call(self, { id: "session-under-test", data: "a byte" });
+
+  expect(published).toEqual([7]);
+});
 
 test("pty.on('data') wires activityTrackerFor(e.id).observe(...) with the EXACT titleSeq oscParserFor(e.id).feed(e.data) returned -- not e.id, not discarded, not a literal", () => {
   const handler = makePtyDataHandler();
@@ -354,6 +368,7 @@ function makeExitSelf(id: string, initialActivity: Activity) {
     attentionDetector: { clear: () => {} },
     startupAckDetector: { clear: () => {} },
     screenGuard: { clear: () => {} },
+    replayRing: { exited: () => {} },
     oscParsers: { delete: () => {} },
     activityTrackers: { get: () => undefined, delete: () => {} },
     pendingPrompt: { delete: () => {} },

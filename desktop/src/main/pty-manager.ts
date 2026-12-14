@@ -343,6 +343,11 @@ export class PtyManager extends EventEmitter {
     return this.procs.get(id)?.proc.pid ?? null
   }
 
+  size(id: string): { cols: number; rows: number } | null {
+    const s = this.procs.get(id)
+    return s ? { cols: s.cols, rows: s.rows } : null
+  }
+
   private retryKill(proc: IPty, retired: Retired): void {
     try {
       proc.kill()
