@@ -767,6 +767,60 @@ describe("ntfy enrolment", () => {
     expect(parseClickUrl(String(late()[0]!.click))?.view).toBe("settled");
   }, 60_000);
 
+  test("a channel Approve or Reject never answers a question that offers choices; a tapped choice settles as its label", async () => {
+    const b = shared;
+    const ntfy = startStubNtfy();
+    const op = freshOperator();
+    const project = "github.com/vocsap/koryphaios";
+
+    const conn = await connectNtfy(b, ntfy, op);
+    const payload = decodePairingPayload(conn.body.mobile_payload)!;
+    await ntfy.publishRaw(payload.topic_replies, encodePair(payload.code, "Pixel 8"));
+    await awaitPaired(b, op);
+    const peer = await post<{ peer_id: string }>(`${b.url}/register`, {
+      pid: process.pid, cwd: "/choices", git_root: null, tty: null, summary: "", host: "bureau",
+      client_pid: 1, project_key: project, group_id: "default", group_secret_hash: null,
+    });
+    const ask = async (extra: Record<string, unknown>) => {
+      const added = await signedPost<{ approval: Approval }>(
+        b,
+        "/approval/add",
+        {
+          kind: "question", title: "Colour", question: "Pick a colour", merge: "never",
+          reply_route: "channel", reply_peer_id: peer.body.peer_id,
+          origin: { host: "bureau", project_key: project, group_id: "default" }, ...extra,
+        },
+        op
+      );
+      expect(added.body.approval.reply_route).toBe("channel");
+      return added.body.approval.id;
+    };
+    const plain = await ask({ options: ["Red", "Green", "Blue"] });
+    const structured = await ask({ questions: [{ question: "Which colour?", options: [{ label: "Red" }, { label: "Green" }] }] });
+    const about = (id: string) => (ntfy.published.get(payload.topic_notif) ?? []).filter((m) => String(m.click).includes(id));
+    const row = async (id: string) => {
+      const list = await signedPost<{ approvals: Approval[] }>(b, "/approval/list", approvalListBody(project), op);
+      return list.body.approvals.find((a) => a.id === id)!;
+    };
+    expect(await until(() => about(plain).length === 1 && about(structured).length === 1)).toBe(true);
+
+    for (const id of [plain, structured]) {
+      await ntfy.publishRaw(payload.topic_replies, encodeAnswer(id, "allow"));
+      await ntfy.publishRaw(payload.topic_replies, encodeAnswer(id, "deny"));
+    }
+    await ntfy.publishRaw(payload.topic_replies, encodeAnswer(plain, "option", "", "", 3));
+    const notices = (id: string) => about(id).slice(1).map((m) => m.message);
+    expect(await until(() => notices(plain).length === 3 && notices(structured).length === 2)).toBe(true);
+    expect(notices(plain)).toEqual([REFUSAL_NOTICES["text-only"], REFUSAL_NOTICES["text-only"], REFUSAL_NOTICES["invalid-option"]]);
+    expect(notices(structured)).toEqual([REFUSAL_NOTICES["text-only"], REFUSAL_NOTICES["text-only"]]);
+    expect([(await row(plain)).status, (await row(structured)).status]).toEqual(["pending", "pending"]);
+
+    await ntfy.publishRaw(payload.topic_replies, encodeAnswer(plain, "option", "", "", 1));
+    expect(await until(async () => (await row(plain)).status === "answered")).toBe(true);
+    const settled = await row(plain);
+    expect([settled.answered_via, settled.answer_kind, settled.answer_text]).toEqual(["ntfy", "text", "Green"]);
+  }, 60_000);
+
   test("answering twice is refused, and the phone is told so (C-1 arbitration)", async () => {
     const b = shared;
     const ntfy = startStubNtfy();

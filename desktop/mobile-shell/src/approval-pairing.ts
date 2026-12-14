@@ -112,8 +112,9 @@ export function pairingBody(pairing: ApprovalPairing): string {
 export function answerBody(
   pairing: ApprovalPairing,
   approvalId: string,
-  kind: "allow" | "deny" | "text",
-  text = ""
+  kind: "allow" | "deny" | "text" | "option",
+  text = "",
+  index?: number
 ): string {
-  return encodeAnswer(approvalId, kind, text, pairing.device);
+  return encodeAnswer(approvalId, kind, text, pairing.device, index);
 }

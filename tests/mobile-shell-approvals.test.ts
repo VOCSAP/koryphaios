@@ -6,7 +6,7 @@
 //  2. a settled request disappears from the phone, because ntfy cannot edit a
 //     delivered message and the closing message is what replaces the rewrite.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
   adoptPairing,
   answerBody,
@@ -43,6 +43,7 @@ import { MemoryStore } from "../desktop/mobile-shell/src/storage.ts";
 import {
   approvalClickUrl,
   decodeInbound,
+  encodeAnswer,
   encodePairingPayload,
   noticeClickUrl,
   pairedClickUrl,
@@ -176,6 +177,7 @@ describe("what the phone sends", () => {
       text: "use staging",
       device: "Pixel 8",
     });
+    expect(decodeInbound(answerBody(pairing, "appr-1", "option", "", 1))).toMatchObject({ kind: "option", index: 1 });
   });
 
   test("both legs are plain URLs on the paired server, and auth is optional", () => {
@@ -437,6 +439,46 @@ describe("the inbox", () => {
     if (effect.kind !== "add") return;
     expect(effect.approval.title.length).toBe(200);
     expect(effect.approval.body.length).toBe(2000);
+  });
+
+  const option = (id: string, index: number, label: string) => ({ action: "http", label, body: encodeAnswer(id, "option", "", "", index) });
+  const offered = (actions: unknown[]) =>
+    applyEffect([], classify({ ...request("appr-c", false), actions }, T0), T0)[0]!;
+
+  test("option actions become choices, with no Approve or Reject and the text box kept", () => {
+    const row = offered([option("appr-c", 0, "Red"), option("appr-c", 1, "Gre‮en\x1b")]);
+    expect(row).toMatchObject({ choices: ["Red", "Green"], hasButtons: false });
+    expect(acceptsFreeText(row)).toBe(true);
+  });
+
+  test("actions that do not each answer this request at their own position offer neither choice nor verdict", () => {
+    const sets = {
+      "another request": [option("other", 0, "Red")],
+      "a shifted index": [option("appr-c", 1, "Red")],
+      "one unreadable action": [option("appr-c", 0, "Red"), { action: "http", label: "x", body: "junk" }],
+      "more than ntfy publishes": [0, 1, 2, 3].map((i) => option("appr-c", i, `c${i}`)),
+      "an invisible label": [option("appr-c", 0, "‮")],
+    };
+    for (const [name, actions] of Object.entries(sets)) {
+      const row = offered(actions);
+      expect([row.choices, row.hasButtons], name).toEqual([undefined, false]);
+    }
+  });
+
+  test("a stored row with unreadable choices stays listed without them, and says so", () => {
+    const base = offered([]);
+    const rows = [{ ...base, id: "text", choices: "Red" }, { ...base, id: "number", choices: [1] }, { ...base, id: "kept", choices: ["Red"] }];
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const loaded = loadInbox(new MemoryStore({ [INBOX_KEY]: JSON.stringify(rows) }), T0);
+      expect(loaded.map((p) => [p.id, p.choices])).toEqual([["text", undefined], ["number", undefined], ["kept", ["Red"]]]);
+      expect(warn.mock.calls.map((c) => c[0])).toEqual([
+        "parastates: dropped the unreadable choices of request text",
+        "parastates: dropped the unreadable choices of request number",
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test("rows older than the broker's own expiry fall off", () => {

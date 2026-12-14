@@ -11,11 +11,27 @@ import android.content.Intent
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
+
+/** Approve and Reject are offered only for a message that asks for a verdict: any other action answers something else. */
+internal fun offersVerdict(actions: JSONArray?): Boolean {
+    if (actions == null) return false
+    return (0 until actions.length()).any { i ->
+        val body = actions.optJSONObject(i)?.optString("body").orEmpty()
+        try {
+            JSONObject(body).optString("k") == "allow"
+        } catch (e: JSONException) {
+            Log.w("ParastatesApproval", "unreadable action body", e)
+            false
+        }
+    }
+}
 
 class ApprovalService : android.app.Service() {
 
@@ -165,7 +181,7 @@ class ApprovalService : android.app.Service() {
 
         val title = json.optString("title").ifEmpty { "Parastates" }
         val body = json.optString("message")
-        val hasButtons = json.optJSONArray("actions")?.length() ?: 0 > 0
+        val hasButtons = offersVerdict(json.optJSONArray("actions"))
 
         val open = PendingIntent.getActivity(
             this,
@@ -191,7 +207,7 @@ class ApprovalService : android.app.Service() {
         }
         // Free text can never be a notification action: an ntfy action carries
         // a FIXED body, and Android's RemoteInput would still have to reach our
-        // compose logic. So the third button opens the app on this request.
+        // compose logic. So this button opens the app on this request.
         builder.addAction(0, "Answer…", open)
 
         manager.notify(approvalId.hashCode(), builder.build())

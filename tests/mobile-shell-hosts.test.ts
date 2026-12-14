@@ -20,7 +20,7 @@ import { INBOX_KEY } from "../desktop/mobile-shell/src/approval-inbox.ts";
 import { adoptPairing, APPROVAL_KEY } from "../desktop/mobile-shell/src/approval-pairing.ts";
 import { MemoryStore } from "../desktop/mobile-shell/src/storage.ts";
 import { COMPANION_MAX_DECKS } from "../desktop/src/shared/companion-pairing.ts";
-import { encodePairingPayload } from "../notify/ntfy-protocol.ts";
+import { decodeInbound, encodePairingPayload } from "../notify/ntfy-protocol.ts";
 import { extractBracedBody, extractParenBody } from "./_braced-body.ts";
 
 const FP = "a".repeat(64);
@@ -843,6 +843,41 @@ describe("a phone upgraded from the URL pairing", () => {
       },
       { native: () => ({ plugins: { Preferences } }) }
     );
+  });
+});
+
+describe("answering a choice from the approvals list", () => {
+  test("draws one button per choice instead of Approve or Reject, and publishes the tapped position", async () => {
+    const approvals = new MemoryStore();
+    adoptPairing(approvals, APPROVALS_QR, T0, "phone");
+    const row = { id: "appr-1", title: "Colour", body: "Pick", hasButtons: false, choices: ["Red", "<img src=x>"], receivedAt: Date.now() };
+    const prefs = { [APPROVAL_KEY]: approvals.get(APPROVAL_KEY)!, [INBOX_KEY]: JSON.stringify([row]) };
+    const published: string[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = ((_url: string, init?: RequestInit) => {
+      if (init?.method !== "POST") return new Promise(() => {});
+      published.push(String(init.body));
+      return Promise.resolve(new Response("{}"));
+    }) as unknown as typeof fetch;
+    try {
+      await onDevice(
+        prefs,
+        "",
+        async ({ press, labels, texts }) => {
+          await press("Approvals");
+          expect(labels()).toEqual(expect.arrayContaining(["Red", "<img src=x>", "Send"]));
+          expect(labels()).not.toContain("Approve");
+          await press("<img src=x>");
+          expect(published.map((body) => decodeInbound(body))).toEqual([
+            expect.objectContaining({ approvalId: "appr-1", kind: "option", index: 1 }),
+          ]);
+          expect(texts()).toContain("Answer sent, waiting for the Deck…");
+        },
+        { native: () => ({ shell: { startApprovalService: async () => {} } }) }
+      );
+    } finally {
+      globalThis.fetch = realFetch;
+    }
   });
 });
 

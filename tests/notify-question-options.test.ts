@@ -165,6 +165,40 @@ describe("ntfy option actions", () => {
     }
   });
 
+  const plain = (n: number, over: Partial<Approval> = {}) =>
+    approval({ reply_route: "channel", options: Array.from({ length: n }, (_, i) => `Choice ${i}`), ...over });
+  const listed = (n: number) => ["Pick one", "", ...Array.from({ length: n }, (_, i) => `- Choice ${i}`)].join("\n");
+
+  test("a plain question with up to three options gets one indexed action each and lists them", () => {
+    const p = buildApprovalPublish(plain(3), "bureau", DEPS);
+    expect(p.actions?.map((a) => a.label)).toEqual(["Choice 0", "Choice 1", "Choice 2"]);
+    expect(p.actions?.map((a) => decodeInbound(a.body))).toEqual(
+      [0, 1, 2].map((index) => ({ t: "answer", approvalId: ID, kind: "option", text: "", device: "", index }))
+    );
+    expect(p.message).toBe(listed(3));
+  });
+
+  test("a plain question with more than three options publishes no action, not even three, and lists them all", () => {
+    const p = buildApprovalPublish(plain(4), "bureau", DEPS);
+    expect(p.actions).toBeUndefined();
+    expect(p.message).toBe(listed(4));
+  });
+
+  test("a permission's options are its verdicts, never choices", () => {
+    const p = buildApprovalPublish(plain(2, { kind: "permission" }), "bureau", DEPS);
+    expect(p.actions?.map((a) => a.label)).toEqual(["Approve", "Reject"]);
+    expect(p.message).toBe("Pick one");
+  });
+
+  test("a button label carries no control or invisible direction character", () => {
+    const p = buildApprovalPublish(approval({ options: ["Keep\x1b‮it"] }), "bureau", DEPS);
+    expect(p.actions![0]!.label).not.toMatch(/[\x00-\x1f‮]/);
+  });
+
+  test("chat channels get no button for a plain option, which takes a typed reply there", () => {
+    expect(optionButtons(plain(3), Number.POSITIVE_INFINITY)).toBeNull();
+  });
+
   test("decodeInbound takes an option only with a non-negative integer index", () => {
     expect(decodeInbound(encodeAnswer(ID, "option", "", "", 2))).toMatchObject({ kind: "option", index: 2 });
     for (const i of [-1, 1.5, "1", null, undefined, Number.MAX_VALUE]) {

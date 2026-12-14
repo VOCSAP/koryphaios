@@ -22205,10 +22205,11 @@ const channelHost: ChannelHost = {
     // late answer, and a reason there would keep a dead request on the phone.
     const refusedIfPending = (refused: AnswerRefusal): { refused: AnswerRefusal } | null =>
       row.status === "pending" ? { refused } : null;
-    if (answer.answerKind === "option") {
-      const questions = parseStoredJson<ApprovalQuestion[]>(row, "questions_json", row.questions_json ?? null);
-      const label = questions ? optionButtons({ questions }, Number.POSITIVE_INFINITY)?.[answer.optionIndex ?? -1] : undefined;
-      if (!questions || label === undefined) return refusedIfPending("invalid-option");
+    const questions = parseStoredJson<ApprovalQuestion[]>(row, "questions_json", row.questions_json ?? null);
+    const choices = row.kind === "question" && !questions ? rowToApproval(row).options : [];
+    if (answer.answerKind === "option" && questions) {
+      const label = optionButtons({ questions }, Number.POSITIVE_INFINITY)?.[answer.optionIndex ?? -1];
+      if (label === undefined) return refusedIfPending("invalid-option");
       const valid = validateApprovalAnswers(questions, { [questions[0]!.question]: [label] });
       if (!valid.ok) {
         log.error(`notify: option ${answer.optionIndex} of approval ${row.id} failed answers validation: ${valid.error}`);
@@ -22226,9 +22227,23 @@ const channelHost: ChannelHost = {
       return channelAnswerResult(settled, onSettled);
     }
 
+    let { answerKind, answerText: typed } = answer;
+    // The phone supplies only an index; resolve the text from the broker row so a hostile reply cannot inject a label.
+    if (answerKind === "option") {
+      const label = choices[answer.optionIndex ?? -1];
+      if (label === undefined) return refusedIfPending("invalid-option");
+      answerKind = "text";
+      typed = label;
+    }
+    // An Approve or a Reject names no choice, yet any route but a module's hook would take it as the answer.
+    const hasChoices = questions !== null || choices.length > 0;
+    if ((answerKind === "allow" || answerKind === "deny") && row.kind === "question" && row.reply_route !== "hook" && hasChoices) {
+      return refusedIfPending("text-only");
+    }
+
     let answerText: string | null = null;
-    if (answer.answerText) {
-      const clean = sanitizeAnswerForPty(answer.answerText);
+    if (typed) {
+      const clean = sanitizeAnswerForPty(typed);
       if (!clean.ok) return refusedIfPending("empty-answer");
       answerText = clean.value;
     }
@@ -22237,7 +22252,7 @@ const channelHost: ChannelHost = {
       answer.approvalId,
       resolved.scope,
       kind,
-      answer.answerKind,
+      answerKind,
       answerText,
       "answered"
     );

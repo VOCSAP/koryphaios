@@ -106,6 +106,9 @@ binds the topic to your operator identity. From then on:
 - questions arrive on the notification topic — as an Android notification when
   the foreground service is running, in the app's list either way;
 - **Approve / Reject** are one tap, from the notification or the list;
+- **choices** of a question with up to three options are one tap each in the
+  app's list. Past three, the options are listed in the text and the answer is
+  typed;
 - **free text** is typed in the app. It cannot be a notification action: an
   ntfy action button carries a *fixed* body (EXPLORATION §4.3c). That single
   constraint is why this screen exists rather than leaning on the official
@@ -115,6 +118,10 @@ Answering is publishing on the replies topic. Whether the answer *wins* is the
 broker's decision, never the phone's (C-1); a request answered elsewhere is
 retired by the closing message the broker publishes, because ntfy cannot edit
 a delivered one.
+
+**Update order: install the APK before updating the broker.** An APK without
+choice support reads any action button as Approve / Reject, so on a question
+with options it hides the text box and the broker refuses the verdict.
 
 ## What is native, and why it has to be
 

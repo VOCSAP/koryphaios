@@ -9,7 +9,7 @@
 // message plus this reducer is what makes an already-answered question stop
 // looking actionable on the phone.
 
-import { parseClickUrl } from "../../../notify/ntfy-protocol.ts";
+import { decodeInbound, NTFY_ACTIONS_MAX, NTFY_LABEL_MAX, parseClickUrl } from "../../../notify/ntfy-protocol.ts";
 import { HIDDEN_CONTROLS } from "../../../shared/log-redact.ts";
 import { stripControl } from "../../../shared/text.ts";
 import { readJson, writeJson, type KeyValueStore } from "./storage.ts";
@@ -33,6 +33,8 @@ export interface PendingApproval {
   body: string;
   /** True when the request offered Approve/Reject — i.e. a permission. */
   hasButtons: boolean;
+  /** Labels answered by position; absent when the request offers no choice. */
+  choices?: string[];
   receivedAt: number;
   /** When this phone sent an answer the broker has neither settled nor refused. */
   sentAt?: number;
@@ -58,6 +60,25 @@ export type InboxEffect =
   | { kind: "notice"; id: string; text: string }
   | { kind: "ignore" };
 
+/** The answer an action button would post, read to learn what it offers and never posted itself. */
+function actionAnswer(action: unknown) {
+  const body = (action as { body?: unknown } | null)?.body;
+  const decoded = typeof body === "string" ? decodeInbound(body) : null;
+  return decoded?.t === "answer" ? decoded : null;
+}
+
+/** One label per action, or nothing unless every action answers this request at its own position. */
+function choicesOf(actions: unknown[], approvalId: string): string[] | undefined {
+  if (actions.length === 0 || actions.length > NTFY_ACTIONS_MAX) return undefined;
+  const labels = actions.map((action, i) => {
+    const answer = actionAnswer(action);
+    if (answer?.kind !== "option" || answer.approvalId !== approvalId || answer.index !== i) return "";
+    const label = (action as { label?: unknown }).label;
+    return typeof label === "string" ? stripControl(label).replace(HIDDEN_CONTROLS, "").slice(0, NTFY_LABEL_MAX) : "";
+  });
+  return labels.every(Boolean) ? labels : undefined;
+}
+
 /**
  * Classify one received message.
  *
@@ -79,13 +100,16 @@ export function classify(msg: NtfyMessage, now: number): InboxEffect {
     const text = stripControl(String(msg.message ?? "")).replace(HIDDEN_CONTROLS, "").slice(0, 2000);
     return { kind: "notice", id: click.approvalId, text };
   }
+  const actions = Array.isArray(msg.actions) ? msg.actions : [];
+  const choices = choicesOf(actions, click.approvalId);
   return {
     kind: "add",
     approval: {
       id: click.approvalId,
       title: String(msg.title ?? "").slice(0, 200),
       body: String(msg.message ?? "").slice(0, 2000),
-      hasButtons: Array.isArray(msg.actions) && msg.actions.length > 0,
+      hasButtons: actions.length > 0 && !actions.some((a) => actionAnswer(a)?.kind === "option"),
+      ...(choices ? { choices } : {}),
       receivedAt: now,
     },
   };
@@ -210,11 +234,19 @@ export function prune(pending: PendingApproval[], now: number): PendingApproval[
   return pending.filter((p) => now - p.receivedAt < PENDING_TTL_MS).slice(0, MAX_PENDING);
 }
 
+/** A stored row whose choices cannot be drawn keeps its request without them. */
+function withReadableChoices(row: PendingApproval): PendingApproval {
+  const { choices, ...rest } = row;
+  if (choices === undefined || (Array.isArray(choices) && choices.every((c) => typeof c === "string"))) return row;
+  console.warn(`parastates: dropped the unreadable choices of request ${row.id}`);
+  return rest;
+}
+
 export function loadInbox(store: KeyValueStore, now: number): PendingApproval[] {
   const raw = readJson<PendingApproval[]>(store, INBOX_KEY, []);
   if (!Array.isArray(raw)) return [];
   return prune(
-    raw.filter((p) => p && typeof p === "object" && typeof p.id === "string" && p.id.length > 0),
+    raw.filter((p) => p && typeof p === "object" && typeof p.id === "string" && p.id.length > 0).map(withReadableChoices),
     now
   );
 }

@@ -77,7 +77,8 @@ it does (it maintains a link to the operator's broker on their behalf). OEM
 skins kill beyond AOSP rules, so the app also asks for a battery-optimisation
 exemption on first pair.
 
-**ntfy action buttons carry a fixed body.** They can express Approve and
-Reject, and nothing else — no free text. So the notification posted by
-`ApprovalService` carries the two actions natively AND a "Answer…" action that
-opens the app on the request, which is where the compose box lives.
+**ntfy action buttons carry a fixed body.** They can express a verdict or one
+choice, never free text. So the notification posted by `ApprovalService` carries
+Approve and Reject natively only when the message asks for a verdict, and always
+an "Answer…" action that opens the app on the request, which is where the choices
+and the compose box live.

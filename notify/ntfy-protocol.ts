@@ -313,6 +313,21 @@ export function optionButtons(approval: Pick<Approval, "questions">, cap: number
   return labels.length > 0 && labels.length <= cap ? labels : null;
 }
 
+/** The options of a plain question; a permission's are verdicts, not choices. */
+function plainChoices(approval: Pick<Approval, "kind" | "questions" | "options">): string[] {
+  return approval.kind === "question" && !approval.questions ? approval.options : [];
+}
+
+/**
+ * The phone's buttons also cover plain options, answered by position. Chat
+ * channels keep `optionButtons`: a plain question takes their typed reply.
+ */
+function phoneChoices(approval: Pick<Approval, "kind" | "questions" | "options">): string[] | null {
+  if (approval.questions) return optionButtons(approval, NTFY_ACTIONS_MAX);
+  const choices = plainChoices(approval);
+  return choices.length > 0 && choices.length <= NTFY_ACTIONS_MAX ? choices : null;
+}
+
 /** The questions as plain lines, read-only, for every channel body. */
 export function questionLines(approval: Pick<Approval, "questions">): string[] {
   const lines: string[] = [];
@@ -345,12 +360,13 @@ export function renderNtfy(
     NTFY_TITLE_MAX - origin.length - 3
   );
   const question = stripControl(approval.question, { keepNewlines: true }).trim();
-  if (!approval.questions) {
+  const lines = approval.questions ? questionLines(approval) : plainChoices(approval).map((o) => `- ${o}`);
+  if (lines.length === 0) {
     const fit = fitVisibly(question, NTFY_MESSAGE_MAX, NTFY_MESSAGE_MAX, (body) => revealFormatChars(body));
     return { title: `${origin} · ${title}`, message: fit.message, whole: fit.whole };
   }
-  const listed = [question, stripControl(questionLines(approval).join("\n"), { keepNewlines: true })].join("\n\n");
-  const pointer = optionButtons(approval, NTFY_ACTIONS_MAX) ? "" : QUESTIONS_POINTER;
+  const listed = [question, stripControl(lines.join("\n"), { keepNewlines: true })].join("\n\n");
+  const pointer = !approval.questions || optionButtons(approval, NTFY_ACTIONS_MAX) ? "" : QUESTIONS_POINTER;
   const fit = fitVisibly(listed, NTFY_MESSAGE_MAX, NTFY_MESSAGE_MAX, (body) => (pointer ? `${revealFormatChars(body)}\n\n${pointer}` : revealFormatChars(body)));
   return { title: `${origin} · ${title}`, message: fit.message, whole: fit.whole };
 }
@@ -386,8 +402,8 @@ export function buildApprovalPublish(
   const actions: NtfyAction[] =
     approval.kind === "permission"
       ? [button("Approve", "allow"), button("Reject", "deny")]
-      : (optionButtons(approval, NTFY_ACTIONS_MAX) ?? []).map((label, i) =>
-          button(truncate(label, NTFY_LABEL_MAX), "option", i)
+      : (phoneChoices(approval) ?? []).map((label, i) =>
+          button(truncate(revealFormatChars(stripControl(label)), NTFY_LABEL_MAX), "option", i)
         );
   return {
     topic: deps.topicNotif,

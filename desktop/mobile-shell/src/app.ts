@@ -285,8 +285,9 @@ function onMessage(msg: NtfyMessage): void {
 
 async function answer(
   approval: PendingApproval,
-  kind: "allow" | "deny" | "text",
-  text = ""
+  kind: "allow" | "deny" | "text" | "option",
+  text = "",
+  index?: number
 ): Promise<void> {
   const paired = pairing;
   if (!paired) return;
@@ -299,7 +300,7 @@ async function answer(
   };
   const sent = await answerRequest(
     approval.id,
-    () => publish(paired, answerBody(paired, approval.id, kind, text), { onError: setNotice }),
+    () => publish(paired, answerBody(paired, approval.id, kind, text, index), { onError: setNotice }),
     inbox,
     Date.now
   );
@@ -475,12 +476,21 @@ function renderApprovals(root: HTMLElement): void {
       card.append(actions);
     }
 
+    if (approval.choices) {
+      const choices = el("div", "choices");
+      approval.choices.forEach((label, index) => {
+        const choice = el("button", "", label) as HTMLButtonElement;
+        choice.onclick = () => void answer(approval, "option", "", index);
+        choices.append(choice);
+      });
+      card.append(choices);
+    }
+
     if (!acceptsFreeText(approval)) {
       list.append(card);
       continue;
     }
 
-    // The free-text box: the whole reason this screen exists.
     const compose = el("div", "row");
     const input = el("input", "grow") as HTMLInputElement;
     input.placeholder = "Answer in your own words…";
