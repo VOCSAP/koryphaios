@@ -59,6 +59,8 @@ Read only the file/skill matching the area you touch:
   committing. **If you do not commit, you do not run it**: run the targeted
   file (`bun test tests/<file>.test.ts`) and report that exact command. A hook
   enforces this; suspected cross-file breakage is raised as an open item.
+  `dokimasia gate` runs those checks in a throwaway clone, as `dokimasia.toml`
+  declares them (`TESTING.md`, "Gate in a throwaway clone").
 
 - **No silent errors.** Never `catch {}` or catch-and-return-default without
   a trace in the layer's log sink: core `shared/logger.ts`, Deck main

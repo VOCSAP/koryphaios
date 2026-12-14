@@ -129,10 +129,19 @@ means selected and never started.
   was not copied, or an exit code that contradicts it makes the result incomplete.
   Nothing is rebuilt from the container's text.
 
+## Consumer
+
+`dokimasia gate` reads this document for the step of `dokimasia.toml` marked
+`report = "ci-replay-json"`, which passes `--json {work}/ci-replay.json` and
+`CI_REPLAY_TMP={work}/ci-replay`, both in the run's work folder. It reruns a
+named failing file alone, on the base commit too when the failure repeats, and
+assigns the class itself.
+
 ## Not yet qualified
 
-- End to end on the consumer side: the dokimasia adapter test over the two
-  documents of "Red in a group, green alone" has to be green.
+- End to end on the consumer side over the full workflow of this repository.
+  The classes of `dokimasia gate` were observed with this producer over a
+  workflow reduced to a few witness files.
 - The `--docker` branch is covered by injected dependencies. A real gate run of
   it is still to be run.
 

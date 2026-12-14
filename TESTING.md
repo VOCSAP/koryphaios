@@ -135,6 +135,39 @@ Not covered: macOS, and anything a GitHub runner has that the image lacks.
 its step and its test file, and keeps the logs it names: contract in
 `docs/ci-replay-json.md`.
 
+## Gate in a throwaway clone (dokimasia)
+
+`dokimasia.toml` describes the gate for the `dokimasia` CLI. It clones the
+checkout's `HEAD` (or `--base <sha>`) into a work folder, copies the lot over it
+and runs there, so nothing is installed into the shared checkout. A change that
+is neither committed nor part of the lot is not seen.
+
+```bash
+dokimasia doctor                        # CLI version, toolchain, gh
+dokimasia lot freeze <lot> <file>...    # the files to commit
+dokimasia gate --manifest <lot>         # or --files <file>..., or --no-lot
+```
+
+| Check | In `dokimasia gate` |
+|---|---|
+| Steps of the `build` job of `desktop-build.yml`, on the host OS: installs, core, mobile shell and desktop typechecks, both test partitions, node-pty ABI rebuild, electron-vite build | yes, through `scripts/ci-replay.ts --all-steps` |
+| Smoke build | yes, its own step |
+| `cargo test --locked` in `desktop/tile-launcher` | yes, its own step |
+| Commit closure check | no: run `bun scripts/check-commit-closure.ts --staged` |
+| The other operating systems of the CI matrix, the Linux container (`ci-replay.ts --docker`) | no |
+| `desktop-release.yml` (installers, packaging) | no |
+| Rust tests of `relay/` | no, and no workflow runs them |
+| Probes of "Sondes hors gate" | no |
+
+The machine needs what the replayed job needs, including the native toolchain
+for node-pty (`desktop/README.md`, "Windows build gotchas") and `rustup` for the tile
+launcher. A failed test file is run again alone, outside the replay: a test that
+depends on the `claude` CLI the workflow installs then gets the host's, so read
+its class with that in mind.
+
+`dokimasia affected <file>...` lists the tests a change reaches. It narrows a
+targeted run and does not replace the gate.
+
 ## Cost budget (measured 2026-10-18)
 
 Every file of `tests/` run in its own `bun test` process on a Linux
