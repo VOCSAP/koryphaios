@@ -30,6 +30,10 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
@@ -47,6 +51,13 @@ internal const val ATTEMPT_DEADLINE_MS = 3_000L
 private const val BACK_TO_LIST = "Back to list"
 private const val MATCH_PARENT = ViewGroup.LayoutParams.MATCH_PARENT
 private const val WRAP_CONTENT = ViewGroup.LayoutParams.WRAP_CONTENT
+
+/** The Deck's dark background: from Android 15 the bands behind the system bars take it, with light bar icons. */
+internal const val VIEWER_BACKGROUND = 0xFF181818.toInt()
+
+/** Everything the viewer lays itself out clear of: the bars, the cutout and the keyboard. */
+internal fun viewerInsetTypes(): Int =
+    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime()
 
 /** Main-document errors saying the endpoint was not reached. A TLS or unclassified error is not one of them. */
 private val UNREACHED = setOf(
@@ -350,6 +361,10 @@ class CompanionWebView : Activity() {
         }
 
         setContentView(buildContent())
+        WindowCompat.getInsetsController(window, content).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
         val screen = ViewerScreen(::render, ::failed)
         attempts = EndpointAttempts(
             admission,
@@ -396,6 +411,15 @@ class CompanionWebView : Activity() {
             visibility = View.GONE
         }
         content.addView(errorPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        content.setBackgroundColor(VIEWER_BACKGROUND)
+        // Edge-to-edge is forced from targetSdk 35. Zeroed, not consumed: a consumed dispatch stops reaching
+        // the WebView, which keeps the last insets it saw.
+        ViewCompat.setOnApplyWindowInsetsListener(content) { view, windowInsets ->
+            val types = viewerInsetTypes()
+            val clear = windowInsets.getInsets(types)
+            view.setPadding(clear.left, clear.top, clear.right, clear.bottom)
+            WindowInsetsCompat.Builder(windowInsets).setInsets(types, Insets.NONE).build()
+        }
         return content
     }
 

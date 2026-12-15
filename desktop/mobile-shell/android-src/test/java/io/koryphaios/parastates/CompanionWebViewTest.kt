@@ -1,6 +1,7 @@
 package io.koryphaios.parastates
 
 import android.webkit.WebViewClient
+import androidx.core.view.WindowInsetsCompat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -271,6 +272,49 @@ class CompanionWebViewTest {
         assertEquals(listOf("screen::onFailure,", "screen::onShown"), linesWith("screen::"))
         assertEquals(listOf("setOnClickListener { finish() }"), linesWith("setOnClickListener"))
         assertEquals(listOf("private const val BACK_TO_LIST = \"Back to list\"", "text = BACK_TO_LIST"), linesWith("BACK_TO_LIST"))
+    }
+
+    @Test fun theViewerClearsTheBarsTheCutoutAndTheKeyboard() {
+        val types = viewerInsetTypes()
+        val cleared = mapOf(
+            "status bar" to WindowInsetsCompat.Type.statusBars(),
+            "navigation bar" to WindowInsetsCompat.Type.navigationBars(),
+            "display cutout" to WindowInsetsCompat.Type.displayCutout(),
+            "keyboard" to WindowInsetsCompat.Type.ime()
+        )
+        for ((name, bit) in cleared) assertEquals("the viewer clears the $name", bit, types and bit)
+    }
+
+    @Test fun theBandBehindTheBarsIsDarkEnoughForTheLightIconsItIsGiven() {
+        val red = (VIEWER_BACKGROUND shr 16) and 0xFF
+        val green = (VIEWER_BACKGROUND shr 8) and 0xFF
+        val blue = VIEWER_BACKGROUND and 0xFF
+        assertTrue("light bar icons need a dark band", (red * 299 + green * 587 + blue * 114) / 1000 < 64)
+    }
+
+    // The Activity cannot be instantiated in the JVM: the wiring of the insets is read as text, in buildContent.
+    @Test fun theViewerPadsItsContentByTheInsetsItHandlesAndZeroesThemForTheWebView() {
+        val viewer = source("CompanionWebView")
+        val built = viewer.substringAfter("private fun buildContent(): FrameLayout {").substringBefore("\n    }")
+        fun linesWith(needle: String) = built.lines().filter { needle in it }.map { it.trim() }
+        assertEquals(
+            listOf("ViewCompat.setOnApplyWindowInsetsListener(content) { view, windowInsets ->"),
+            linesWith("setOnApplyWindowInsetsListener")
+        )
+        assertEquals(listOf("val types = viewerInsetTypes()"), linesWith("viewerInsetTypes()"))
+        assertEquals(listOf("val clear = windowInsets.getInsets(types)"), linesWith("windowInsets.getInsets"))
+        assertEquals(listOf("view.setPadding(clear.left, clear.top, clear.right, clear.bottom)"), linesWith("view.setPadding"))
+        assertEquals(
+            listOf("WindowInsetsCompat.Builder(windowInsets).setInsets(types, Insets.NONE).build()"),
+            linesWith("WindowInsetsCompat.Builder")
+        )
+        assertFalse("a consumed dispatch stops reaching the WebView, which keeps the last insets it saw", "CONSUMED" in viewer)
+        assertEquals(listOf("content.setBackgroundColor(VIEWER_BACKGROUND)"), linesWith("content.setBackgroundColor"))
+        fun linesOfTheViewer(needle: String) = viewer.lines().filter { needle in it }.map { it.trim() }
+        assertEquals(
+            listOf("isAppearanceLightStatusBars = false", "isAppearanceLightNavigationBars = false"),
+            linesOfTheViewer("isAppearanceLight")
+        )
     }
 
     @Test fun onlyAMainDocumentThatWasNotReachedMovesOn() {
