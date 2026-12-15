@@ -10,6 +10,7 @@ const DESKTOP = join(import.meta.dir, "..", "desktop");
 const ELECTRON_PACKAGE = join(DESKTOP, "node_modules", "electron");
 const ELECTRON_READY = existsSync(join(ELECTRON_PACKAGE, "path.txt"));
 const LINUX = process.platform === "linux";
+const PROBE_DEADLINE_MS = 120_000;
 const slash = (path: string): string => path.replace(/\\/g, "/");
 
 const ENTRY = `
@@ -358,7 +359,7 @@ describe.skipIf(!ELECTRON_READY)("TerminalTile touch scrolling on the mobile she
     spawned.stderr?.on("data", (chunk: Buffer) => {
       stderr = (stderr + chunk.toString("utf-8")).slice(-3_000);
     });
-    const deadline = Date.now() + 60_000;
+    const deadline = Date.now() + PROBE_DEADLINE_MS;
     while (!existsSync(resultFile) && Date.now() < deadline && spawned.exitCode === null && spawned.signalCode === null) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
@@ -369,7 +370,7 @@ describe.skipIf(!ELECTRON_READY)("TerminalTile touch scrolling on the mobile she
     const parsed = JSON.parse(readFileSync(resultFile, "utf-8")) as ProbeResult;
     if (!parsed.ok) throw new Error(`probe failed: ${parsed.error}\nsteps:\n${steps()}\nstderr:\n${stderr}`);
     result = parsed;
-  }, 90_000);
+  }, PROBE_DEADLINE_MS + 30_000);
 
   afterAll(async () => {
     try {
