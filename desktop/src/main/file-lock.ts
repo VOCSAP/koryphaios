@@ -7,7 +7,7 @@
 
 import { realpathSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-import { reportError } from './log'
+import { logWarn, reportError } from './log'
 
 export interface LockConnection {
   exec(sql: string): void
@@ -50,11 +50,16 @@ function sqliteCode(error: unknown): number | undefined {
 }
 
 /** One key per file however it is spelled: case, 8.3 name, symlink or junction in the directory part. */
-function heldKey(lockPath: string, scope: string): string {
+function heldKey(lockPath: string, scope: string, pathsInLogOnly: boolean): string {
   try {
     return join(realpathSync.native(dirname(lockPath)), basename(lockPath))
   } catch (e) {
-    reportError(scope, `cannot canonicalize the directory of ${lockPath}`, e)
+    if (pathsInLogOnly) {
+      logWarn(scope, `cannot canonicalize the directory of ${lockPath}`, e)
+      reportError(scope, 'cannot canonicalize the directory of a lock file, detail in the Deck log file')
+    } else {
+      reportError(scope, `cannot canonicalize the directory of ${lockPath}`, e)
+    }
     return resolve(lockPath)
   }
 }
@@ -67,25 +72,42 @@ function heldKey(lockPath: string, scope: string): string {
  * automatically: the message names it for the operator), and when this process
  * already holds the lock of the same file (SQLite would otherwise make the
  * nested call wait out its own holder).
+ *
+ * The Deck journal is readable by a paired phone. With `pathsInLogOnly` a
+ * failure that names the file goes to the log file with its path and error,
+ * the journal gets a constant message, and a FileLockError does not name the
+ * file either.
  */
 export function withFileLock<T>(
   file: string,
   scope: string,
   fn: () => T,
-  opts: { busyMs?: number; open?: LockOpener } = {}
+  opts: { busyMs?: number; open?: LockOpener; pathsInLogOnly?: boolean } = {}
 ): T {
+  const quiet = opts.pathsInLogOnly === true
+  const subject = quiet ? 'the file' : file
   const lockPath = `${file}.lock.sqlite`
-  const key = heldKey(lockPath, scope)
+  const key = heldKey(lockPath, scope, quiet)
   if (heldByThisProcess.has(key)) {
-    reportError(scope, `${lockPath} is already held by this process`)
-    throw new FileLockError(`${file} is already being written by this process`)
+    if (quiet) {
+      logWarn(scope, `${lockPath} is already held by this process`)
+      reportError(scope, 'a lock file is already held by this process, detail in the Deck log file')
+    } else {
+      reportError(scope, `${lockPath} is already held by this process`)
+    }
+    throw new FileLockError(`${subject} is already being written by this process`)
   }
   let db: LockConnection
   try {
     db = (opts.open ?? openLockDatabase)(lockPath)
   } catch (e) {
-    reportError(scope, `cannot open the lock database ${lockPath}`, e)
-    throw new FileLockError(`${file} could not be locked`)
+    if (quiet) {
+      logWarn(scope, `cannot open the lock database ${lockPath}`, e)
+      reportError(scope, 'cannot open a lock database, detail in the Deck log file')
+    } else {
+      reportError(scope, `cannot open the lock database ${lockPath}`, e)
+    }
+    throw new FileLockError(`${subject} could not be locked`)
   }
   heldByThisProcess.add(key)
   try {
@@ -93,15 +115,24 @@ export function withFileLock<T>(
       db.exec(`PRAGMA busy_timeout = ${opts.busyMs ?? FILE_LOCK_BUSY_MS}`)
       db.exec('BEGIN IMMEDIATE')
     } catch (e) {
-      reportError(scope, `cannot take the lock ${lockPath}`, e)
+      if (quiet) {
+        logWarn(scope, `cannot take the lock ${lockPath}`, e)
+        reportError(scope, 'cannot take a lock, detail in the Deck log file')
+      } else {
+        reportError(scope, `cannot take the lock ${lockPath}`, e)
+      }
       const code = sqliteCode(e)
       if (code === SQLITE_BUSY) {
-        throw new FileLockError(`another process is writing ${file}; retry in a few seconds`)
+        throw new FileLockError(`another process is writing ${subject}; retry in a few seconds`)
       }
       if (code === SQLITE_NOTADB) {
-        throw new FileLockError(`${lockPath} is not a lock database; delete that file by hand, then retry`)
+        throw new FileLockError(
+          quiet
+            ? 'a lock file is not a lock database; its path is in the Deck log file'
+            : `${lockPath} is not a lock database; delete that file by hand, then retry`
+        )
       }
-      throw new FileLockError(`${file} could not be locked`)
+      throw new FileLockError(`${subject} could not be locked`)
     }
     try {
       return fn()
@@ -109,7 +140,12 @@ export function withFileLock<T>(
       try {
         db.exec('ROLLBACK')
       } catch (e) {
-        reportError(scope, `cannot release the lock ${lockPath}`, e)
+        if (quiet) {
+          logWarn(scope, `cannot release the lock ${lockPath}`, e)
+          reportError(scope, 'cannot release a lock, detail in the Deck log file')
+        } else {
+          reportError(scope, `cannot release the lock ${lockPath}`, e)
+        }
       }
     }
   } finally {
@@ -117,7 +153,12 @@ export function withFileLock<T>(
     try {
       db.close()
     } catch (e) {
-      reportError(scope, `cannot close the lock database ${lockPath}`, e)
+      if (quiet) {
+        logWarn(scope, `cannot close the lock database ${lockPath}`, e)
+        reportError(scope, 'cannot close a lock database, detail in the Deck log file')
+      } else {
+        reportError(scope, `cannot close the lock database ${lockPath}`, e)
+      }
     }
   }
 }

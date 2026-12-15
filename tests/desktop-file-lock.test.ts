@@ -2,7 +2,8 @@ import { afterEach, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { type LockConnection, openLockDatabase, withFileLock } from '../desktop/src/main/file-lock.ts'
+import { FileLockError, type LockConnection, openLockDatabase, withFileLock } from '../desktop/src/main/file-lock.ts'
+import { initDeckLog, onDeckError } from '../desktop/src/main/log.ts'
 
 const MODULE = join(import.meta.dir, '..', 'desktop', 'src', 'main', 'file-lock.ts')
 
@@ -219,5 +220,71 @@ test('an update that throws releases the lock for the next writer', () => {
   const file = join(dir, 'settings.json')
   expect(() => withFileLock(file, 'test', () => { throw new Error('refused') })).toThrow('refused')
   expect(withFileLock(file, 'test', () => 'next', { busyMs: 0 })).toBe('next')
+})
+
+// ----- paths in the journal: default unchanged, pathsInLogOnly keeps them to the log file -----
+
+type Site = 'open' | 'busy' | 'notadb' | 'release' | 'close' | 'held' | 'canonicalize'
+const SITES: Site[] = ['open', 'busy', 'notadb', 'release', 'close', 'held', 'canonicalize']
+
+function faultyOpener(site: Site): (path: string) => LockConnection {
+  return () => {
+    if (site === 'open') throw new Error('open refused')
+    return faultyConnection(site)
+  }
+}
+
+function faultyConnection(site: Site): LockConnection {
+  return {
+    exec(sql: string) {
+      if (site === 'busy' && sql === 'BEGIN IMMEDIATE') throw Object.assign(new Error('database is locked'), { errcode: 5 })
+      if (site === 'notadb' && sql === 'BEGIN IMMEDIATE') throw Object.assign(new Error('file is not a database'), { errcode: 26 })
+      if (site === 'release' && sql === 'ROLLBACK') throw new Error('release refused')
+    },
+    close() {
+      if (site === 'close') throw new Error('close refused')
+    }
+  }
+}
+
+/** What each sink received while a lock failed at `site`: the journal (a phone reads it), the log file, and the thrown message. */
+function traceFailure(site: Site, pathsInLogOnly: boolean): { dir: string; journal: string[]; log: string; thrown: string } {
+  const dir = freshDir()
+  initDeckLog(join(dir, 'logs'))
+  const journal: string[] = []
+  onDeckError((_scope, text) => journal.push(text))
+  const file = site === 'canonicalize' ? join(dir, 'missing', 'settings.json') : join(dir, 'settings.json')
+  const opts = { open: faultyOpener(site), busyMs: 0, ...(pathsInLogOnly ? { pathsInLogOnly: true } : {}) }
+  let thrown = ''
+  try {
+    if (site === 'held') {
+      withFileLock(file, 'test', () => withFileLock(file, 'test', () => 'inner', opts), opts)
+    } else {
+      withFileLock(file, 'test', () => 'ran', opts)
+    }
+  } catch (e) {
+    thrown = e instanceof FileLockError ? e.message : `unexpected ${String(e)}`
+  } finally {
+    onDeckError(() => {})
+  }
+  return { dir, journal, log: readFileSync(join(dir, 'logs', 'main.log'), 'utf-8'), thrown }
+}
+
+test.each(SITES)('by default a lock failure at %s still names the lock file in the journal', (site) => {
+  const { dir, journal, log } = traceFailure(site, false)
+  expect(journal.length, 'one report per failure').toBeGreaterThan(0)
+  expect(journal.every((text) => text.includes(dir)), `journal: ${journal.join(' | ')}`).toBe(true)
+  expect(log).toContain(dir)
+})
+
+test.each(SITES)('with pathsInLogOnly a lock failure at %s reaches the journal as a constant and keeps its path to the log file', (site) => {
+  const { dir, journal, log, thrown } = traceFailure(site, true)
+  expect(journal.length).toBeGreaterThan(0)
+  for (const text of journal) {
+    expect(text, 'no path in the journal').not.toContain(dir)
+    expect(text).toMatch(/, detail in the Deck log file$/)
+  }
+  expect(log, 'the path is in the log file').toContain(dir)
+  expect(thrown, 'a thrown FileLockError does not name the file either').not.toContain(dir)
 })
 

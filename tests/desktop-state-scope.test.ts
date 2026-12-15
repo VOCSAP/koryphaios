@@ -210,6 +210,11 @@ const STATE_SCOPES: Record<string, StateFileRule> = {
     scope: "project",
     reason: "graphs/graphs-<sha256(project_key)[:16]>.json: graph documents belong to the repo, both windows on it share them by design",
   },
+  noteFile: {
+    kind: "constructor",
+    scope: "project",
+    reason: "notes/<sha256(project_key)[:32]>/<uuid>.json: operator notes belong to the repo and outlive the window, so every window on it shares them, each change under a per-note lock and a revision check",
+  },
   writeSnippet: {
     kind: "constructor",
     scope: "project",

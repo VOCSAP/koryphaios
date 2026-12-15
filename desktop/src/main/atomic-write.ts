@@ -12,7 +12,7 @@
 
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { reportError } from './log'
+import { logWarn, reportError } from './log'
 
 /** The parsed JSON of `file`, else `fallback`: in silence while the file is absent, with a report when it cannot be read. */
 export function readJsonOr<T>(file: string, fallback: T): T {
@@ -49,11 +49,17 @@ export function tempFileName(file: string): string {
  * `mode` is applied to the TEMP file, before the rename: applying it after
  * would leave a window during which a secret (an encrypted operator key, a
  * session credential) sits on disk with default permissions.
+ *
+ * `pathsInLogOnly`: the Deck journal is readable by a paired phone, and a
+ * caller reports the error it catches there. A left temp file is reported by a
+ * constant message and a failed write is thrown as an error that names no path
+ * and carries no cause, only the errno code; the native error and the paths go
+ * to the log file.
  */
 export function writeFileAtomic(
   file: string,
   data: string | Uint8Array,
-  opts: { mode?: number } = {}
+  opts: { mode?: number; pathsInLogOnly?: boolean } = {}
 ): void {
   const tmp = tempFileName(file)
   try {
@@ -65,8 +71,16 @@ export function writeFileAtomic(
     try {
       rmSync(tmp, { force: true })
     } catch (cleanup) {
-      reportError('atomic-write', `left the temp file ${tmp} behind`, cleanup)
+      if (opts.pathsInLogOnly === true) {
+        logWarn('atomic-write', `left the temp file ${tmp} behind`, cleanup)
+        reportError('atomic-write', 'left a temp file behind, detail in the Deck log file')
+      } else {
+        reportError('atomic-write', `left the temp file ${tmp} behind`, cleanup)
+      }
     }
-    throw e
+    if (opts.pathsInLogOnly !== true) throw e
+    logWarn('atomic-write', `write of ${file} failed`, e)
+    const code = (e as NodeJS.ErrnoException).code
+    throw Object.assign(new Error(code === undefined ? 'atomic write failed' : `atomic write failed (${code})`), code === undefined ? {} : { code })
   }
 }
