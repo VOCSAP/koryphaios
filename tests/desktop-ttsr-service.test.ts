@@ -1500,7 +1500,11 @@ describe("hostile files: no hang, no read outside, bounded", () => {
     spawnSync("mkfifo", [log]);
     h.svc.tick();
     expect(Date.now() - t0, "no FIFO may block the rules poll").toBeLessThan(2000);
-    expect(h.errors.join("\n")).toContain("is not a regular file, not read");
+    expect(h.details.join("\n")).toContain("is not a regular file, not read");
+    expect(h.errors).toEqual([
+      "ttsr: repo guard rules rejected (1 error(s)), none loaded, detail in the Deck log file",
+      "ttsr: hook log fault, detail in the Deck log file",
+    ]);
   });
 
   test("a repo rules file larger than the cap is invalid without being read", () => {

@@ -59,6 +59,18 @@ export function subscribe(
   let since = "";
   let abort: AbortController | null = null;
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let finishReconnectWait: (() => void) | null = null;
+
+  const waitToReconnect = async (): Promise<void> => {
+    await new Promise<void>((resolve) => {
+      finishReconnectWait = resolve;
+      reconnectTimer = setTimeout(resolve, wait);
+    });
+    if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    finishReconnectWait = null;
+  };
 
   const loop = async (): Promise<void> => {
     while (running) {
@@ -93,7 +105,7 @@ export function subscribe(
       }
       reader = null;
       if (!running) return;
-      await new Promise((r) => setTimeout(r, wait));
+      await waitToReconnect();
     }
   };
 
@@ -102,6 +114,8 @@ export function subscribe(
   return {
     stop: () => {
       running = false;
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+      finishReconnectWait?.();
       try {
         abort?.abort();
       } catch {

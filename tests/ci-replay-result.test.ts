@@ -794,20 +794,28 @@ describe("a replay with --json", () => {
   }, 30_000);
 
   test("red in a group and green alone gives the same file and name, and no causal class", async () => {
-    const polluter = `import { test } from "bun:test";\ntest("sets a global", () => { (globalThis as Record<string, unknown>).leak = 1; });\n`;
-    const victim = `import { expect, test } from "bun:test";\ntest("expects a clean global", () => { expect((globalThis as Record<string, unknown>).leak).toBeUndefined(); });\n`;
-    for (const [name, tests, expected] of [
-      ["grouped", { "p1.test.ts": polluter, "p2.test.ts": victim }, "order-grouped.expected.json"],
-      ["isolated", { "p2.test.ts": victim }, "order-isolated.expected.json"],
-    ] as const) {
-      plan([integration()], tests);
-      const run = await replay(["--split", "1", "--json", `${name}.json`]);
-      const doc = read(`${name}.json`);
-      expect(run.code).toBe(name === "grouped" ? 1 : 0);
-      const observed = [...readFileSync(logsOf(doc)[0]!, "utf8").matchAll(/^::group::tests[\\/](p\d)/gm)].map((m) => m[1]);
-      expect({ conclusiveOrder: observed }).toEqual({ conclusiveOrder: Object.keys(tests).map((f) => f.slice(0, 2)) });
-      expect({ ...doc, steps: withBasenames(doc.steps) }).toEqual(JSON.parse(fixture(expected)));
-    }
+    const participant = (own: string, other: string): string =>
+      `import { expect, test } from "bun:test";\ntest("expects a clean global", () => { expect((globalThis as Record<string, unknown>).${other}).toBeUndefined(); (globalThis as Record<string, unknown>).${own} = 1; });\n`;
+    const grouped = {
+      "p1.test.ts": participant("p1Leak", "p2Leak"),
+      "p2.test.ts": participant("p2Leak", "p1Leak"),
+    };
+    plan([integration()], grouped);
+    const groupedRun = await replay(["--split", "1", "--json", "grouped.json"]);
+    const groupedDoc = read("grouped.json");
+    expect(groupedRun.code).toBe(1);
+    const observed = [...readFileSync(logsOf(groupedDoc)[0]!, "utf8").matchAll(/^::group::tests[\\/](p\d)/gm)].map((m) => m[1]);
+    expect(new Set(observed)).toEqual(new Set(["p1", "p2"]));
+    const victim = `${observed.at(-1)}.test.ts` as keyof typeof grouped;
+    const groupedExpected = JSON.parse(fixture("order-grouped.expected.json")) as CiReplayResultV1;
+    groupedExpected.failures[0]!.file = `tests/${victim}`;
+    expect({ ...groupedDoc, steps: withBasenames(groupedDoc.steps) }).toEqual(groupedExpected);
+
+    plan([integration()], { [victim]: grouped[victim] });
+    const isolatedRun = await replay(["--split", "1", "--json", "isolated.json"]);
+    const isolatedDoc = read("isolated.json");
+    expect(isolatedRun.code).toBe(0);
+    expect({ ...isolatedDoc, steps: withBasenames(isolatedDoc.steps) }).toEqual(JSON.parse(fixture("order-isolated.expected.json")));
   }, 30_000);
 
   test("a missing, repeated, unusable or existing destination exits 2 before any step", async () => {

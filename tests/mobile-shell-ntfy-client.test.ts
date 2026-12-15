@@ -11,6 +11,7 @@ import { publish, subscribe } from "../desktop/mobile-shell/src/ntfy-client.ts";
 import { MemoryStore } from "../desktop/mobile-shell/src/storage.ts";
 import { approvalClickUrl, encodePairingPayload } from "../notify/ntfy-protocol.ts";
 import type { NtfyMessage } from "../desktop/mobile-shell/src/approval-inbox.ts";
+import { reachedWithin } from "./_bounded-await.ts";
 
 const PAYLOAD = encodePairingPayload({
   server: "https://ntfy.example",
@@ -171,5 +172,41 @@ describe("subscribe", () => {
     const before = calls.length;
     await settleLoop();
     expect(calls.length).toBe(before);
+  });
+
+  test("stop() twice cancels an armed reconnect wait without starting another fetch", async () => {
+    const calls: Call[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const reconnectTimer = { reconnectTimer: true };
+    let armReached!: () => void;
+    let clearReached!: () => void;
+    const armed = new Promise<void>((resolve) => (armReached = resolve));
+    const cleared = new Promise<void>((resolve) => (clearReached = resolve));
+    globalThis.setTimeout = ((callback: () => void, ms: number) => {
+      if (ms !== 60_000) return realSetTimeout(callback, ms);
+      armReached();
+      return reconnectTimer;
+    }) as unknown as typeof setTimeout;
+    globalThis.clearTimeout = ((timer: unknown) => {
+      if (timer === reconnectTimer) clearReached();
+      else realClearTimeout(timer as ReturnType<typeof setTimeout>);
+    }) as unknown as typeof clearTimeout;
+    try {
+      const sub = subscribe(newPairing()!, () => undefined, {
+        fetchImpl: makeFetch(calls, { status: 401 }),
+        reconnectMs: 60_000,
+      });
+      await reachedWithin(armed, "the reconnect wait is armed", 500);
+      const before = calls.length;
+      sub.stop();
+      sub.stop();
+      await reachedWithin(cleared, "the reconnect timer is cancelled by stop", 500);
+      await Promise.resolve();
+      expect(calls.length).toBe(before);
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+    }
   });
 });

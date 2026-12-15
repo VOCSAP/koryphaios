@@ -70,6 +70,20 @@ import { COMPANION_MAX_DECKS } from "../../src/shared/companion-pairing.ts";
 
 type Mode = "companion" | "approvals";
 
+export interface MobileShellTimers {
+  set: (callback: () => void, delay: number) => unknown;
+  clear: (timer: unknown) => void;
+}
+
+export interface MobileShellBootOptions {
+  timers?: MobileShellTimers;
+}
+
+const DEFAULT_TIMERS: MobileShellTimers = {
+  set: (callback, delay) => setTimeout(callback, delay),
+  clear: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+};
+
 let store: WriteThroughStore;
 let mode: Mode = "companion";
 let pending: PendingApproval[] = [];
@@ -79,7 +93,8 @@ let device = "phone";
 let notice = "";
 /** Set by the native refusal, which can land while a later step is still awaiting a notice of its own. */
 let approvalServiceRefused = false;
-let graceTimer: ReturnType<typeof setTimeout> | undefined;
+let timers = DEFAULT_TIMERS;
+let graceTimer: unknown;
 /** Set once the v1 pairing is gone; kept until a Deck is paired. */
 let upgradeNotice = "";
 /** True while a v1 key may still hold a secret: Companion stays off until a retry clears it. */
@@ -535,12 +550,13 @@ function render(): void {
   if (mode === "companion") renderCompanion(root);
   else renderApprovals(root);
 
-  clearTimeout(graceTimer);
+  if (graceTimer !== undefined) timers.clear(graceTimer);
   const delay = nextGraceDelay(pending, Date.now());
-  graceTimer = delay === null ? undefined : setTimeout(render, delay);
+  graceTimer = delay === null ? undefined : timers.set(render, delay);
 }
 
-export async function boot(): Promise<void> {
+export async function boot(options: MobileShellBootOptions = {}): Promise<() => void> {
+  timers = options.timers ?? DEFAULT_TIMERS;
   store = await openStore((key) => setNotice(`Could not update "${key}" on this phone.`));
   device = await deviceName();
   await eraseV1();
@@ -557,6 +573,13 @@ export async function boot(): Promise<void> {
 
   onApprovalTap(() => void openTappedApproval());
   await openTappedApproval();
+
+  return () => {
+    stream?.stop();
+    stream = null;
+    if (graceTimer !== undefined) timers.clear(graceTimer);
+    graceTimer = undefined;
+  };
 }
 
 if (typeof document !== "undefined") {

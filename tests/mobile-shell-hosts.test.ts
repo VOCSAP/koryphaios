@@ -194,6 +194,10 @@ async function onDevice(
     browser?: boolean;
     /** Extra native fakes; `fire` dispatches a window event the shell registered for, as the Android side does. */
     native?: (fire: (event: string) => void) => { shell?: object; plugins?: object };
+    timers?: {
+      set: (callback: () => void, delay: number) => unknown;
+      clear: (timer: unknown) => void;
+    };
   } = {}
 ): Promise<void> {
   const { failure } = options;
@@ -258,8 +262,9 @@ async function onDevice(
   };
   const flatten = (list: Clickable[]): Clickable[] => list.flatMap((c) => [c, ...flatten(c.children ?? [])]);
   const screen = () => flatten([...nodes.tabs!.children, ...nodes.view!.children]);
+  let dispose: (() => void) | undefined;
   try {
-    await boot();
+    dispose = await boot({ timers: options.timers });
     await settle();
     await run({
       opened,
@@ -285,6 +290,7 @@ async function onDevice(
       texts: () => screen().map((c) => c.textContent).filter(Boolean),
     });
   } finally {
+    dispose?.();
     g.window = saved.window;
     g.document = saved.document;
   }
@@ -854,6 +860,8 @@ describe("answering a choice from the approvals list", () => {
     const prefs = { [APPROVAL_KEY]: approvals.get(APPROVAL_KEY)!, [INBOX_KEY]: JSON.stringify([row]) };
     const published: string[] = [];
     const realFetch = globalThis.fetch;
+    const graceTimer = { testTimer: true };
+    const cleared: unknown[] = [];
     globalThis.fetch = ((_url: string, init?: RequestInit) => {
       if (init?.method !== "POST") return new Promise(() => {});
       published.push(String(init.body));
@@ -873,8 +881,15 @@ describe("answering a choice from the approvals list", () => {
           ]);
           expect(texts()).toContain("Answer sent, waiting for the Deck…");
         },
-        { native: () => ({ shell: { startApprovalService: async () => {} } }) }
+        {
+          native: () => ({ shell: { startApprovalService: async () => {} } }),
+          timers: {
+            set: () => graceTimer,
+            clear: (timer) => void cleared.push(timer),
+          },
+        }
       );
+      expect(cleared.at(-1), "the shell's answer-grace timer is cleared before its test DOM is restored").toBe(graceTimer);
     } finally {
       globalThis.fetch = realFetch;
     }
