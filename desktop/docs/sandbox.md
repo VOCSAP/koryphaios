@@ -518,8 +518,8 @@ container: the peers directory outlives `docker restart`, the pid namespace
 restarts low, and the same socket name can come back; the start token differs,
 so the stale identity is refused instead of being adopted.
 
-**What a sandboxed tile never gets.** `kory-operator` and `kory-deck` (the lead
-bridge) name the host Electron binary and `127.0.0.1`, which inside the
+**What a sandboxed tile never gets.** `kory-operator`, `kory-notes` and `kory-deck`
+(the lead bridge) name the host Electron binary and `127.0.0.1`, which inside the
 container is the container's own loopback, not the Deck's control port.
 `SessionService` therefore refuses the bridge for any non-supervisor tile while
 the sandbox is on, whichever route opened the tile (operator,

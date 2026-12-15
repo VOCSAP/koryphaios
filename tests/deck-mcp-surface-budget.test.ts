@@ -2,7 +2,8 @@ import { test, expect, describe } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
-import { OPERATOR_CEILING_ENV, OPERATOR_TOOLS, encodeMountCeiling } from "../shared/mount-ceiling.ts";
+import { NOTES_TOOLS, OPERATOR_CEILING_ENV, OPERATOR_TOOLS, encodeMountCeiling } from "../shared/mount-ceiling.ts";
+import { NOTES_MCP_TOOLS, notesSurface } from "../desktop/mcp/notes-mcp.ts";
 
 // The ceiling is read when the module loads; the query makes a separate instance so other files importing the default one are unaffected.
 const ambientCeiling = process.env[OPERATOR_CEILING_ENV];
@@ -121,5 +122,49 @@ describe("the Deck measure bites", () => {
     expect(() => measureDeckSurface(sixth, instructions)).toThrow(/extra=\[sixth_tool\]/);
     expect(() => measureDeckSurface([...tools, tools[0]!], instructions)).toThrow(/duplicates=1/);
     expect(() => measureDeckSurface(tools, "")).toThrow();
+  });
+});
+
+// ----- kory-notes: its own family, its own budget -----
+
+const NOTES_CEILING_CHARS = 2_315;
+const NOTES_FLOOR_CHARS = 1_900;
+const NOTES = notesSurface(encodeMountCeiling(NOTES_TOOLS));
+
+function measureNotesSurface(tools: readonly DeckTool[], instructions: string): number {
+  const names = tools.map((t) => t.name).sort();
+  if (JSON.stringify(names) !== JSON.stringify([...NOTES_TOOLS].sort())) {
+    throw new Error(`served notes tools differ from NOTES_TOOLS: ${names}`);
+  }
+  if (instructions.length === 0) throw new Error("the notes server served empty instructions");
+  return JSON.stringify(tools).length + instructions.length;
+}
+
+describe("the per-turn kory-notes MCP surface stays under its cap", () => {
+  const served = NOTES.tools as readonly DeckTool[];
+
+  test("the served tools plus the served instructions fit between the floor and NOTES_CEILING_CHARS", () => {
+    const total = measureNotesSurface(served, NOTES.instructions);
+    expect(total, `kory-notes surface fell to ${total} chars: the server served a truncated surface`).toBeGreaterThan(NOTES_FLOOR_CHARS);
+    expect(
+      total,
+      `kory-notes surface is ${total} chars, ceiling ${NOTES_CEILING_CHARS}: shorten the descriptions or the instructions, never raise the ceiling; ${LIMIT}`,
+    ).toBeLessThanOrEqual(NOTES_CEILING_CHARS);
+  });
+
+  test("growing ANY one served notes tool's description, or the instructions, pushes the total over the ceiling", () => {
+    const intact = measureNotesSurface(served, NOTES.instructions);
+    expect(served.length, "the loop below must cover every notes tool").toBe(NOTES_MCP_TOOLS.length);
+    for (const { name } of served) {
+      const total = measureNotesSurface(withInflatedDescription(served, name, NOTES_CEILING_CHARS - intact + 1), NOTES.instructions);
+      expect(total, `${name} is not counted`).toBeGreaterThan(NOTES_CEILING_CHARS);
+    }
+    expect(measureNotesSurface(served, NOTES.instructions + "x".repeat(NOTES_CEILING_CHARS - intact + 1))).toBeGreaterThan(NOTES_CEILING_CHARS);
+  });
+
+  test("a missing, renamed or extra tool and empty instructions each throw instead of measuring less", () => {
+    expect(() => measureNotesSurface(served.slice(1), NOTES.instructions)).toThrow(/differ from NOTES_TOOLS/);
+    expect(() => measureNotesSurface([...served, { name: "note_extra", description: "d", inputSchema: {} }], NOTES.instructions)).toThrow();
+    expect(() => measureNotesSurface(served, "")).toThrow();
   });
 });

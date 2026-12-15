@@ -47,14 +47,21 @@ import {
 } from "../desktop/src/main/template-store.ts";
 import { renderSpawnApprovalQuestion } from "../desktop/src/main/serve-approval-dialog.ts";
 import { workspaceApproval } from "../desktop/src/main/workspace-store.ts";
-import type { DeckControlSession as SessionRuntime } from "../desktop/src/main/deck-control.ts";
+import type { CallerAuthority, DeckControlSession as SessionRuntime } from "../desktop/src/main/deck-control.ts";
 import { request as httpRequest } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { extractBracedBody } from "./_braced-body";
 import { scrubEnv } from "./_scrub-env.ts";
-import { OPERATOR_CEILING_ENV, OPERATOR_TOOLS, encodeMountCeiling } from "../shared/mount-ceiling.ts";
+import {
+  NOTES_CEILING_ENV,
+  NOTES_TOOLS,
+  OPERATOR_CEILING_ENV,
+  OPERATOR_TOOLS,
+  encodeMountCeiling
+} from "../shared/mount-ceiling.ts";
+import { NOTES_BODY_MAX, type NotesOutcome } from "../desktop/src/main/notes-actions.ts";
 import {
   arbitrateSpawnApproval,
   arbitrateSpawnGrant,
@@ -126,6 +133,7 @@ function makeDeps(state: { sessions: SessionRuntime[] }): DeckControlDeps & {
   revokedLeadCallerIds: string[];
   releasedTiles: string[];
   inboxRuns: Array<{ callerId: string; tile: string; authority: string; request: unknown }>;
+  notesRuns: Array<{ cwd: string; body: unknown }>;
   demoMints: Array<{ mcpConfig: string; released: number; release(): void }>;
   spawnOpts: { checkpoint: boolean; hasLead: boolean }[];
   sessionSpawnOpts: Array<{ hasDeckLeadTools?: boolean } | undefined>;
@@ -151,6 +159,7 @@ function makeDeps(state: { sessions: SessionRuntime[] }): DeckControlDeps & {
   const revokedLeadCallerIds: string[] = [];
   const releasedTiles: string[] = [];
   const inboxRuns: Array<{ callerId: string; tile: string; authority: string; request: unknown }> = [];
+  const notesRuns: Array<{ cwd: string; body: unknown }> = [];
   const demoMints: Array<{ mcpConfig: string; released: number; release(): void }> = [];
   const directiveRuns: { directive: string; peerIds: string[]; prompt: string | undefined; callerId: string }[] = [];
   let n = 0;
@@ -170,6 +179,13 @@ function makeDeps(state: { sessions: SessionRuntime[] }): DeckControlDeps & {
     sessionSpawnOpts,
     releasedTiles,
     inboxRuns,
+    notesRuns,
+    notes: {
+      run: (cwd, body): NotesOutcome => {
+        notesRuns.push({ cwd, body });
+        return { outcome: "done", value: [] };
+      }
+    },
     inboxMandates: { request: () => {}, release: () => {}, releaseTile: (tile) => releasedTiles.push(tile) },
     inbox: {
       run: async (callerId, tile, authority, request) => {
@@ -719,6 +735,109 @@ test("/inbox refuses a payload asserting a role, a malformed body and an oversiz
   expect(notJson.status).toBe(400);
   expect(huge.status).toBe(413);
   expect(deps.inboxRuns).toEqual([]);
+});
+
+// ----- POST /notes: the kory-notes tools' door -----
+
+async function postNotes(
+  srv: DeckControlServer,
+  body: unknown,
+  bearer?: string
+): Promise<{ status: number; body: { ok?: boolean; result?: NotesOutcome; error?: string } }> {
+  const res = await fetch(`${srv.url}/notes`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${bearer ?? srv.token}` },
+    body: typeof body === "string" ? body : JSON.stringify(body)
+  });
+  return { status: res.status, body: (await res.json()) as never };
+}
+
+// Mutants: the allow-list gate removed or turned back into a refusal of 'author' alone; role, cwd or tile read from the body; /notes answering an unknown Bearer.
+test("/notes refuses an author or an unknown authority, and runs a lead or the supervisor on the cwd of their own tile whatever the body claims", async () => {
+  const state = { sessions: [] as SessionRuntime[] };
+  const deps = makeDeps(state);
+  const srv = await startDeckControl(deps);
+  servers.push(srv);
+  const lead = srv.mintCaller("team-lead", TEAM_LEAD_DECK_TOOLS, "lead");
+  const author = srv.mintCaller("worker", TEAM_LEAD_DECK_TOOLS);
+  const forgedAuthority = srv.mintCaller("worker", TEAM_LEAD_DECK_TOOLS, "root" as CallerAuthority);
+  state.sessions.push(
+    fakeSession("lead-tile", { mintedCallerId: lead.callerId, cwd: "/lead/proj" }),
+    fakeSession("author-tile", { mintedCallerId: author.callerId, cwd: "/author/proj" }),
+    fakeSession("forged-tile", { mintedCallerId: forgedAuthority.callerId, cwd: "/forged/proj" }),
+    fakeSession("other-tile", { cwd: "/other" })
+  );
+
+  const unknown = await postNotes(srv, { op: "read" }, WRONG_BEARER);
+  const asAuthor = await postNotes(srv, { op: "read" }, author.token);
+  const asForged = await postNotes(srv, { op: "read" }, forgedAuthority.token);
+  const forged = await postNotes(srv, { op: "read", role: "lead", cwd: "/other", project_key: "x", tile: "other-tile" }, lead.token);
+  state.sessions.push(fakeSession("sup", { supervisor: true, cwd: "/sup/proj" }));
+  const asSupervisor = await postNotes(srv, { op: "read" });
+
+  expect([unknown.status, asAuthor.status, asForged.status]).toEqual([401, 403, 403]);
+  expect(forged.body.result).toEqual({ outcome: "done", value: [] });
+  expect(asSupervisor.status).toBe(200);
+  expect(deps.notesRuns.map((r) => r.cwd), "an author never reaches the store, the others run on their own tile's cwd").toEqual([
+    "/lead/proj",
+    "/sup/proj"
+  ]);
+  expect(deps.notesRuns[0]!.body, "the body is handed over untouched for the parser to refuse its extra fields").toEqual({
+    op: "read",
+    role: "lead",
+    cwd: "/other",
+    project_key: "x",
+    tile: "other-tile"
+  });
+});
+
+// Mutants: the first live supervisor tile taken when two are live; a tile without a cwd accepted.
+test("/notes refuses a caller with no tile, two tiles or no cwd, without running anything", async () => {
+  const state = { sessions: [fakeSession("old-sup", { supervisor: true, status: "exited" })] as SessionRuntime[] };
+  const deps = makeDeps(state);
+  const srv = await startDeckControl(deps);
+  servers.push(srv);
+  const lead = srv.mintCaller("team-lead", TEAM_LEAD_DECK_TOOLS, "lead");
+
+  const none = await postNotes(srv, { op: "read" });
+  state.sessions.push(fakeSession("sup", { supervisor: true }), fakeSession("sup-2", { supervisor: true }));
+  const two = await postNotes(srv, { op: "read" });
+  state.sessions.push(fakeSession("lead-tile", { mintedCallerId: lead.callerId, cwd: "" }));
+  const noCwd = await postNotes(srv, { op: "read" }, lead.token);
+
+  for (const refused of [none, two, noCwd]) {
+    expect(refused.body.result).toEqual({ outcome: "unavailable", cause: "no single tile for this caller" });
+  }
+  expect(deps.notesRuns).toEqual([]);
+});
+
+// Mutant: a malformed or oversized body forwarded.
+test("/notes answers 400 to malformed JSON and 413 to an oversized body", async () => {
+  const state = { sessions: [fakeSession("sup", { supervisor: true })] as SessionRuntime[] };
+  const deps = makeDeps(state);
+  const srv = await startDeckControl(deps);
+  servers.push(srv);
+
+  const notJson = await postNotes(srv, "{not json");
+  const huge = await postNotes(srv, { op: "read", pad: "x".repeat(NOTES_BODY_MAX + 1) });
+
+  expect([notJson.status, huge.status]).toEqual([400, 413]);
+  expect(deps.notesRuns).toEqual([]);
+});
+
+// Mutant: the notes tools routed through /call, under the kory-deck allow-list.
+test("the notes tools are not deck tools: /call refuses note_read for a lead and for the supervisor", async () => {
+  const state = { sessions: [] as SessionRuntime[] };
+  const deps = makeDeps(state);
+  const srv = await startDeckControl(deps);
+  servers.push(srv);
+  const lead = srv.mintCaller("team-lead", TEAM_LEAD_DECK_TOOLS, "lead");
+
+  const asLead = await call(srv, "note_read", {}, lead.token);
+  const asSupervisor = await call(srv, "note_read", {});
+
+  expect([asLead.status, asSupervisor.status]).toEqual([403, 400]);
+  expect(deps.notesRuns).toEqual([]);
 });
 
 // Mutant: the inbox tools routed through /call, under the kory-deck allow-list.
@@ -2345,7 +2464,7 @@ test("writeSupervisorMcpConfig mounts the separated kory operator and deck serve
   const parsed = JSON.parse(readFileSync(file, "utf-8")) as {
     mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }>;
   };
-  expect(Object.keys(parsed.mcpServers).sort()).toEqual(["kory-deck", "kory-operator"]);
+  expect(Object.keys(parsed.mcpServers).sort()).toEqual(["kory-deck", "kory-notes", "kory-operator"]);
   const deck = parsed.mcpServers["kory-deck"]!;
   expect(deck.command).toBe("/usr/bin/electron");
   expect(deck.args).toEqual([mcpScriptPath]);
@@ -2364,6 +2483,13 @@ test("writeSupervisorMcpConfig mounts the separated kory operator and deck serve
     DECK_CONTROL_URL: "http://127.0.0.1:1234",
     DECK_CONTROL_TOKEN: "tok",
     [OPERATOR_CEILING_ENV]: encodeMountCeiling(OPERATOR_TOOLS)
+  });
+  expect(parsed.mcpServers["kory-notes"]!.args).toEqual([join(dirname(mcpScriptPath), "notes-mcp.mjs")]);
+  expect(parsed.mcpServers["kory-notes"]!.env).toEqual({
+    ELECTRON_RUN_AS_NODE: "1",
+    DECK_CONTROL_URL: "http://127.0.0.1:1234",
+    DECK_CONTROL_TOKEN: "tok",
+    [NOTES_CEILING_ENV]: encodeMountCeiling(NOTES_TOOLS)
   });
   expect(SUPERVISOR_BRIEFING).toContain("deck_list_agents");
 });
@@ -2463,7 +2589,7 @@ test("writeSupervisorMcpConfig also writes the deck-lead key, deck-control untou
   const parsed = JSON.parse(readFileSync(file, "utf-8")) as {
     mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }>;
   };
-  expect(Object.keys(parsed.mcpServers).sort()).toEqual(["kory-deck", "kory-operator"]);
+  expect(Object.keys(parsed.mcpServers).sort()).toEqual(["kory-deck", "kory-notes", "kory-operator"]);
   const deck = parsed.mcpServers["kory-deck"]!;
   expect(deck.command).toBe("/usr/bin/electron");
   expect(deck.args).toEqual([mcpScriptPath]);
@@ -2475,6 +2601,15 @@ test("writeSupervisorMcpConfig also writes the deck-lead key, deck-control untou
     DECK_CONTROL_URL: "http://127.0.0.1:1234",
     DECK_CONTROL_TOKEN: "tok",
     [OPERATOR_CEILING_ENV]: encodeMountCeiling(OPERATOR_TOOLS)
+  });
+  const notes = parsed.mcpServers["kory-notes"]!;
+  expect(notes.command).toBe("/usr/bin/electron");
+  expect(notes.args).toEqual([join(dirname(mcpScriptPath), "notes-mcp.mjs")]);
+  expect(notes.env).toEqual({
+    ELECTRON_RUN_AS_NODE: "1",
+    DECK_CONTROL_URL: "http://127.0.0.1:1234",
+    DECK_CONTROL_TOKEN: "tok",
+    [NOTES_CEILING_ENV]: encodeMountCeiling(NOTES_TOOLS)
   });
 });
 
@@ -2496,7 +2631,7 @@ test("writeTeamLeadMcpConfig also writes the deck-lead key, same shape as the su
   const parsed = JSON.parse(readFileSync(file, "utf-8")) as {
     mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }>;
   };
-  expect(Object.keys(parsed.mcpServers).sort()).toEqual(["kory-deck", "kory-operator"]);
+  expect(Object.keys(parsed.mcpServers).sort()).toEqual(["kory-deck", "kory-notes", "kory-operator"]);
   const operator = parsed.mcpServers["kory-operator"]!;
   expect(operator.command).toBe("/usr/bin/electron");
   expect(operator.args).toEqual([join(dirname(mcpScriptPath), "server-deck.mjs")]);
@@ -2505,6 +2640,12 @@ test("writeTeamLeadMcpConfig also writes the deck-lead key, same shape as the su
     DECK_CONTROL_URL: "http://127.0.0.1:1234",
     DECK_CONTROL_TOKEN: "tok",
     [OPERATOR_CEILING_ENV]: encodeMountCeiling(OPERATOR_TOOLS)
+  });
+  expect(parsed.mcpServers["kory-notes"]!.env, "a lead's notes mount carries its own Bearer and the exact ceiling").toEqual({
+    ELECTRON_RUN_AS_NODE: "1",
+    DECK_CONTROL_URL: "http://127.0.0.1:1234",
+    DECK_CONTROL_TOKEN: "tok",
+    [NOTES_CEILING_ENV]: encodeMountCeiling(NOTES_TOOLS)
   });
   expect(parsed.mcpServers["kory-deck"]!.env.DECK_CONTROL_TOOLS).toBe(LEAD_MOUNT);
   expect(parsed.mcpServers["kory-deck"]!.env.DECK_CONTROL_ROLE).toBe("lead");
@@ -2748,6 +2889,7 @@ const REVIEWED_DECK_CONTROL_DEPS = [
   "listTemplates",
   "listWorktrees",
   "mintDemoTile",
+  "notes",
   "removeWorktree",
   "resolveTemplate",
   "restartSession",

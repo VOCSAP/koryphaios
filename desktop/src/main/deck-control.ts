@@ -31,6 +31,7 @@ import { effectiveAgent } from './team-lead-bridge'
 import { sanitizeFlagValue } from '../shared/flag-value'
 import { createSpawnCap, SPAWN_CAP } from './spawn-cap'
 import { parseInboxRequest, type InboxActionOutcome, type InboxActionRequest } from './inbox-actions'
+import { NOTES_BODY_MAX, type NotesOutcome } from './notes-actions'
 import { reportError } from './log'
 
 export { SPAWN_CAP } from './spawn-cap'
@@ -107,6 +108,10 @@ export interface DeckControlDeps {
   /** One inbox action for a caller, its authority and its tile, all resolved here and never read from the body. */
   inbox: {
     run(callerId: string, tile: string, authority: CallerAuthority, request: InboxActionRequest): Promise<InboxActionOutcome>
+  }
+  /** One notes request for the project of `cwd`, the cwd of the caller's own tile; the body is parsed by the receiver. */
+  notes: {
+    run(cwd: string, body: unknown): NotesOutcome
   }
   listAgents(): string[]
   listModels(): ModelOption[]
@@ -1081,6 +1086,52 @@ export function startDeckControl(
     })
   }
 
+  function serveNotes(
+    req: IncomingMessage,
+    res: ServerResponse,
+    caller: CallerEntry,
+    bearerToken: string,
+    deny: (code: number, msg: string) => void
+  ): void {
+    if (caller.authority !== 'lead' && caller.authority !== 'supervisor') {
+      return deny(403, 'notes are for a lead or the supervisor')
+    }
+    let body = ''
+    let tooLarge = false
+    req.setEncoding('utf8')
+    req.on('data', (chunk) => {
+      if (tooLarge) return
+      body += chunk
+      if (body.length > NOTES_BODY_MAX) {
+        tooLarge = true
+        deny(413, 'request too large')
+        req.destroy()
+      }
+    })
+    req.on('end', () => {
+      if (tooLarge) return
+      const reply = (result: NotesOutcome): void => {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, result }))
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(body)
+      } catch {
+        // The body is agent text, not logged.
+        return deny(400, 'invalid JSON')
+      }
+      if (callerTable.get(bearerToken) !== caller) return deny(401, 'unauthorized')
+      const tile = tileOfCaller(caller.callerId)
+      const cwd = 'tile' in tile ? deps.listSessions().find((s) => s.id === tile.tile)?.cwd : undefined
+      if (!cwd) {
+        reportError('deck-control', 'notes request refused: the caller has no single tile with a directory')
+        return reply({ outcome: 'unavailable', cause: 'no single tile for this caller' })
+      }
+      reply(deps.notes.run(cwd, parsed))
+    })
+  }
+
   const server: Server = createServer((req, res) => {
     const deny = (code: number, msg: string): void => {
       res.writeHead(code, { 'content-type': 'application/json' })
@@ -1096,6 +1147,8 @@ export function startDeckControl(
     }
     // Outside /call on purpose: allowedTools also caps the kory-deck mount, which the inbox tools must not join.
     if (req.method === 'POST' && req.url === '/inbox') return serveInbox(req, res, caller, bearerToken, deny)
+    // Outside /call for the same reason: the notes tools are a separate family with their own ceiling.
+    if (req.method === 'POST' && req.url === '/notes') return serveNotes(req, res, caller, bearerToken, deny)
     if (req.method !== 'POST' || req.url !== '/call') return deny(404, 'not found')
 
     let body = ''

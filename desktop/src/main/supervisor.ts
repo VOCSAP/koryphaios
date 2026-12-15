@@ -5,6 +5,8 @@ import { dirname, join } from 'node:path'
 import {
   DECK_CEILING_ENV,
   DECK_ROLE_ENV,
+  NOTES_CEILING_ENV,
+  NOTES_TOOLS,
   OPERATOR_CEILING_ENV,
   OPERATOR_TOOLS,
   encodeMountCeiling,
@@ -131,6 +133,10 @@ export function deckLeadScriptPath(mcpScriptPath: string): string {
   return join(dirname(mcpScriptPath), 'server-deck.mjs')
 }
 
+export function notesScriptPath(mcpScriptPath: string): string {
+  return join(dirname(mcpScriptPath), 'notes-mcp.mjs')
+}
+
 /** The roadmap tools each role's kory-deck mount adds to its Deck tools. */
 const ROADMAP_MOUNT_TOOLS: Record<DeckRole, readonly string[]> = {
   // Only a lead controls a lot, so only a lead grants a worker its cards.
@@ -180,6 +186,16 @@ function buildDeckControlMcpConfig(
           DECK_CONTROL_URL: input.controlUrl,
           DECK_CONTROL_TOKEN: input.controlToken,
           [OPERATOR_CEILING_ENV]: checkedCeiling(OPERATOR_CEILING_ENV, OPERATOR_TOOLS, OPERATOR_TOOLS)
+        }
+      },
+      'kory-notes': {
+        command: input.execPath,
+        args: [notesScriptPath(input.mcpScriptPath)],
+        env: {
+          ELECTRON_RUN_AS_NODE: '1',
+          DECK_CONTROL_URL: input.controlUrl,
+          DECK_CONTROL_TOKEN: input.controlToken,
+          [NOTES_CEILING_ENV]: checkedCeiling(NOTES_CEILING_ENV, NOTES_TOOLS, NOTES_TOOLS)
         }
       }
     }

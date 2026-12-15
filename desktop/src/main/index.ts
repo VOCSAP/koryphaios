@@ -112,6 +112,7 @@ import {
 import { createApprovalListsTick, createInboxArchive } from './inbox-archive'
 import { discardUnscopedInboxFiles, inboxHistoryFile, loadAckState, loadInboxHistory, pendingInboxCounter } from './inbox-store'
 import { createInboxActions } from './inbox-actions'
+import { notesActionsForDeck } from './notes-actions'
 import { spawn as spawnProcess } from 'node:child_process'
 import {
   adoptedBrokerNotice,
@@ -2936,6 +2937,7 @@ const controlDeps: DeckControlDeps = {
     mandate: (callerId, tile, signal) => approvals.ensureMandate(callerId, tile, signal),
     localCourrier: () => ({ history: loadInboxHistory(sessionDir()), acks: loadAckState(sessionDir()) })
   }),
+  notes: notesActionsForDeck(app.getPath('userData')),
   listAgents: () => listAgents(getConfig().projectDir),
   listModels: () => resolveLaunchConfig(getConfig().projectDir).models,
   listPresets: () => resolveLaunchConfig(getConfig().projectDir).presets,

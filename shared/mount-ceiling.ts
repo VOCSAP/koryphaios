@@ -12,7 +12,10 @@ export const OPERATOR_TOOLS = [
   "inbox_close",
 ] as const;
 
+export const NOTES_TOOLS = ["note_create", "note_update", "note_read", "note_close"] as const;
+
 export const OPERATOR_CEILING_ENV = "KORY_OPERATOR_TOOLS";
+export const NOTES_CEILING_ENV = "KORY_NOTES_TOOLS";
 export const DECK_CEILING_ENV = "DECK_CONTROL_TOOLS";
 export const DECK_ROLE_ENV = "DECK_CONTROL_ROLE";
 

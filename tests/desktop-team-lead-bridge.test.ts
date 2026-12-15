@@ -27,7 +27,7 @@ import {
 import { startDeckControl, type DeckControlDeps } from "../desktop/src/main/deck-control";
 import { TEAM_LEAD_DECK_TOOLS, writeTeamLeadMcpConfig } from "../desktop/src/main/supervisor";
 import { sanitizeFlagValue } from "../desktop/src/main/session-command";
-import { OPERATOR_TOOLS } from "../shared/mount-ceiling";
+import { NOTES_TOOLS, OPERATOR_TOOLS } from "../shared/mount-ceiling";
 
 const SESSION_SERVICE_PATH = join(import.meta.dir, "..", "desktop", "src", "main", "session-service.ts");
 const INDEX_PATH = join(import.meta.dir, "..", "desktop", "src", "main", "index.ts");
@@ -563,6 +563,8 @@ test("buildMintTeamLeadBridge mints with mintCaller('team-lead', TEAM_LEAD_DECK_
       "the operator family carries the lead's own minted Bearer, the same as its kory-deck mount"
     ).toEqual(["http://127.0.0.1:9999", "tok-123"]);
     expect(written.mcpServers["kory-operator"].env.DECK_CONTROL_TOKEN).toBe(written.mcpServers["kory-deck"].env.DECK_CONTROL_TOKEN);
+    expect(written.mcpServers["kory-notes"].env.KORY_NOTES_TOOLS.split(",")).toEqual([...NOTES_TOOLS]);
+    expect(written.mcpServers["kory-notes"].env.DECK_CONTROL_TOKEN, "the notes family carries the lead's own minted Bearer").toBe("tok-123");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -262,6 +262,17 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
 - **Supervisor (Home rail)**: a Claude session piloting the app through a
   loopback deck-control endpoint + dependency-free MCP stdio bridge, injected
   only into the supervisor via a generated `--mcp-config`.
+- **Operator notes (`kory-notes`)**: a third MCP family (`note_create`,
+  `note_update`, `note_read`, `note_close`), mounted like `kory-operator` in the
+  same generated `--mcp-config` of a lead or the supervisor, under its own mount
+  ceiling (`KORY_NOTES_TOOLS`). The tools post to `POST /notes` on deck-control,
+  which refuses an `author` caller and resolves the project key main-side from
+  the cwd of the caller's own tile, never from the body. Notes live in the
+  Deck's userData (`notes/<hash of project key>/<uuid>.json`), changed under a
+  per-note lock with an integer revision check; a stale revision is refused with
+  the current one and a closed note cannot change. Note and comment text is
+  data written by an agent or the operator, never executed. Waking the author on
+  an operator's reply, the phone view and images are later lots.
 - **Team spawn (TS1–TS5)**: the supervisor composes and spawns
   whole agent teams. `deck_team_playbook` serves the hardcoded team-building
   skill (consent rule, roadmap/prompt decomposition, sizing, briefing/ack

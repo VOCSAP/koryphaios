@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import {
+  DECK_CEILING_ENV,
   DECK_ROLE_ENV,
+  NOTES_CEILING_ENV,
+  NOTES_TOOLS,
+  OPERATOR_CEILING_ENV,
   OPERATOR_TOOLS,
   encodeMountCeiling,
   resolveMountCeiling,
@@ -42,6 +46,15 @@ test("encodeMountCeiling round-trips through the resolver, the empty set include
     expect(resolveMountCeiling("V", encodeMountCeiling(tools), REGISTRY)).toEqual({ ok: true, value: tools });
   }
   expect(encodeMountCeiling(OPERATOR_TOOLS)).toBe(OPERATOR_TOOLS.join(","));
+});
+
+test("the notes family is exactly its four tools, behind a ceiling variable of its own", () => {
+  expect([...NOTES_TOOLS]).toEqual(["note_create", "note_update", "note_read", "note_close"]);
+  expect(new Set([NOTES_CEILING_ENV, OPERATOR_CEILING_ENV, DECK_CEILING_ENV]).size, "three families, three variables").toBe(3);
+  expect(resolveMountCeiling(NOTES_CEILING_ENV, encodeMountCeiling(NOTES_TOOLS), NOTES_TOOLS)).toEqual({ ok: true, value: [...NOTES_TOOLS] });
+  for (const foreign of [...OPERATOR_TOOLS, "deck_spawn_session"]) {
+    expect(resolveMountCeiling(NOTES_CEILING_ENV, `note_read,${foreign}`, NOTES_TOOLS).ok, `${foreign} was accepted in the notes ceiling`).toBe(false);
+  }
 });
 
 test("the role resolver accepts exactly supervisor and lead", () => {
