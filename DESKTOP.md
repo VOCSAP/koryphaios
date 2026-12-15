@@ -729,11 +729,26 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
   answers `replay-busy` while the client has a replay pending or its socket is
   over the backpressure cap, and the viewer asks again a bounded number of
   times. The viewer (`renderer/src/pty-replay-feed.ts`) follows
-  only a tile it shows, writes each segment at its recorded geometry before
-  fitting (raw bytes at another width garble), queues live output meanwhile,
+  only a tile it shows, writes each segment at its recorded geometry (raw bytes
+  at another width garble), queues live output meanwhile,
   holds back the terminal's answers to replayed queries, and asks again on a
   gap, on the return from light mode and after a reconnection. The Deck window
   never replays.
+  A PTY has the size of the Deck window and a viewer never changes it:
+  `pty:resize` is on the explicit remote-blocked floor, and a viewer's
+  `TerminalTile` keeps the replayed geometry, only lowering its font
+  (`shrinkToGrid`, down to `REMOTE_MIN_FONT_SIZE`) until the host holds every
+  column and every row; below that size the host scrolls. The geometry follows
+  the Deck window live: `PtyReplayRing.stamp` sets `cols`/`rows` on each
+  recorded `PtyDataEvent`, and the replay feed resizes the xterm when they
+  change, then lays it out again. The docked terminal of `BrowserView` only
+  stops resizing the PTY in a viewer: it has no replay feed and does not follow
+  the geometry.
+  A utility terminal (the sandbox sign-in) stays on the Deck: `CompanionServer`
+  asks `SessionService.isUtilityPty(id)`, a set fed by `spawnUtility` and
+  cleared after the terminal's exit event, before it forwards a `pty:data` or a
+  `pty:exit` and before it dispatches a `pty:input`, and treats an id that is
+  not a string as one.
   `companion:changed` and `companion:device-connected` are
   host-only events. When adding a DeckApi method, touch ALL of: the `DeckApi` type
   (`shared/types.ts`), `COMPANION_MANIFEST` (a `satisfies` clause makes a miss a

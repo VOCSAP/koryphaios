@@ -363,6 +363,7 @@ export class SessionService extends EventEmitter {
    * broadcast churn).
    */
   private outputAt = new Map<string, number>()
+  private utilityPtys = new Set<string>()
   /** Sessions whose dead-PTY write was already reported once (O6, anti-spam). */
   private deadWriteReported = new Set<string>()
 
@@ -477,6 +478,7 @@ export class SessionService extends EventEmitter {
         try {
           this.emit('exit', { id, exitCode, name: def?.name })
         } finally {
+          this.utilityPtys.delete(id)
           this.defs = this.defs.filter((d) => d.id !== id)
           this.dropTileFeed(id)
           this.runtime.delete(id)
@@ -499,6 +501,7 @@ export class SessionService extends EventEmitter {
         if (r.activity !== 'unknown') r.activity = 'idle'
       }
       this.emit('exit', { id, exitCode, name: def?.name })
+      this.utilityPtys.delete(id)
       this.broadcast()
     })
 
@@ -903,6 +906,12 @@ export class SessionService extends EventEmitter {
    */
   spawnUtility(id: string, cwd: string, opts: { command: string; shell: string; interactive: boolean }): void {
     this.pty.spawn(id, cwd, opts, { KORY_PERMISSION_LEASE: '', CLAUDE_PEERS_DEPOSIT_CAPABILITY: '' })
+    this.utilityPtys.add(id)
+  }
+
+  /** Whether `id` is a live utility terminal, never a tile: the companion keeps these off a phone. */
+  isUtilityPty(id: string): boolean {
+    return this.utilityPtys.has(id)
   }
 
   private killWithTrace(id: string, reason: string): void {
@@ -929,6 +938,7 @@ export class SessionService extends EventEmitter {
 
   killUtility(id: string): void {
     this.killWithTrace(id, 'utility terminal')
+    this.utilityPtys.delete(id)
   }
 
   isUtilityAlive(id: string): boolean {

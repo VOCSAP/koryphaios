@@ -332,6 +332,9 @@ export const EXPLICIT_REMOTE_BLOCKED_CHANNELS: readonly string[] = [
   'browser:save-recording',
   'design:list-windows',
   'design:capture-window',
+  // A PTY has one size, the Deck window's: a viewer that resizes it reflows the
+  // desktop tile, and nothing sets it back when the viewer leaves.
+  'pty:resize',
   // Remote approvals: enrolling a channel means pasting a BOT TOKEN, and
   // exporting an enrolment hands over the operator's PRIVATE KEY. A paired
   // phone must never be able to pull either over the LAN socket -- that would

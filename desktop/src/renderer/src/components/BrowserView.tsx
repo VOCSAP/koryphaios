@@ -12,6 +12,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ITheme, Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
+import { shrinkToGrid } from '../terminal-grid-fit'
 import { createSessionTerminal } from '../terminal-focus-report'
 import { sessionLinkDeps } from '../terminal-link-deps'
 import type {
@@ -158,13 +159,15 @@ function composePickLead(pick: ElementPick, tt: TFn): string {
  * Agents-view tile keeps owning cross-session search for this id), no
  * maximize/close chrome. A fresh xterm starts blank, so after the first fit we
  * shuffle the PTY size (rows-1 then back): the SIGWINCH pair makes Claude's
- * full-screen TUI repaint into the new instance.
+ * full-screen TUI repaint into the new instance; a companion viewer skips it.
  */
 function DockTerminal({ session, active }: { session: SessionRuntime; active: boolean }): React.JSX.Element {
   const config = useDeck((s) => s.config!)
   const hostRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
+  const remote = useDeck((s) => s.remote)
+  const wantedFontRef = useRef(config.fontSize)
   const id = session.id
 
   function doFit(): void {
@@ -174,6 +177,10 @@ function DockTerminal({ session, active }: { session: SessionRuntime; active: bo
     if (!term || !fit || !host) return
     if (host.clientWidth < 4 || host.clientHeight < 4) return
     try {
+      if (remote) {
+        shrinkToGrid(term, fit, wantedFontRef.current)
+        return
+      }
       fit.fit()
       window.api.ptyResize(id, term.cols, term.rows)
     } catch {
@@ -222,7 +229,7 @@ function DockTerminal({ session, active }: { session: SessionRuntime; active: bo
       doFit()
       // SIGWINCH shuffle (see component docstring). Skip degenerate sizes.
       const t = termRef.current
-      if (t && t.rows > 2) {
+      if (t && t.rows > 2 && !remote) {
         window.api.ptyResize(id, t.cols, t.rows - 1)
         setTimeout(() => {
           const t2 = termRef.current
@@ -246,6 +253,7 @@ function DockTerminal({ session, active }: { session: SessionRuntime; active: bo
     const term = termRef.current
     if (!term) return
     term.options.theme = THEMES[config.theme]
+    wantedFontRef.current = config.fontSize
     term.options.fontSize = config.fontSize
     requestAnimationFrame(doFit)
     // eslint-disable-next-line react-hooks/exhaustive-deps

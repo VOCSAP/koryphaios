@@ -36,6 +36,7 @@ function executeUtilitySpawn(source: string): Record<string, string> {
         received = env;
       },
     },
+    utilityPtys: new Set<string>(),
   };
 
   run.call(context, "utility", "C:/repo", { command: "bash", shell: "bash", interactive: false });

@@ -62,6 +62,16 @@ describe('tile life', () => {
     expect(r.ring.read('utility', 0, 0)).toBeNull()
   })
 
+  test('a recorded output carries the geometry of its terminal, and an unrecorded one carries none', () => {
+    const r = rig()
+    expect(r.push('a')).toMatchObject({ cols: 80, rows: 24 })
+    r.resize(132, 31)
+    expect(r.push('b')).toMatchObject({ seq: 2, cols: 132, rows: 31 })
+    const unrecorded = r.push('sign-in url', 'utility')
+    expect(unrecorded.cols).toBeUndefined()
+    expect(unrecorded.rows).toBeUndefined()
+  })
+
   test('a new terminal life empties the record and goes on numbering', () => {
     const r = rig()
     expect(r.push('before').seq).toBe(1)

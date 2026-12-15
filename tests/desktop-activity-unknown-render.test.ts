@@ -11,6 +11,9 @@ import type { Root } from "../desktop/tests-support/react-test-harness"; // type
 import { mockStore, storeMockStubs } from "./_store-mock";
 import * as sharedReorder from "../desktop/src/shared/reorder.ts";
 import * as sharedModels from "../desktop/src/shared/models.ts";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { Terminal } from "@xterm/xterm"; // type-only: erased before bun resolves it
 
 // Dynamic import: must run AFTER GlobalRegistrator.register() above (react-dom
 // inspects window/document at import time).
@@ -237,6 +240,11 @@ test("SessionRow does NOT render dot-unknown for a normal ('idle') activity sess
 };
 
 const { TerminalTile } = await import("../desktop/src/renderer/src/components/TerminalTile.tsx");
+const { getTerminal } = await import("../desktop/src/renderer/src/terminal-registry.ts");
+// The class TerminalTile instantiates, not another copy of the package: its prototype is the one patched below.
+const { FitAddon } = (await import(
+  pathToFileURL(Bun.resolveSync("@xterm/addon-fit", join(import.meta.dir, "..", "desktop", "src", "renderer", "src", "components"))).href
+)) as typeof import("@xterm/addon-fit");
 
 function renderTerminalTile(s: FakeSession): void {
   fakeDeck.setState(initialFakeDeckState(), true);
@@ -348,14 +356,15 @@ test("TerminalTile lays its own sequence banner between the head and the termina
 });
 
 // A companion viewer: the tile fetches the output it was not there to hear.
-function companionTile() {
+function companionTile(cols = 80, rows = 24, segments = true) {
   const calls: string[] = [];
   const typed: string[] = [];
   const resizes: string[] = [];
-  const live: Array<(e: { id: string; data: string; seq: number }) => void> = [];
+  type Live = { id: string; data: string; seq: number; cols?: number; rows?: number };
+  const live: Array<(e: Live) => void> = [];
   const api = (globalThis as unknown as { window: { api: Record<string, unknown> } }).window.api;
   const saved = { ...api };
-  api.onPtyData = (cb: (e: { id: string; data: string; seq: number }) => void) => {
+  api.onPtyData = (cb: (e: Live) => void) => {
     calls.push("listen");
     live.push(cb);
     return () => {};
@@ -363,7 +372,7 @@ function companionTile() {
   api.ptyInput = (_id: string, data: string) => typed.push(data);
   api.ptyResize = (id: string) => resizes.push(id);
   // A device status query, which a terminal answers on its input.
-  const page = { segments: [{ cols: 80, rows: 24, data: "\x1b[6n" }], lastSeq: 1, skip: 0, truncated: false, more: false };
+  const page = { segments: segments ? [{ cols, rows, data: "\x1b[6n" }] : [], lastSeq: 1, skip: 0, truncated: false, more: false };
   let held: Promise<void> = Promise.resolve();
   api.ptyReplay = (id: string, afterSeq: number) => {
     calls.push(`replay ${id} ${afterSeq}`);
@@ -388,7 +397,7 @@ function companionTile() {
       held = new Promise<void>((resolve) => (release = resolve));
       return release;
     },
-    emit: (data: string, seq: number) => live.forEach((cb) => cb({ id: "tile-a", data, seq })),
+    emit: (data: string, seq: number, size?: { cols: number; rows: number }) => live.forEach((cb) => cb({ id: "tile-a", data, seq, ...size })),
     restore: () => Object.assign(api, saved),
     mount: (tiles: Array<[string, boolean]>) =>
       act(async () => {
@@ -457,12 +466,34 @@ test("a companion tile hidden again asks nothing, even across a gap, until it is
   }
 });
 
-test("a companion tile is not fitted while its record is pending, and is once it is written", async () => {
-  const tile = companionTile();
-  // happy-dom lays nothing out, and a zero-sized host is never fitted. Its own getters are put back:
-  // the prototype outlives this file, so deleting the override would leave every later file without them.
+// happy-dom lays nothing out: the host is given a size, and the fit addon a capacity in columns per font size.
+// Everything patched is put back: the prototypes outlive this file, so deleting an override would leave every later file without it.
+function laidOutHost(columnsAt: (fontSize: number) => number | undefined, rowsAt: (fontSize: number) => number = () => 24) {
   const own = ["clientWidth", "clientHeight"].map((key) => [key, Object.getOwnPropertyDescriptor(HTMLElement.prototype, key)] as const);
   for (const [key] of own) Object.defineProperty(HTMLElement.prototype, key, { configurable: true, get: () => 600 });
+  const proposeDimensions = FitAddon.prototype.proposeDimensions;
+  const asked = { count: 0 };
+  FitAddon.prototype.proposeDimensions = function (this: { _terminal: Terminal }) {
+    asked.count += 1;
+    const fontSize = this._terminal.options.fontSize!;
+    const cols = columnsAt(fontSize);
+    return cols === undefined ? undefined : { cols, rows: rowsAt(fontSize) };
+  } as typeof proposeDimensions;
+  return {
+    asked,
+    restore: () => {
+      FitAddon.prototype.proposeDimensions = proposeDimensions;
+      for (const [key, descriptor] of own) {
+        if (descriptor) Object.defineProperty(HTMLElement.prototype, key, descriptor);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[key];
+      }
+    },
+  };
+}
+
+test("a companion tile never resizes the PTY, before or after its record is written", async () => {
+  const tile = companionTile();
+  const host = laidOutHost(() => 1000);
   const release = tile.hold();
   const frame = () => act(() => new Promise<void>((done) => requestAnimationFrame(() => setTimeout(done, 0))));
   try {
@@ -471,14 +502,143 @@ test("a companion tile is not fitted while its record is pending, and is once it
     await act(async () => fakeDeck.setState({ config: { autoResumeQuota: false, fontSize: 15, theme: "dark" } }));
     await frame();
     expect(tile.resizes).toEqual([]);
+    const beforeRelease = host.asked.count;
     release();
-    await eventually(() => tile.resizes.length > 0, "the tile is fitted after the replay");
+    await eventually(() => host.asked.count > beforeRelease, "the tile is laid out after the replay");
+    await frame();
+    expect(tile.resizes, "the PTY keeps the size of the Deck window").toEqual([]);
   } finally {
     release();
-    for (const [key, descriptor] of own) {
-      if (descriptor) Object.defineProperty(HTMLElement.prototype, key, descriptor);
-      else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[key];
-    }
+    host.restore();
+    tile.restore();
+  }
+});
+
+const nextFrame = () => act(() => new Promise<void>((done) => requestAnimationFrame(() => setTimeout(done, 0))));
+
+test.each([
+  ["a host holding fewer columns than the record gets a smaller font", 500, 8],
+  ["a host too narrow for any readable size stops at the floor", 300, 6],
+  ["a host wider than the record keeps the configured size", 9000, 15],
+])("a companion tile: %s", async (_name, capacity, expected) => {
+  const tile = companionTile(100);
+  const host = laidOutHost((fontSize) => Math.floor(capacity / (0.6 * fontSize)));
+  try {
+    await tile.mount([["tile-a", false]]);
+    await act(async () => fakeDeck.setState({ config: { autoResumeQuota: false, fontSize: 15, theme: "dark" } }));
+    await eventually(() => tile.calls.length === 2, "the record is asked for");
+    await eventually(() => getTerminal("tile-a")?.cols === 100, "the record is written");
+    await nextFrame();
+    await nextFrame();
+    expect(getTerminal("tile-a")?.options.fontSize, "the font fits the replayed grid once every layout pass ran").toBe(expected);
+    expect(getTerminal("tile-a")?.cols, "the grid is the Deck window's").toBe(100);
+    expect(tile.resizes).toEqual([]);
+  } finally {
+    host.restore();
+    tile.restore();
+  }
+});
+
+test("a companion tile keeps the configured size when the host holds exactly the replayed grid", async () => {
+  const tile = companionTile(100, 30);
+  const host = laidOutHost((fontSize) => (fontSize >= 15 ? 100 : 107), (fontSize) => (fontSize >= 15 ? 30 : 33));
+  try {
+    await tile.mount([["tile-a", false]]);
+    await act(async () => fakeDeck.setState({ config: { autoResumeQuota: false, fontSize: 15, theme: "dark" } }));
+    await eventually(() => getTerminal("tile-a")?.cols === 100, "the record is written");
+    await nextFrame();
+    await nextFrame();
+    expect(getTerminal("tile-a")?.options.fontSize, "an exact fit needs no smaller font").toBe(15);
+  } finally {
+    host.restore();
+    tile.restore();
+  }
+});
+
+test("a companion tile keeps the configured size while the host cannot be measured", async () => {
+  const tile = companionTile(100);
+  const host = laidOutHost(() => undefined);
+  try {
+    await tile.mount([["tile-a", false]]);
+    await act(async () => fakeDeck.setState({ config: { autoResumeQuota: false, fontSize: 15, theme: "dark" } }));
+    await eventually(() => getTerminal("tile-a")?.cols === 100, "the record is written");
+    await nextFrame();
+    await nextFrame();
+    expect(host.asked.count, "the host was asked for its size").toBeGreaterThan(0);
+    expect(getTerminal("tile-a")?.options.fontSize, "an unmeasured host does not shrink the font").toBe(15);
+  } finally {
+    host.restore();
+    tile.restore();
+  }
+});
+
+test("a companion tile shrinks its font until the host also holds every row of the replayed grid", async () => {
+  const tile = companionTile(100, 40);
+  const host = laidOutHost(() => 9000, (fontSize) => Math.floor(480 / (1.2 * fontSize)));
+  try {
+    await tile.mount([["tile-a", false]]);
+    await act(async () => fakeDeck.setState({ config: { autoResumeQuota: false, fontSize: 15, theme: "dark" } }));
+    await eventually(() => getTerminal("tile-a")?.rows === 40, "the record is written");
+    await nextFrame();
+    await nextFrame();
+    expect(getTerminal("tile-a")?.options.fontSize, "40 rows of 1.2 x the font fit 480 px at 10").toBe(10);
+  } finally {
+    host.restore();
+    tile.restore();
+  }
+});
+
+test("a companion tile takes back the configured size once the host can hold the grid again", async () => {
+  const tile = companionTile(100);
+  let capacity = 500;
+  const host = laidOutHost((fontSize) => Math.floor(capacity / (0.6 * fontSize)));
+  try {
+    await tile.mount([["tile-a", false]]);
+    await act(async () => fakeDeck.setState({ config: { autoResumeQuota: false, fontSize: 15, theme: "dark" } }));
+    await eventually(() => getTerminal("tile-a")?.cols === 100, "the record is written");
+    await nextFrame();
+    await nextFrame();
+    expect(getTerminal("tile-a")?.options.fontSize, "narrow host").toBe(8);
+    capacity = 9000;
+    await act(async () => tile.emit("later", 2, { cols: 101, rows: 24 }));
+    await nextFrame();
+    expect(getTerminal("tile-a")?.options.fontSize, "the font returns to the configured size").toBe(15);
+  } finally {
+    host.restore();
+    tile.restore();
+  }
+});
+
+test("a companion tile follows the Deck window's size while output is live, without resizing the PTY", async () => {
+  const tile = companionTile(100);
+  const host = laidOutHost(() => 9000);
+  try {
+    await tile.mount([["tile-a", false]]);
+    await eventually(() => getTerminal("tile-a")?.cols === 100, "the record is written");
+    await act(async () => tile.emit("same size", 2, { cols: 100, rows: 24 }));
+    expect(getTerminal("tile-a")?.cols).toBe(100);
+    await act(async () => tile.emit("the window was resized", 3, { cols: 132, rows: 31 }));
+    await eventually(() => getTerminal("tile-a")?.cols === 132 && getTerminal("tile-a")?.rows === 31, "the xterm takes the new geometry");
+    expect(tile.resizes, "the phone never sets the PTY size").toEqual([]);
+  } finally {
+    host.restore();
+    tile.restore();
+  }
+});
+
+test("a companion tile that had no recorded output takes the geometry of its first live output", async () => {
+  const tile = companionTile(100, 24, false);
+  const host = laidOutHost(() => 9000);
+  try {
+    await tile.mount([["tile-a", false]]);
+    await eventually(() => tile.calls.length === 2, "the record is asked for");
+    await nextFrame();
+    expect(getTerminal("tile-a")?.cols, "an empty record leaves the default grid").toBe(80);
+    await act(async () => tile.emit("first output", 2, { cols: 120, rows: 40 }));
+    await eventually(() => getTerminal("tile-a")?.cols === 120 && getTerminal("tile-a")?.rows === 40, "the xterm takes the geometry of the output");
+    expect(tile.resizes).toEqual([]);
+  } finally {
+    host.restore();
     tile.restore();
   }
 });

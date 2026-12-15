@@ -2029,6 +2029,22 @@ test("a utility terminal is not recorded", () => {
   expect(svc.ptyReplay("sandbox-auth", 0, 0)).toBeNull();
 });
 
+test("a utility terminal is told from a tile while it lives, and stops being one when it exits or is killed", () => {
+  const { svc, cwd } = setup();
+  const tile = svc.create({});
+  const utility = { command: "claude", shell: "/bin/sh", interactive: false };
+  expect(svc.isUtilityPty(tile.id)).toBe(false);
+  svc.spawnUtility("sandbox-auth", cwd, utility);
+  expect(svc.isUtilityPty("sandbox-auth")).toBe(true);
+  expect(svc.isUtilityPty(tile.id), "a tile is not a utility terminal").toBe(false);
+  spawned.at(-1)!.exit(0);
+  expect(svc.isUtilityPty("sandbox-auth"), "it exited by itself").toBe(false);
+  svc.spawnUtility("sandbox-auth", cwd, utility);
+  expect(svc.isUtilityPty("sandbox-auth"), "a respawn under the same id is one again").toBe(true);
+  svc.killUtility("sandbox-auth");
+  expect(svc.isUtilityPty("sandbox-auth"), "it was killed").toBe(false);
+});
+
 const MAIN_TURN_DONE = { kind: "turn.complete", turnId: "turn-0", reason: "answer", isAborted: false } as const;
 
 test("a sequence waits before typing step 1 when the tile's last turn left background tasks", async () => {

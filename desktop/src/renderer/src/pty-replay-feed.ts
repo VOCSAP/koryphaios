@@ -11,7 +11,7 @@ export interface ReplayTerminal {
 export interface ReplayFeedDeps {
   term: ReplayTerminal
   fetch(afterSeq: number, skip: number): Promise<PtyReplayPage | null>
-  /** The replay left the terminal at the recorded geometry. */
+  /** The terminal was left at a recorded geometry: after a replay, and when live output changes it. */
   onSettled(): void
   reportError(message: string): void
   /** Replaces the timer between two asks the host refused as busy. */
@@ -51,6 +51,16 @@ export function createReplayFeed(deps: ReplayFeedDeps): ReplayFeed {
   let disposed = false
   // A disposed terminal never calls back its pending write.
   let release: (() => void) | null = null
+  let geometry: { cols: number; rows: number } | null = null
+
+  /** Resizes the terminal to the geometry an output was produced at; true when it changed. */
+  const follow = (e: PtyDataEvent): boolean => {
+    if (e.cols === undefined || e.rows === undefined) return false
+    if (geometry?.cols === e.cols && geometry.rows === e.rows) return false
+    geometry = { cols: e.cols, rows: e.rows }
+    deps.term.resize(e.cols, e.rows)
+    return true
+  }
 
   const written = (data: string): Promise<void> =>
     new Promise((resolve) => {
@@ -72,6 +82,7 @@ export function createReplayFeed(deps: ReplayFeedDeps): ReplayFeed {
         again = true
         break
       }
+      follow(e)
       deps.term.write(e.data)
       last = seq
     }
@@ -102,6 +113,7 @@ export function createReplayFeed(deps: ReplayFeedDeps): ReplayFeed {
         for (const segment of page.segments) {
           if (disposed) return
           deps.term.resize(segment.cols, segment.rows)
+          geometry = { cols: segment.cols, rows: segment.rows }
           await written(segment.data)
         }
         last = page.lastSeq
@@ -142,6 +154,7 @@ export function createReplayFeed(deps: ReplayFeedDeps): ReplayFeed {
       if (e.seq === undefined) deps.term.write(e.data)
       else if (state === 'replaying') queue.push(e)
       else if (state === 'live' && e.seq === last + 1) {
+        if (follow(e)) deps.onSettled()
         deps.term.write(e.data)
         last = e.seq
       } else if (state === 'live' && e.seq > last) {

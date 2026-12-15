@@ -448,3 +448,67 @@ test('a viewer whose failure cannot be reported is not left replaying', async ()
   expect(v.feed.replaying).toBe(false)
   expect(v.reports).toEqual(['terminal history replay failed: host disconnected', 'terminal history replay did not settle: sink gone'])
 })
+
+test('live output at a new window size resizes the terminal before it is written, and settles it once', async () => {
+  const src = source()
+  src.record('A')
+  const v = viewer(src)
+  v.feed.catchUp()
+  await v.settled()
+  const settled = v.settles()
+  v.live('B')
+  expect(v.ops.slice(-1), 'the same geometry is written as it is').toEqual(['B'])
+  expect(v.settles()).toBe(settled)
+  src.resize(132, 31)
+  v.live('C')
+  v.live('D')
+  expect(v.ops.slice(-3), 'resized, then written').toEqual(['resize 132x31', 'C', 'D'])
+  expect(v.settles(), 'the viewer is laid out once for the new size').toBe(settled + 1)
+})
+
+test('live output that changes only the height, or only the width, resizes the terminal too', async () => {
+  const src = source()
+  src.record('A')
+  const v = viewer(src)
+  v.feed.catchUp()
+  await v.settled()
+  const settled = v.settles()
+  src.resize(80, 31)
+  v.live('B')
+  expect(v.ops.slice(-2), 'same width, taller').toEqual(['resize 80x31', 'B'])
+  src.resize(100, 31)
+  v.live('C')
+  expect(v.ops.slice(-2), 'same height, wider').toEqual(['resize 100x31', 'C'])
+  expect(v.settles()).toBe(settled + 2)
+})
+
+test('a viewer with an empty record takes the geometry of its first live output', async () => {
+  const src = source()
+  src.resize(100, 40)
+  const v = viewer(src)
+  v.feed.catchUp()
+  await v.settled()
+  expect(v.ops).toEqual([])
+  v.live('first')
+  expect(v.ops).toEqual(['resize 100x40', 'first'])
+})
+
+test('output queued during a replay is written at the size it was produced at', async () => {
+  const src = source()
+  src.record('A')
+  let once = false
+  const v = viewer(src, {
+    hooks: {
+      afterRead: () => {
+        if (once) return
+        once = true
+        src.resize(120, 30)
+        v.live('B')
+      }
+    }
+  })
+  v.feed.catchUp()
+  await v.settled()
+  expect(v.ops).toEqual(['resize 80x24', 'A', 'resize 120x30', 'B'])
+  expect(v.text()).toBe('AB')
+})

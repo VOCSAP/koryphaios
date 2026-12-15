@@ -2586,6 +2586,9 @@ export interface PtyDataEvent {
   data: string
   /** Rank of this output in its tile; absent on a terminal whose output is not kept. */
   seq?: number
+  /** Geometry of the terminal when this output was produced; set with `seq`. */
+  cols?: number
+  rows?: number
 }
 
 /** Output produced at one terminal geometry. */

@@ -9,6 +9,7 @@ import { formatClock, useT } from '../i18n'
 import { registerTerminal, unregisterTerminal } from '../terminal-registry'
 import { copySelection, handleTerminalContextMenu } from '../terminal-clipboard'
 import { createSessionTerminal } from '../terminal-focus-report'
+import { shrinkToGrid } from '../terminal-grid-fit'
 import { sessionLinkDeps } from '../terminal-link-deps'
 import { ConfirmDialog } from './ConfirmDialog'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
@@ -59,6 +60,7 @@ export function TerminalTile({
   const fitRef = useRef<FitAddon | null>(null)
   // Set on a companion viewer only: the Deck window has seen every output of its tiles.
   const feedRef = useRef<ReplayFeed | null>(null)
+  const wantedFontRef = useRef(config.fontSize)
   const id = session.id
 
   function doFit(): void {
@@ -70,6 +72,11 @@ export function TerminalTile({
     if (feedRef.current?.replaying) return
     // Skip while collapsed/hidden -- fitting a 0-sized element corrupts dims.
     if (host.clientWidth < 4 || host.clientHeight < 4) return
+    // The PTY has the Deck window's size: a viewer adapts its font, never the PTY.
+    if (remote) {
+      shrinkToGrid(term, fit, wantedFontRef.current)
+      return
+    }
     fit.fit()
     window.api.ptyResize(id, term.cols, term.rows)
   }
@@ -171,6 +178,7 @@ export function TerminalTile({
     const term = termRef.current
     if (!term) return
     term.options.theme = THEMES[config.theme]
+    wantedFontRef.current = config.fontSize
     term.options.fontSize = config.fontSize
     requestAnimationFrame(doFit)
     // eslint-disable-next-line react-hooks/exhaustive-deps

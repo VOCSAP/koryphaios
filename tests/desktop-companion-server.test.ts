@@ -2,7 +2,7 @@
 
 import { test, expect, mock, spyOn, beforeAll, afterAll, beforeEach } from 'bun:test'
 import { createHash, X509Certificate } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as httpsCreateServer, request as httpsRequest, type Server as HttpsServer } from 'node:https'
 import { connect as netConnect, createServer as netServer, type AddressInfo } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
@@ -24,8 +24,8 @@ mock.module('electron', () => ({
 }))
 
 const { CompanionServer } = await import('../desktop/src/main/companion-server.ts')
-const { onDeckError } = await import('../desktop/src/main/log.ts')
-const { broadcast, regHandle } = await import('../desktop/src/main/api-registry.ts')
+const { onDeckError, initDeckLog } = await import('../desktop/src/main/log.ts')
+const { broadcast, regHandle, regOn } = await import('../desktop/src/main/api-registry.ts')
 const { parseCompanionQrV2Json } = await import('../desktop/src/shared/companion-pairing.ts')
 
 const nic = (address: string): NetworkInterfaceInfo =>
@@ -60,11 +60,14 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
+const isUtilityPty = (id: string): boolean => id === 'utility'
+
 const serverWith = (lan: LanDeps, label?: { project: string; host: string }) =>
   new CompanionServer({
     staticDir: join(root, 'static'),
     stateDir: join(root, 'state'),
     journal: () => undefined,
+    isUtilityPty,
     onStatus: () => undefined,
     label,
     lan
@@ -136,6 +139,7 @@ async function withServer<T>(fn: (s: Started) => Promise<T>, extra: { httpTimeou
     staticDir: join(root, 'static'),
     stateDir: join(root, 'state'),
     journal: (m) => journal.push(m),
+    isUtilityPty,
     onStatus: () => undefined,
     lan: { probe: async () => '127.0.0.1', interfaces: loopbackOnly },
     identityOf: () => who,
@@ -423,6 +427,82 @@ test('a replay asked before the hello closes the socket and sends nothing', asyn
   })
 })
 
+/** The two send handlers of a PTY, as the Deck registers them, recording what reaches them. */
+function ptySendHandlers() {
+  const resized: unknown[][] = []
+  const typed: unknown[][] = []
+  regOn('pty:resize', (_e: unknown, ...args: unknown[]) => void resized.push(args))
+  regOn('pty:input', (_e: unknown, ...args: unknown[]) => void typed.push(args))
+  return { resized, typed }
+}
+
+test('a pty:resize frame of an admitted client never reaches its handler, while a pty:input frame does', async () => {
+  const { resized, typed } = ptySendHandlers()
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    session.send({ t: 'send', ch: 'pty:resize', args: ['tile', 20, 5] })
+    session.send({ t: 'send', ch: 'pty:input', args: ['tile', 'ls'] })
+    await request(session, 1, 'test:companion-count', [])
+    expect(typed, 'the frames are read in order: input reached its handler').toEqual([['tile', 'ls']])
+    expect(resized).toEqual([])
+  })
+})
+
+test('the output of a utility PTY is never sent to an admitted client, and a tile is', async () => {
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    broadcast('pty:data', { id: 'utility', data: 'sign-in-code-123' })
+    broadcast('pty:data', { data: 'no-id-chunk' })
+    broadcast('pty:data', { id: 42, data: 'numeric-id-chunk' })
+    broadcast('pty:data', null)
+    await request(session, 1, 'test:companion-count', [])
+    broadcast('pty:data', { id: 'tile', data: 'tile-chunk' })
+    await until(() => liveData(session).includes('tile-chunk'), 'the tile frame')
+    expect(liveData(session)).toEqual(['tile-chunk'])
+  })
+})
+
+test('a pty:input frame aimed at a utility PTY, or at no string id, never reaches its handler', async () => {
+  const { typed } = ptySendHandlers()
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    for (const args of [['utility', 'claude auth'], [], [42, 'x'], [null, 'x']]) session.send({ t: 'send', ch: 'pty:input', args })
+    session.send({ t: 'send', ch: 'pty:input', args: ['tile', 'ls'] })
+    await request(session, 1, 'test:companion-count', [])
+    expect(typed, 'only the tile received what the phone typed').toEqual([['tile', 'ls']])
+  })
+})
+
+test('the exit of a utility PTY is never sent to an admitted client, and the exit of a tile is', async () => {
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    const exits = (): unknown[] => session.frames.flatMap((f) => (f.t === 'ev' && f.ch === 'pty:exit' ? [f.payload] : []))
+    broadcast('pty:exit', { id: 'utility', exitCode: 1 })
+    broadcast('pty:exit', { exitCode: 0 })
+    await request(session, 1, 'test:companion-count', [])
+    broadcast('pty:exit', { id: 'tile', exitCode: 0 })
+    await until(() => exits().length > 0, 'the tile exit')
+    expect(exits()).toEqual([{ id: 'tile', exitCode: 0 }])
+  })
+})
+
+test('a refused pty:input to a utility PTY is logged once, until an input to a tile is accepted', async () => {
+  const { typed } = ptySendHandlers()
+  const main = initDeckLog(join(root, 'log'))
+  const refusals = (): number => (readFileSync(main.file, 'utf-8').match(/pty:input to a utility terminal refused/g) ?? []).length
+  await withServer(async (s) => {
+    const session = await resumedSession(s, KEY_A, admitKey(s.server, s.info.pairingToken!, KEY_A))
+    for (let i = 0; i < 3; i++) session.send({ t: 'send', ch: 'pty:input', args: ['utility', 'x'] })
+    await request(session, 1, 'test:companion-count', [])
+    expect(refusals(), 'three refused frames, one line').toBe(1)
+    session.send({ t: 'send', ch: 'pty:input', args: ['tile', 'ls'] })
+    session.send({ t: 'send', ch: 'pty:input', args: ['utility', 'x'] })
+    await request(session, 2, 'test:companion-count', [])
+    expect(typed).toEqual([['tile', 'ls']])
+    expect(refusals(), 'a refusal after an accepted input is a new episode').toBe(2)
+  })
+})
+
 const REPLAY_ARGS = ['tile', 0, 0]
 
 test('a client has one replay pending at a time, whether the last one succeeded or failed', async () => {
@@ -706,6 +786,7 @@ function rig(nets: Nets = bothNics()): Rig {
     staticDir: join(root, 'static'),
     stateDir: join(root, 'state'),
     journal: (m) => journal.push(m),
+    isUtilityPty,
     onStatus: () => undefined,
     lan: { probe: async () => LAN_IP, interfaces: () => r.nets },
     identityOf: () => who,

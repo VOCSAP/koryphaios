@@ -369,6 +369,7 @@ function makeExitSelf(id: string, initialActivity: Activity) {
     startupAckDetector: { clear: () => {} },
     screenGuard: { clear: () => {} },
     replayRing: { exited: () => {} },
+    utilityPtys: new Set<string>(),
     oscParsers: { delete: () => {} },
     activityTrackers: { get: () => undefined, delete: () => {} },
     pendingPrompt: { delete: () => {} },
@@ -402,6 +403,28 @@ test("B1: a session already 'idle' at exit stays 'idle'", () => {
   const self = makeExitSelf("s1", "idle");
   handler.call(self, { id: "s1", exitCode: 1 });
   expect(self.runtime.get("s1")?.activity).toBe("idle");
+});
+
+test.each([
+  ["a crash", 1],
+  ["a clean exit", 0]
+])("a utility terminal is still known as one while its exit event is emitted, after %s", (_name, exitCode) => {
+  const handler = makeExitHandler();
+  const self = {
+    ...makeExitSelf("u1", "unknown"),
+    deckLeadPluginTiles: { delete: () => {} },
+    dropStatusFile: () => {},
+    dropTileFeed: () => {},
+    spawnGenerations: { delete: () => {} },
+    lastSequenceViews: { delete: () => {} },
+    waitingDirectives: { delete: () => {} },
+    utilityPtys: new Set<string>(["u1"])
+  };
+  const knownAtEmit: boolean[] = [];
+  self.emit = () => void knownAtEmit.push(self.utilityPtys.has("u1"));
+  handler.call(self, { id: "u1", exitCode });
+  expect(knownAtEmit, "the companion asks isUtilityPty while the event is forwarded").toEqual([true]);
+  expect(self.utilityPtys.has("u1"), "and the id is forgotten once it was forwarded").toBe(false);
 });
 
 // ----- 6. waitIdle proof (B2): byte-recency, NOT RuntimeState.activity ----

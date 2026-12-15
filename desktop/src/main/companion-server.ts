@@ -62,6 +62,8 @@ export interface CompanionDeps {
   onStatus: (info: CompanionInfo) => void
   /** An admitted device opened a session — surface it to the operator. */
   onDeviceConnected?: (addr: string, kind: 'paired' | 'resumed') => void
+  /** Whether a PTY id is a utility terminal (sandbox sign-in): its output and input stay on the Deck. */
+  isUtilityPty: (id: string) => boolean
   /** Replaces the OS default-route probe and the interface enumeration. */
   lan?: Pick<LanDeps, 'probe' | 'interfaces'>
   /** Replaces the timer that re-reads the interfaces; returns its cancel. */
@@ -123,6 +125,8 @@ interface ClientCtx {
    * client, so the overflow is logged once per episode and re-logged after
    * the buffer recovers (not muted server-wide by the first slow client). */
   overflowing: boolean
+  /** True from a refused pty:input to a utility terminal until the next accepted one: the refusal is logged once per episode. */
+  refusingInput: boolean
   /** A `pty:replay` of this client is not answered yet. */
   replayPending: boolean
 }
@@ -482,6 +486,7 @@ export class CompanionServer {
       removeSink: null,
       alive: true,
       overflowing: false,
+      refusingInput: false,
       replayPending: false
     }
     this.clients.add(ctx)
@@ -579,7 +584,18 @@ export class CompanionServer {
         return
       }
       case 'send':
-        if (!REMOTE_BLOCKED_CHANNELS.has(frame.ch)) sendRemote(frame.ch, frame.args)
+        if (REMOTE_BLOCKED_CHANNELS.has(frame.ch)) return
+        if (frame.ch === 'pty:input') {
+          if (this.isUtilityTarget(frame.args[0])) {
+            if (!ctx.refusingInput) {
+              ctx.refusingInput = true
+              logWarn('companion', `pty:input to a utility terminal refused from ${ctx.addr}`)
+            }
+            return
+          }
+          ctx.refusingInput = false
+        }
+        sendRemote(frame.ch, frame.args)
         return
       case 'mode':
         ctx.mode = frame.mode
@@ -596,11 +612,17 @@ export class CompanionServer {
     return (outcome) => this.deps.journal(`companion: verdict ${outcome}: ${channel} ${approval} by ${device}`)
   }
 
+  /** A target that is not a string id cannot be told from a utility terminal, so it is treated as one. */
+  private isUtilityTarget(id: unknown): boolean {
+    return typeof id !== 'string' || this.deps.isUtilityPty(id)
+  }
+
   private forward(ctx: ClientCtx, channel: string, payload: unknown): void {
     if (!shouldForwardEvent(channel, ctx.mode)) return
+    if ((channel === 'pty:data' || channel === 'pty:exit') && this.isUtilityTarget((payload as { id?: unknown } | null)?.id)) return
     if (channel === 'pty:data' && ctx.ws.bufferedAmount > MAX_BUFFERED) {
-      // Backpressure guard (MB5): drop terminal stream frames rather than
-      // ballooning memory. Latched per-client, logged once per episode.
+      // Drop terminal stream frames rather than ballooning memory. Latched
+      // per-client, logged once per episode.
       if (!ctx.overflowing) {
         ctx.overflowing = true
         reportError('companion', `client ${ctx.addr} slow — dropping pty:data frames`)

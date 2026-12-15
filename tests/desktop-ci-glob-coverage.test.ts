@@ -920,6 +920,14 @@ const UNEVALUABLE_REVIEWED: ReviewedOccurrence[] = [
     count: 1,
     reason: "file(name) is join(SHARED_DIR, name + '.ts') over a fixed module list, all under desktop/src/shared",
   },
+  {
+    file: "desktop-activity-unknown-render.test.ts",
+    expression:
+      'import(pathToFileURL(Bun.resolveSync("@xterm/addon-fit",join(import.meta.dir,"..","desktop","src","renderer","src","components"))).href)',
+    count: 1,
+    reason:
+      "resolves @xterm/addon-fit from the TerminalTile directory, so the test patches the copy the component itself instantiates: desktop/node_modules when installed, the root copy otherwise",
+  },
 ];
 
 interface DesktopDependencyAudit {

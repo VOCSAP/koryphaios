@@ -100,7 +100,7 @@ test("utility PTYs receive an empty capability", () => {
   const run = new Function("id", "cwd", "opts", extractBracedBody(source, match.index + match[0].length - 1));
   let received: Record<string, string> | null = null;
   run.call(
-    { pty: { spawn: (_i: string, _c: string, _o: unknown, env: Record<string, string>) => (received = env) } },
+    { pty: { spawn: (_i: string, _c: string, _o: unknown, env: Record<string, string>) => (received = env) }, utilityPtys: new Set<string>() },
     "utility",
     "C:/repo",
     { command: "bash", shell: "bash", interactive: false }

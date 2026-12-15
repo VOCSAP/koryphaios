@@ -3527,6 +3527,7 @@ app.whenReady().then(async () => {
     stateDir: join(app.getPath('userData'), APP_STATE_SUBDIR),
     label: companionDeckNames(cliContext.projectDir, hostname()),
     journal: (msg) => journal.add('session', msg),
+    isUtilityPty: (id) => service.isUtilityPty(id),
     onStatus: (info) => broadcast('companion:changed', info),
     onDeviceConnected: (addr, kind) => broadcast('companion:device-connected', { addr, kind })
   })

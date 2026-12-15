@@ -1637,6 +1637,13 @@ test('listing the candidates and deciding on one are trust decisions no remote c
   }
 })
 
+test('a phone never sets the size of a PTY, and still types into one', () => {
+  expect(COMPANION_MANIFEST.ptyResize).toEqual({ kind: 'send', channel: 'pty:resize' })
+  expect(EXPLICIT_REMOTE_BLOCKED_CHANNELS, 'pty:resize is on the explicit floor, not only derived from its tier').toContain('pty:resize')
+  expect(REMOTE_BLOCKED_CHANNELS.has('pty:resize')).toBe(true)
+  expect(REMOTE_BLOCKED_CHANNELS.has('pty:input')).toBe(false)
+})
+
 test('every companion:* event is withheld from a remote client in both modes', () => {
   const events = Object.values(COMPANION_MANIFEST)
     .filter((s) => s.kind === 'event' && s.channel.startsWith('companion:'))

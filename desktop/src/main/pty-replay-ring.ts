@@ -83,6 +83,8 @@ export class PtyReplayRing {
     const size = tile && this.sizeOf(e.id)
     if (!tile || !size) return
     e.seq = ++tile.seq
+    e.cols = size.cols
+    e.rows = size.rows
     const data = this.afterLastClear(tile, e.data)
     let lines = 0
     for (let i = data.indexOf('\n'); i !== -1; i = data.indexOf('\n', i + 1)) lines++
