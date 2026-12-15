@@ -39,9 +39,18 @@ export interface ApprovalWindowIpcMain {
   removeHandler(channel: string): void
 }
 
+export interface ApprovalWindowRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
 export interface ApprovalWindowNativeConstructionOptions<W = unknown> {
   width: number
   height: number
+  x?: number
+  y?: number
   show: false
   parent?: W
   modal?: true
@@ -61,6 +70,7 @@ export interface ApprovalWindowBrowserWindow {
   show(): void
   destroy(): void
   isDestroyed(): boolean
+  getBounds(): ApprovalWindowRect
   loadFile(file: string): Promise<unknown>
 }
 
@@ -88,6 +98,8 @@ export interface ApprovalWindowNativeAdapterOptions<W extends ApprovalWindowBrow
   html: string
   /** The live main window the reader is modal to, or null to open it standalone. */
   parent(): W | null
+  /** Work area of the display matching `bounds`, the primary display's when `bounds` is null. */
+  workAreaFor(bounds: ApprovalWindowRect | null): ApprovalWindowRect
   createWindow(options: ApprovalWindowNativeConstructionOptions<W>): W
   sessionFromPartition(partition: string): ApprovalWindowSession
   reportError(scope: string, message: string, error?: unknown): void
@@ -171,6 +183,41 @@ export function approvalWindowAssets(mainDir: string): { preload: string; html: 
   }
 }
 
+const READER_WIDTH = 640
+const READER_HEIGHT = 700
+
+function isUsableRect(rect: ApprovalWindowRect): boolean {
+  return [rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) && rect.width > 0 && rect.height > 0
+}
+
+/**
+ * The reader's outer bounds: never larger than the work area, centred on the parent and kept inside it.
+ * Null when the work area cannot be trusted; the caller then falls back to the unplaced size.
+ */
+export function approvalReaderBounds(parent: ApprovalWindowRect | null, workArea: ApprovalWindowRect): ApprovalWindowRect | null {
+  if (!isUsableRect(workArea)) return null
+  const width = Math.min(READER_WIDTH, Math.floor(workArea.width))
+  const height = Math.min(READER_HEIGHT, Math.floor(workArea.height))
+  const anchor = parent !== null && isUsableRect(parent) ? parent : workArea
+  const inside = (value: number, start: number, extent: number, size: number): number =>
+    Math.min(Math.max(Math.round(value), start), start + Math.floor(extent) - size)
+  return {
+    x: inside(anchor.x + (anchor.width - width) / 2, workArea.x, workArea.width, width),
+    y: inside(anchor.y + (anchor.height - height) / 2, workArea.y, workArea.height, height),
+    width,
+    height
+  }
+}
+
+export interface ApprovalWindowScreen {
+  getDisplayMatching(bounds: ApprovalWindowRect): { workArea: ApprovalWindowRect }
+  getPrimaryDisplay(): { workArea: ApprovalWindowRect }
+}
+
+export function workAreaForScreen(port: ApprovalWindowScreen): (bounds: ApprovalWindowRect | null) => ApprovalWindowRect {
+  return (bounds) => (bounds === null ? port.getPrimaryDisplay() : port.getDisplayMatching(bounds)).workArea
+}
+
 function preventDefault(event: unknown): void {
   if (typeof event === 'object' && event !== null && 'preventDefault' in event && typeof event.preventDefault === 'function') {
     event.preventDefault()
@@ -192,9 +239,11 @@ export function createApprovalNativeAdapter<W extends ApprovalWindowBrowserWindo
         approvalSession.setPermissionCheckHandler(() => false)
         approvalSession.on('will-download', (event) => preventDefault(event))
         const parent = options.parent()
+        const parentBounds = parent === null ? null : parent.getBounds()
+        const bounds = approvalReaderBounds(parentBounds, options.workAreaFor(parentBounds))
+        if (bounds === null) options.reportError('approval-window', 'Approval window work area is unusable: opening at the unplaced size')
         window = options.createWindow({
-          width: 640,
-          height: 700,
+          ...(bounds ?? { width: READER_WIDTH, height: READER_HEIGHT }),
           show: false,
           ...(parent === null ? {} : { parent, modal: true as const }),
           webPreferences: {

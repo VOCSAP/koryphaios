@@ -11,14 +11,14 @@ const DESKTOP = join(import.meta.dir, "..", "desktop");
 const ELECTRON_PACKAGE = join(DESKTOP, "node_modules", "electron");
 const APPROVAL_WINDOW = join(DESKTOP, "src", "main", "approval-window.ts");
 const LINUX = process.platform === "linux";
-const DPRS = [1, 1.25] as const;
+const DPRS = [1, 1.25, 1.5] as const;
 const DOCUMENTS = 12;
 
 const PROBE = `
-import { app, BrowserWindow, ipcMain, nativeTheme, session } from 'electron'
+import { app, BrowserWindow, ipcMain, nativeTheme, screen, session } from 'electron'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { approvalWindowAssets, createApprovalNativeAdapter, createApprovalWindowController } from ${JSON.stringify(APPROVAL_WINDOW.replace(/\\/g, "/"))}
+import { approvalWindowAssets, createApprovalNativeAdapter, createApprovalWindowController, workAreaForScreen } from ${JSON.stringify(APPROVAL_WINDOW.replace(/\\/g, "/"))}
 
 const [resultFile, mainDir, fixtureDir, documentCount] = process.argv.slice(2).filter((arg) => !arg.startsWith('--'))
 const assets = approvalWindowAssets(mainDir)
@@ -26,6 +26,7 @@ const reports = []
 const verdicts = []
 const partitions = []
 let lastWindow = null
+let parentWindow = null
 const progress = { ok: true }
 
 const record = (verdict) => verdicts.push(verdict)
@@ -35,7 +36,8 @@ const report = (scope, message, error) => {
 
 const reader = createApprovalNativeAdapter({
   ...assets,
-  parent: () => null,
+  parent: () => parentWindow,
+  workAreaFor: workAreaForScreen(screen),
   // The reader shows itself on ready-to-show; kept hidden so a local run never puts a window on the operator's screen.
   createWindow: (options) => {
     const win = new BrowserWindow(options)
@@ -151,6 +153,11 @@ async function scenario() {
   result.frame.verdict = await verdictAfter(frameCount)
   viaFrame = false
 
+  // A secondary display when there is one, where a reader placed from the primary display would miss its parent; the primary one on a single-screen machine.
+  const displays = screen.getAllDisplays()
+  const hostArea = (displays.find((display) => display.id !== screen.getPrimaryDisplay().id) ?? displays[0]).workArea
+  parentWindow = new BrowserWindow({ show: false, x: hostArea.x + 40, y: hostArea.y + 40, width: 600, height: 400 })
+
   const first = openReader(workspace(1))
   await rendered(first.win)
   const approvalSession = first.win.webContents.session
@@ -179,6 +186,9 @@ async function scenario() {
     const { win, count } = openReader(document)
     await rendered(win)
     await sleep(100)
+    const readerBounds = win.getBounds()
+    const hostDisplay = screen.getDisplayMatching(parentWindow.getBounds())
+    const placed = { bounds: readerBounds, workArea: hostDisplay.workArea, onHostDisplay: screen.getDisplayMatching(readerBounds).id === hostDisplay.id }
     const before = await js(win.webContents, STATE)
     const text = await js(win.webContents, TEXT)
     const samples = []
@@ -200,6 +210,7 @@ async function scenario() {
       scrollHeight: before.scrollHeight,
       clientHeight: before.clientHeight,
       dpr: before.dpr,
+      placed,
       disabledBefore: before.disabled,
       textIntact: text === document.detail,
       unlocked,
@@ -245,6 +256,7 @@ async function scenario() {
   await js(themed.win.webContents, CLICK('.modal-actions button.btn'))
   result.theme = { light: light.theme, dark: dark.theme, lightBackground: light.background, darkBackground: dark.background, verdict: await verdictAfter(themed.count) }
 
+  parentWindow.destroy()
   await until('approval windows closed', () => BrowserWindow.getAllWindows().length, (n) => n === 0, 3000).then(
     () => undefined,
     (error) => report('probe', 'approval windows still open', error)
@@ -281,10 +293,18 @@ interface Rect {
   boxBottom: number;
 }
 
+interface Area {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 interface DocumentResult {
   scrollHeight: number;
   clientHeight: number;
   dpr: number;
+  placed: { bounds: Area; workArea: Area; onHostDisplay: boolean };
   disabledBefore: boolean;
   textIntact: boolean;
   unlocked: boolean;
@@ -457,6 +477,12 @@ for (const dpr of DPRS) {
       documents.forEach((document, index) => {
         const label = `workspace ${index + 1}`;
         expect(document.dpr, label).toBe(dpr);
+        const { bounds, workArea, onHostDisplay } = document.placed;
+        expect(onHostDisplay, `${label}: on the display that holds its parent`).toBe(true);
+        expect(bounds.x, `${label}: left edge inside the work area`).toBeGreaterThanOrEqual(workArea.x);
+        expect(bounds.y, `${label}: top edge inside the work area`).toBeGreaterThanOrEqual(workArea.y);
+        expect(bounds.x + bounds.width, `${label}: right edge inside the work area`).toBeLessThanOrEqual(workArea.x + workArea.width);
+        expect(bounds.y + bounds.height, `${label}: bottom edge, where the buttons are, inside the work area`).toBeLessThanOrEqual(workArea.y + workArea.height);
         expect(document.scrollHeight, label).toBeGreaterThan(document.clientHeight);
         expect(document.textIntact, label).toBe(true);
         expect(document.disabledBefore, label).toBe(true);

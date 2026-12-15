@@ -76,7 +76,7 @@ import { magicCompactPluginPresent } from './magic-compact'
 import { runMagicCompactInTurn } from './magic-compact-sequence'
 import { approve, commandHash, isApproved, resolveApprovedLaunchCommand } from './launch-approval'
 import { createStartupState, onStartupFailure, shouldQuitAfterAllWindowsClosed } from './approval-startup-state'
-import { approvalReaderPresentation, approvalWindowAssets, createApprovalNativeAdapter, createApprovalRouter, createApprovalWindowController } from './approval-window'
+import { approvalReaderPresentation, approvalWindowAssets, createApprovalNativeAdapter, createApprovalRouter, createApprovalWindowController, workAreaForScreen } from './approval-window'
 import { loadDict, resolveLocale } from './i18n'
 import { homedir, hostname } from 'node:os'
 import {
@@ -521,6 +521,7 @@ const approvalReader = createApprovalWindowController({
     ...approvalWindowAssets(__dirname),
     createWindow: (options) => new BrowserWindow(options),
     parent: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+    workAreaFor: workAreaForScreen(screen),
     sessionFromPartition: (partition) => session.fromPartition(partition),
     reportError
   }),

@@ -3,13 +3,16 @@ import { join } from 'node:path'
 import { loadDict } from '../desktop/src/main/i18n.ts'
 import {
   APPROVAL_WINDOW_SHOW_TIMEOUT_MS,
+  approvalReaderBounds,
   approvalReaderPresentation,
   approvalWindowAssets,
   createApprovalNativeAdapter,
   routeApproval,
+  workAreaForScreen,
   createApprovalRouter,
   createApprovalWindowController,
   type ApprovalWindowIpcHandler,
+  type ApprovalWindowRect,
   type ApprovalWindowNativeAdapter,
   type ApprovalWindowNativeConstructionOptions
 } from '../desktop/src/main/approval-window.ts'
@@ -35,11 +38,15 @@ const presentation: ApprovalPresentation = {
 }
 
 type Listener = (...args: unknown[]) => void
+type Rect = ApprovalWindowRect
+
+const PRIMARY_AREA: Rect = { x: 0, y: 0, width: 1920, height: 1040 }
+const SECOND_AREA: Rect = { x: 1920, y: 0, width: 1920, height: 1040 }
 
 class FakeWindow {
   readonly listeners = new Map<string, Listener>()
 
-  constructor(private readonly loadFailure = false) {}
+  constructor(private readonly loadFailure = false, private readonly bounds: Rect = { x: 0, y: 0, width: 1280, height: 800 }) {}
   readonly webContents = {
     mainFrame: {},
     setWindowOpenHandler: (_handler: () => { action: 'deny' }) => {},
@@ -65,6 +72,10 @@ class FakeWindow {
 
   isDestroyed(): boolean {
     return this.destroyed
+  }
+
+  getBounds(): Rect {
+    return this.bounds
   }
 
   loadFile(file: string): Promise<void> {
@@ -112,7 +123,13 @@ class FakeSession {
 
 interface Limits { now(): number; rendererErrorBurst: number; rendererErrorRefillMs: number }
 
-function harness(loadFailure = false, view: ApprovalPresentation = presentation, limits: Partial<Limits> = {}, parent: () => FakeWindow | null = () => null) {
+function harness(
+  loadFailure = false,
+  view: ApprovalPresentation = presentation,
+  limits: Partial<Limits> = {},
+  parent: () => FakeWindow | null = () => null,
+  workAreaFor: (bounds: Rect | null) => Rect = (bounds) => (bounds !== null && bounds.x >= SECOND_AREA.x ? SECOND_AREA : PRIMARY_AREA)
+) {
   const handlers = new Map<string, ApprovalWindowIpcHandler>()
   const windows: FakeWindow[] = []
   const sessions: FakeSession[] = []
@@ -124,6 +141,7 @@ function harness(loadFailure = false, view: ApprovalPresentation = presentation,
     preload: 'approval-preload.js',
     html: 'approval.html',
     parent,
+    workAreaFor,
     setTimer: (fire, ms) => {
       const timer = { ms, fire, cancelled: false }
       timers.push(timer)
@@ -382,6 +400,92 @@ test('opens the reader as a modal child of the main window when there is one, st
   const child = harness(false, presentation, {}, () => main)
   child.controller.open(document)
   expect(child.constructed[0]).toMatchObject({ parent: main, modal: true })
+})
+
+test('keeps the reader inside the work area it is placed in, whatever the screen', () => {
+  const cases: Array<[string, Rect | null, Rect, Rect]> = [
+    ['1080p at 150 percent', { x: 0, y: 0, width: 1280, height: 688 }, { x: 0, y: 0, width: 1280, height: 688 }, { x: 320, y: 0, width: 640, height: 688 }],
+    ['a screen taller than the reader', null, PRIMARY_AREA, { x: 640, y: 170, width: 640, height: 700 }],
+    ['a work area narrower and shorter than the reader', null, { x: 0, y: 0, width: 500, height: 400 }, { x: 0, y: 0, width: 500, height: 400 }],
+    ['the Deck on the second display', { x: 2000, y: 100, width: 1200, height: 800 }, SECOND_AREA, { x: 2280, y: 150, width: 640, height: 700 }],
+    ['a Deck hanging off the bottom right of the second display', { x: 3000, y: 700, width: 1200, height: 800 }, SECOND_AREA, { x: 3200, y: 340, width: 640, height: 700 }],
+    ['a Deck hanging off the top left of the work area', { x: -400, y: -300, width: 800, height: 600 }, PRIMARY_AREA, { x: 0, y: 0, width: 640, height: 700 }],
+    ['a parent whose centre falls on a half pixel', { x: 0, y: 0, width: 1281, height: 800 }, PRIMARY_AREA, { x: 321, y: 50, width: 640, height: 700 }],
+    ['a work area left of the origin, Deck hanging off its left edge', { x: -2200, y: 100, width: 1000, height: 800 }, { x: -1920, y: 0, width: 1920, height: 1040 }, { x: -1920, y: 150, width: 640, height: 700 }],
+    ['a work area with a fractional size', null, { x: 0, y: 0, width: 500.7, height: 400.9 }, { x: 0, y: 0, width: 500, height: 400 }],
+    ['a Deck past the right edge of a fractional work area', { x: 2000, y: 0, width: 800, height: 600 }, { x: 0, y: 0, width: 1000.5, height: 1040 }, { x: 360, y: 0, width: 640, height: 700 }]
+  ]
+  for (const [name, parent, workArea, expected] of cases) {
+    const bounds = approvalReaderBounds(parent, workArea)
+    expect([name, bounds]).toEqual([name, expected])
+    expect(bounds!.y + bounds!.height, `${name}: the bottom edge, where the buttons are`).toBeLessThanOrEqual(workArea.y + workArea.height)
+  }
+})
+
+test('refuses a work area it cannot trust, and ignores an unusable parent', () => {
+  for (const workArea of [
+    { x: 0, y: 0, width: 0, height: 1040 },
+    { x: 0, y: 0, width: 1920, height: -1 },
+    { x: Number.NaN, y: 0, width: 1920, height: 1040 },
+    { x: 0, y: 0, width: Number.POSITIVE_INFINITY, height: 1040 }
+  ]) {
+    expect(approvalReaderBounds(null, workArea), JSON.stringify(workArea)).toBeNull()
+  }
+  expect(approvalReaderBounds({ x: Number.NaN, y: 0, width: 800, height: 600 }, PRIMARY_AREA)).toEqual({ x: 640, y: 170, width: 640, height: 700 })
+})
+
+test('asks the display matching the bounds for its work area, and the primary display only when there are none', () => {
+  class FakeScreen {
+    readonly matched: Rect[] = []
+    primaryAsked = 0
+    getDisplayMatching(bounds: Rect): { workArea: Rect } {
+      this.matched.push(bounds)
+      return { workArea: SECOND_AREA }
+    }
+    getPrimaryDisplay(): { workArea: Rect } {
+      this.primaryAsked++
+      return { workArea: PRIMARY_AREA }
+    }
+  }
+  const screen = new FakeScreen()
+  const workAreaFor = workAreaForScreen(screen)
+  const deck = { x: 2000, y: 100, width: 1200, height: 800 }
+  expect(workAreaFor(deck)).toEqual(SECOND_AREA)
+  expect(screen.matched, 'the display is the one matching the bounds').toEqual([deck])
+  expect(screen.primaryAsked, 'bounds never go to the primary display').toBe(0)
+  expect(workAreaFor(null)).toEqual(PRIMARY_AREA)
+  expect(screen.primaryAsked).toBe(1)
+  expect(screen.matched, 'no bounds, no display lookup by bounds').toEqual([deck])
+})
+
+test('places the reader from the work area of the display that holds the main window', () => {
+  const deckBounds = { x: 2000, y: 100, width: 1200, height: 800 }
+  const asked: Array<Rect | null> = []
+  const onSecond = harness(false, presentation, {}, () => new FakeWindow(false, deckBounds), (bounds) => {
+    asked.push(bounds)
+    return bounds === null ? PRIMARY_AREA : SECOND_AREA
+  })
+  onSecond.controller.open(document)
+  expect(asked, 'the display is looked up from the main window, not the primary').toEqual([deckBounds])
+  expect(onSecond.constructed[0]).toMatchObject({ x: 2280, y: 150, width: 640, height: 700, parent: expect.anything(), modal: true })
+
+  const askedStandalone: Array<Rect | null> = []
+  const standalone = harness(false, presentation, {}, () => null, (bounds) => {
+    askedStandalone.push(bounds)
+    return PRIMARY_AREA
+  })
+  standalone.controller.open(document)
+  expect(askedStandalone).toEqual([null])
+  expect(standalone.constructed[0]).toMatchObject({ x: 640, y: 170, width: 640, height: 700 })
+})
+
+test('opens at the unplaced size, traced, when the work area is unusable', () => {
+  const broken = harness(false, presentation, {}, () => null, () => ({ x: 0, y: 0, width: Number.NaN, height: 0 }))
+  expect(broken.controller.open(document)).toEqual({ kind: 'opened', generation: 1 })
+  expect(broken.constructed[0]).toMatchObject({ width: 640, height: 700 })
+  expect(broken.constructed[0]).not.toHaveProperty('x')
+  expect(broken.constructed[0]).not.toHaveProperty('y')
+  expect(broken.reports).toContain('Approval window work area is unusable: opening at the unplaced size')
 })
 
 test('denies every permission through the ephemeral partition session', () => {
