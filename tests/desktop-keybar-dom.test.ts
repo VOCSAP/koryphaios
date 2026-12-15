@@ -85,42 +85,66 @@ async function press(el: HTMLElement): Promise<void> {
   });
 }
 
-test("Send hands the composed text to xterm's paste, then Enter, and empties the field", async () => {
-  field().value = "hello\nworld";
+const ESC = String.fromCharCode(0x1b);
+const CR = String.fromCharCode(0x0d);
+const LF = String.fromCharCode(0x0a);
+const bracketed = (body: string): string => `${ESC}[200~${body}${ESC}[201~`;
+
+async function type(value: string): Promise<void> {
+  await act(async () => {
+    field().value = value;
+    field().dispatchEvent(new InputEvent("input", { bubbles: true }));
+  });
+}
+
+test("Send writes a multi-line text to the PTY as one bracketed paste and one Enter, whatever xterm knows of the paste mode", async () => {
+  await type(`fix the bar${LF}then report${CR}${LF}done${LF}${LF}`);
   await click(sendButton());
-  expect(calls).toEqual([
-    ["paste", "hello\nworld"],
-    ["input", "\r"],
+  expect(ptyWrites).toEqual([
+    [SESSION, bracketed(`fix the bar${CR}then report${CR}done`)],
+    [SESSION, CR],
   ]);
+  expect(calls, "xterm's paste brackets only when its own copy of the paste mode is on").toEqual([]);
   expect(field().value).toBe("");
-  expect(ptyWrites).toEqual([]);
 });
 
-test("Send on an empty field sends Enter alone, to answer a prompt", async () => {
+test("Send on an empty or blank field sends Enter alone, to answer a prompt", async () => {
   await click(sendButton());
-  expect(calls).toEqual([["input", "\r"]]);
+  await type(`  ${LF} `);
+  await click(sendButton());
+  expect(ptyWrites).toEqual([
+    [SESSION, CR],
+    [SESSION, CR],
+  ]);
+  expect(calls).toEqual([]);
 });
 
-test("a line break from the keyboard sends the text instead of breaking the line", async () => {
-  field().value = "ls";
-  const typed = new InputEvent("beforeinput", { inputType: "insertText", data: "a", bubbles: true, cancelable: true });
-  field().dispatchEvent(typed);
-  expect(typed.defaultPrevented, "ordinary typing must stay in the field").toBe(false);
-  expect(calls).toEqual([]);
+test("the send button reads Enter on a blank field and Send once the field holds text", async () => {
+  const enterLabel = EN["mobile.composeEnter"] ?? "missing en key";
+  const sendLabel = EN["mobile.composeSend"] ?? "missing en key";
+  expect(sendButton().getAttribute("aria-label")).toBe(enterLabel);
+  expect(sendButton().classList.contains("keybar-send-enter")).toBe(true);
+  await type("ls");
+  expect(sendButton().getAttribute("aria-label")).toBe(sendLabel);
+  expect(sendButton().classList.contains("keybar-send-enter")).toBe(false);
+  await click(sendButton());
+  expect(sendButton().getAttribute("aria-label"), "an emptied field reads Enter again").toBe(enterLabel);
+});
 
-  for (const inputType of ["insertLineBreak", "insertParagraph"]) {
-    calls.length = 0;
-    field().value = "ls";
-    const enter = new InputEvent("beforeinput", { inputType, bubbles: true, cancelable: true });
-    await act(async () => {
-      field().dispatchEvent(enter);
-    });
-    expect(enter.defaultPrevented, inputType).toBe(true);
-    expect(calls, inputType).toEqual([
-      ["paste", "ls"],
-      ["input", "\r"],
-    ]);
+test("a line break from the keyboard stays in the field and sends nothing, composing or not", async () => {
+  await type("ls");
+  for (const isComposing of [false, true]) {
+    for (const inputType of ["insertLineBreak", "insertParagraph"]) {
+      const enter = new InputEvent("beforeinput", { inputType, isComposing, bubbles: true, cancelable: true });
+      await act(async () => {
+        field().dispatchEvent(enter);
+        field().dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+      });
+      expect(enter.defaultPrevented, `${inputType} composing=${isComposing}`).toBe(false);
+    }
   }
+  expect(ptyWrites).toEqual([]);
+  expect(calls).toEqual([]);
 });
 
 test("cursor keys follow the application's cursor-key mode, as xterm encodes them", async () => {
@@ -137,6 +161,15 @@ test("cursor keys follow the application's cursor-key mode, as xterm encodes the
     ...arrows.map(([, f]): Call => ["input", `\x1b[${f}`]),
     ...arrows.map(([, f]): Call => ["input", `\x1bO${f}`]),
   ]);
+});
+
+test("arrow keys show a deck glyph, never a Unicode arrow character", async () => {
+  const c = String.fromCharCode;
+  const arrowBlocks = new RegExp(`[${c(0x2190)}-${c(0x21ff)}${c(0x2b00)}-${c(0x2bff)}]`);
+  for (const label of ["Up arrow", "Down arrow", "Left arrow", "Right arrow"]) {
+    expect(key(label).querySelector("svg.glyph"), label).not.toBeNull();
+    expect(key(label).textContent ?? "", label).not.toMatch(arrowBlocks);
+  }
 });
 
 test("Esc, Tab and Ctrl+C go through xterm's input", async () => {
@@ -160,11 +193,136 @@ async function until(done: () => boolean, what: string): Promise<void> {
   }
 }
 
-test("Paste goes through xterm, so the application's paste mode decides the brackets", async () => {
-  Object.defineProperty(navigator, "clipboard", { value: { readText: async () => "clip" }, configurable: true });
+const clipboardHolds = (text: string): void => {
+  Object.defineProperty(navigator, "clipboard", { value: { readText: async () => text }, configurable: true });
+};
+
+test("Paste writes a multi-line clipboard to the PTY as one bracketed paste, without pressing Enter", async () => {
+  clipboardHolds(`git status${CR}${LF}git log${LF}`);
   await press(key("Paste"));
-  await until(() => calls.length > 0, "the clipboard text reaches xterm");
-  expect(calls).toEqual([["paste", "clip"]]);
+  await until(() => ptyWrites.length > 0, "the clipboard text reaches the PTY");
+  expect(ptyWrites).toEqual([[SESSION, bracketed(`git status${CR}git log`)]]);
+  expect(calls, "xterm's paste brackets only when its own copy of the paste mode is on").toEqual([]);
+});
+
+test("Paste of an empty or blank clipboard sends nothing", async () => {
+  let reads = 0;
+  for (const text of ["", ` ${LF}${LF} `]) {
+    Object.defineProperty(navigator, "clipboard", {
+      value: { readText: async () => (reads++, text) },
+      configurable: true,
+    });
+    await press(key("Paste"));
+  }
+  await until(() => reads === 2, "both clipboard reads settle");
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  });
+  expect(ptyWrites).toEqual([]);
+  expect(calls).toEqual([]);
+  expect(reports).toEqual([]);
+});
+
+test("no ESC typed or pasted can close the bracketed paste before the bar's own end", async () => {
+  const hostile = `safe${ESC}[201~${CR}hostile`;
+  await type(hostile);
+  await click(sendButton());
+  clipboardHolds(hostile);
+  await press(key("Paste"));
+  await until(() => ptyWrites.length === 3, "the field and the clipboard both reach the PTY");
+  const blocks = [ptyWrites[0]![1], ptyWrites[2]![1]];
+  for (const [i, block] of blocks.entries()) {
+    const which = i === 0 ? "field" : "clipboard";
+    expect(block, which).toBe(bracketed(`safe^[[201~${CR}hostile`));
+    expect(block.split(`${ESC}[201~`).length - 1, `${which}: only the bar's paste end`).toBe(1);
+    expect(block.split(ESC).length - 1, `${which}: only the bar's two bracket ESCs`).toBe(2);
+  }
+});
+
+test("no disallowed control character typed or pasted reaches the PTY raw, the 8-bit CSI included", async () => {
+  const c = String.fromCharCode;
+  const hostile = `safe${c(0x9b)}201~${CR}hostile${c(0x04)}${c(0x08)}${c(0x00)}${c(0x7f)}\tend`;
+  await type(hostile);
+  await click(sendButton());
+  clipboardHolds(hostile);
+  await press(key("Paste"));
+  await until(() => ptyWrites.length === 3, "the field and the clipboard both reach the PTY");
+  const raw = new RegExp(`[${c(0x00)}-${c(0x08)}${c(0x0a)}-${c(0x0c)}${c(0x0e)}-${c(0x1f)}${c(0x7f)}-${c(0x9f)}]`);
+  for (const [which, block] of [["field", ptyWrites[0]![1]], ["clipboard", ptyWrites[2]![1]]] as const) {
+    expect(block, which).toBe(bracketed(`safe<U+009B>201~${CR}hostile^D^H^@^?\tend`));
+    const inside = block.slice(`${ESC}[200~`.length, -`${ESC}[201~`.length);
+    expect(inside.match(raw)?.[0].charCodeAt(0), `${which}: a raw control inside the paste`).toBeUndefined();
+  }
+});
+
+test("a clipboard read settling between the commit of a session switch and its passive effects writes nowhere", async () => {
+  let settle: (text: string) => void = () => {};
+  Object.defineProperty(navigator, "clipboard", {
+    value: { readText: () => new Promise<string>((resolve) => (settle = resolve)) },
+    configurable: true,
+  });
+  await press(key("Paste"));
+  // Settled from a sibling's layout effect: its continuation runs as a
+  // microtask after the commit, before React flushes passive effects.
+  let fired = false;
+  function SettleOnCommit({ id }: { id: string }): null {
+    React.useLayoutEffect(() => {
+      if (id !== "s2") return;
+      fired = true;
+      settle("meant for s1");
+    }, [id]);
+    return null;
+  }
+  const tree = (id: string) =>
+    React.createElement(React.Fragment, null,
+      React.createElement(KeyBar, { sessionId: id }),
+      React.createElement(SettleOnCommit, { id }));
+  await act(async () => {
+    root.render(tree(SESSION));
+  });
+  const actEnv = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  const previous = actEnv.IS_REACT_ACT_ENVIRONMENT;
+  actEnv.IS_REACT_ACT_ENVIRONMENT = false;
+  try {
+    root.render(tree("s2"));
+    const deadline = Date.now() + 1000;
+    while (!fired && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  } finally {
+    actEnv.IS_REACT_ACT_ENVIRONMENT = previous;
+    expect(actEnv.IS_REACT_ACT_ENVIRONMENT, "restored after the out-of-act commit").toBe(previous);
+  }
+  expect(fired, "the switch was committed").toBe(true);
+  expect(ptyWrites).toEqual([]);
+});
+
+test("a clipboard read that settles after the bar left its session writes nowhere", async () => {
+  let reads = 0;
+  let settle: (text: string) => void = () => {};
+  Object.defineProperty(navigator, "clipboard", {
+    value: { readText: () => (reads++, new Promise<string>((resolve) => (settle = resolve))) },
+    configurable: true,
+  });
+  const settleNow = async (text: string): Promise<void> => {
+    await act(async () => {
+      settle(text);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+  };
+
+  await press(key("Paste"));
+  await act(async () => {
+    root.render(React.createElement(KeyBar, { sessionId: "s2" }));
+  });
+  await settleNow("meant for s1");
+  expect(ptyWrites, "switched to s2 while reading").toEqual([]);
+
+  await press(key("Paste"));
+  await act(async () => root.unmount());
+  await settleNow("meant for s2");
+  expect(ptyWrites, "unmounted while reading").toEqual([]);
+  expect(reads, "both reads were really started").toBe(2);
+  root = createRoot(container);
 });
 
 test("a refused clipboard is traced in the journal as well as toasted", async () => {
@@ -177,67 +335,6 @@ test("a refused clipboard is traced in the journal as well as toasted", async ()
   expect(toasts).toEqual(["mobile.pasteDenied"]);
   expect(reports).toEqual([["keybar:paste", "denied"]]);
   expect(calls).toEqual([]);
-});
-
-const composingEnter = (): InputEvent =>
-  new InputEvent("beforeinput", { inputType: "insertLineBreak", isComposing: true, bubbles: true, cancelable: true });
-const compositionEnd = (): CompositionEvent => new CompositionEvent("compositionend", { bubbles: true });
-
-test("line breaks typed mid-composition send once, when the composition ends", async () => {
-  field().value = "bonjour";
-  const first = composingEnter();
-  const second = composingEnter();
-  await act(async () => {
-    field().dispatchEvent(first);
-    field().dispatchEvent(second);
-  });
-  expect([first.defaultPrevented, second.defaultPrevented]).toEqual([true, true]);
-  expect(calls, "sent before the IME committed its text").toEqual([]);
-  await act(async () => {
-    field().dispatchEvent(compositionEnd());
-    field().dispatchEvent(compositionEnd());
-  });
-  expect(calls).toEqual([
-    ["paste", "bonjour"],
-    ["input", "\r"],
-  ]);
-});
-
-test("pressing Send during a composition supersedes the send waiting for its end", async () => {
-  field().value = "bonjour";
-  await act(async () => {
-    field().dispatchEvent(composingEnter());
-  });
-  await click(sendButton());
-  await act(async () => {
-    field().dispatchEvent(compositionEnd());
-  });
-  expect(calls, "the composition's end sent a second Enter").toEqual([
-    ["paste", "bonjour"],
-    ["input", "\r"],
-  ]);
-});
-
-test("a send waiting on the composition never reaches the session the bar switched to", async () => {
-  const other: Call[] = [];
-  const otherTerm = { modes, paste: (d: string) => other.push(["paste", d]), input: (d: string) => other.push(["input", d]) };
-  registerTerminal("s2", otherTerm as never);
-  try {
-    field().value = "meant for s1";
-    await act(async () => {
-      field().dispatchEvent(composingEnter());
-    });
-    await act(async () => {
-      root.render(React.createElement(KeyBar, { sessionId: "s2" }));
-    });
-    await act(async () => {
-      field().dispatchEvent(compositionEnd());
-    });
-    expect(other, "the pending send went to the new session").toEqual([]);
-    expect(calls).toEqual([]);
-  } finally {
-    unregisterTerminal("s2", otherTerm as never);
-  }
 });
 
 test("focusComposeField reaches the field of the session's key bar, and only while it is mounted", async () => {

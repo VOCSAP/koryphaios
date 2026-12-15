@@ -9713,6 +9713,16 @@ body:has(.rm-modal) .rm-conflict-modal {
   width: 44px;
   height: 40px;
 }
+/* Blank field: the button presses Enter alone, so it takes the key look, not the send accent. */
+.keybar-send.keybar-send-enter {
+  background: var(--bg-3);
+  border: 1px solid var(--border);
+  color: var(--fg);
+}
+.keybar-send.keybar-send-enter:active {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
 .keybar-keys {
   display: flex;
   gap: 4px;
@@ -9732,6 +9742,10 @@ body:has(.rm-modal) .rm-conflict-modal {
 .keybar-btn:active {
   background: var(--accent);
   color: var(--accent-fg);
+}
+/* At the 14px key text a 1em glyph reads fainter than the "Esc" label beside it. */
+.keybar svg.glyph {
+  font-size: 18px;
 }
 .mview-homekeys {
   flex: 0 0 auto;
