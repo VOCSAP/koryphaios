@@ -201,7 +201,7 @@ import type { SessionRuntime } from '@shared/types'
 import { listAgents } from './agents'
 import { createSessionWithWorktree, restartSessionGated } from './create-session'
 import { hasEnabledMods, LaunchAttemptRegistry, prepareLaunchModPlan, prepareRestorePlans } from './mod-launch-plan'
-import { detectThalpos } from './thalpos-detect'
+import { detectThalpos, detectThalposManual } from './thalpos-detect'
 import { activeClaudePlugins, enabledModsFromLock, ensureModWorkingCopy, listLockedMods, loadModsLock, verifyModWorkingCopy } from './mods-working-copy'
 import { SandboxService, type SandboxLaunch } from './sandbox-service'
 import {
@@ -225,6 +225,7 @@ import { installProcessFailureGuard } from './process-failure-guard'
 import { sanitizeSpawnCap } from './spawn-cap'
 import { restrictConfigPatch } from './config-patch'
 import { parseContextThresholds } from '../shared/context-thresholds'
+import { createCacheExpiryAlert } from './cache-expiry-alert'
 import { createContextAlertTick, type ContextCriticalNotice } from './context-alert'
 import {
   startDeckControl,
@@ -901,19 +902,20 @@ service.on('created', (r: SessionRuntime) => {
 // only) — every engine call is on-demand. The settings live in the operator's
 // app-state sandbox.json (never a repo file, hostile input #1).
 const claudeHomeDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
-const getThalposStatus = (): ThalposStatus =>
-  detectThalpos({
-    configDir: claudeHomeDir,
-    cliVersion: hostClaudeVersion(config.shell) ?? undefined,
-    readFile: (path) => {
-      try {
-        return readFileSync(path, 'utf-8')
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
-        throw error
-      }
+const thalposDetectInput = (): Parameters<typeof detectThalpos>[0] => ({
+  configDir: claudeHomeDir,
+  cliVersion: hostClaudeVersion(config.shell) ?? undefined,
+  readFile: (path) => {
+    try {
+      return readFileSync(path, 'utf-8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+      throw error
     }
-  })
+  }
+})
+const getThalposStatus = (): ThalposStatus => detectThalpos(thalposDetectInput())
+const getThalposManualStatus = (): ThalposStatus => detectThalposManual(thalposDetectInput())
 const prewarmThalposStatus = async (shell: string): Promise<void> => {
   await prewarmClaudeVersion(shell)
   if (hostClaudeVersion(shell) === null) throw new Error('Claude Code version unavailable after prewarm')
@@ -1736,6 +1738,7 @@ service.on('attention', ({ id, waiting }: { id: string; waiting: boolean }) => {
 const INBOX_POLL_MS = DECK_POLL_CADENCE_MS
 let inboxTimer: NodeJS.Timeout | null = null
 let contextAlertTimer: NodeJS.Timeout | null = null
+let cacheExpiryTimer: NodeJS.Timeout | null = null
 const currentInboxSessionId = createInboxSessionTracker(() => activeScope.groupId)
 
 // Broker reachability (PLAN O5): fed by the inbox poll below (one signal per
@@ -3839,6 +3842,18 @@ app.whenReady().then(async () => {
     }),
     INBOX_POLL_MS
   )
+  cacheExpiryTimer = setInterval(
+    createCacheExpiryAlert({
+      sessions: service,
+      thalposManual: getThalposManualStatus,
+      scope: () => activeScope,
+      endpoint: () => resolveBrokerEndpoint(),
+      sendAnnounce,
+      journal,
+      reportError
+    }).tick,
+    INBOX_POLL_MS
+  )
   // A first read now, so a send settling before the first interval still advances the queue. Not
   // awaited: a broker that does not answer must not delay the window.
   void dispatchWatcher.tick()
@@ -3887,6 +3902,7 @@ const runBeforeQuit = createBeforeQuitHandler({
       run: () => {
         if (inboxTimer) clearInterval(inboxTimer)
         if (contextAlertTimer) clearInterval(contextAlertTimer)
+        if (cacheExpiryTimer) clearInterval(cacheExpiryTimer)
         if (dispatchTimer) clearInterval(dispatchTimer)
         if (lockWatchTimer) clearInterval(lockWatchTimer)
         if (sessionStateKeepaliveTimer) clearInterval(sessionStateKeepaliveTimer)

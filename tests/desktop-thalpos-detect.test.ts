@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { extractParenBody } from './_braced-body'
-import { detectThalpos, prewarmAndDetectThalpos, THALPOS_DEFAULT_MAX_HOURS, THALPOS_PLUGIN_KEY } from '../desktop/src/main/thalpos-detect'
+import { detectThalpos, detectThalposManual, prewarmAndDetectThalpos, THALPOS_DEFAULT_MAX_HOURS, THALPOS_PLUGIN_KEY } from '../desktop/src/main/thalpos-detect'
 
 const CONFIG_DIR = join('cfg', 'claude')
 const SETTINGS = join(CONFIG_DIR, 'settings.json')
@@ -303,5 +303,44 @@ describe('detectThalpos: unreadable files are reported, never swallowed', () => 
     expect(h.detect('2.1.303')).toEqual({ usable: false, reason: 'installed-unreadable' })
     expect(h.reports).toHaveLength(1)
     expect(h.reports[0]!.message).toContain(INSTALLED)
+  })
+})
+
+describe('detectThalposManual: /keep-warm typed by hand', () => {
+  const manual = (files: Record<string, string | Error>, cliVersion?: string): ReturnType<typeof detectThalposManual> =>
+    detectThalposManual({
+      configDir: CONFIG_DIR,
+      cliVersion,
+      readFile: (path) => {
+        const file = files[path]
+        if (file instanceof Error) throw file
+        return file
+      },
+      report: () => {}
+    })
+
+  test.each([
+    ['autostart false', withOptions({ autostart: false })],
+    ['no options', { pluginConfigs: { [THALPOS_PLUGIN_KEY]: {} } }],
+    ['no pluginConfigs', {}]
+  ])('usable without the autostart consent (%s) where detectThalpos refuses it', (_label, extra) => {
+    const files = { [SETTINGS]: enabledSettings(extra), [INSTALLED]: installedList }
+    expect(harness(files).detect('2.1.303')).toEqual({ usable: false, reason: 'autostart-off' })
+    expect(manual(files, '2.1.303')).toEqual({ usable: true, maxHours: THALPOS_DEFAULT_MAX_HOURS })
+  })
+
+  test('the configured max_hours is read without the autostart consent', () => {
+    const files = { [SETTINGS]: enabledSettings(withOptions({ max_hours: 5 })), [INSTALLED]: installedList }
+    expect(manual(files)).toEqual({ usable: true, maxHours: 5 })
+  })
+
+  test.each([
+    ['not installed', { [SETTINGS]: enabledSettings() }, '2.1.303', 'not-installed'],
+    ['plugin too old', { [SETTINGS]: enabledSettings(), [INSTALLED]: JSON.stringify({ version: 2, plugins: { [THALPOS_PLUGIN_KEY]: [{ scope: 'user', version: '0.1.0' }] } }) }, '2.1.303', 'plugin-too-old'],
+    ['disabled', { [SETTINGS]: JSON.stringify({ enabledPlugins: { [THALPOS_PLUGIN_KEY]: false } }), [INSTALLED]: installedList }, '2.1.303', 'disabled'],
+    ['CLI too old', { [SETTINGS]: enabledSettings(), [INSTALLED]: installedList }, '2.1.302', 'cli-too-old'],
+    ['settings unreadable', { [SETTINGS]: '{ not json', [INSTALLED]: installedList }, '2.1.303', 'settings-unreadable']
+  ])('still refuses when %s', (_label, files, cliVersion, reason) => {
+    expect(manual(files, cliVersion) as unknown).toEqual({ usable: false, reason })
   })
 })

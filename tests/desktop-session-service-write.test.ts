@@ -1012,7 +1012,11 @@ type ThalposSetup = {
 };
 const THALPOS_BASE: ThalposSetup = { config: { thalposAutostart: true }, detector: () => THALPOS_USABLE, sandboxed: false, create: {} };
 
-function thalposTile(setup: ThalposSetup, spawn: "fresh" | "resume"): string | undefined {
+function thalposTile(
+  setup: ThalposSetup,
+  spawn: "fresh" | "resume",
+  observe?: (service: InstanceType<typeof SessionService>, tileId: string) => void
+): string | undefined {
   const home = mkdtempSync(join(tmpdir(), "kory-pty-thalpos-"));
   const cwd = join(home, "project");
   const service = createSessionService(home, cwd, setup.config);
@@ -1039,7 +1043,9 @@ function thalposTile(setup: ThalposSetup, spawn: "fresh" | "resume"): string | u
       expect(sessionPtys.length - spawned, "control: the resume starts a PTY").toBe(1);
       expect(sessionPtys.at(-1)?.args.join(" "), "control: that PTY is a real resume").toContain("--resume");
     }
-    return sessionPtys.at(-1)!.env.THALPOS_AUTOSTART;
+    const exported = sessionPtys.at(-1)!.env.THALPOS_AUTOSTART;
+    observe?.(service, service.captureSessions()[0]!.id);
+    return exported;
   } finally {
     if (inherited === undefined) delete process.env.THALPOS_AUTOSTART;
     else process.env.THALPOS_AUTOSTART = inherited;
@@ -1063,7 +1069,38 @@ test.each([
   ["the tile is not a Claude launch", { ...THALPOS_BASE, create: { command: "codex" } }]
 ] as [string, ThalposSetup][])("a tile never exports THALPOS_AUTOSTART, nor inherits the Deck's value, when %s", (_name, setup) => {
   for (const spawn of ["fresh", "resume"] as const) {
-    expect(thalposTile(setup, spawn) || "", `${spawn} spawn`).toBe("");
+    const marked: boolean[] = [];
+    expect(thalposTile(setup, spawn, (service, id) => marked.push(service.hasThalposAutostart(id))) || "", `${spawn} spawn`).toBe("");
+    expect(marked, `${spawn} mark`).toEqual([false]);
+  }
+});
+
+test.each(["fresh", "resume"] as const)("a %s tile that exported THALPOS_AUTOSTART is marked until a respawn that does not export it", (spawn) => {
+  const setup: ThalposSetup = { ...THALPOS_BASE, config: { thalposAutostart: true } };
+  const marked: boolean[] = [];
+  thalposTile(setup, spawn, (service, id) => {
+    marked.push(service.hasThalposAutostart(id));
+    setup.config.thalposAutostart = false;
+    service.restoreFrom(service.captureSessions().map((def) => ({ ...def })));
+    marked.push(service.hasThalposAutostart(id));
+  });
+  expect(marked).toEqual([true, false]);
+});
+
+test("closing a tile drops its THALPOS_AUTOSTART mark", async () => {
+  const home = mkdtempSync(join(tmpdir(), "kory-pty-thalpos-close-"));
+  const service = createSessionService(home, join(home, "project"), { thalposAutostart: true });
+  service.setThalposDetector(() => THALPOS_USABLE);
+  try {
+    const tile = service.create({});
+    expect(service.hasThalposAutostart(tile.id)).toBe(true);
+    (service as unknown as { runtime: Map<string, { needsAttention: boolean }> }).runtime.get(tile.id)!.needsAttention = true;
+    await service.remove(tile.id);
+    expect(service.hasThalposAutostart(tile.id)).toBe(false);
+  } finally {
+    service.closeAll();
+    for (const pty of sessionPtys.splice(0)) pty.exit();
+    rmSync(home, { recursive: true, force: true });
   }
 });
 

@@ -80,6 +80,15 @@ export async function prewarmAndDetectThalpos(input: {
 }
 
 export function detectThalpos(input: ThalposDetectInput): ThalposStatus {
+  return detect(input, true)
+}
+
+/** Whether `/keep-warm` can be typed by hand: the `autostart` consent only gates the environment variable. */
+export function detectThalposManual(input: ThalposDetectInput): ThalposStatus {
+  return detect(input, false)
+}
+
+function detect(input: ThalposDetectInput, requireAutostart: boolean): ThalposStatus {
   const { configDir, cliVersion, readFile } = input
   const report = input.report ?? reportError
 
@@ -104,7 +113,7 @@ export function detectThalpos(input: ThalposDetectInput): ThalposStatus {
   if (cliVersion !== undefined && !meetsMinimum(cliVersion, THALPOS_MIN_CLI_VERSION)) return { usable: false, reason: 'cli-too-old' }
 
   const options = pluginOptions(settings.value)
-  if (options.autostart !== true) return { usable: false, reason: 'autostart-off' }
+  if (requireAutostart && options.autostart !== true) return { usable: false, reason: 'autostart-off' }
 
   return { usable: true, maxHours: configuredMaxHours(options) }
 }

@@ -6,7 +6,7 @@ import type { SessionRuntime } from '../shared/types'
 
 export const CONTEXT_ALERT_REMINDER_TOKENS = 50_000
 /** One hanging announce holds the next tick, so every alert, for this long at most. */
-const ANNOUNCE_TIMEOUT_MS = 2_000
+export const ANNOUNCE_TIMEOUT_MS = 2_000
 
 const RANK: Record<ContextBand, number> = { warn: 1, high: 2, critical: 3 }
 
@@ -48,7 +48,7 @@ function capped(record: Told, now: Heard, fell = false): Told {
 }
 
 /** The peer ids that can act on an alert: the live team leads among the tiles holding the lead tools, else their supervisors. */
-function recipientsOf(able: readonly SessionRuntime[]): string[] {
+export function recipientsOf(able: readonly SessionRuntime[]): string[] {
   const targets = joinAnnounceTargets('lead', able)
   return targets.kind === 'targets' ? [...new Set(targets.peerIds)] : []
 }
@@ -214,7 +214,7 @@ export interface ContextAlertTickDeps {
 }
 
 /** A call made while the previous one is still running is skipped. */
-function singleFlight(run: () => Promise<void>, report: (error: unknown) => void): () => Promise<void> {
+export function singleFlight(run: () => Promise<void>, report: (error: unknown) => void): () => Promise<void> {
   let running = false
   return async () => {
     if (running) return
