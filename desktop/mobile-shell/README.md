@@ -82,9 +82,10 @@ What is easy to get wrong:
   entry is dead: forget it, or let the phone drop its oldest pairing when it is
   full. The native side alone picks it, and the shell names it.
 - **Opening reports only what fails before the viewer starts.** `openHost`
-  resolves once the viewer is launched. After that the viewer says why it closes:
-  no address reached, a connection that could not be verified, a refusal, or an
-  unusable key.
+  resolves once the viewer is launched. After that the viewer shows a progress
+  indicator while it tries the addresses. When none answers it stays on an error
+  with a "Back to list" button; a connection that could not be verified, a
+  refusal or an unusable key still show a message and close it.
 - **Only an address that does not answer leads to the next one.** A certificate
   that does not match, or a TLS error of any other kind, ends the opening. Once
   an address is verified the viewer stays on it: losing the network later does

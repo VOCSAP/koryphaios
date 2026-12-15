@@ -53,7 +53,7 @@ here are copied into it and the manifest blocks merged.
 | `java/io/koryphaios/parastates/CompanionEnrollment.kt` | `propose` and `status` over pinned mTLS, and the validation of every answer |
 | `java/io/koryphaios/parastates/CompanionPairingActivity.kt` | the pairing screen: the number to type on the Deck and the 16 fingerprint groups, then polling until the Deck confirms |
 | `java/io/koryphaios/parastates/CompanionAdmissionStore.kt` | what each Deck granted (endpoints with their pins, credential), bound to its `armEpoch`; keeps the 12 most recently used |
-| `java/io/koryphaios/parastates/CompanionWebView.kt` | the admitted-Deck viewer: endpoints tried in order, certificate pin, client key, credential seeded into the pinned page alone |
+| `java/io/koryphaios/parastates/CompanionWebView.kt` | the admitted-Deck viewer: endpoints tried in order behind a progress indicator, an error screen with a way back when none answers, certificate pin, client key, credential seeded into the pinned page alone |
 | `AndroidManifest-additions.xml` | permissions, the service type declaration and the non-exported activities |
 | `jvm-test.init.gradle` | adds `test/` to the generated project's unit tests |
 

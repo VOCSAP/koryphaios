@@ -130,9 +130,12 @@ class CompanionWebViewTest {
     private class Viewer(vararg endpoints: CompanionEndpoint) {
         val views = mutableListOf<FakeView>()
         val failures = mutableListOf<ViewerFailure>()
+        val closed = mutableListOf<ViewerFailure>()
+        val phases = mutableListOf<Pair<ViewerPhase, ViewerFailure?>>()
         val delays = mutableListOf<Long>()
         val cancelled = mutableSetOf<Int>()
         private val tasks = mutableListOf<() -> Unit>()
+        private val screen = ViewerScreen({ phase, failure -> phases += phase to failure }, { closed += it })
 
         val attempts = EndpointAttempts(
             admissionOf(*endpoints),
@@ -145,7 +148,8 @@ class CompanionWebViewTest {
                 val cancel: () -> Unit = { cancelled += index }
                 cancel
             },
-            { failures += it }
+            { failures += it; screen.onFailure(it) },
+            screen::onShown
         )
 
         fun elapse(timer: Int) = tasks[timer]()
@@ -172,6 +176,101 @@ class CompanionWebViewTest {
         assertEquals(2, viewer.views.size)
         assertEquals(listOf(ViewerFailure.UNREACHABLE), viewer.failures)
         assertEquals(listOf(false), viewer.views[1].discards)
+    }
+
+    @Test fun theIndicatorStaysOnWhileEveryEndpointIsTried() {
+        val viewer = twoEndpoints()
+        assertEquals(listOf<Pair<ViewerPhase, ViewerFailure?>>(ViewerPhase.CONNECTING to null), viewer.phases)
+        viewer.elapse(0)
+        assertEquals(1, viewer.phases.size)
+    }
+
+    @Test fun whenNoEndpointIsReachedTheErrorStaysOnScreenInsteadOfClosingTheViewer() {
+        val viewer = twoEndpoints()
+        viewer.elapse(0)
+        viewer.elapse(1)
+        assertEquals(
+            listOf<Pair<ViewerPhase, ViewerFailure?>>(
+                ViewerPhase.CONNECTING to null,
+                ViewerPhase.FAILED to ViewerFailure.UNREACHABLE
+            ),
+            viewer.phases
+        )
+        assertEquals(emptyList<ViewerFailure>(), viewer.closed)
+    }
+
+    @Test fun theUnreachableErrorSaysWhatToDoAndNoOtherFailureStaysOpen() {
+        assertEquals("This Deck could not be reached.", ViewerFailure.UNREACHABLE.message)
+        assertTrue(ViewerFailure.UNREACHABLE.hint.isNotBlank())
+        assertEquals(listOf(ViewerFailure.UNREACHABLE), ViewerFailure.values().filter { it.staysOpen })
+    }
+
+    @Test fun everyOtherFailureStillClosesTheViewerAndLeavesTheIndicator() {
+        for (failure in ViewerFailure.values().filter { !it.staysOpen }) {
+            val closed = mutableListOf<ViewerFailure>()
+            val screen = ViewerScreen({ _, _ -> }, { closed += it })
+            screen.onFailure(failure)
+            assertEquals(failure.name, listOf(failure), closed)
+            assertEquals(failure.name, ViewerPhase.CONNECTING, screen.phase)
+        }
+    }
+
+    @Test fun aDeckAlreadyShownIsNeverReplacedByTheError() {
+        val closed = mutableListOf<ViewerFailure>()
+        val screen = ViewerScreen({ _, _ -> }, { closed += it })
+        screen.onShown()
+        screen.onFailure(ViewerFailure.UNREACHABLE)
+        assertEquals(listOf(ViewerFailure.UNREACHABLE), closed)
+        assertEquals(ViewerPhase.SHOWING, screen.phase)
+    }
+
+    @Test fun theIndicatorLeavesOnTheFirstDocumentOfAVerifiedEndpointAndNotBefore() {
+        val viewer = twoEndpoints()
+        viewer.pin(0, LAN_PAGE, PIN)
+        assertEquals(1, viewer.phases.size)
+        viewer.views[0].attempt.onDocumentArrived()
+        assertEquals(listOf(ViewerPhase.CONNECTING, ViewerPhase.SHOWING), viewer.phases.map { it.first })
+    }
+
+    @Test fun aDocumentWithNoVerifiedPinNeverLeavesTheIndicator() {
+        val viewer = twoEndpoints()
+        viewer.views[0].attempt.onDocumentArrived()
+        assertEquals(1, viewer.phases.size)
+    }
+
+    @Test fun aClosedViewerShowsNothingMore() {
+        val viewer = twoEndpoints()
+        viewer.pin(0, LAN_PAGE, PIN)
+        viewer.attempts.close()
+        viewer.views[0].attempt.onDocumentArrived()
+        assertEquals(1, viewer.phases.size)
+    }
+
+    // No Android runtime is available to instantiate this Activity in the JVM test.
+    @Test fun theActivityRoutesFailuresAndShownDocumentsThroughTheScreenAndOffersTheWayBack() {
+        val viewer = source("CompanionWebView")
+        fun linesWith(needle: String) = viewer.lines().filter { needle in it }.map { it.trim() }
+        assertEquals(listOf("setContentView(buildContent())"), linesWith("setContentView("))
+        assertEquals(
+            listOf("content.addView(view, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))"),
+            linesWith("content.addView(view")
+        )
+        assertEquals(
+            listOf("progress.visibility = if (phase == ViewerPhase.CONNECTING) View.VISIBLE else View.GONE"),
+            linesWith("progress.visibility")
+        )
+        assertEquals(
+            listOf("errorPanel.visibility = if (phase == ViewerPhase.FAILED) View.VISIBLE else View.GONE"),
+            linesWith("errorPanel.visibility")
+        )
+        assertEquals(
+            listOf("Log.w(\"parastates\", \"companion viewer failed: \${failure.name.lowercase()}\")"),
+            linesWith("companion viewer failed")
+        )
+        assertEquals(listOf("val screen = ViewerScreen(::render, ::failed)"), linesWith("= ViewerScreen("))
+        assertEquals(listOf("screen::onFailure,", "screen::onShown"), linesWith("screen::"))
+        assertEquals(listOf("setOnClickListener { finish() }"), linesWith("setOnClickListener"))
+        assertEquals(listOf("private const val BACK_TO_LIST = \"Back to list\"", "text = BACK_TO_LIST"), linesWith("BACK_TO_LIST"))
     }
 
     @Test fun onlyAMainDocumentThatWasNotReachedMovesOn() {

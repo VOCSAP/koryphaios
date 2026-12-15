@@ -4,12 +4,15 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.ClientCertRequest
@@ -21,6 +24,11 @@ import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -35,6 +43,10 @@ private const val CRED_KEY = "companion-cred"
 
 /** How long an endpoint has to show its pinned certificate. */
 internal const val ATTEMPT_DEADLINE_MS = 3_000L
+
+private const val BACK_TO_LIST = "Back to list"
+private const val MATCH_PARENT = ViewGroup.LayoutParams.MATCH_PARENT
+private const val WRAP_CONTENT = ViewGroup.LayoutParams.WRAP_CONTENT
 
 /** Main-document errors saying the endpoint was not reached. A TLS or unclassified error is not one of them. */
 private val UNREACHED = setOf(
@@ -133,12 +145,44 @@ internal class ViewerGate(
     }
 }
 
-/** Why the viewer closes; [message] is what the operator is shown. */
-internal enum class ViewerFailure(val message: String) {
-    UNREACHABLE("This Deck could not be reached."),
+internal enum class ViewerFailure(val message: String, val hint: String = "", val staysOpen: Boolean = false) {
+    UNREACHABLE(
+        "This Deck could not be reached.",
+        "Check that it is running and on your network, then scan its code again.",
+        staysOpen = true
+    ),
     UNVERIFIED("This connection could not be verified as your Deck."),
     REFUSED("The Deck refused this request."),
     IDENTITY("This phone's key cannot be used. Reset it, then pair each Deck again.")
+}
+
+internal enum class ViewerPhase { CONNECTING, SHOWING, FAILED }
+
+internal class ViewerScreen(
+    private val render: (ViewerPhase, ViewerFailure?) -> Unit,
+    private val close: (ViewerFailure) -> Unit
+) {
+    var phase = ViewerPhase.CONNECTING
+        private set
+
+    init {
+        render(phase, null)
+    }
+
+    fun onShown() {
+        if (phase != ViewerPhase.CONNECTING) return
+        phase = ViewerPhase.SHOWING
+        render(phase, null)
+    }
+
+    fun onFailure(failure: ViewerFailure) {
+        if (!failure.staysOpen || phase != ViewerPhase.CONNECTING) {
+            close(failure)
+            return
+        }
+        phase = ViewerPhase.FAILED
+        render(phase, failure)
+    }
 }
 
 /** One attempt's view, as [EndpointAttempts] drives it. */
@@ -165,7 +209,9 @@ internal class EndpointAttempts(
     private val newView: (Attempt) -> AttemptView,
     /** Runs a task later and returns what cancels it. */
     private val after: (Long, () -> Unit) -> () -> Unit,
-    private val fail: (ViewerFailure) -> Unit
+    private val fail: (ViewerFailure) -> Unit,
+    /** A document arrived from an endpoint whose pin was verified. */
+    private val shown: () -> Unit
 ) {
     private var current: Attempt? = null
 
@@ -214,7 +260,9 @@ internal class EndpointAttempts(
         }
 
         fun onDocumentArrived() {
-            if (live) gate.onDocumentArrived()
+            if (!live) return
+            gate.onDocumentArrived()
+            if (pinVerified) shown()
         }
 
         fun onLoadError(mainDocument: Boolean, errorCode: Int) {
@@ -301,13 +349,64 @@ class CompanionWebView : Activity() {
             return
         }
 
+        setContentView(buildContent())
+        val screen = ViewerScreen(::render, ::failed)
         attempts = EndpointAttempts(
             admission,
             intent.getStringExtra("approvalId").orEmpty(),
             { WebAttempt(it) },
             ::after,
-            ::failed
+            screen::onFailure,
+            screen::onShown
         )
+    }
+
+    private lateinit var content: FrameLayout
+    private lateinit var progress: ProgressBar
+    private lateinit var errorPanel: LinearLayout
+    private lateinit var errorMessage: TextView
+    private lateinit var errorHint: TextView
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun buildContent(): FrameLayout {
+        content = FrameLayout(this)
+        progress = ProgressBar(this).apply { isIndeterminate = true }
+        content.addView(progress, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+        errorMessage = TextView(this).apply {
+            textSize = 20f
+            setTextColor(Color.BLACK)
+        }
+        errorHint = TextView(this).apply {
+            textSize = 16f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, dp(12), 0, dp(24))
+        }
+        errorPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+            addView(errorMessage)
+            addView(errorHint)
+            addView(Button(this@CompanionWebView).apply {
+                text = BACK_TO_LIST
+                setOnClickListener { finish() }
+            })
+            visibility = View.GONE
+        }
+        content.addView(errorPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        return content
+    }
+
+    private fun render(phase: ViewerPhase, failure: ViewerFailure?) {
+        progress.visibility = if (phase == ViewerPhase.CONNECTING) View.VISIBLE else View.GONE
+        errorPanel.visibility = if (phase == ViewerPhase.FAILED) View.VISIBLE else View.GONE
+        if (failure != null) {
+            Log.w("parastates", "companion viewer failed: ${failure.name.lowercase()}")
+            errorMessage.text = failure.message
+            errorHint.text = failure.hint
+        }
     }
 
     override fun onDestroy() {
@@ -343,7 +442,7 @@ class CompanionWebView : Activity() {
             view.settings.domStorageEnabled = false
             view.settings.cacheMode = WebSettings.LOAD_NO_CACHE
             view.webViewClient = client()
-            setContentView(view)
+            content.addView(view, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
 
         override fun load(url: String) {
