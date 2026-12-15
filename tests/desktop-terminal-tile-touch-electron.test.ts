@@ -136,7 +136,8 @@ app.whenReady().then(async () => {
       if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails))
       return r.result.value
     }
-    const touch = (type, x, y) => send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y }] })
+    const touchPoints = (type, points) => send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' || type === 'touchCancel' ? [] : points })
+    const touch = (type, x, y) => touchPoints(type, [{ x, y }])
     const fling = async (x, y0, y1) => {
       await touch('touchStart', x, y0)
       for (let i = 1; i <= 8; i++) { await sleep(12); await touch('touchMove', x, y0 + ((y1 - y0) * i) / 8) }
@@ -243,6 +244,17 @@ app.whenReady().then(async () => {
     await sleep(150)
     out.drag = { focus: await ev(active) }
 
+    step('pinch')
+    const pinchBefore = (await ev('window.__state()')).selectedId
+    await touchPoints('touchStart', [{ x: 130, y }, { x: 260, y }])
+    for (let i = 1; i <= 4; i++) {
+      await sleep(12)
+      await touchPoints('touchMove', [{ x: 130 - (110 * i) / 4, y }, { x: 260 + (110 * i) / 4, y }])
+    }
+    await touchPoints('touchEnd', [])
+    await sleep(150)
+    out.pinch = { before: pinchBefore, after: (await ev('window.__state()')).selectedId }
+
     step('swipe')
     await ev("document.querySelector('.keybar-input').value = 'draft for s1'; 0")
     const selectedBefore = (await ev('window.__state()')).selectedId
@@ -259,18 +271,22 @@ app.whenReady().then(async () => {
     out.termFocus = { reached: await evUntil(composeFocused) }
 
     const inputmode = "window.__host.querySelector('textarea').getAttribute('inputmode')"
+    const viewportTouchAction = "getComputedStyle(document.querySelector('.tile-body .xterm-viewport')).touchAction"
     step('listeners mobile')
     out.listeners = { mobile: await hostListeners() }
     out.inputmode = { mobile: await ev(inputmode) }
+    out.touchAction = { mobile: await ev(viewportTouchAction) }
     step('toggle desktop')
     await ev('window.__setMobile(false)')
     out.listeners.desktop = await listenersUntil((seen) => !seen.includes('touchmove:capture'))
     out.inputmode.desktop = await ev(inputmode)
+    out.touchAction.desktop = await ev(viewportTouchAction)
     out.desktopScreenPointerEvents = await ev("getComputedStyle(document.querySelector('.tile-body .xterm-screen')).pointerEvents")
     step('toggle mobile')
     await ev('window.__setMobile(true)')
     out.listeners.mobileAgain = await listenersUntil((seen) => seen.includes('touchmove:capture'))
     out.inputmode.mobileAgain = await ev(inputmode)
+    out.touchAction.mobileAgain = await ev(viewportTouchAction)
     step('unmount')
     // The font change commits synchronously and schedules a refit for the next
     // frame; the tile is gone by then. Two frames later that refit has run.
@@ -298,12 +314,14 @@ interface ProbeResult {
   tap: { before: string; reached: boolean; xtermFocus: number };
   drag: { focus: string };
   shakyTap: { reached: boolean };
+  pinch: { before: string; after: string };
   swipe: { before: string; after: string; draft: string };
   termFocus: { reached: boolean };
   home: { tapReached: boolean; termFocusReached: boolean };
   buttonTap: { onButton: boolean; maximizedId: string | null };
   listeners: { mobile: string[]; desktop: string[]; mobileAgain: string[]; unmounted: string[] };
   inputmode: { mobile: string | null; desktop: string | null; mobileAgain: string | null };
+  touchAction: { mobile: string; desktop: string; mobileAgain: string };
   desktopScreenPointerEvents: string;
   reports: string[];
 }
@@ -426,6 +444,10 @@ describe.skipIf(!ELECTRON_READY)("TerminalTile touch scrolling on the mobile she
     expect(probe().shakyTap.reached, "the compose field never got the focus within 2 s").toBe(true);
   });
 
+  test("a two-finger pinch over the terminal does not move the agents pager", () => {
+    expect(probe().pinch).toEqual({ before: "s1", after: "s1" });
+  });
+
   test("a horizontal swipe over the terminal still moves the agents pager", () => {
     const { swipe } = probe();
     expect({ before: swipe.before, after: swipe.after }).toEqual({ before: "s1", after: "s2" });
@@ -447,6 +469,16 @@ describe.skipIf(!ELECTRON_READY)("TerminalTile touch scrolling on the mobile she
     const { buttonTap } = probe();
     expect(buttonTap.onButton, "the tap point is not on the maximize button").toBe(true);
     expect(buttonTap.maximizedId, "the maximize button never received its click").toBe("s1");
+  });
+
+  test("the mobile terminal viewport allows vertical pan and pinch zoom", () => {
+    const { mobile, desktop, mobileAgain } = probe().touchAction;
+    for (const touchAction of [mobile, mobileAgain]) {
+      const tokens = touchAction.split(/\s+/);
+      expect(tokens).toContain("pan-y");
+      expect(tokens).toContain("pinch-zoom");
+    }
+    expect(desktop).toBe("auto");
   });
 
   test("xterm's textarea keeps the virtual keyboard closed on the mobile shell only", () => {

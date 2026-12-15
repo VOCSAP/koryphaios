@@ -2,7 +2,7 @@
 import type { Terminal } from '@xterm/xterm'
 import type { FitAddon } from '@xterm/addon-fit'
 
-// A companion viewer shows the grid the Deck window set; under this size the text is unreadable and the host scrolls instead.
+// A companion viewer shows the grid the Deck window set; at this floor, an oversized grid stays clipped unless the host provides zoom or scrolling.
 const REMOTE_MIN_FONT_SIZE = 6
 
 /** The largest size from `wanted` down to the floor at which the host holds every column and row of the replayed grid. */

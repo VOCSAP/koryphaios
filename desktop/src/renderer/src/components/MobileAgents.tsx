@@ -64,8 +64,18 @@ export function MobileAgents(): React.JSX.Element {
       <div
         className="mpager-tile"
         onTouchStart={(e) => {
+          if (e.touches.length !== 1) {
+            touch.current = null
+            return
+          }
           const t0 = e.touches[0]
           if (t0) touch.current = { x: t0.clientX, y: t0.clientY }
+        }}
+        onTouchMove={(e) => {
+          if (e.touches.length >= 2) touch.current = null
+        }}
+        onTouchCancel={() => {
+          touch.current = null
         }}
         onTouchEnd={(e) => {
           const start = touch.current

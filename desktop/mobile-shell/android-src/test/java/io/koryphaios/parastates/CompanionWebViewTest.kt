@@ -532,6 +532,18 @@ class CompanionWebViewTest {
         assertTrue("a failure must close the viewer", "finish()" in failed)
     }
 
+    // The settings live on a WebView: they are read as text, in the construction of each attempt's view.
+    @Test fun theViewerWebViewAcceptsPinchZoomWithoutOnScreenControls() {
+        val viewer = source("CompanionWebView")
+        fun linesWith(needle: String) = viewer.lines().filter { needle in it }.map { it.trim() }
+        assertEquals(listOf("view.settings.builtInZoomControls = true"), linesWith("builtInZoomControls"))
+        assertEquals(listOf("view.settings.displayZoomControls = false"), linesWith("displayZoomControls"))
+        val built = viewer.substringAfter("private inner class WebAttempt").substringBefore("override fun load(url: String)")
+        for (setting in listOf("builtInZoomControls = true", "displayZoomControls = false")) {
+            assertTrue("$setting belongs to the construction of the attempt's view", setting in built)
+        }
+    }
+
     // The settings live on a WebView: which path turns them on is read as text.
     @Test fun thePageIsInertUntilThePinWasSeen() {
         val viewer = source("CompanionWebView")

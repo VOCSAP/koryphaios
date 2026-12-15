@@ -465,6 +465,8 @@ class CompanionWebView : Activity() {
             view.settings.javaScriptEnabled = false
             view.settings.domStorageEnabled = false
             view.settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            view.settings.builtInZoomControls = true
+            view.settings.displayZoomControls = false
             view.webViewClient = client()
             content.addView(view, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }

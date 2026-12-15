@@ -191,14 +191,13 @@ export function App(): React.JSX.Element {
     document.documentElement.classList.toggle('is-mobile', mobile)
   }, [mobile])
 
-  // Mobile keyboard/rotation (EXPLORATION §4): track the REAL visible height
-  // so the pager + keybar shrink with the virtual keyboard; TerminalTile's
-  // ResizeObserver then refits xterm for free.
+  // Track physical viewport height: the zoom scale keeps pinch from shrinking
+  // the app, while keyboard and rotation still resize the pager and keybar.
   useEffect(() => {
     if (!mobile || !window.visualViewport) return
     const vv = window.visualViewport
     const apply = (): void => {
-      document.documentElement.style.setProperty('--vvh', `${Math.round(vv.height)}px`)
+      document.documentElement.style.setProperty('--vvh', `${Math.round(vv.height * vv.scale)}px`)
     }
     apply()
     vv.addEventListener('resize', apply)

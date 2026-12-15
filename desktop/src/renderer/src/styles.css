@@ -9677,7 +9677,7 @@ body:has(.rm-modal) .rm-conflict-modal {
 }
 .app-mobile .tile-body .xterm-viewport {
   overscroll-behavior-y: contain;
-  touch-action: pan-y;
+  touch-action: pan-y pinch-zoom;
 }
 
 /* ----- Terminal key bar ----- */

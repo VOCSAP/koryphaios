@@ -62,3 +62,36 @@ test.each([["desktop"], ["mobile"]] as const)("App, %s shell: Details on the ban
     after: true,
   });
 });
+
+test("App keeps the mobile layout height stable while the visual viewport zooms", () => {
+  const out = runProbe([
+    "import { GlobalRegistrator } from '@happy-dom/global-registrator';",
+    "GlobalRegistrator.register();",
+    "let onResize: (() => void) | null = null;",
+    "const vv = { height: 800, scale: 1, addEventListener: (_type: string, cb: () => void) => { onResize = cb; }, removeEventListener: () => {} };",
+    "Object.defineProperty(window, 'visualViewport', { configurable: true, value: vv });",
+    "const api = new Proxy({}, { get: (_t, key) => {",
+    "  if (typeof key !== 'string') return undefined;",
+    "  if (key.startsWith('on')) return () => () => {};",
+    "  if (key === 'reportError') return () => {};",
+    "  return () => Promise.resolve(undefined);",
+    "} });",
+    "(window as unknown as { api: unknown }).api = api;",
+    `const { act, React, createRoot } = await import(${JSON.stringify(harnessPath)});`,
+    `const { useDeck } = await import(${JSON.stringify(storePath)});`,
+    `const { App } = await import(${JSON.stringify(appPath)});`,
+    "const el = document.createElement('div');",
+    "document.body.appendChild(el);",
+    "const root = createRoot(el);",
+    "useDeck.setState({ config: {} as never });",
+    "await act(async () => root.render(React.createElement(App)));",
+    "await act(async () => useDeck.setState({ config: {} as never, mobile: true }));",
+    "const atScale1 = document.documentElement.style.getPropertyValue('--vvh');",
+    "vv.height = 400; vv.scale = 2;",
+    "await act(async () => onResize?.());",
+    "const atScale2 = document.documentElement.style.getPropertyValue('--vvh');",
+    "console.log(JSON.stringify({ atScale1, atScale2 }));",
+    "process.exit(0);",
+  ]);
+  expect(out).toEqual({ atScale1: "800px", atScale2: "800px" });
+});
