@@ -64,6 +64,8 @@ Une question sans réponse ne bloque que sa propre ligne. Tu ne restes jamais en
 
 Si `ask_operator` est absent de ta session ou répond en erreur (approbations distantes non armées), pose la question à l'écran et marque la carte `triage: needs-info` par `roadmap_update`.
 
+Un geste que seul l'opérateur peut faire (commande sous son compte, essai sur un appareil) se laisse pour son retour, et la ligne qui en dépend attend comme pour une question. Un geste unique : un bloc de code tagué `operator`. Deux gestes ou plus, ou une campagne sur appareil : une note, `note_create`, une étape par geste avec son résultat attendu, et `card` renseigné quand la carte existe. Une décision cachée dans un geste reste une question `ask_operator`. Ses coches et commentaires ne te réveillent pas : relis la note (`note_read`) quand il dit avoir avancé, et avant `note_close`.
+
 Jamais sans l'opérateur : force push, reset ou checkout qui écrase un arbre modifié, déploiement ou redémarrage du broker, migration de base, archivage d'une carte `must`, `--no-verify`.
 
 ## 4. Discipline de livraison (chaque carte)

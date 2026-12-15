@@ -55,7 +55,7 @@ Markdown, these sections in this order:
 4. **Decisions**: each decision with its reason, and what was rejected and why, so nobody reopens it.
 5. **Cards**: id8, title, status after step 2, one line of context each.
 6. **Open tasks**: each handed-over task, the role that holds it, what it waits on.
-7. **Open questions**: questions still waiting on the operator.
+7. **Open questions**: questions still waiting on the operator, and each open note (id and title, listed by `note_read`) whose steps he has not finished.
 8. **Roster**: the ROLES this session used and what each was doing. Roles only, never a peer_id: peer_ids are minted per session and point at nobody next time.
 
 No token, password or key in the text.
