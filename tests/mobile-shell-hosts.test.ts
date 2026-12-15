@@ -358,6 +358,32 @@ describe("pairing from the shell", () => {
     );
   });
 
+  test("the scanner is asked for QR codes only", async () => {
+    const asked: unknown[] = [];
+    const scanner = {
+      scanBarcode: async (o: unknown) => {
+        asked.push(o);
+        return { ScanResult: code("desk") };
+      },
+    };
+    await onDevice(
+      {},
+      "",
+      async ({ press }) => {
+        await press("Scan a Deck QR");
+        // 0 is OSBARCScannerHint.QR_CODE; 17 is UNKNOWN, which also returns UPC_E and CODABAR
+        // for the modules of a QR.
+        expect(asked, "the hint handed to the plugin is the QR_CODE ordinal").toEqual([{ hint: 0 }]);
+      },
+      {
+        native: () => ({
+          shell: { pairDeck: async () => admitted() },
+          plugins: { CapacitorBarcodeScanner: scanner },
+        }),
+      }
+    );
+  });
+
   test("a code with two endpoints pairs once, whole and in order, and opens by deckId and armEpoch alone", async () => {
     const endpoints = [
       { origin: ORIGIN, serverCertFingerprint: FP },

@@ -200,18 +200,16 @@ export async function eraseV1Pairing(): Promise<V1Erasure> {
 }
 
 /**
- * Inlined value of CapacitorBarcodeScannerTypeHintALLOption.ALL rather than
- * importing the plugin's enum, which would pull html5-qrcode (its web
- * implementation) into an otherwise 15 KB dependency-free bundle.
- * ALL rather than QR_CODE (0), even though a pairing QR is all this app ever
- * scans: the hint crosses to Kotlin as an ordinal into a prebuilt-AAR enum, and
- * an out-of-range ALL degrades to "scan everything" while a wrong 0 silently
- * selects some other format and the QR then never scans, on device only.
- * 0 is also falsy, so any `hint || default` on the way through would erase it —
- * nothing in the current chain does that, but ALL costs nothing and does not
- * depend on it staying that way.
+ * Inlined rather than imported from the plugin, whose enum would pull
+ * html5-qrcode (its web implementation) into an otherwise 15 KB bundle.
+ * The hint crosses to Kotlin as an ordinal into OSBARCScannerHint, an enum of a
+ * prebuilt AAR: 0 is QR_CODE, 17 is UNKNOWN, which also decodes the 1D formats
+ * (UPC_E, CODABAR) that a QR's modules get misread as. A wrong ordinal selects
+ * another format and the QR never scans, on device only: re-verify the ordinal
+ * when the plugin version changes. 0 is falsy: never route it through
+ * `hint || default`.
  */
-const BARCODE_HINT_ALL = 17;
+const BARCODE_HINT_QR_CODE = 0;
 
 /**
  * Scan a QR. Falls back to a prompt so both pairing flows can be walked
@@ -221,7 +219,7 @@ export async function scanQr(message: string): Promise<string | null> {
   const scanner = plugins().CapacitorBarcodeScanner;
   if (scanner) {
     try {
-      const res = await scanner.scanBarcode({ hint: BARCODE_HINT_ALL });
+      const res = await scanner.scanBarcode({ hint: BARCODE_HINT_QR_CODE });
       return res?.ScanResult ?? null;
     } catch {
       // A cancelled scan is not an error worth surfacing.
