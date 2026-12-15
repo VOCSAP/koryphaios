@@ -198,6 +198,16 @@ const IconCaduceus = (
   </Svg>
 )
 
+/** Wax tablet with a stylus laid across it (hypomnema): the operator notes. */
+const IconStylus = (
+  <Svg>
+    <rect x="3.5" y="4.5" width="13" height="12" rx="1.5" />
+    <path d="M6.5 8.5h7M6.5 11.5h4.5" />
+    <path d="M20 9 12.5 19.5" />
+    <path d="M18.9 8.2 21.1 9.8" />
+  </Svg>
+)
+
 /** Amphora with its fill line: how much is left in the jar (usage limits). */
 const IconAmphora = (
   <Svg>
@@ -1128,7 +1138,7 @@ export const GLYPH_PROVIDERS: Record<FrontierProviderId | 'local' | 'other', Rea
 }
 
 /** Every place a rail glyph can appear: the rail views + the rail extras. */
-export type GlyphName = DeckView | 'companion' | 'inbox' | 'usage' | 'more'
+export type GlyphName = DeckView | 'companion' | 'inbox' | 'notes' | 'usage' | 'more'
 
 export const GLYPHS: Record<GlyphName, React.JSX.Element> = {
   home: IconTemple,
@@ -1143,6 +1153,7 @@ export const GLYPHS: Record<GlyphName, React.JSX.Element> = {
   journal: IconVolumen,
   companion: IconWingedTablet,
   inbox: IconCaduceus,
+  notes: IconStylus,
   usage: IconAmphora,
   more: IconMore
 }

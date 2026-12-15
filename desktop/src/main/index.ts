@@ -4,6 +4,7 @@ import { basename, join } from 'node:path'
 import {
   app,
   BrowserWindow,
+  clipboard,
   desktopCapturer,
   dialog,
   ipcMain,
@@ -112,7 +113,8 @@ import {
 import { createApprovalListsTick, createInboxArchive } from './inbox-archive'
 import { discardUnscopedInboxFiles, inboxHistoryFile, loadAckState, loadInboxHistory, pendingInboxCounter } from './inbox-store'
 import { createInboxActions } from './inbox-actions'
-import { notesActionsForDeck } from './notes-actions'
+import { createNotesNativeAdapter, createNotesWindowController, notesPresentation, notesWindowAssets } from './notes-window'
+import { allowedProjects, createDeckNotes } from './notes-window-service'
 import { spawn as spawnProcess } from 'node:child_process'
 import {
   adoptedBrokerNotice,
@@ -598,6 +600,7 @@ const setConfig = (patch: Partial<AppConfig>): AppConfig => {
   const localeWas = config.locale
   config = { ...config, ...patch }
   if (config.locale !== localeWas) rebuildAppMenu?.()
+  if (config.locale !== localeWas) notesWindow.notifyChanged(null)
   if (config.shell !== shellWas) void prewarmClaudeVersion(config.shell)
   saveConfig(config)
   nativeTheme.themeSource = config.theme
@@ -2932,13 +2935,33 @@ const cleanupTeamLeadMcpFile = (callerId: string): void => {
   }
 }
 
+const notesDeck = createDeckNotes(app.getPath('userData'), {
+  projects: () => allowedProjects({ projectDir: getConfig().projectDir, tiles: service.list() }, computeDeckProjectKey),
+  onChange: (change) => notesWindow.notifyChanged(change.id)
+})
+const notesWindow = createNotesWindowController({
+  ipc: ipcMain,
+  native: createNotesNativeAdapter({
+    ...notesWindowAssets(__dirname),
+    createWindow: (options) => new BrowserWindow(options),
+    sessionFromPartition: (partition) => session.fromPartition(partition)
+  }),
+  service: notesDeck.service,
+  presentation: () => {
+    const locale = resolveLocale(config.locale, app.getLocale())
+    const shippedDir = app.isPackaged ? join(process.resourcesPath, 'locales') : join(app.getAppPath(), 'locales')
+    return notesPresentation(loadDict(locale, [shippedDir, join(app.getPath('userData'), 'locales')]), locale)
+  },
+  clipboard
+})
+
 const controlDeps: DeckControlDeps = {
   inboxMandates: mandateBridge(approvals),
   inbox: createInboxActions({
     mandate: (callerId, tile, signal) => approvals.ensureMandate(callerId, tile, signal),
     localCourrier: () => ({ history: loadInboxHistory(sessionDir()), acks: loadAckState(sessionDir()) })
   }),
-  notes: notesActionsForDeck(app.getPath('userData')),
+  notes: notesDeck.actions,
   listAgents: () => listAgents(getConfig().projectDir),
   listModels: () => resolveLaunchConfig(getConfig().projectDir).models,
   listPresets: () => resolveLaunchConfig(getConfig().projectDir).presets,
@@ -3413,6 +3436,7 @@ function createWindow(): void {
   })
 
   mainWindow.on('closed', () => {
+    notesWindow.close()
     mainWindow = null
   })
 
@@ -3542,6 +3566,9 @@ app.whenReady().then(async () => {
   regHandle('companion:devices', () => companionServer!.listDevices())
   regHandle('companion:revoke', (_e, id: string) => companionServer!.revokeDevice(id))
   regHandle('companion:revoke-all', () => companionServer!.revokeAllDevices())
+  regHandle('notes:open', () => {
+    notesWindow.open()
+  })
   const companionIpc = createCompanionIpc({
     auth: companionServer.auth,
     isLocal: isLocalIpcEvent,

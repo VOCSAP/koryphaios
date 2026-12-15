@@ -7,7 +7,6 @@
 // Node builtins plus this layer's own helpers, no electron: it stays unit-testable under bun.
 
 import { logWarn, reportError } from './log'
-import { appStateDirOf } from './migrate-data-dir'
 import {
   closeNote,
   createNote,
@@ -18,7 +17,6 @@ import {
   type NoteResult,
   type NotesEnv
 } from './notes-store'
-import { computeDeckProjectKey } from './roadmap-service'
 
 export const NOTES_BODY_MAX = 512 * 1024
 const NOTE_ID_MAX = 64
@@ -53,12 +51,12 @@ export function parseNotesRequest(body: unknown): NotesRequest | { invalid: stri
   const keysRefusal = { invalid: 'the request carries unexpected or missing fields' }
   switch (body.op) {
     case 'create': {
-      if (!hasKeys(body, ['op', 'title', 'steps'], ['addressee'])) return keysRefusal
+      if (!hasKeys(body, ['op', 'title', 'steps'], ['addressee', 'card'])) return keysRefusal
       const { op: _op, ...input } = body
       return { op: 'create', input }
     }
     case 'update': {
-      if (!hasKeys(body, ['op', 'id', 'rev'], ['title', 'steps', 'addressee'])) return keysRefusal
+      if (!hasKeys(body, ['op', 'id', 'rev'], ['title', 'steps', 'addressee', 'card'])) return keysRefusal
       if (!validId(body.id) || typeof body.rev !== 'number') return { invalid: 'id or rev is malformed' }
       const { op: _op, id: _id, rev: _rev, ...patch } = body
       return { op: 'update', id: body.id, rev: body.rev, patch }
@@ -120,9 +118,4 @@ export function createNotesActions(deps: NotesActionDeps): { run(cwd: string, bo
     }
   }
   return { run }
-}
-
-/** The Deck's notes: kept in the app state of userData, shared by every window, bucketed by the project of the tile's cwd. */
-export function notesActionsForDeck(userDataDir: string): { run(cwd: string, body: unknown): NotesOutcome } {
-  return createNotesActions({ env: { root: appStateDirOf(userDataDir) }, projectKeyOf: computeDeckProjectKey })
 }

@@ -3415,6 +3415,8 @@ export interface DeckApi {
   companionInterfaces(): Promise<CompanionInterface[]>
   companionStop(): Promise<CompanionInfo>
   companionStatus(): Promise<CompanionInfo>
+  /** Opens the operator notes window, or brings the open one to the front; desktop window only. */
+  openNotes(): Promise<void>
   /** Remote-approval channels (PLAN N3/N4) and their live state. */
   approvalChannels(): Promise<ApprovalChannelStatus[]>
   /** The pending list last pushed by `onPendingApprovals`, for a window opened after that push. */

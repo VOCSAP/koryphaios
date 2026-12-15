@@ -18,6 +18,7 @@ The vertical rail switches the main view:
 | 📜 Journal | The window's activity journal |
 | Usage | The amphora's liquid level shows the mean remaining session quota of the providers this run uses (green / amber / red tone). Clicking opens a foreground modal with the subscription quota gauges of the detected CLIs (Claude Code / Codex / Antigravity): session + weekly windows, % used, reset time, Claude extra-usage credits. Providers whose CLI is absent are hidden; a provider that is installed but signed out shows a "not connected" note. Data is cached 3 min (↻ bypasses); Codex falls back to its last local session snapshot when the app-server is unreachable |
 | ✉ Inbox | The operator inbox panel (unread bubble on the rail) |
+| Notes | The operator notes window: a separate, non-modal window you can move beside the Deck, one list of notes on the left and the chosen note on the right (numbered steps with a "done" box and a Copy button on each command, free comments, the roadmap card it is about). The button only opens the window or brings it back; it is not offered to a paired phone. Notes are written by a team-lead or the supervisor, see [DESKTOP.md](../../DESKTOP.md) |
 
 ## Sidebar (left, Agents view)
 

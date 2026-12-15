@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { writeFileAtomic } from './atomic-write'
 import { type LockOpener, withFileLock } from './file-lock'
-import { reportError } from './log'
+import { logWarn, reportError } from './log'
 
 export const NOTE_LIMITS = {
   projectKey: 512,
@@ -48,6 +48,8 @@ export interface Note {
   rev: number
   /** A hint at who awaits the outcome, never an authority: peer ids and tile ids change every session. */
   addressee: string | null
+  /** The roadmap card this note is about, as the first 8 hex of its id: a link only, nothing is written to the card. */
+  cardId: string | null
   createdAt: number
   updatedAt: number
   closedAt: number | null
@@ -60,12 +62,22 @@ export interface NoteSummary {
   rev: number
   steps: number
   stepsDone: number
+  cardId: string | null
+  addressee: string | null
   updatedAt: number
+}
+
+export interface NoteChange {
+  projectKey: string
+  id: string
+  rev: number
 }
 
 export interface NotesEnv {
   /** The Deck's userData directory, resolved by the caller. */
   root: string
+  /** Called after every successful write, outside the lock; a throwing listener never fails the write. */
+  onChange?: (change: NoteChange) => void
   open?: LockOpener
   now?: () => number
   newId?: () => string
@@ -123,6 +135,17 @@ function parseAddressee(value: unknown): string | null | undefined {
   return cleanText(value, NOTE_LIMITS.addressee) ?? undefined
 }
 
+const CARD_SHORT_PATTERN = /^[0-9a-f]{8}$/
+const CARD_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+/** null clears; a card id is its 8 lowercase hex, a full lowercase uuid is cut to them; anything else is undefined. */
+function parseCardId(value: unknown): string | null | undefined {
+  if (value === null) return null
+  if (typeof value !== 'string') return undefined
+  if (CARD_SHORT_PATTERN.test(value)) return value
+  return CARD_UUID_PATTERN.test(value) ? value.slice(0, 8) : undefined
+}
+
 type StepInput = { gesture: string; expected: string; command: string | null }
 
 function parseSteps(value: unknown): StepInput[] | string {
@@ -145,9 +168,11 @@ function parseSteps(value: unknown): StepInput[] | string {
   return steps
 }
 
-function parseCreate(input: unknown): { title: string; steps: StepInput[]; addressee: string | null } | NoteRefusal {
-  if (!isRecord(input) || !hasKeys(input, ['title', 'steps'], ['addressee'])) {
-    return invalid('a note carries title, steps and optionally addressee')
+function parseCreate(
+  input: unknown
+): { title: string; steps: StepInput[]; addressee: string | null; cardId: string | null } | NoteRefusal {
+  if (!isRecord(input) || !hasKeys(input, ['title', 'steps'], ['addressee', 'card'])) {
+    return invalid('a note carries title, steps and optionally addressee and card')
   }
   const title = cleanText(input.title, NOTE_LIMITS.title)
   if (title === null) return invalid('title is empty, too long or holds a control character')
@@ -155,14 +180,16 @@ function parseCreate(input: unknown): { title: string; steps: StepInput[]; addre
   if (typeof steps === 'string') return invalid(steps)
   const addressee = input.addressee === undefined ? null : parseAddressee(input.addressee)
   if (addressee === undefined) return invalid('addressee is empty, too long or holds a control character')
-  return { title, steps, addressee }
+  const cardId = input.card === undefined ? null : parseCardId(input.card)
+  if (cardId === undefined) return invalid('card is not a roadmap card id')
+  return { title, steps, addressee, cardId }
 }
 
-type Patch = { title?: string; steps?: StepInput[]; addressee?: string | null }
+type Patch = { title?: string; steps?: StepInput[]; addressee?: string | null; cardId?: string | null }
 
 function parsePatch(input: unknown): Patch | NoteRefusal {
-  if (!isRecord(input) || !hasKeys(input, [], ['title', 'steps', 'addressee']) || Object.keys(input).length === 0) {
-    return invalid('a patch carries at least one of title, steps and addressee')
+  if (!isRecord(input) || !hasKeys(input, [], ['title', 'steps', 'addressee', 'card']) || Object.keys(input).length === 0) {
+    return invalid('a patch carries at least one of title, steps, addressee and card')
   }
   const patch: Patch = {}
   if ('title' in input) {
@@ -180,17 +207,28 @@ function parsePatch(input: unknown): Patch | NoteRefusal {
     if (addressee === undefined) return invalid('addressee is empty, too long or holds a control character')
     patch.addressee = addressee
   }
+  if ('card' in input) {
+    const cardId = parseCardId(input.card)
+    if (cardId === undefined) return invalid('card is not a roadmap card id')
+    patch.cardId = cardId
+  }
   return patch
 }
 
 function parseStoredNote(raw: unknown): Note | null {
   if (
     !isRecord(raw) ||
-    !hasKeys(raw, ['id', 'projectKey', 'title', 'steps', 'comments', 'status', 'rev', 'addressee', 'createdAt', 'updatedAt', 'closedAt'])
+    !hasKeys(
+      raw,
+      ['id', 'projectKey', 'title', 'steps', 'comments', 'status', 'rev', 'addressee', 'createdAt', 'updatedAt', 'closedAt'],
+      ['cardId']
+    )
   ) {
     return null
   }
   const { id, projectKey, title, status, rev, addressee, createdAt, updatedAt, closedAt } = raw
+  const cardId = raw.cardId === undefined ? null : raw.cardId
+  if (cardId !== null && (typeof cardId !== 'string' || !CARD_SHORT_PATTERN.test(cardId))) return null
   if (typeof id !== 'string' || !NOTE_ID_PATTERN.test(id)) return null
   if (cleanText(projectKey, NOTE_LIMITS.projectKey) === null || cleanText(title, NOTE_LIMITS.title) === null) return null
   if (status !== 'open' && status !== 'closed') return null
@@ -224,6 +262,7 @@ function parseStoredNote(raw: unknown): Note | null {
     status,
     rev,
     addressee: addressee as string | null,
+    cardId,
     createdAt,
     updatedAt,
     closedAt: closedAt as number | null
@@ -281,6 +320,18 @@ function write(file: string, note: Note): void {
   writeFileAtomic(file, `${JSON.stringify(note, null, 2)}\n`, { mode: 0o600, pathsInLogOnly: true })
 }
 
+function notifyChange(env: NotesEnv, result: NoteResult<Note>): NoteResult<Note> {
+  if (!result.ok || env.onChange === undefined) return result
+  try {
+    env.onChange({ projectKey: result.value.projectKey, id: result.value.id, rev: result.value.rev })
+  } catch (e) {
+    // The detail can carry the note text, which the phone-readable journal must not.
+    logWarn('notes-store', 'a change listener failed', e)
+    reportError('notes-store', 'a change listener failed, detail in the Deck log file')
+  }
+  return result
+}
+
 export function createNote(env: NotesEnv, projectKey: string, input: unknown): NoteResult<Note> {
   const refused = checkProjectKey(projectKey)
   if (refused) return refused
@@ -291,7 +342,7 @@ export function createNote(env: NotesEnv, projectKey: string, input: unknown): N
   if (badId) return badId
   const file = noteFile(env, projectKey, id)
   mkdirSync(dirname(file), { recursive: true })
-  return withFileLock(
+  const created = withFileLock<NoteResult<Note>>(
     file,
     SCOPE,
     () => {
@@ -306,6 +357,7 @@ export function createNote(env: NotesEnv, projectKey: string, input: unknown): N
         status: 'open',
         rev: 1,
         addressee: parsed.addressee,
+        cardId: parsed.cardId,
         createdAt: at,
         updatedAt: at,
         closedAt: null
@@ -315,6 +367,7 @@ export function createNote(env: NotesEnv, projectKey: string, input: unknown): N
     },
     { open: env.open, pathsInLogOnly: true }
   )
+  return notifyChange(env, created)
 }
 
 export function readNote(env: NotesEnv, projectKey: string, id: string): NoteResult<Note> {
@@ -353,6 +406,8 @@ export function listNotes(env: NotesEnv, projectKey: string, filter: unknown = {
       rev: note.rev,
       steps: note.steps.length,
       stepsDone: note.steps.filter((s) => s.done).length,
+      cardId: note.cardId,
+      addressee: note.addressee,
       updatedAt: note.updatedAt
     })
   }
@@ -372,7 +427,7 @@ function mutate(
   if (refused) return refused
   const file = noteFile(env, projectKey, id)
   if (!existsSync(dirname(file))) return { ok: false, reason: 'not-found' }
-  return withFileLock(
+  const changed = withFileLock<NoteResult<Note>>(
     file,
     SCOPE,
     () => {
@@ -390,6 +445,7 @@ function mutate(
     },
     { open: env.open, pathsInLogOnly: true }
   )
+  return notifyChange(env, changed)
 }
 
 /** A step keeps the operator's tick only while its gesture is unchanged: a rewritten gesture has not been done. */
@@ -407,7 +463,8 @@ export function updateNote(env: NotesEnv, projectKey: string, id: string, expect
     ...note,
     title: parsed.title ?? note.title,
     steps: parsed.steps ? carryDone(note.steps, parsed.steps) : note.steps,
-    addressee: parsed.addressee === undefined ? note.addressee : parsed.addressee
+    addressee: parsed.addressee === undefined ? note.addressee : parsed.addressee,
+    cardId: parsed.cardId === undefined ? note.cardId : parsed.cardId
   }))
 }
 

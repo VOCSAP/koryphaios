@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { createNotesMcp, noteBody, notesSurface, NOTES_MCP_TOOLS, renderOutcome } from '../desktop/mcp/notes-mcp.ts'
 import { onDeckError } from '../desktop/src/main/log.ts'
-import { createNotesActions, notesActionsForDeck, parseNotesRequest, type NotesOutcome } from '../desktop/src/main/notes-actions.ts'
+import { createNotesActions, parseNotesRequest, type NotesOutcome } from '../desktop/src/main/notes-actions.ts'
+import { createDeckNotes } from '../desktop/src/main/notes-window-service.ts'
+import type { NotesEnv } from '../desktop/src/main/notes-store.ts'
 import { NOTES_TOOLS, encodeMountCeiling } from '../shared/mount-ceiling.ts'
 
 const STEP = { gesture: 'Run the installer', expected: 'It prints "done"' }
@@ -29,13 +31,13 @@ afterEach(() => {
 })
 afterAll(() => onDeckError(() => {}))
 
-function makeActions(rootOverride?: string) {
+function makeActions(rootOverride?: string, onChange?: NotesEnv['onChange']) {
   const root = rootOverride ?? mkdtempSync(join(tmpdir(), 'kory-notes-actions-'))
   if (rootOverride === undefined) dirs.push(root)
   const resolved: string[] = []
   let seq = 0
   const actions = createNotesActions({
-    env: { root, now: () => 1_000 + seq, newId: () => `00000000-0000-4000-8000-${(++seq).toString(16).padStart(12, '0')}` },
+    env: { root, now: () => 1_000 + seq, newId: () => `00000000-0000-4000-8000-${(++seq).toString(16).padStart(12, '0')}`, onChange },
     projectKeyOf: (cwd) => {
       resolved.push(cwd)
       return `github.com/acme/${basename(cwd).toLowerCase()}`
@@ -84,6 +86,13 @@ describe('parseNotesRequest', () => {
     })
   }
 
+  test('a card is accepted on create and update only', () => {
+    expect(parseNotesRequest({ op: 'create', title: 'T', steps: [STEP], card: '2197cc28' })).toMatchObject({ op: 'create', input: { card: '2197cc28' } })
+    expect(parseNotesRequest({ op: 'update', id: ID, rev: 1, card: null })).toEqual({ op: 'update', id: ID, rev: 1, patch: { card: null } })
+    expect(parseNotesRequest({ op: 'read', id: ID, card: '2197cc28' })).toHaveProperty('invalid')
+    expect(parseNotesRequest({ op: 'close', id: ID, rev: 1, card: '2197cc28' })).toHaveProperty('invalid')
+  })
+
   test('a create body does not carry its own op into the store input', () => {
     const parsed = parseNotesRequest({ op: 'create', title: 'T', steps: [STEP] })
     expect('input' in parsed && 'op' in parsed.input).toBe(false)
@@ -100,6 +109,23 @@ describe('createNotesActions', () => {
     expect(updated.rev).toBe(2)
     expect(done(actions.run('/work/app', { op: 'close', id: created.id, rev: 2 }))).toMatchObject({ status: 'closed', rev: 3 })
     expect(resolved, 'the project key is computed from the cwd of the tile, once per request').toEqual(Array(4).fill('/work/app'))
+  })
+
+  test('links a note to a card, and tells the env listener about every change of the agent route', () => {
+    const changes: Array<{ projectKey: string; id: string; rev: number }> = []
+    const { actions } = makeActions(undefined, (c) => changes.push(c))
+    const created = done(actions.run('/work/app', { op: 'create', title: 'Campaign', steps: [STEP], card: '2197cc28-9611-4a6d-be98-f8cf5914b362' })) as {
+      id: string
+      cardId: string
+    }
+    expect(created.cardId).toBe('2197cc28')
+    done(actions.run('/work/app', { op: 'read', id: created.id }))
+    done(actions.run('/work/app', { op: 'update', id: created.id, rev: 1, card: null }))
+    expect(actions.run('/work/app', { op: 'update', id: created.id, rev: 1, title: 'stale' })).toMatchObject({ outcome: 'refused', reason: 'stale' })
+    expect(changes).toEqual([
+      { projectKey: 'github.com/acme/app', id: created.id, rev: 1 },
+      { projectKey: 'github.com/acme/app', id: created.id, rev: 2 }
+    ])
   })
 
   test('a note of one project is invisible from another project, listed or read', () => {
@@ -174,8 +200,8 @@ describe('the kory-notes MCP surface', () => {
 
   test('every argument a tool declares is one the route accepts, and nothing else is declared', () => {
     const bodies: Record<string, Record<string, unknown>> = {
-      note_create: { title: 'T', steps: [STEP], addressee: 'peer-1' },
-      note_update: { id: ID, rev: 1, title: 'T', steps: [STEP], addressee: 'peer-1' },
+      note_create: { title: 'T', steps: [STEP], addressee: 'peer-1', card: '2197cc28' },
+      note_update: { id: ID, rev: 1, title: 'T', steps: [STEP], addressee: 'peer-1', card: '2197cc28' },
       note_read: { id: ID },
       note_close: { id: ID, rev: 1 }
     }
@@ -194,7 +220,8 @@ describe('the kory-notes MCP surface', () => {
     }
     const update = NOTES_MCP_TOOLS.find((t) => t.name === 'note_update')!
     expect((update.inputSchema.properties.addressee as { type: unknown }).type).toEqual(['string', 'null'])
-    expect(update.description).toContain('at least one of title, steps, addressee')
+    expect((update.inputSchema.properties.card as { type: unknown }).type, 'null clears the card link').toEqual(['string', 'null'])
+    expect(update.description).toContain('at least one of title, steps, addressee, card')
     expect(parseNotesRequest(noteBody('note_update', { id: ID, rev: 1, addressee: null })), 'null reaches the store').not.toHaveProperty('invalid')
   })
 
@@ -270,6 +297,7 @@ describe('the notes the Deck serves', () => {
     return dir
   }
   const notesRoot = (userData: string): string => join(userData, 'config', 'notes')
+  const notesActionsForDeck = (userData: string) => createDeckNotes(userData, { projectKeys: () => [] }).actions
 
   test('are stored under the config folder of userData, one bucket per project of the tile cwd', () => {
     const userData = tempDir('kory-notes-userdata-')

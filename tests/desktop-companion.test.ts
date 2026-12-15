@@ -89,6 +89,13 @@ test('operator-trust:retry is a tier-1 companion action and remains remote-reach
   expect(REMOTE_BLOCKED_CHANNELS.has('operator-trust:retry')).toBe(false)
 })
 
+test('notes:open opens a native window on the host: tier 1, and a paired phone never reaches it', () => {
+  expect(COMPANION_MANIFEST.openNotes).toEqual({ kind: 'invoke', channel: 'notes:open' })
+  expect(CHANNEL_TIERS['notes:open']).toBe(1)
+  expect(EXPLICIT_REMOTE_BLOCKED_CHANNELS).toContain('notes:open')
+  expect(REMOTE_BLOCKED_CHANNELS.has('notes:open')).toBe(true)
+})
+
 test('blocked channels all exist in the manifest', () => {
   // Positive side-effect (review round, correction 8): because
   // REMOTE_BLOCKED_CHANNELS is the union of EXPLICIT_REMOTE_BLOCKED_CHANNELS

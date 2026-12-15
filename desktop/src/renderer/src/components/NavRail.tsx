@@ -93,6 +93,7 @@ export function NavRail(): React.JSX.Element {
   const lotDot = lotQuarantineText(syncStatus) ?? lotFactsText(syncStatus)
 
   const remote = useDeck((s) => s.remote)
+  const showToast = useDeck((s) => s.showToast)
   const usageOpen = useDeck((s) => s.usageOpen)
   const openUsage = useDeck((s) => s.openUsage)
 
@@ -205,6 +206,23 @@ export function NavRail(): React.JSX.Element {
         >
           <span className="nav-rail-icon">{GLYPHS.companion}</span>
           <span className="nav-rail-label">{t('companion.title')}</span>
+        </button>
+      )}
+      {/* A separate window that outlives any view switch, so it is never "active". */}
+      {!remote && (
+        <button
+          className="nav-rail-item"
+          title={t('nav.notes')}
+          onClick={() => {
+            window.api.openNotes().catch((err: unknown) => {
+              const msg = err instanceof Error ? err.message : String(err)
+              window.api.reportError('nav-rail', `open notes window failed: ${msg}`)
+              showToast(`${t('nav.notes')}: ${msg}`, 'error', { raw: true })
+            })
+          }}
+        >
+          <span className="nav-rail-icon">{GLYPHS.notes}</span>
+          <span className="nav-rail-label">{t('nav.notes')}</span>
         </button>
       )}
       {/* Operator inbox (PLAN C12): overlay panel, not a view. */}

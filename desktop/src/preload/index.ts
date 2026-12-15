@@ -302,6 +302,7 @@ const api: DeckApi = {
   companionInterfaces: () => ipcRenderer.invoke('companion:interfaces'),
   companionStop: () => ipcRenderer.invoke('companion:stop'),
   companionStatus: () => ipcRenderer.invoke('companion:status'),
+  openNotes: () => ipcRenderer.invoke('notes:open'),
   approvalChannels: () => ipcRenderer.invoke('approvals:channels'),
   approvalPendingList: () => ipcRenderer.invoke('approvals:pending-list'),
   approvalConnect: (kind: 'telegram' | 'discord' | 'ntfy', args: { token?: string; server?: string }) =>

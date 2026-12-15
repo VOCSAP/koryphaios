@@ -484,7 +484,8 @@ in contexts where SVG cannot render (see the JSX/string rule below).
 Visual language: **VS Code activity-bar contrast, Greek-glyph metaphors**
 (Κορυφαῖος, the chorus leader — temple, theatre mask, armillary sphere,
 scroll, labyrinth, constellation, olive branch, volumen, winged tablet,
-caduceus, laurel, scales of Themis, xiphos, clepsydra, Olympic torch; git
+caduceus, wax tablet with its stylus (the operator notes: a bare tablet, no
+wings, so it never reads as the companion), laurel, scales of Themis, xiphos, clepsydra, Olympic torch; git
 keeps the universal branch graph). When adding a NEW icon, propose a metaphor
 from this world first, and fall back to the universal shape only when the
 mythological reading would hurt recognition (the SCM branch-graph precedent).

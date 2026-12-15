@@ -11630,3 +11630,420 @@ html.approval-document body,
   flex: none;
   margin-top: 0;
 }
+
+/* ---------- Notes window (operator notes: list left, chosen note right) ---------- */
+html.notes-document,
+html.notes-document body,
+#notes {
+  height: 100%;
+}
+
+#notes {
+  display: block;
+}
+
+/* Same shell as the approval reader, but non-modal: each pane scrolls on its own
+   so the header and the list stay put while a long note is read. */
+.notes-root {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--bg-2);
+  color: var(--fg);
+}
+
+.notes-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.notes-title {
+  flex: 1;
+  margin: 0;
+  font-size: 15px;
+}
+
+.notes-project {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+
+.notes-project select {
+  max-width: 260px;
+}
+
+.notes-project-single {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+
+.notes-body {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 280px 1fr;
+  min-height: 0;
+}
+
+.notes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px;
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+}
+
+/* The listbox takes the focus, so its ring is drawn inside the pane: an outset
+   ring would be clipped by the grid cell and the window edge. */
+.notes-list:focus-visible {
+  outline-offset: -2px;
+}
+
+.notes-group-title {
+  padding-top: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fg-dim);
+}
+
+.notes-group-title:first-child {
+  padding-top: 0;
+}
+
+/* Same card recipe as the Git view targets, so a chosen row reads the same way
+   in both two-pane surfaces. */
+.notes-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.notes-row:hover {
+  background: var(--bg-3);
+}
+
+.notes-row.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-2));
+}
+
+.notes-row.is-closed .notes-row-title {
+  color: var(--fg-dim);
+}
+
+.notes-row-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.notes-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+
+.notes-progress {
+  font-variant-numeric: tabular-nums;
+}
+
+.notes-progress.is-complete {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.notes-row-time {
+  margin-left: auto;
+}
+
+.notes-detail {
+  min-width: 0;
+  padding: 14px 18px;
+  overflow-y: auto;
+}
+
+.notes-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0;
+  padding: 18px;
+  font-size: 13px;
+  color: var(--fg-dim);
+}
+
+.notes-detail .notes-state {
+  padding: 4px 0;
+}
+
+.notes-note {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 860px;
+}
+
+.notes-note-head h2 {
+  margin: 0 0 6px;
+  font-size: 16px;
+  overflow-wrap: anywhere;
+}
+
+.notes-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+
+.notes-badge {
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  color: var(--fg-dim);
+}
+
+.notes-badge.is-open {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+}
+
+.notes-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.notes-card-id {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--fg);
+}
+
+.notes-card .icon-btn {
+  padding: 2px 6px;
+}
+
+.notes-banner,
+.notes-notice {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-3);
+  font-size: 12px;
+  color: var(--fg);
+}
+
+.notes-notice.is-error {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 50%, transparent);
+  background: var(--bg-2);
+}
+
+.notes-section-title {
+  margin: 8px 0 0;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fg-dim);
+}
+
+.notes-dim {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+
+.notes-steps,
+.notes-comments {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.notes-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-2);
+}
+
+/* The "done" box is a glyph button, never the native checkbox; checked takes the
+   accent like every selected checkbox glyph of the Deck. */
+.notes-check {
+  flex: none;
+  display: inline-flex;
+  margin-top: 1px;
+  padding: 2px;
+  background: none;
+  border: none;
+  border-radius: 4px;
+  color: var(--fg-dim);
+  font-size: 15px;
+  cursor: pointer;
+}
+
+.notes-check:hover:not(:disabled) {
+  color: var(--fg);
+}
+
+.notes-check[aria-checked='true'] {
+  color: var(--accent);
+}
+
+.notes-check:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.notes-step-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.notes-gesture {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.notes-step.is-done .notes-gesture {
+  color: var(--fg-dim);
+}
+
+.notes-step-num {
+  color: var(--fg-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.notes-expected {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fg-dim);
+  overflow-wrap: anywhere;
+}
+
+.notes-expected-label {
+  font-weight: 600;
+}
+
+.notes-cmd {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+/* Wraps like the approval text: a sideways scroll would hide the end of the
+   command the operator is about to paste. */
+.notes-cmd-text {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 6px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.notes-cmd .icon-btn {
+  flex: none;
+}
+
+.notes-comment {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 10px;
+  border-left: 2px solid var(--border);
+}
+
+.notes-comment-at {
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+
+.notes-comment-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.notes-compose {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.notes-compose-label {
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+
+.notes-compose textarea {
+  min-height: 64px;
+}
+
+.notes-compose-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* Announced to a screen reader, invisible on screen. */
+.notes-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}

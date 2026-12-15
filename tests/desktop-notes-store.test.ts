@@ -395,6 +395,132 @@ describe('stored data is hostile too', () => {
   })
 })
 
+describe('the link to a roadmap card', () => {
+  const CARD = '2197cc28'
+  const FULL = '2197cc28-9611-4a6d-be98-f8cf5914b362'
+
+  test('a note keeps no card by default, the 8 hex of a card id, or the first 8 of a full lowercase uuid', () => {
+    const env = makeEnv()
+    expect(make(env).cardId).toBeNull()
+    expect(make(env, KEY, { card: CARD }).cardId).toBe(CARD)
+    expect(make(env, KEY, { card: FULL }).cardId).toBe(CARD)
+    expect(make(env, KEY, { card: null }).cardId).toBeNull()
+  })
+
+  test('a card that is not a card id is refused on creation and writes nothing', () => {
+    const env = makeEnv()
+    for (const card of ['2197CC28', '2197cc2', '2197cc289', '2197cc28-9611', FULL.toUpperCase(), '', 'zzzzzzzz', 42, ['2197cc28']]) {
+      expect(createNote(env, KEY, input({ card })), JSON.stringify(card)).toMatchObject({ ok: false, reason: 'invalid' })
+    }
+    expect(readdirSync(env.root)).toEqual([])
+  })
+
+  test('an update sets, keeps or clears the card, and refuses a bad one without touching the revision', () => {
+    const env = makeEnv()
+    const note = make(env)
+    const set = value(updateNote(env, KEY, note.id, 1, { card: FULL }))
+    expect(set.cardId).toBe(CARD)
+    const kept = value(updateNote(env, KEY, note.id, 2, { title: 'renamed' }))
+    expect(kept.cardId).toBe(CARD)
+    expect(updateNote(env, KEY, note.id, 3, { card: 'nope' })).toMatchObject({ ok: false, reason: 'invalid' })
+    expect(diskNote(env.root, note.id).rev).toBe(3)
+    expect(value(updateNote(env, KEY, note.id, 3, { card: null })).cardId).toBeNull()
+  })
+
+  test('the list carries the card and the addressee of each note', () => {
+    const env = makeEnv()
+    const linked = make(env, KEY, { card: CARD, addressee: 'peer-3' })
+    make(env)
+    const rows = value(listNotes(env, KEY)).map((s) => [s.id, s.cardId, s.addressee])
+    expect(rows).toContainEqual([linked.id, CARD, 'peer-3'])
+    expect(rows.filter(([, card, who]) => card === null && who === null)).toHaveLength(1)
+  })
+
+  test('a note stored before the link existed still reads, with no card, and takes it later', () => {
+    const env = makeEnv()
+    const note = make(env)
+    const file = filesOf(env.root, note.id)[0]!
+    const { cardId: _dropped, ...before } = diskNote(env.root, note.id)
+    writeFileSync(file, JSON.stringify(before))
+    expect(value(readNote(env, KEY, note.id)).cardId).toBeNull()
+    expect(value(updateNote(env, KEY, note.id, 1, { card: CARD })).cardId).toBe(CARD)
+    expect(diskNote(env.root, note.id).cardId).toBe(CARD)
+  })
+
+  test('a stored card that is not 8 lowercase hex makes the note unreadable', () => {
+    const env = makeEnv()
+    const note = make(env)
+    const file = filesOf(env.root, note.id)[0]!
+    for (const cardId of ['2197CC28', FULL, 42, '']) {
+      writeFileSync(file, JSON.stringify({ ...diskNote(env.root, note.id), cardId }))
+      expect(readNote(env, KEY, note.id), JSON.stringify(cardId)).toEqual({ ok: false, reason: 'unreadable' })
+    }
+  })
+})
+
+describe('the change hook', () => {
+  type Change = { projectKey: string; id: string; rev: number }
+  function hooked(): { env: NotesEnv; changes: Change[] } {
+    const changes: Change[] = []
+    return { env: makeEnv({ onChange: (c) => changes.push(c) }), changes }
+  }
+
+  test('fires once per successful write, with the revision just stored', () => {
+    const { env, changes } = hooked()
+    const note = make(env)
+    value(updateNote(env, KEY, note.id, 1, { title: 'renamed' }))
+    value(setStepDone(env, KEY, note.id, 2, 0, true))
+    value(addComment(env, KEY, note.id, 3, 'seen'))
+    value(closeNote(env, KEY, note.id, 4))
+    expect(changes).toEqual([1, 2, 3, 4, 5].map((rev) => ({ projectKey: KEY, id: note.id, rev })))
+  })
+
+  test('stays silent on a read, a list and every refusal', () => {
+    const { env, changes } = hooked()
+    const note = make(env)
+    changes.length = 0
+    readNote(env, KEY, note.id)
+    listNotes(env, KEY)
+    updateNote(env, KEY, note.id, 9, { title: 'stale' })
+    updateNote(env, KEY, note.id, 1, { card: 'nope' })
+    updateNote(env, KEY, uuid(99), 1, { title: 'missing' })
+    setStepDone(env, KEY, note.id, 1, 7, true)
+    createNote(env, KEY, { title: 'no steps' })
+    value(closeNote(env, KEY, note.id, 1))
+    changes.length = 0
+    updateNote(env, KEY, note.id, 2, { title: 'closed' })
+    addComment(env, KEY, note.id, 2, 'late')
+    expect(changes).toEqual([])
+    expect(reports, 'a refusal is not a listener failure either').toEqual([])
+  })
+
+  test('runs after the file holds the new revision, so a listener reads what it was told about', () => {
+    const seen: Array<number | undefined> = []
+    const env = makeEnv({
+      onChange: (c) => {
+        const read = readNote(env, c.projectKey, c.id)
+        seen.push(read.ok ? read.value.rev : undefined)
+      }
+    })
+    const note = make(env)
+    value(updateNote(env, KEY, note.id, 1, { title: 'renamed' }))
+    expect(seen).toEqual([1, 2])
+  })
+
+  test('a listener that throws never fails the write, and its error text stays out of the journal', () => {
+    const env = makeEnv({
+      onChange: () => {
+        throw new Error('LISTENER_CANARY note text')
+      }
+    })
+    const note = make(env)
+    expect(value(updateNote(env, KEY, note.id, 1, { title: 'still written' })).title).toBe('still written')
+    expect(diskNote(env.root, note.id).rev).toBe(2)
+    expect(reports.map((r) => r.scope)).toEqual(['notes-store', 'notes-store'])
+    expect(JSON.stringify(reports)).not.toContain('LISTENER_CANARY')
+  })
+})
+
 describe('what the agent and the operator can change', () => {
   test('a new note is open at revision 1 with unticked steps and no comment', () => {
     const env = makeEnv()

@@ -268,9 +268,20 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
   ceiling (`KORY_NOTES_TOOLS`). The tools post to `POST /notes` on deck-control,
   which refuses an `author` caller and resolves the project key main-side from
   the cwd of the caller's own tile, never from the body. Notes live in the
-  Deck's userData (`notes/<hash of project key>/<uuid>.json`), changed under a
-  per-note lock with an integer revision check; a stale revision is refused with
-  the current one and a closed note cannot change. Note and comment text is
+  Deck's userData (`<userData>/config/notes/<digest>/<uuid>.json`, the digest
+  being that of the project key), changed under a per-note lock with an integer
+  revision check; a stale revision is refused with the current one and a closed
+  note cannot change. A note may carry the 8-hex id of a roadmap card: a link
+  only, nothing is written to the card. The operator reads them in ONE Notes
+  window, opened by the rail button (`DeckApi.openNotes`, never offered to a
+  paired phone): non-modal, parentless, its own sandboxed preload and an
+  ephemeral partition, every IPC handler answering only that window's main
+  frame. The window does not outlive the Deck: closing the main window closes
+  it too. The window names a note by its id alone; main finds the project among
+  the Deck's own and those of its live tiles, so no project key or path crosses
+  from the renderer. The operator ticks a step and writes comments; the Copy
+  buttons put on the clipboard a command or card id that main reads back from
+  the stored note, never a text the window supplies. Note and comment text is
   data written by an agent or the operator, never executed. Waking the author on
   an operator's reply, the phone view and images are later lots.
 - **Team spawn (TS1–TS5)**: the supervisor composes and spawns
