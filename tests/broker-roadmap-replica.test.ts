@@ -76,7 +76,7 @@ let documentPullExtra: unknown[] = [];
 /** Rows the proxy prepends to every roadmap pull page, as a broken upstream could serve them. */
 let roadmapPullExtra: unknown[] = [];
 /** Runs once between the upstream accepting a push and the replica reading the answer. */
-let duringNextPush: (() => Promise<void>) | null = null;
+let duringNextPush: { cardId: string; run: () => Promise<void> } | null = null;
 /** Changes each upstream answer to a push before the replica reads it. */
 let pushRewrite = null as ((cardId: string, answer: { item?: { id: string; project_key: string } | null }) => void) | null;
 /** Answers every pull as an upstream that predates `queue_revs` would. */
@@ -224,8 +224,10 @@ beforeAll(async () => {
       const auth = req.headers.get("authorization");
       if (auth) headers.authorization = auth;
       const body = req.method === "POST" ? await req.text() : undefined;
+      let pushedId: string | null = null;
       if (url.pathname === "/roadmap/sync/push" && body !== undefined) {
         const pushed = (JSON.parse(body) as { item: { id: string } & Record<string, unknown> }).item;
+        pushedId = pushed.id;
         pushSeen.push({ id: pushed.id, carriesQueue: "queue" in pushed });
       }
       const response = await fetch(`${upstream.url}${url.pathname}${url.search}`, {
@@ -233,10 +235,10 @@ beforeAll(async () => {
         headers,
         body,
       });
-      if (duringNextPush && url.pathname === "/roadmap/sync/push" && req.method === "POST") {
+      if (duringNextPush && pushedId === duringNextPush.cardId && req.method === "POST") {
         const hook = duringNextPush;
         duringNextPush = null;
-        await hook();
+        await hook.run();
       }
       if (pushRewrite && url.pathname === "/roadmap/sync/push" && req.method === "POST") {
         const answer = (await response.json()) as { item?: { id: string; project_key: string } | null };
@@ -3017,14 +3019,18 @@ test("a conflict resolved remote, local or merged keeps the date of the side who
 test("an edit landing on the replica while its push is in flight keeps its own date through the acknowledgement", async () => {
   const card = await createOn(replica, { by: "agent-local", title: "edited during its push", description: "sent version" });
   await waitForItem("the card reaches the upstream", upstream, card.id, (i) => i.title === "edited during its push");
+  await replicaSettled(card.id);
 
   await Bun.sleep(20);
-  const sentEdit = await createOn(replica, { id: card.id, by: "agent-local", description: "sent version two" });
   let inFlight: RoadmapItem | null = null;
-  duringNextPush = async () => {
-    await Bun.sleep(20);
-    inFlight = await createOn(replica, { id: card.id, by: "agent-local", description: "edited while in flight" });
+  duringNextPush = {
+    cardId: card.id,
+    run: async () => {
+      await Bun.sleep(20);
+      inFlight = await createOn(replica, { id: card.id, by: "agent-local", description: "edited while in flight" });
+    },
   };
+  const sentEdit = await createOn(replica, { id: card.id, by: "agent-local", description: "sent version two" });
   await waitForItem("the in-flight edit reaches the upstream", upstream, card.id, (i) => i.description === "edited while in flight");
   expect(inFlight, "the hook ran during a push").not.toBeNull();
   const edit = inFlight as unknown as RoadmapItem;
@@ -3067,9 +3073,12 @@ test("a queue move landing on the replica while its push is in flight still reac
   const replacedBefore = await queueReplacedAfterNextPass();
 
   let moved = false;
-  duringNextPush = async () => {
-    await createOn(replica, { id: card.id, by: "agent-local", queue: 1000 });
-    moved = true;
+  duringNextPush = {
+    cardId: card.id,
+    run: async () => {
+      await createOn(replica, { id: card.id, by: "agent-local", queue: 1000 });
+      moved = true;
+    },
   };
   const pushed = pushSeen.length;
   await createOn(replica, { id: card.id, by: "agent-local", description: "sent version two" });
@@ -3098,9 +3107,12 @@ test("a content edit and a queue move landing together while a held card's push 
   await replicaSettled(card.id);
 
   let moved = false;
-  duringNextPush = async () => {
-    await createOn(replica, { id: card.id, by: "agent-local", description: "edited in flight", queue: 1000 });
-    moved = true;
+  duringNextPush = {
+    cardId: card.id,
+    run: async () => {
+      await createOn(replica, { id: card.id, by: "agent-local", description: "edited in flight", queue: 1000 });
+      moved = true;
+    },
   };
   await createOn(replica, { id: card.id, by: "agent-local", description: "sent version two" });
   const landed = await waitForItem(
@@ -3120,10 +3132,13 @@ test("an upstream rank move crossing a local one in flight wins, is counted, and
   const replacedBefore = await queueReplacedAfterNextPass();
 
   let moved = false;
-  duringNextPush = async () => {
-    await createOn(replica, { id: card.id, by: "agent-local", queue: 5 });
-    await createOn(upstream, { id: card.id, by: "agent-upstream", queue: 3 });
-    moved = true;
+  duringNextPush = {
+    cardId: card.id,
+    run: async () => {
+      await createOn(replica, { id: card.id, by: "agent-local", queue: 5 });
+      await createOn(upstream, { id: card.id, by: "agent-upstream", queue: 3 });
+      moved = true;
+    },
   };
   await createOn(replica, { id: card.id, by: "agent-local", description: "sent version two" });
   await waitForItem("the upstream rank comes back to the replica", replica, card.id, (i) => i.queue === 3);
@@ -3158,10 +3173,13 @@ test("an upstream content edit crossing a local rank move in flight leaves the r
   const replacedBefore = await queueReplacedAfterNextPass();
 
   let moved = false;
-  duringNextPush = async () => {
-    await createOn(replica, { id: card.id, by: "agent-local", queue: 1000 });
-    await createOn(upstream, { id: card.id, by: "agent-upstream", rationale: "written upstream meanwhile" });
-    moved = true;
+  duringNextPush = {
+    cardId: card.id,
+    run: async () => {
+      await createOn(replica, { id: card.id, by: "agent-local", queue: 1000 });
+      await createOn(upstream, { id: card.id, by: "agent-upstream", rationale: "written upstream meanwhile" });
+      moved = true;
+    },
   };
   await createOn(replica, { id: card.id, by: "agent-local", description: "sent version two" });
   try {
@@ -3188,10 +3206,13 @@ test("a queue move landing while a push is in flight reaches the upstream even w
   await replicaSettled(card.id);
 
   let moved = false;
-  duringNextPush = async () => {
-    pullSuppressed = true;
-    await createOn(replica, { id: card.id, by: "agent-local", queue: 1000 });
-    moved = true;
+  duringNextPush = {
+    cardId: card.id,
+    run: async () => {
+      pullSuppressed = true;
+      await createOn(replica, { id: card.id, by: "agent-local", queue: 1000 });
+      moved = true;
+    },
   };
   try {
     await createOn(replica, { id: card.id, by: "agent-local", description: "sent version two" });
@@ -3201,6 +3222,32 @@ test("a queue move landing while a push is in flight reaches the upstream even w
   } finally {
     pullSuppressed = false;
   }
+}, 60_000);
+
+test("the push-in-flight hook ignores the push of another card and runs on the push of its own", async () => {
+  const card = await createOn(replica, { by: "agent-local", title: "hook target", description: "sent version" });
+  const other = await createOn(replica, { by: "agent-local", title: "hook bystander", description: "sent version" });
+  await waitForItem("the target reaches the upstream", upstream, card.id, (i) => i.title === "hook target");
+  await waitForItem("the bystander reaches the upstream", upstream, other.id, (i) => i.title === "hook bystander");
+  await replicaSettled(card.id);
+  await replicaSettled(other.id);
+
+  let ran = false;
+  duringNextPush = {
+    cardId: card.id,
+    run: async () => {
+      ran = true;
+    },
+  };
+  await createOn(replica, { id: other.id, by: "agent-local", description: "sent version two" });
+  await waitForItem("the bystander's push reaches the upstream", upstream, other.id, (i) => i.description === "sent version two");
+  await replicaSettled(other.id);
+  expect(ran, "the hook stayed armed through the push of another card").toBe(false);
+
+  await createOn(replica, { id: card.id, by: "agent-local", description: "sent version two" });
+  await waitForItem("the target's push reaches the upstream", upstream, card.id, (i) => i.description === "sent version two");
+  await replicaSettled(card.id);
+  expect(ran, "the hook ran on the push of its own card").toBe(true);
 }, 60_000);
 
 test("a merge equal to one side keeps that side's date, whatever it is, including unknown", async () => {
