@@ -79,6 +79,8 @@ exemption on first pair.
 
 **ntfy action buttons carry a fixed body.** They can express a verdict or one
 choice, never free text. So the notification posted by `ApprovalService` carries
-Approve and Reject natively only when the message asks for a verdict, and always
-an "Answer…" action that opens the app on the request, which is where the choices
-and the compose box live.
+Approve and Reject only when the message asks for a verdict, one button per
+option when a choice question has at most two (the answer carries the button's
+position, never a value read from the message), and always an "Answer…" action
+that opens the app on the request, where the compose box lives and, past two
+options, the choices.

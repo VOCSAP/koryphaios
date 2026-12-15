@@ -25,13 +25,29 @@ import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
 
+/** `i` rides only with kind option. */
+internal fun answerBody(approvalId: String, kind: String, device: String, index: Int?): String =
+    JSONObject().apply {
+        put("v", 1)
+        put("t", "answer")
+        put("a", approvalId)
+        put("k", kind)
+        if (device.isNotEmpty()) put("d", device)
+        if (kind == "option" && index != null) put("i", index)
+    }.toString()
+
 class ApprovalActionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val approvalId = intent.getStringExtra("approvalId") ?: return
+        val index = intent.getIntExtra(ApprovalService.EXTRA_OPTION_INDEX, -1)
         val kind = when (intent.action) {
             ApprovalService.ACTION_ALLOW -> "allow"
             ApprovalService.ACTION_DENY -> "deny"
+            ApprovalService.ACTION_OPTION -> if (index >= 0) "option" else {
+                android.util.Log.w("parastates", "option answer without an index")
+                return
+            }
             else -> return
         }
 
@@ -57,7 +73,7 @@ class ApprovalActionReceiver : BroadcastReceiver() {
         val pending = goAsync()
         thread(name = "parastates-answer") {
             try {
-                publish(server, topic, token, body(approvalId, kind, device))
+                publish(server, topic, token, answerBody(approvalId, kind, device, index))
             } catch (e: Exception) {
                 android.util.Log.w("parastates", "answer could not be published", e)
             } finally {
@@ -65,16 +81,6 @@ class ApprovalActionReceiver : BroadcastReceiver() {
             }
         }
     }
-
-    /** Mirrors `encodeAnswer` in notify/ntfy-protocol.ts (v1 envelope). */
-    private fun body(approvalId: String, kind: String, device: String): String =
-        JSONObject().apply {
-            put("v", 1)
-            put("t", "answer")
-            put("a", approvalId)
-            put("k", kind)
-            if (device.isNotEmpty()) put("d", device)
-        }.toString()
 
     private fun publish(server: String, topic: String, token: String, body: String) {
         val conn = (URL("$server/$topic").openConnection() as HttpURLConnection).apply {

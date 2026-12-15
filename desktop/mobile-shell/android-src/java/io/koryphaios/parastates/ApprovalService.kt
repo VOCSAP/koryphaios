@@ -8,6 +8,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -33,6 +34,115 @@ internal fun offersVerdict(actions: JSONArray?): Boolean {
     }
 }
 
+internal const val OPTION_BUTTONS_MAX = 2
+private const val OPTION_LABEL_MAX = 64
+
+internal class OptionButton(val index: Int, val label: String)
+
+/**
+ * One button per option of a choice question. Android shows three actions at most and "Answer…" is
+ * always one of them, so a question with more than [OPTION_BUTTONS_MAX] options gets none. Every
+ * action must be an option answer for THIS request at its own position: the index sent back is
+ * the position, never a value read from the message.
+ */
+internal fun optionButtons(actions: JSONArray?, approvalId: String): List<OptionButton> {
+    if (actions == null || actions.length() == 0 || actions.length() > OPTION_BUTTONS_MAX) return emptyList()
+    return (0 until actions.length()).map { i ->
+        val action = actions.optJSONObject(i) ?: return emptyList()
+        if (!answersOption(action.opt("body") as? String, approvalId, i)) return emptyList()
+        val label = cleanLabel(action.opt("label") as? String)
+        if (label.isEmpty()) {
+            Log.w("ParastatesApproval", "option action refused: empty label")
+            return emptyList()
+        }
+        OptionButton(i, label)
+    }
+}
+
+private fun isWhole(value: Any?, expected: Int) = (value is Int || value is Long) && (value as Number).toInt() == expected
+
+private fun answersOption(body: String?, approvalId: String, index: Int): Boolean {
+    if (body == null) return false
+    return try {
+        val answer = JSONObject(body)
+        val matches = isWhole(answer.opt("v"), 1) &&
+            answer.opt("t") == "answer" &&
+            answer.opt("k") == "option" &&
+            answer.opt("a") == approvalId &&
+            isWhole(answer.opt("i"), index)
+        if (!matches && answer.opt("k") == "option") {
+            Log.w("ParastatesApproval", "option action refused: it does not answer this request at its position")
+        }
+        matches
+    } catch (e: JSONException) {
+        Log.w("ParastatesApproval", "unreadable option body", e)
+        false
+    }
+}
+
+/** A label is display text written by an agent: control, format and separator characters never reach the notification. */
+private fun cleanLabel(raw: String?): String {
+    if (raw == null) return ""
+    val kept = StringBuilder()
+    var i = 0
+    while (i < raw.length) {
+        val cp = raw.codePointAt(i)
+        i += Character.charCount(cp)
+        val type = Character.getType(cp)
+        val dropped = Character.isISOControl(cp) ||
+            type == Character.FORMAT.toInt() ||
+            type == Character.LINE_SEPARATOR.toInt() ||
+            type == Character.PARAGRAPH_SEPARATOR.toInt() ||
+            type == Character.SURROGATE.toInt()
+        if (!dropped) kept.appendCodePoint(cp)
+    }
+    val label = kept.toString().trim()
+    return label.substring(0, label.offsetByCodePoints(0, minOf(OPTION_LABEL_MAX, label.codePointCount(0, label.length))))
+}
+
+/**
+ * A PendingIntent is identified by action, data and component, never by extras, and FLAG_UPDATE_CURRENT
+ * overwrites the extras of an identical one: the identity of a button must be injective in its triple,
+ * which a hash is not (an agent chooses the approval id).
+ */
+internal fun answerIdentity(action: String, approvalId: String, optionIndex: Int): String {
+    // One UTF-16 unit per 4 hex digits: lossless for any String, a lone surrogate included, which URLEncoder turns into "?".
+    fun part(s: String) = s.map { it.code.toString(16).padStart(4, '0') }.joinToString("")
+    return "parastates-answer://answer/${part(action)}/${part(approvalId)}/$optionIndex"
+}
+
+internal fun hasLoneSurrogate(s: String): Boolean {
+    var i = 0
+    while (i < s.length) {
+        val c = s[i]
+        if (Character.isHighSurrogate(c) && i + 1 < s.length && Character.isLowSurrogate(s[i + 1])) {
+            i += 2
+            continue
+        }
+        if (Character.isSurrogate(c)) return true
+        i++
+    }
+    return false
+}
+
+/** `parastates://<view>/<id>` -> id, or null when it is not that view or the id is not well-formed text. */
+internal fun deepLinkId(click: String, view: String): String? {
+    val prefix = "parastates://$view/"
+    if (!click.startsWith(prefix)) return null
+    val raw = click.removePrefix(prefix)
+    if (raw.isEmpty() || raw.length > 64) return null
+    val id = try {
+        java.net.URLDecoder.decode(raw, "UTF-8")
+    } catch (_: Exception) {
+        return null
+    }
+    if (hasLoneSurrogate(id)) {
+        Log.w("ParastatesApproval", "deep link id holds an unpaired surrogate")
+        return null
+    }
+    return id
+}
+
 class ApprovalService : android.app.Service() {
 
     companion object {
@@ -49,6 +159,8 @@ class ApprovalService : android.app.Service() {
         /** Actions the notification offers; handled by ApprovalActionReceiver. */
         const val ACTION_ALLOW = "io.koryphaios.parastates.ALLOW"
         const val ACTION_DENY = "io.koryphaios.parastates.DENY"
+        const val ACTION_OPTION = "io.koryphaios.parastates.OPTION"
+        const val EXTRA_OPTION_INDEX = "optionIndex"
 
         fun start(ctx: Context, server: String, topic: String, token: String) {
             val intent = Intent(ctx, ApprovalService::class.java)
@@ -167,8 +279,8 @@ class ApprovalService : android.app.Service() {
      */
     private fun onMessage(json: JSONObject) {
         val click = json.optString("click")
-        val approvalId = idFrom(click, "approval")
-        val settledId = idFrom(click, "settled")
+        val approvalId = deepLinkId(click, "approval")
+        val settledId = deepLinkId(click, "settled")
         val manager = getSystemService(NotificationManager::class.java)
 
         if (settledId != null) {
@@ -205,6 +317,9 @@ class ApprovalService : android.app.Service() {
             builder.addAction(0, "Approve", answerIntent(ACTION_ALLOW, approvalId))
             builder.addAction(0, "Reject", answerIntent(ACTION_DENY, approvalId))
         }
+        for (option in optionButtons(json.optJSONArray("actions"), approvalId)) {
+            builder.addAction(0, option.label, answerIntent(ACTION_OPTION, approvalId, option.index))
+        }
         // Free text can never be a notification action: an ntfy action carries
         // a FIXED body, and Android's RemoteInput would still have to reach our
         // compose logic. So this button opens the app on this request.
@@ -213,28 +328,17 @@ class ApprovalService : android.app.Service() {
         manager.notify(approvalId.hashCode(), builder.build())
     }
 
-    private fun answerIntent(action: String, approvalId: String): PendingIntent =
+    private fun answerIntent(action: String, approvalId: String, optionIndex: Int = -1): PendingIntent =
         PendingIntent.getBroadcast(
             this,
-            (action + approvalId).hashCode(),
+            0,
             Intent(this, ApprovalActionReceiver::class.java)
                 .setAction(action)
-                .putExtra("approvalId", approvalId),
+                .setData(Uri.parse(answerIdentity(action, approvalId, optionIndex)))
+                .putExtra("approvalId", approvalId)
+                .putExtra(EXTRA_OPTION_INDEX, optionIndex),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
-    /** `parastates://<view>/<id>` -> id, or null when it is not that view. */
-    private fun idFrom(click: String, view: String): String? {
-        val prefix = "parastates://$view/"
-        if (!click.startsWith(prefix)) return null
-        val raw = click.removePrefix(prefix)
-        if (raw.isEmpty() || raw.length > 64) return null
-        return try {
-            java.net.URLDecoder.decode(raw, "UTF-8")
-        } catch (_: Exception) {
-            null
-        }
-    }
 
     private fun ongoingNotification(): Notification =
         NotificationCompat.Builder(this, CHANNEL_ID)
