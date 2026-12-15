@@ -87,7 +87,8 @@ export function MobileAgents(): React.JSX.Element {
           // Deliberate horizontal fling only: dominant axis + real distance,
           // so terminal scrolling and taps never page by accident.
           if (Math.abs(dx) > 80 && Math.abs(dx) > 2 * Math.abs(dy)) {
-            step(dx < 0 ? 1 : -1)
+            // Pinch-zoomed in, the slide reads across the magnified grid: paging would lose the place.
+            if ((window.visualViewport?.scale ?? 1) <= 1.01) step(dx < 0 ? 1 : -1)
             return
           }
           // A tap on the terminal types into the compose field. Cancelling the

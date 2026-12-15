@@ -6,10 +6,10 @@ import { GLYPHS, GLYPH_ACTIONS, GLYPH_BADGES } from './icons'
 import { useDeck } from '../store'
 import { createReplayFeed, type ReplayFeed } from '../pty-replay-feed'
 import { formatClock, useT } from '../i18n'
-import { registerTerminal, unregisterTerminal } from '../terminal-registry'
+import { isWholeGrid, onWholeGridChange, registerTerminal, unregisterTerminal } from '../terminal-registry'
 import { copySelection, handleTerminalContextMenu } from '../terminal-clipboard'
 import { createSessionTerminal } from '../terminal-focus-report'
-import { shrinkToGrid } from '../terminal-grid-fit'
+import { fitWholeGrid, shrinkToGrid } from '../terminal-grid-fit'
 import { sessionLinkDeps } from '../terminal-link-deps'
 import { ConfirmDialog } from './ConfirmDialog'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
@@ -68,13 +68,12 @@ export function TerminalTile({
     const fit = fitRef.current
     const host = hostRef.current
     if (!term || !fit || !host) return
-    // A fit during a replay would write recorded output at the wrong width.
-    if (feedRef.current?.replaying) return
     // Skip while collapsed/hidden -- fitting a 0-sized element corrupts dims.
     if (host.clientWidth < 4 || host.clientHeight < 4) return
     // The PTY has the Deck window's size: a viewer adapts its font, never the PTY.
     if (remote) {
-      shrinkToGrid(term, fit, wantedFontRef.current)
+      if (isWholeGrid(id)) fitWholeGrid(term, fit, wantedFontRef.current)
+      else shrinkToGrid(term, fit, wantedFontRef.current)
       return
     }
     fit.fit()
@@ -218,6 +217,13 @@ export function TerminalTile({
       textarea?.removeAttribute('inputmode')
     }
   }, [mobile, id])
+
+  // Hidden tiles have zero-sized hosts; the visibility effect refits them when shown.
+  useEffect(
+    () => onWholeGridChange(id, () => doFit()),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [id]
+  )
 
   // When a tile becomes visible again, it needs a fresh fit.
   useEffect(() => {

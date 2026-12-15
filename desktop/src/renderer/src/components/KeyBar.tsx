@@ -1,8 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { GLYPH_ACTIONS } from './icons'
 import { useDeck } from '../store'
 import { useT } from '../i18n'
-import { getTerminal } from '../terminal-registry'
+import { getTerminal, isWholeGrid, onWholeGridChange, setWholeGrid } from '../terminal-registry'
+
+const noSubscription = (): (() => void) => () => {}
 
 const ESC = String.fromCharCode(0x1b)
 const CR = String.fromCharCode(0x0d)
@@ -71,6 +73,16 @@ export function KeyBar({ sessionId }: { sessionId: string | null }): React.JSX.E
   const t = useT()
   const fieldRef = useRef<HTMLTextAreaElement | null>(null)
   const [hasText, setHasText] = useState(false)
+  const remote = useDeck((s) => s.remote)
+  const wholeGrid = useSyncExternalStore(
+    sessionId ? (listener) => onWholeGridChange(sessionId, listener) : noSubscription,
+    () => (sessionId ? isWholeGrid(sessionId) : false)
+  )
+  // The whole grid is a reading pause on the session the bar shows, never a state it leaves behind.
+  useEffect(() => {
+    if (!sessionId) return
+    return () => setWholeGrid(sessionId, false)
+  }, [sessionId])
   // The session the bar shows right now, null once unmounted: a clipboard read
   // that settles after a switch must not land in the session it started for.
   // Layout, not passive: a read settling between the commit and the passive
@@ -130,6 +142,19 @@ export function KeyBar({ sessionId }: { sessionId: string | null }): React.JSX.E
   return (
     <div className="keybar">
       <div className="keybar-compose">
+        {remote && (
+          <button
+            type="button"
+            className={wholeGrid ? 'keybar-btn is-active' : 'keybar-btn'}
+            title={t('mobile.wholeGrid')}
+            aria-label={t('mobile.wholeGrid')}
+            aria-pressed={wholeGrid}
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => setWholeGrid(sessionId, !wholeGrid)}
+          >
+            {GLYPH_ACTIONS.fit}
+          </button>
+        )}
         <textarea
           ref={fieldRef}
           className="keybar-input"

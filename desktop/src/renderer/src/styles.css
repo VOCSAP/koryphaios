@@ -9739,7 +9739,8 @@ body:has(.rm-modal) .rm-conflict-modal {
   font-size: 14px;
   font-family: var(--mono);
 }
-.keybar-btn:active {
+.keybar-btn:active,
+.keybar-btn.is-active {
   background: var(--accent);
   color: var(--accent-fg);
 }

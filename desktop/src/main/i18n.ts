@@ -2057,6 +2057,7 @@ export const EN_DEFAULTS: Record<string, string> = {
   'mobile.composePlaceholder': 'Message to the terminal',
   'mobile.composeSend': 'Send to the terminal',
   'mobile.composeEnter': 'Press Enter',
+  'mobile.wholeGrid': 'Show the whole grid',
   'mobile.key.interrupt': 'Interrupt (Ctrl+C)',
   'mobile.key.up': 'Up arrow',
   'mobile.key.down': 'Down arrow',

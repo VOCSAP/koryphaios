@@ -24,7 +24,9 @@ const fakeUseDeck = create(() => ({ dict: EN, showToast: (key: string) => void t
 mockStore({ useDeck: fakeUseDeck as never, ...storeMockStubs });
 
 const { KeyBar, focusComposeField } = await import("../desktop/src/renderer/src/components/KeyBar.tsx");
-const { registerTerminal, unregisterTerminal } = await import("../desktop/src/renderer/src/terminal-registry.ts");
+const { registerTerminal, unregisterTerminal, isWholeGrid, setWholeGrid } = await import(
+  "../desktop/src/renderer/src/terminal-registry.ts"
+);
 
 const SESSION = "s1";
 type Call = [string, string];
@@ -389,4 +391,66 @@ test("without a registered terminal the bar writes to the PTY directly", async (
     [SESSION, "\x1b[200~x\x1b[201~"],
     [SESSION, "\r"],
   ]);
+});
+
+const wholeGridLabel = EN["mobile.wholeGrid"] ?? "missing en key";
+const wholeGridKey = (): HTMLButtonElement | null =>
+  container.querySelector<HTMLButtonElement>(`button[aria-label="${wholeGridLabel}"]`);
+
+async function asViewer(remote: boolean): Promise<void> {
+  await act(async () => {
+    fakeUseDeck.setState({ remote } as never);
+  });
+}
+
+test("the whole-grid key shows on a companion viewer only, ahead of the compose field", async () => {
+  try {
+    expect(wholeGridKey(), "a local terminal resizes its PTY, it has no grid to fit").toBeNull();
+    await asViewer(true);
+    expect(wholeGridKey()).not.toBeNull();
+    expect(wholeGridKey()!.nextElementSibling, "the key leads the compose row").toBe(field());
+    expect(wholeGridKey()!.querySelector("svg.glyph")).not.toBeNull();
+  } finally {
+    await asViewer(false);
+  }
+});
+
+test("the whole-grid key toggles the session's mode and shows it pressed", async () => {
+  try {
+    await asViewer(true);
+    expect(wholeGridKey()!.getAttribute("aria-pressed")).toBe("false");
+    await click(wholeGridKey()!);
+    expect(isWholeGrid(SESSION)).toBe(true);
+    expect(wholeGridKey()!.getAttribute("aria-pressed")).toBe("true");
+    expect(wholeGridKey()!.classList.contains("is-active")).toBe(true);
+    await click(wholeGridKey()!);
+    expect(isWholeGrid(SESSION)).toBe(false);
+    expect(wholeGridKey()!.getAttribute("aria-pressed")).toBe("false");
+    expect(wholeGridKey()!.classList.contains("is-active")).toBe(false);
+    expect(ptyWrites, "the toggle is a view change, nothing reaches the PTY").toEqual([]);
+  } finally {
+    setWholeGrid(SESSION, false);
+    await asViewer(false);
+  }
+});
+
+test("leaving the session or the bar turns the whole grid off", async () => {
+  try {
+    await asViewer(true);
+    await click(wholeGridKey()!);
+    await act(async () => {
+      root.render(React.createElement(KeyBar, { sessionId: "s2" }));
+    });
+    expect(isWholeGrid(SESSION), "the bar switched to s2").toBe(false);
+    expect(wholeGridKey()!.getAttribute("aria-pressed")).toBe("false");
+    await click(wholeGridKey()!);
+    expect(isWholeGrid("s2")).toBe(true);
+    await act(async () => root.unmount());
+    expect(isWholeGrid("s2"), "the bar unmounted").toBe(false);
+    root = createRoot(container);
+  } finally {
+    setWholeGrid(SESSION, false);
+    setWholeGrid("s2", false);
+    await asViewer(false);
+  }
 });

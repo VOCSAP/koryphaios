@@ -1761,6 +1761,7 @@
   "mobile.composePlaceholder": "Message pour le terminal",
   "mobile.composeSend": "Envoyer au terminal",
   "mobile.composeEnter": "Appuyer sur Entrée",
+  "mobile.wholeGrid": "Voir toute la grille",
   "mobile.key.interrupt": "Interrompre (Ctrl+C)",
   "mobile.key.up": "Flèche haut",
   "mobile.key.down": "Flèche bas",

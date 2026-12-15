@@ -19,10 +19,15 @@ import { useDeck } from ${JSON.stringify(slash(join(DESKTOP, "src", "renderer", 
 import { MobileAgents } from ${JSON.stringify(slash(join(DESKTOP, "src", "renderer", "src", "components", "MobileAgents.tsx")))}
 import { HomeView } from ${JSON.stringify(slash(join(DESKTOP, "src", "renderer", "src", "components", "HomeView.tsx")))}
 import { KeyBar } from ${JSON.stringify(slash(join(DESKTOP, "src", "renderer", "src", "components", "KeyBar.tsx")))}
-import { getTerminal } from ${JSON.stringify(slash(join(DESKTOP, "src", "renderer", "src", "terminal-registry.ts")))}
+import { getTerminal, isWholeGrid } from ${JSON.stringify(slash(join(DESKTOP, "src", "renderer", "src", "terminal-registry.ts")))}
 
 const w = window as any
 w.__term = (id: string) => getTerminal(id)
+w.__isWholeGrid = (id: string) => isWholeGrid(id)
+w.__pagerTouchEnds = 0
+document.addEventListener('touchend', (e) => {
+  if (e.target instanceof Element && e.target.closest('.mpager-tile')) w.__pagerTouchEnds++
+}, true)
 const session = (id: string) => ({ id, name: id, cwd: 'C:/', status: 'running', windowsPty: null })
 w.__state = () => ({ selectedId: useDeck.getState().selectedId, maximizedId: useDeck.getState().maximizedId })
 w.__setMobile = (mobile: boolean): void => {
@@ -42,6 +47,18 @@ w.__mount = (mobile: boolean): void => {
   const root = createRoot(document.getElementById('slot')!)
   root.render(React.createElement(MobileAgents))
   w.__unmount = () => root.unmount()
+}
+w.__mountRemote = (): void => {
+  useDeck.setState({
+    remote: true,
+    config: { ...(useDeck.getState().config ?? {}), fontSize: 13, theme: 'dark' },
+    sessions: [session('s1'), session('s2')],
+    selectedId: 's1'
+  } as any)
+  w.__setMobile(true)
+  const root = createRoot(document.getElementById('slot')!)
+  root.render(React.createElement(MobileAgents))
+  w.__unmountRemote = () => root.unmount()
 }
 // The home view as App lays it out on the phone: the supervisor terminal, then
 // its key bar.
@@ -69,6 +86,7 @@ const PAGE = `<!doctype html>
 <html class="is-mobile">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="${pathToFileURL(join(DESKTOP, "node_modules", "@xterm", "xterm", "css", "xterm.css")).href}">
 <link rel="stylesheet" href="${pathToFileURL(join(DESKTOP, "src", "renderer", "src", "styles.css")).href}">
 <style>body { overflow-y: auto !important; }</style>
@@ -79,6 +97,10 @@ const PAGE = `<!doctype html>
       // Every mounted tile subscribes; each filters on its own session id.
       if (k === 'onPtyData') return (cb) => { (window.__ptySubs ||= []).push(cb); return noop }
       if (k === 'reportError') return (s, m) => { (window.__errors ||= []).push(s + ': ' + m) }
+      // A viewer replays the record first: an empty one, the grid arrives with the live output.
+      if (k === 'ptyReplay') return () => window.__holdReplay
+        ? new Promise((resolve) => { window.__releaseReplay = () => resolve(null) })
+        : Promise.resolve(null)
       return () => noop
     }
   })
@@ -293,6 +315,72 @@ app.whenReady().then(async () => {
     await ev('window.__setFontSize(14); window.__unmount()')
     await ev('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(0))))')
     out.listeners.unmounted = await hostListeners()
+
+    step('whole grid')
+    await ev('window.__mountRemote(); 0')
+    await evUntil("document.querySelectorAll('.tile-body .xterm-viewport').length === 2")
+    await sleep(300)
+    await ev("window.__pty({ id: 's1', seq: 1, cols: 200, rows: 50, data: Array.from({ length: 50 }, (_, i) => String(i % 10).repeat(200)).join('\\\\r\\\\n') }); new Promise((r) => setTimeout(r, 300))")
+    const gridState = "(() => { const t = window.__term('s1'); const tile = document.querySelector('.tile[data-session-id=s1]'); const k = document.querySelector('.keybar-btn[aria-pressed]'); return { cols: t.cols, rows: t.rows, font: t.options.fontSize, screen: tile.querySelector('.xterm-screen').getBoundingClientRect().width, viewport: tile.querySelector('.xterm-viewport').clientWidth, pressed: k ? k.getAttribute('aria-pressed') : null } })()"
+    const toggle = "document.querySelector('.keybar-btn[aria-pressed]').click(); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(0))))"
+    out.wholeGrid = { normal: await ev(gridState) }
+    await ev(toggle)
+    out.wholeGrid.on = await ev(gridState)
+    await ev(toggle)
+    out.wholeGrid.off = await ev(gridState)
+
+    step('whole-grid tap while typing')
+    await ev("document.querySelector('.keybar-input').focus(); 0")
+    const key = await ev("(() => { const b = document.querySelector('.keybar-btn[aria-pressed]'); window.__keyEvents = []; for (const t of ['pointerdown', 'touchstart', 'touchend', 'mousedown', 'click']) b.addEventListener(t, (e) => window.__keyEvents.push(t + (e.defaultPrevented ? '!' : '')), true); const r = b.getBoundingClientRect(); const x = r.left + r.width / 2, y = r.top + r.height / 2; const hit = document.elementFromPoint(x, y); return { x, y, onKey: hit === b || b.contains(hit) } })()")
+    // Without this pause Chromium drops the tap: pointerdown and touchend arrive, click never does.
+    await sleep(1500)
+    await touch('touchStart', key.x, key.y)
+    await touch('touchEnd')
+    out.wholeGrid.tap = { mode: await evUntil("window.__isWholeGrid('s1')"), active: await ev(active), onKey: key.onKey, events: await ev('window.__keyEvents') }
+
+    // A real page zoom through the compositor, not a stand-in visualViewport.
+    step('zoomed swipe')
+    // Chromium applies a page scale only under mobile emulation.
+    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+    await sleep(300)
+    await send('Emulation.setPageScaleFactor', { pageScaleFactor: 2 })
+    await sleep(300)
+    const zy = 400
+    const endsBefore = await ev('window.__pagerTouchEnds')
+    await touch('touchStart', 340, zy)
+    for (let i = 1; i <= 8; i++) { await sleep(12); await touch('touchMove', 340 - (280 * i) / 8, zy) }
+    await touch('touchEnd')
+    await sleep(400)
+    out.zoom = {
+      scale: await ev('window.visualViewport.scale'),
+      reachedPager: (await ev('window.__pagerTouchEnds')) - endsBefore,
+      selected: (await ev('window.__state()')).selectedId
+    }
+    step('swipe at a residual zoom')
+    await send('Emulation.setPageScaleFactor', { pageScaleFactor: 1.005 })
+    await sleep(300)
+    out.zoom.residual = { scale: await ev('window.visualViewport.scale') }
+    await touch('touchStart', 340, zy)
+    for (let i = 1; i <= 8; i++) { await sleep(12); await touch('touchMove', 340 - (280 * i) / 8, zy) }
+    await touch('touchEnd')
+    await evUntil("window.__state().selectedId === 's2'")
+    out.zoom.residual.selected = (await ev('window.__state()')).selectedId
+    out.wholeGrid.afterSwipe = { selected: out.zoom.residual.selected, s1: await ev("window.__isWholeGrid('s1')") }
+    await send('Emulation.setPageScaleFactor', { pageScaleFactor: 1 })
+    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false })
+    await sleep(300)
+    out.zoom.scaleAfter = await ev('window.visualViewport.scale')
+
+    step('back to the agent left in whole grid')
+    // The replay of s1 stays pending while the tile is read: the restored font must not wait for it.
+    await ev('window.__holdReplay = true; window.__releaseReplay = undefined; 0')
+    await ev("[...document.querySelectorAll('.mchip')].find((b) => b.textContent.includes('s1')).click(); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(0))))")
+    await evUntil("window.__state().selectedId === 's1'")
+    out.wholeGrid.replayHeld = await evUntil("typeof window.__releaseReplay === 'function'")
+    await ev('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(0))))')
+    out.wholeGrid.back = await ev(gridState)
+    await ev('window.__holdReplay = false; window.__releaseReplay(); 0')
+    await ev('window.__unmountRemote(); 0')
     out.reports = await ev('window.__errors || []')
     step('done')
     out.ok = true
@@ -323,7 +411,32 @@ interface ProbeResult {
   inputmode: { mobile: string | null; desktop: string | null; mobileAgain: string | null };
   touchAction: { mobile: string; desktop: string; mobileAgain: string };
   desktopScreenPointerEvents: string;
+  wholeGrid: {
+    normal: GridState;
+    on: GridState;
+    off: GridState;
+    tap: { mode: boolean; active: string; onKey: boolean; events: string[] };
+    afterSwipe: { selected: string; s1: boolean };
+    replayHeld: boolean;
+    back: GridState;
+  };
+  zoom: {
+    scale: number;
+    reachedPager: number;
+    selected: string;
+    residual: { scale: number; selected: string };
+    scaleAfter: number;
+  };
   reports: string[];
+}
+
+interface GridState {
+  cols: number;
+  rows: number;
+  font: number;
+  screen: number;
+  viewport: number;
+  pressed: string | null;
 }
 
 function electronBinary(): string {
@@ -492,6 +605,55 @@ describe.skipIf(!ELECTRON_READY)("TerminalTile touch scrolling on the mobile she
     expect(desktopScreenPointerEvents, "a desktop click must still reach the terminal links").toBe("auto");
     expect(listeners.mobileAgain, "not intercepting again 3 s after the shell went back to mobile").toContain("touchmove:capture");
     expect(listeners.unmounted).toEqual([]);
+  });
+
+  test("on a viewer, a 200-column Deck grid is clipped at the 6 px floor", () => {
+    const { normal } = probe().wholeGrid;
+    expect({ cols: normal.cols, rows: normal.rows, font: normal.font }).toEqual({ cols: 200, rows: 50, font: 6 });
+    expect(normal.screen, "the grid already fits: the whole-grid checks below prove nothing").toBeGreaterThan(normal.viewport);
+  });
+
+  test("the whole-grid key fits every column of the Deck grid, then restores the viewer fit", () => {
+    const { normal, on, off } = probe().wholeGrid;
+    expect(on.pressed).toBe("true");
+    expect(on.font).toBeLessThan(6);
+    expect(on.screen, `the grid is still clipped at ${on.font} px`).toBeLessThanOrEqual(on.viewport);
+    expect({ cols: on.cols, rows: on.rows }, "the PTY grid must stay the Deck's").toEqual({ cols: 200, rows: 50 });
+    expect(off.pressed).toBe("false");
+    expect({ font: off.font, screen: off.screen }).toEqual({ font: normal.font, screen: normal.screen });
+  });
+
+  test("a swipe on a pinch-zoomed page does not move the agents pager", () => {
+    const { zoom } = probe();
+    expect(zoom.scale, "the page zoom was not applied: the swipe below proves nothing").toBe(2);
+    expect(zoom.reachedPager, "the zoomed swipe never reached the pager").toBeGreaterThan(0);
+    expect(zoom.selected).toBe("s1");
+    expect(zoom.scaleAfter).toBe(1);
+  });
+
+  test("a swipe at a residual zoom of 1.005 still moves the agents pager", () => {
+    const { residual } = probe().zoom;
+    expect(residual.scale, "the residual zoom was not applied").toBeGreaterThan(1);
+    expect(residual.scale).toBeLessThanOrEqual(1.01);
+    expect(residual.selected).toBe("s2");
+  });
+
+  test("swiping to another agent turns the whole grid of the agent left behind off", () => {
+    expect(probe().wholeGrid.afterSwipe).toEqual({ selected: "s2", s1: false });
+  });
+
+  test("back on that agent, the tile is refitted to the viewer floor before its replay settles", () => {
+    const { back, replayHeld } = probe().wholeGrid;
+    expect(replayHeld, "the return never asked for a replay: the pending case was not played").toBe(true);
+    expect({ font: back.font, pressed: back.pressed }).toEqual({ font: 6, pressed: "false" });
+    expect(back.screen, "the tile kept its whole-grid font").toBeGreaterThan(back.viewport);
+  });
+
+  test("a tap on the whole-grid key while typing toggles it and keeps the compose field focused", () => {
+    const { tap } = probe().wholeGrid;
+    expect(tap.onKey, "the tap point is not on the whole-grid key").toBe(true);
+    expect(tap.mode, `the tap never toggled the whole grid: ${JSON.stringify(tap)}`).toBe(true);
+    expect(tap.active, "the tap took the focus from the compose field").toContain("keybar-input");
   });
 
   test("no error escapes the tile, a refit still pending when it unmounts included", () => {
