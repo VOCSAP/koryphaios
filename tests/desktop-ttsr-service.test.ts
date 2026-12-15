@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -45,6 +45,8 @@ import {
 } from "../desktop/src/main/ttsr-approvals";
 import { TTSR_DISABLED_MAX, isTtsrToggleKey, sanitizeTtsrDisabled, ttsrToggleKey } from "../desktop/src/main/ttsr-toggles";
 import { matchIsolated } from "../desktop/src/main/ttsr-regex-worker";
+import { Journal } from "../desktop/src/main/journal";
+import { initDeckLog, onDeckError, reportError } from "../desktop/src/main/log";
 import { MAX_FILE_BYTES, parseEffectiveFile, parseRulesFile, qualifyRule, rulesHash } from "../desktop/src/shared/ttsr-rules";
 import { fileIdentityMismatch, readBounded } from "../desktop/src/shared/ttsr-fs";
 import { KORY_EFFECTIVE_RULES, KORY_RULES } from "../desktop/src/shared/ttsr-builtin";
@@ -90,6 +92,7 @@ interface Harness {
   effectiveDir: string;
   disabled: string[];
   errors: string[];
+  details: string[];
   journal: string[];
   prompts: TtsrApprovalRequest[];
   answer: { value: boolean };
@@ -109,6 +112,7 @@ function harness(opts: Partial<TtsrServiceDeps> & { readBounded?: typeof readBou
     effectiveDir: join(dir, "state", "sessions", "g", "ttsr"),
     disabled: [],
     errors: [],
+    details: [],
     journal: [],
     prompts: [],
     answer: { value: false },
@@ -124,6 +128,7 @@ function harness(opts: Partial<TtsrServiceDeps> & { readBounded?: typeof readBou
     reportError: (scope, message, err) => {
       h.errors.push(`${scope}: ${message}${err ? ` (${String(err)})` : ""}`);
     },
+    logDetail: (scope, message) => h.details.push(`${scope}: ${message}`),
     journal: (t) => h.journal.push(t),
     promptApproval: async (req) => {
       h.prompts.push(req);
@@ -145,6 +150,17 @@ function effective(path: string): string[] {
   if (!parsed.ok) throw new Error(`effective file invalid: ${parsed.errors.join("; ")}`);
   return parsed.file.rules.map((r) => r.qualifiedId);
 }
+
+const FILE_WORDS = "LOCALFILEFRAGMENT";
+afterEach(() => onDeckError(() => {}));
+
+function realSinks(): { journal: Journal; mainLog: () => string } {
+  const main = initDeckLog(tmp());
+  const journal = new Journal();
+  onDeckError((scope, text) => void journal.add("error", `[${scope}] ${text}`));
+  return { journal, mainLog: () => readFileSync(main.file, "utf-8") };
+}
+const journalTexts = (j: Journal): string[] => j.list().map((e) => e.text);
 
 const KORY_IDS = KORY_RULES.map((r) => `kory/${r.id}`);
 const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 10));
@@ -178,6 +194,7 @@ describe("effective file per tile", () => {
       sessionDir: () => join(h2.dir, "state", "sessions", "g"),
       getDisabled: () => h2.disabled,
       reportError: (s, m) => h2.errors.push(`${s}: ${m}`),
+      logDetail: () => {},
       journal: () => {},
       promptApproval: async () => false,
       onChanged: () => {},
@@ -1166,7 +1183,7 @@ describe("pattern timing gate (worker probe)", () => {
 });
 
 describe("hook trace logs", () => {
-  test("new lines of a tile's host log reach reportError('ttsr-hook'), bounded per pass, truncation restarts", () => {
+  test("new lines of a tile's host log reach the log file only, bounded per pass, truncation restarts", () => {
     const h = harness();
     const id = randomUUID();
     h.svc.fileFor({ id, cwd: tmp() });
@@ -1175,7 +1192,8 @@ describe("hook trace logs", () => {
     mkdirSync(join(log, ".."), { recursive: true });
     writeFileSync(log, "one\ntwo\npartial");
     h.svc.tick();
-    const hook = (): string[] => h.errors.filter((e) => e.startsWith("ttsr-hook: "));
+    const hook = (): string[] => h.details.filter((e) => e.startsWith("ttsr-hook: ") && !e.includes("suppressed by the rate limit"));
+    const journaled = (): string[] => h.errors.filter((e) => e.startsWith("ttsr-hook: "));
     expect(hook(), "complete lines only; a partial line waits").toEqual([`ttsr-hook: tile ${id}: one`, `ttsr-hook: tile ${id}: two`]);
     writeFileSync(log, "z\n");
     h.svc.tick();
@@ -1183,9 +1201,72 @@ describe("hook trace logs", () => {
     appendFileSync(log, Array.from({ length: 50 }, (_, i) => `l${i}`).join("\n") + "\n");
     h.svc.tick();
     const after = hook().slice(3);
-    expect(after.length, "at most TTSR_LOG_TICK_LINES lines plus one summary per pass").toBe(21);
+    expect(after.length, "at most TTSR_LOG_TICK_LINES lines per pass").toBe(20);
     expect(after[0]).toBe(`ttsr-hook: tile ${id}: l0`);
-    expect(after[20]).toContain("+30 more lines suppressed");
+    expect(journaled().filter((l) => !l.includes("suppressed")), "one constant sentence per forwarded line").toHaveLength(hook().length);
+    expect(h.details.some((e) => e.includes("+30 more lines suppressed")), "the rate-limit summary goes to the log file").toBe(true);
+    expect(journaled().filter((l) => l.includes("suppressed")), "the rate-limit summary reaches the journal once").toHaveLength(1);
+  });
+
+  test("a hook trace line reaches main.log and the journal only as a constant sentence", () => {
+    const sinks = realSinks();
+    const h = harness({ reportError, logDetail: undefined });
+    const id = randomUUID();
+    h.svc.fileFor({ id, cwd: tmp() });
+    const log = h.svc.logPathOf(id);
+    mkdirSync(join(log, ".."), { recursive: true });
+    writeFileSync(log, `stdin is not JSON (8 chars): Unexpected identifier "${FILE_WORDS}"\n`);
+    h.svc.tick();
+    expect(journalTexts(sinks.journal)).toEqual(["[ttsr-hook] hook log line, detail in the Deck log file"]);
+    expect(sinks.mainLog()).toContain(`[ttsr-hook] tile ${id}: stdin is not JSON (8 chars): Unexpected identifier "${FILE_WORDS}"`);
+  });
+
+  test("the rate-limit summary puts no log path in the journal, and the log file keeps both paths", () => {
+    const sinks = realSinks();
+    const h = harness({ reportError, logDetail: undefined });
+    const id = randomUUID();
+    h.svc.fileFor({ id, cwd: tmp() });
+    const log = h.svc.logPathOf(id);
+    mkdirSync(join(log, ".."), { recursive: true });
+    writeFileSync(log, Array.from({ length: 30 }, (_, i) => `l${i}`).join("\n") + "\n");
+    h.svc.tick();
+    h.clock.now += 60_000;
+    h.svc.tick();
+    const texts = journalTexts(sinks.journal);
+    expect(texts.some((t) => t === "[ttsr-hook] hook log lines suppressed by the rate limit, detail in the Deck log file"), "the summary is a constant sentence").toBe(true);
+    expect(texts.some((t) => t.includes(log) || t.includes(id)), "no path and no tile id in the journal").toBe(false);
+    expect(sinks.mainLog()).toContain(`full log in ${log}`);
+  });
+
+  test("a hook log that cannot be read reaches the journal as a constant sentence, once, and main.log with its path", () => {
+    const sinks = realSinks();
+    const h = harness({ reportError, logDetail: undefined });
+    const id = randomUUID();
+    h.svc.fileFor({ id, cwd: tmp() });
+    const log = h.svc.logPathOf(id);
+    mkdirSync(log, { recursive: true });
+    h.svc.tick();
+    h.svc.tick();
+    expect(journalTexts(sinks.journal), "the same fault is traced once").toEqual(["[ttsr] hook log fault, detail in the Deck log file"]);
+    expect(sinks.mainLog()).toContain(`hook log ${log} of tile ${id}: is not a regular file, not read`);
+  });
+
+  test("a hook log whose read throws reaches main.log with the error, and the journal only as a constant sentence", () => {
+    const sinks = realSinks();
+    const h = harness({
+      reportError,
+      logDetail: undefined,
+      readBounded: (path, opts) => {
+        if (path.endsWith(".log")) throw new Error(`cannot open ${FILE_WORDS}`);
+        return readBounded(path, opts);
+      },
+    });
+    const id = randomUUID();
+    h.svc.fileFor({ id, cwd: tmp() });
+    const log = h.svc.logPathOf(id);
+    h.svc.tick();
+    expect(journalTexts(sinks.journal)).toEqual(["[ttsr] hook log fault, detail in the Deck log file"]);
+    expect(sinks.mainLog()).toContain(`hook log ${log} of tile ${id}: cannot be read (cannot open ${FILE_WORDS})`);
   });
 
   test("a sandbox log replaced by a symlink is refused, never followed", () => {
@@ -1199,8 +1280,8 @@ describe("hook trace logs", () => {
     writeFileSync(secret, "TOKEN=abc\n");
     symlinkSync(secret, join(run, `ttsr-${sid}.log`));
     h.svc.tick();
-    expect(h.errors.join("\n"), "a host file must never be forwarded through a planted symlink").not.toContain("TOKEN=abc");
-    expect(h.errors.join("\n")).toContain("is a symlink, not read");
+    expect([...h.errors, ...h.details].join("\n"), "a host file must never be forwarded through a planted symlink").not.toContain("TOKEN=abc");
+    expect(h.details.join("\n")).toContain("is a symlink, not read");
   });
 });
 
@@ -1479,6 +1560,48 @@ describe("hostile files: no hang, no read outside, bounded", () => {
   });
 });
 
+describe("a rejected rules file reaches the journal as a constant text, main.log keeps the detail", () => {
+  const BROKEN = `{"version": 1, "rules": ${FILE_WORDS}}`;
+
+  test("global file", () => {
+    const sinks = realSinks();
+    const h = harness({ reportError, logDetail: undefined });
+    mkdirSync(join(h.dir, "config"), { recursive: true });
+    writeFileSync(h.globalFile, BROKEN);
+    h.svc.tick();
+    expect(journalTexts(sinks.journal)).toEqual(["[ttsr] global guard rules rejected (1 error(s)), none loaded, detail in the Deck log file"]);
+    expect(sinks.mainLog()).toContain(FILE_WORDS);
+    expect(sinks.mainLog()).toContain(h.globalFile);
+  });
+
+  test("repo file", async () => {
+    const sinks = realSinks();
+    const h = harness({ reportError, logDetail: undefined });
+    const cwd = tmp();
+    const file = writeRepoRules(cwd, BROKEN);
+    h.svc.fileFor({ id: randomUUID(), cwd });
+    h.svc.tick();
+    await flush();
+    expect(journalTexts(sinks.journal)).toEqual(["[ttsr] repo guard rules rejected (1 error(s)), none loaded, detail in the Deck log file"]);
+    expect(sinks.mainLog()).toContain(FILE_WORDS);
+    expect(sinks.mainLog()).toContain(file);
+  });
+
+  test("compiled file of a tile", () => {
+    const sinks = realSinks();
+    const h = harness({ reportError, logDetail: undefined });
+    const real = (TtsrService.prototype as unknown as { compile: (tile: unknown) => unknown }).compile;
+    (h.svc as unknown as { compile: (tile: { supervisor?: boolean }) => unknown }).compile = (tile) =>
+      tile.supervisor ? real.call(h.svc, tile) : { version: 1, rules: [{ id: FILE_WORDS }] };
+    const id = randomUUID();
+    h.svc.fileFor({ id, cwd: tmp() });
+    expect(journalTexts(sinks.journal)).toEqual([
+      `[ttsr] compiled guard rules of tile ${id} failed validation, falling back to the Kory rules, detail in the Deck log file`,
+    ]);
+    expect(sinks.mainLog()).toContain(FILE_WORDS);
+  });
+});
+
 describe("dialogs, memos and probe workers are bounded", () => {
   test("one open dialog per root; a change meanwhile is coalesced; the interval holds later ones", async () => {
     const h = harness();
@@ -1490,6 +1613,7 @@ describe("dialogs, memos and probe workers are bounded", () => {
       sessionDir: () => join(h.dir, "state", "sessions", "g"),
       getDisabled: () => [],
       reportError: (s, m) => h.errors.push(`${s}: ${m}`),
+      logDetail: () => {},
       journal: () => {},
       promptApproval: (req) => {
         h.prompts.push(req);
@@ -1571,7 +1695,7 @@ describe("dialogs, memos and probe workers are bounded", () => {
 });
 
 describe("hook log forwarding is sanitized and rate-limited per tile", () => {
-  test("control characters neutralized, lines truncated, <= TTSR_LOG_MINUTE_LINES per minute then one summary", () => {
+  test("control characters neutralized, lines truncated, <= TTSR_LOG_MINUTE_LINES per minute then one summary in the journal", () => {
     const h = harness();
     const id = randomUUID();
     h.svc.fileFor({ id, cwd: tmp() });
@@ -1579,7 +1703,8 @@ describe("hook log forwarding is sanitized and rate-limited per tile", () => {
     mkdirSync(join(log, ".."), { recursive: true });
     writeFileSync(log, `evil \u001b[2J\u202etext ${"z".repeat(2000)}\n`);
     h.svc.tick();
-    const hook = (): string[] => h.errors.filter((e) => e.startsWith("ttsr-hook: "));
+    const hook = (): string[] => h.details.filter((e) => e.startsWith("ttsr-hook: ") && !e.includes("suppressed by the rate limit"));
+    const journaled = (): string[] => h.errors.filter((e) => e.startsWith("ttsr-hook: "));
     const first = hook()[0]!;
     expect(first, "an escape sequence from a sandbox log must not reach the Deck log raw").not.toContain("\u001b");
     expect(first).not.toContain("\u202e");
@@ -1588,12 +1713,19 @@ describe("hook log forwarding is sanitized and rate-limited per tile", () => {
       appendFileSync(log, Array.from({ length: 30 }, (_, i) => `t${t}-${i}`).join("\n") + "\n");
       h.svc.tick();
     }
-    const lines = hook().filter((l) => !l.includes("suppressed"));
-    expect(lines.length, "per-minute cap on forwarded lines of one tile").toBeLessThanOrEqual(TTSR_LOG_MINUTE_LINES);
-    const before = hook().length;
+    expect(hook().length, "per-minute cap on forwarded lines of one tile").toBeLessThanOrEqual(TTSR_LOG_MINUTE_LINES);
+    expect(
+      new Set(journaled().filter((l) => !l.includes("suppressed"))),
+      "a hook trace line reaches the journal sink only as the constant sentence"
+    ).toEqual(new Set(["ttsr-hook: hook log line, detail in the Deck log file"]));
+    const before = journaled().length;
+    const detailsBefore = h.details.length;
     h.clock.now += 60_000;
     h.svc.tick();
-    const summary = hook().slice(before);
-    expect(summary.some((l) => /\+\d+ more lines suppressed/.test(l)), "the suppressed count is reported once the window rolls").toBe(true);
+    const summary = journaled().slice(before);
+    expect(summary, "the journal learns that lines were suppressed, without the count").toEqual([
+      "ttsr-hook: hook log lines suppressed by the rate limit, detail in the Deck log file",
+    ]);
+    expect(h.details.slice(detailsBefore).some((l) => /\+\d+ more lines suppressed/.test(l)), "the suppressed count is reported once the window rolls").toBe(true);
   });
 });

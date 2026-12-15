@@ -231,11 +231,25 @@ export class BrokerAnswerError extends Error {
 
 // A paired phone reads the journal, so a message quoting the broker stays out of it.
 // A SyntaxError message quotes the text that failed to parse.
-function journalDetail(error: unknown): string {
+export function journalDetail(error: unknown): string {
   if (error === undefined) return ''
   if (error instanceof BrokerAnswerError) return ` (HTTP ${error.status}), detail in the Deck log file`
   if (error instanceof SyntaxError) return ' (unreadable JSON), detail in the Deck log file'
   return `: ${error instanceof Error ? error.message : String(error)}`
+}
+
+const RENDERER_SCOPE = /^[\w:-]{1,40}$/
+const RENDERER_MESSAGE_CHARS = 2000
+
+// The renderer hands a string that may quote a broker answer: only the log file receives it.
+export function reportRendererError(rendererScope: unknown, message: unknown): void {
+  const scope = typeof rendererScope === 'string' && RENDERER_SCOPE.test(rendererScope) ? `renderer:${rendererScope}` : 'renderer'
+  logWarn(scope, (typeof message === 'string' ? message : String(message)).slice(0, RENDERER_MESSAGE_CHARS))
+  reportError(scope, 'renderer error, detail in the Deck log file')
+}
+
+export function registerRendererErrorDoor(regOn: (channel: string, fn: (e: unknown, ...args: unknown[]) => unknown) => void): void {
+  regOn('app:report-error', (_e, scope, message) => reportRendererError(scope, message))
 }
 
 export function reportError(scope: string, message: string, error?: unknown): void {

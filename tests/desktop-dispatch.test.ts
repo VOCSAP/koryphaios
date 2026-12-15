@@ -53,6 +53,7 @@ import {
   type StopDeps
 } from "../desktop/src/main/dispatch.ts";
 import { fetchAtomicDispatchCapability, fetchDispatchRequests, resolveDispatchRequest } from "../desktop/src/main/broker-client.ts";
+import { BrokerAnswerError } from "../desktop/src/main/log.ts";
 import { assignFeedback } from "../desktop/src/renderer/src/dispatch-feedback.ts";
 import { findMatchingClose } from "./_braced-body.ts";
 import { reachedWithin } from "./_bounded-await.ts";
@@ -441,6 +442,7 @@ function report(over: Partial<DirectiveDispatch> = {}): DirectiveDispatch {
 function mockDirectiveDeps(
   opts: {
     throwForIds?: Set<string>;
+    throwError?: Error;
     reports?: Record<string, DirectiveDispatch>;
     noteThrowsForIds?: Set<string>;
   } = {}
@@ -462,7 +464,7 @@ function mockDirectiveDeps(
       },
       execute: async (it: RoadmapItem): Promise<DirectiveDispatch> => {
         order.push(`execute:${it.id}`);
-        if (opts.throwForIds?.has(it.id)) throw new Error(`inject failed for ${it.id}`);
+        if (opts.throwForIds?.has(it.id)) throw opts.throwError ?? new Error(`inject failed for ${it.id}`);
         return opts.reports?.[it.id] ?? report({ id: it.id, title: it.title });
       },
       journal: (line: string) => journaled.push(line),
@@ -493,6 +495,17 @@ test("runDirectiveWave: execute throwing after the mark is journaled, not swallo
   expect(journaled[0]).toContain("inject failed for a");
   expect(reported).toHaveLength(1);
   expect(reported[0]!.message).toContain("Clear all");
+});
+
+test("runDirectiveWave: a broker refusal reaches the journal as its status, the broker's words stay in the error", async () => {
+  const words = "broker words about /srv/claude-peers/broker.db";
+  const error = new BrokerAnswerError(words, 423);
+  const { journaled, reported, deps } = mockDirectiveDeps({ throwForIds: new Set(["a"]), throwError: error });
+  await runDirectiveWave([item({ id: "a", kind: "directive", directive: "clear", title: "Clear all" })], deps);
+  expect(journaled).toHaveLength(1);
+  expect(journaled[0]).toContain("marked done but execution threw (HTTP 423), detail in the Deck log file");
+  expect(journaled[0]!.includes(words), "the journal line carries the broker's words").toBe(false);
+  expect(reported[0]!.error).toBe(error);
 });
 
 test("runDirectiveWave: one item throwing does not stop siblings in the same wave", async () => {

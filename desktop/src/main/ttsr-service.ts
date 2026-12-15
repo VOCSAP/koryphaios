@@ -1,17 +1,8 @@
-// Deck-side owner of the guard rules (TTSR): loads the three sources (Kory
-// built-ins, the operator's global file, each project's repo file), decides
-// what is trusted (a repo file only once its hash is approved for its project
-// key), and compiles one EFFECTIVE file per tile, which the session hook reads
-// through CLAUDE_PEERS_TTSR_FILE. The hook never sees unapproved repo content:
-// trust is settled here.
-//
 // Keyed by tile (the desk session id), not by project: two worktrees of one
 // project may carry two versions of rules.json, and a per-project file would
 // let the last writer win silently.
 //
-// Node builtins only, no electron: every side effect the Deck owns (error
-// sink, journal, dialog, broadcast, paths) is injected, so the service runs
-// under bun test on a throwaway directory.
+// Electron-free so the service stays importable under Bun; logDetail defaults to logWarn and other effects stay injectable.
 
 import { spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync, type Stats } from 'node:fs'
@@ -34,6 +25,7 @@ import {
 } from '../shared/ttsr-rules'
 import { KORY_EFFECTIVE_RULES } from '../shared/ttsr-builtin'
 import { PROJECT_DIR_NAME, electProjectEntry, projectEntryCandidates, type ProjectEntry } from '../shared/project-dirs'
+import { logWarn } from './log'
 import { fileIdentity, fileIdentityMismatch, readBounded, type BoundedReadOptions, type BoundedReadResult, type FileIdentity } from '../shared/ttsr-fs'
 import type {
   TtsrApproveResult,
@@ -152,6 +144,8 @@ export interface TtsrServiceDeps {
   /** Current `ttsrDisabled` toggle keys. */
   getDisabled: () => readonly string[]
   reportError: (scope: string, message: string, error?: unknown) => void
+  /** Writes to the Deck log file only (default `logWarn`): the journal is readable by a paired phone. */
+  logDetail?: (scope: string, message: string) => void
   journal: (text: string) => void
   /** Asks the operator to approve a pending repo file; true = approve. */
   promptApproval: (req: TtsrApprovalRequest) => Promise<boolean>
@@ -344,6 +338,7 @@ export class TtsrService {
   private readonly match: NonNullable<TtsrServiceDeps['matchIsolated']>
   private readonly probeRules: NonNullable<TtsrServiceDeps['probeRules']>
   private readonly boundedRead: (path: string, opts: BoundedReadOptions) => BoundedReadResult
+  private readonly logDetail: (scope: string, message: string) => void
   /** Timing verdict per file hash: one probe per content per run. */
   private readonly probes = new BoundedMap<ProbeVerdict>(TTSR_MEMO_MAX)
   private probeActive = 0
@@ -355,6 +350,7 @@ export class TtsrService {
     this.match = deps.matchIsolated ?? matchIsolated
     this.probeRules = deps.probeRules ?? probeRulesSpeed
     this.boundedRead = deps.readBounded ?? readBounded
+    this.logDetail = deps.logDetail ?? logWarn
     this.global = this.readRulesFile(deps.globalRulesFile(), null)
     this.reloadApprovals()
   }
@@ -921,9 +917,10 @@ export class TtsrService {
     let text = JSON.stringify(this.compile(tile), null, 2) + '\n'
     const check = parseEffectiveFile(text)
     if (!check.ok) {
+      this.logDetail('ttsr', `compiled guard rules of tile ${tile.id} failed validation: ${check.errors.slice(0, 3).join('; ')}`)
       this.deps.reportError(
         'ttsr',
-        `compiled guard rules of tile ${tile.id} failed validation, falling back to the Kory rules: ${check.errors.slice(0, 3).join('; ')}`
+        `compiled guard rules of tile ${tile.id} failed validation, falling back to the Kory rules, detail in the Deck log file`
       )
       text = JSON.stringify(this.compile({ ...tile, supervisor: true }), null, 2) + '\n'
     }
@@ -993,10 +990,11 @@ export class TtsrService {
       const tag = `${state.root}\n${snap.hash ?? snap.errors.join('|')}`
       if (!this.reportedInvalid.has(tag)) {
         this.reportedInvalid.add(tag)
-        this.deps.reportError(
+        this.logDetail(
           'ttsr',
           `repo guard rules rejected (${snap.errors.length} error(s)), none loaded: ${state.entry.path}: ${snap.errors.slice(0, 3).join('; ')}`
         )
+        this.deps.reportError('ttsr', `repo guard rules rejected (${snap.errors.length} error(s)), none loaded, detail in the Deck log file`)
       }
       return
     }
@@ -1131,22 +1129,17 @@ export class TtsrService {
     }
   }
 
-  /**
-   * Forwards the new complete lines of a hook trace log to the error sink,
-   * at most TTSR_LOG_TICK_BYTES per pass. A log that shrank or was replaced
-   * is read again from its start. The sandbox log sits in a directory the
-   * container writes: it is opened once, without following a symlink and
-   * without blocking, and read only if that descriptor is a regular file.
-   */
+  // A sandbox can write this log, so reads are bounded and no-follow.
   private drainLog(tile: TileState, log: LogTail): void {
     const fault = (what: string, e?: unknown): void => {
       const tag = `${what}:${(e as NodeJS.ErrnoException | undefined)?.code ?? ''}`
       if (log.fault === tag) return
       log.fault = tag
-      this.deps.reportError('ttsr', `hook log ${log.path} of tile ${tile.id}: ${what}`, e)
+      this.logDetail('ttsr', `hook log ${log.path} of tile ${tile.id}: ${what}${e === undefined ? '' : ` (${e instanceof Error ? e.message : String(e)})`}`)
+      this.deps.reportError('ttsr', 'hook log fault, detail in the Deck log file')
     }
     try {
-      const res = readBounded(log.path, {
+      const res = this.boundedRead(log.path, {
         cap: TTSR_LOG_TICK_BYTES,
         overflow: 'truncate',
         offset: (st) => {
@@ -1174,12 +1167,7 @@ export class TtsrService {
     }
   }
 
-  /**
-   * One hook log line to the error sink: control characters neutralized,
-   * truncated, and rate-limited per tile (TTSR_LOG_TICK_LINES per pass,
-   * TTSR_LOG_MINUTE_LINES per minute); the excess is counted and reported as
-   * one summary line.
-   */
+  // A paired phone reads the journal, so hook text stays in main.log.
   private forwardLogLine(tile: TileState, line: string): void {
     const r = this.rollLogWindow(tile)
     if (r.tickSent >= TTSR_LOG_TICK_LINES || r.minuteSent >= TTSR_LOG_MINUTE_LINES) {
@@ -1190,7 +1178,8 @@ export class TtsrService {
     r.minuteSent++
     const safe = displaySafe(line)
     const cut = safe.length > TTSR_LOG_LINE_CHARS ? `${safe.slice(0, TTSR_LOG_LINE_CHARS)}…` : safe
-    this.deps.reportError('ttsr-hook', `tile ${tile.id}: ${cut}`)
+    this.logDetail('ttsr-hook', `tile ${tile.id}: ${cut}`)
+    this.deps.reportError('ttsr-hook', 'hook log line, detail in the Deck log file')
   }
 
   /** Starts a new minute window when the current one is over, reporting what it suppressed. */
@@ -1209,10 +1198,11 @@ export class TtsrService {
   private flushSuppressed(tile: TileState): void {
     const r = tile.rate
     if (r.suppressed === 0 || r.minuteSent >= TTSR_LOG_MINUTE_LINES) return
-    this.deps.reportError(
+    this.logDetail(
       'ttsr-hook',
       `tile ${tile.id}: (+${r.suppressed} more lines suppressed by the rate limit; full log in ${tile.log.path}${tile.sandbox ? ` and ${tile.sandbox.log.path}` : ''})`
     )
+    this.deps.reportError('ttsr-hook', 'hook log lines suppressed by the rate limit, detail in the Deck log file')
     r.minuteSent++
     r.suppressed = 0
   }
@@ -1290,10 +1280,11 @@ export class TtsrService {
           const tag = `${path}\n${hash}`
           if (!this.reportedInvalid.has(tag)) {
             this.reportedInvalid.add(tag)
-            this.deps.reportError(
+            this.logDetail(
               'ttsr',
               `global guard rules rejected (${errors.length} error(s)), none loaded: ${path}: ${errors.slice(0, 3).join('; ')}`
             )
+            this.deps.reportError('ttsr', `global guard rules rejected (${errors.length} error(s)), none loaded, detail in the Deck log file`)
           }
         }
         return invalid(errors, text)

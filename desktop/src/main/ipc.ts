@@ -151,7 +151,7 @@ import { templateInputsOrThrow } from '@shared/template-apply-outcome'
 import { workspaceRestoreOrThrow } from '@shared/workspace-restore-outcome'
 import { registerWorkspaceRestoreHandler } from './workspace-restore-effects'
 import { availableLocales, loadDict, resolveLocale } from './i18n'
-import { logWarn, reportError } from './log'
+import { logWarn, registerRendererErrorDoor, reportError } from './log'
 import { prewarmAndDetectThalpos } from './thalpos-detect'
 import { registerSessionSkillsChannels } from './session-skills'
 import { registerSkillSequenceChannels } from './skill-sequence-ipc'
@@ -1192,15 +1192,7 @@ export function registerIpc({
   })
   regHandle('host-roadmap-mcp:status', (_e, force: unknown) => hostRoadmapMcpStatus(force === true))
 
-  // ----- renderer error reporting (PLAN O4) -----
-  // ErrorBoundaries and the window-level error/unhandledrejection handlers
-  // forward here so renderer failures reach main.log + the journal.
-  regOn('app:report-error', (_e, scope: unknown, message: unknown) => {
-    reportError(
-      typeof scope === 'string' ? `renderer:${scope}` : 'renderer',
-      typeof message === 'string' ? message.slice(0, 2000) : String(message)
-    )
-  })
+  registerRendererErrorDoor(regOn)
 
   // ----- supervisor (PLAN C5) -----
   regHandle('supervisor:ensure', (_e, trigger: unknown) => ensureSupervisor(parseSupervisorTrigger(trigger)))

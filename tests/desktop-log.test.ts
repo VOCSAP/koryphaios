@@ -18,6 +18,7 @@ import {
   initDeckLog,
   logWarn,
   onDeckError,
+  registerRendererErrorDoor,
   reportError,
 } from "../desktop/src/main/log";
 import { Journal } from "../desktop/src/main/journal";
@@ -300,6 +301,61 @@ test.each<[string, unknown, string]>([
   const seen = await reportedBySinks(() => Promise.reject(thrown));
 
   expect(seen.journal).toEqual([`[probe] it failed${detail}`]);
+});
+
+const door: Array<[string, (e: unknown, ...args: unknown[]) => unknown]> = [];
+registerRendererErrorDoor((channel, fn) => void door.push([channel, fn]));
+
+function rendererSeen(scope: unknown, message: unknown) {
+  const main = initDeckLog(dir);
+  const journal = new Journal();
+  onDeckError((s, text) => void journal.add("error", `[${s}] ${text}`));
+  door[0]![1]({}, scope, message);
+  onDeckError(() => {});
+  return { journal: journal.list().map((e) => e.text), log: readFileSync(main.file, "utf-8") };
+}
+
+test("the renderer error door answers app:report-error alone", () => {
+  expect(door.map(([channel]) => channel)).toEqual(["app:report-error"]);
+});
+
+test("a renderer error reaches the journal as a fixed sentence, and main.log with the renderer's words", () => {
+  const seen = rendererSeen("store", `roadmap upsert failed: ${BROKER_WORDS}`);
+
+  expect(seen.journal).toEqual(["[renderer:store] renderer error, detail in the Deck log file"]);
+  expect(seen.log).toContain(`[renderer:store] roadmap upsert failed: ${BROKER_WORDS}`);
+});
+
+test("the renderer's words are cut at 2000 characters in main.log", () => {
+  const seen = rendererSeen("store", `${"a".repeat(2000)}TAIL`);
+
+  expect(seen.log).toContain("a".repeat(2000));
+  expect(seen.log).not.toContain("TAIL");
+});
+
+test.each<[string, unknown]>([
+  ["a line break", "x\n2026-10-20T00:00:00.000Z ERROR [forged] y"],
+  ["more than 40 characters", "s".repeat(41)],
+  ["a space", "has space"],
+  ["an empty string", ""],
+  ["a value that is not a string", { toString: () => "store" }],
+])("a renderer scope with %s is reported as renderer, in the journal and in main.log", (_name, scope) => {
+  const seen = rendererSeen(scope, BROKER_WORDS);
+
+  expect(seen.journal).toEqual(["[renderer] renderer error, detail in the Deck log file"]);
+  expect(seen.log).toContain(`[renderer] ${BROKER_WORDS}`);
+  expect(seen.log).not.toContain("[forged]");
+});
+
+test.each<[string, unknown, string]>([
+  ["a number", 42, "42"],
+  ["undefined", undefined, "undefined"],
+  ["an empty string", "", ""],
+])("a renderer message that is %s is logged as its text and still reaches the journal", (_name, message, text) => {
+  const seen = rendererSeen("store", message);
+
+  expect(seen.journal).toEqual(["[renderer:store] renderer error, detail in the Deck log file"]);
+  expect(seen.log).toContain(`[renderer:store] ${text}`);
 });
 
 function formsUnder(root: string): string[] {

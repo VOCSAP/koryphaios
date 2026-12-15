@@ -38,6 +38,7 @@ import {
   type RoadmapLotOpenSend
 } from '../../../shared/roadmap-lot'
 import { randomUUID } from 'node:crypto'
+import { journalDetail } from './log'
 import { overlayLotQueue, queuedItems, resolveDependency, wavesOf } from '../shared/workflow'
 import {
   composeAssignText,
@@ -613,11 +614,7 @@ export async function runDirectiveWave(
         }
       }
     } catch (e) {
-      deps.journal(
-        `directive card "${item.title}" (${label}) marked done but execution threw: ${
-          e instanceof Error ? e.message : String(e)
-        }`
-      )
+      deps.journal(`directive card "${item.title}" (${label}) marked done but execution threw${journalDetail(e)}`)
       deps.reportError(`directive execution threw after done-upsert for "${item.title}"`, e)
     }
   }

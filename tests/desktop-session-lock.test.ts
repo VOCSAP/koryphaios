@@ -278,6 +278,7 @@ function ttsrRig(forgetTile?: (id: string, forget: (id: string) => void) => void
     sessionDir: () => join(dir, "state", "sessions", "g"),
     getDisabled: () => [],
     reportError: (scope: string, message: string) => errors.push(`${scope}: ${message}`),
+    logDetail: () => {},
     journal: () => {},
     promptApproval: async () => false,
     onChanged: () => {},
