@@ -53,7 +53,7 @@ class ApprovalActionReceiver : BroadcastReceiver() {
 
         // Retire the notification immediately: leaving it up while the request
         // flies would invite a second tap on something already answered.
-        context.getSystemService(NotificationManager::class.java).cancel(approvalId.hashCode())
+        context.getSystemService(NotificationManager::class.java).cancel(approvalId, ApprovalService.APPROVAL_NOTIFICATION_ID)
 
         val prefs = capacitorPreferences(context)
         val pairing = prefs.getString("koryphaios.approvals.pairing", null) ?: return

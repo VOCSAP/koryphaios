@@ -162,6 +162,12 @@ class ApprovalService : android.app.Service() {
         const val ACTION_OPTION = "io.koryphaios.parastates.OPTION"
         const val EXTRA_OPTION_INDEX = "optionIndex"
 
+        /** Action of the tap intent, handled by ApprovalTapActivity. */
+        const val ACTION_OPEN = "io.koryphaios.parastates.OPEN"
+
+        /** Every approval notification shares this id: the approval id is its tag, so two requests never share a slot. */
+        const val APPROVAL_NOTIFICATION_ID = 2
+
         fun start(ctx: Context, server: String, topic: String, token: String) {
             val intent = Intent(ctx, ApprovalService::class.java)
                 .putExtra(EXTRA_SERVER, server)
@@ -286,7 +292,7 @@ class ApprovalService : android.app.Service() {
         if (settledId != null) {
             // ntfy cannot edit a delivered message, so a request answered
             // elsewhere is retired by cancelling its notification here.
-            manager.cancel(settledId.hashCode())
+            manager.cancel(settledId, APPROVAL_NOTIFICATION_ID)
             return
         }
         if (approvalId == null) return
@@ -297,8 +303,10 @@ class ApprovalService : android.app.Service() {
 
         val open = PendingIntent.getActivity(
             this,
-            approvalId.hashCode(),
+            0,
             Intent(this, ApprovalTapActivity::class.java)
+                .setAction(ACTION_OPEN)
+                .setData(Uri.parse(answerIdentity(ACTION_OPEN, approvalId, -1)))
                 .putExtra("approvalId", approvalId)
                 .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -325,7 +333,7 @@ class ApprovalService : android.app.Service() {
         // compose logic. So this button opens the app on this request.
         builder.addAction(0, "Answer…", open)
 
-        manager.notify(approvalId.hashCode(), builder.build())
+        manager.notify(approvalId, APPROVAL_NOTIFICATION_ID, builder.build())
     }
 
     private fun answerIntent(action: String, approvalId: String, optionIndex: Int = -1): PendingIntent =

@@ -230,4 +230,25 @@ class ApprovalServiceTest {
         assertTrue("android.util.Log.w(\"parastates\", \"option answer without an index\")" in receiver)
         assertTrue("answerBody(approvalId, kind, device, index)" in receiver)
     }
+
+    @Test fun twoApprovalIdsWithOneHashCodeGetTwoTapIdentitiesApartFromEveryButton() {
+        assertEquals("appr-Aa".hashCode(), "appr-BB".hashCode())
+        val open = ApprovalService.ACTION_OPEN
+        val tapA = answerIdentity(open, "appr-Aa", -1)
+        assertNotEquals(tapA, answerIdentity(open, "appr-BB", -1))
+        val buttons = listOf(ApprovalService.ACTION_ALLOW, ApprovalService.ACTION_DENY, ApprovalService.ACTION_OPTION)
+        for (action in buttons) assertNotEquals(tapA, answerIdentity(action, "appr-Aa", -1))
+    }
+
+    // NotificationManager and PendingIntent cannot run on the JVM: the keying of the notification and of the tap is read as text.
+    @Test fun theNotificationAndItsTapAreKeyedByTheApprovalIdNotByAHash() {
+        val service = File("../../android-src/java/io/koryphaios/parastates/ApprovalService.kt").readText()
+        assertTrue(".setData(Uri.parse(answerIdentity(ACTION_OPEN, approvalId, -1)))" in service)
+        assertTrue("manager.notify(approvalId, APPROVAL_NOTIFICATION_ID, builder.build())" in service)
+        assertTrue("manager.cancel(settledId, APPROVAL_NOTIFICATION_ID)" in service)
+        val receiver = File("../../android-src/java/io/koryphaios/parastates/ApprovalActionReceiver.kt").readText()
+        assertTrue(".cancel(approvalId, ApprovalService.APPROVAL_NOTIFICATION_ID)" in receiver)
+        assertFalse("approvalId.hashCode()" in service)
+        assertFalse("approvalId.hashCode()" in receiver)
+    }
 }
