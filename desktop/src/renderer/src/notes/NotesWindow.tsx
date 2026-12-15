@@ -4,6 +4,7 @@ import { translate, type TFn } from '../translate'
 import { NoteDetail, type NoteRefusalNotice } from './NoteDetail'
 import type {
   NotesWindowApi,
+  NotesWindowFocus,
   NotesWindowListed,
   NotesWindowNote,
   NotesWindowRefusal
@@ -53,25 +54,6 @@ export function NotesWindow({ api }: NotesWindowProps): React.JSX.Element {
 
   const t: TFn = useCallback((key, params) => translate({ ...UNLOADED_TEXT, ...text }, key, params), [text])
 
-  const loadList = useCallback(async (): Promise<void> => {
-    const seq = ++listSeq.current
-    try {
-      const state = await api.getState()
-      if (seq !== listSeq.current) return
-      setText(state.presentation.text)
-      setLang(state.presentation.lang)
-      setNotes(state.notes)
-      setProject((current) =>
-        current !== null && state.notes.some((n) => n.project === current) ? current : defaultProject(state.notes)
-      )
-      setPhase('ready')
-    } catch (failure) {
-      if (seq !== listSeq.current) return
-      api.reportError(`notes list unavailable: ${describe(failure)}`)
-      setPhase((current) => (current === 'ready' ? current : 'error'))
-    }
-  }, [api])
-
   const readNote = useCallback(
     async (id: string, quiet = false): Promise<void> => {
       const seq = ++noteSeq.current
@@ -109,6 +91,35 @@ export function NotesWindow({ api }: NotesWindowProps): React.JSX.Element {
     [readNote]
   )
 
+  const focusNote = useCallback(
+    (focus: NotesWindowFocus): void => {
+      setProject(focus.project)
+      select(focus.id)
+    },
+    [select]
+  )
+
+  const loadList = useCallback(async (): Promise<void> => {
+    const seq = ++listSeq.current
+    try {
+      const state = await api.getState()
+      // The server hands a focus out once: a newer list request must not swallow it.
+      if (state.focus !== null) focusNote(state.focus)
+      if (seq !== listSeq.current) return
+      setText(state.presentation.text)
+      setLang(state.presentation.lang)
+      setNotes(state.notes)
+      setProject((current) =>
+        current !== null && state.notes.some((n) => n.project === current) ? current : defaultProject(state.notes)
+      )
+      setPhase('ready')
+    } catch (failure) {
+      if (seq !== listSeq.current) return
+      api.reportError(`notes list unavailable: ${describe(failure)}`)
+      setPhase((current) => (current === 'ready' ? current : 'error'))
+    }
+  }, [api, focusNote])
+
   const refreshAll = useCallback((): void => {
     void loadList()
     const id = selectedRef.current
@@ -116,21 +127,24 @@ export function NotesWindow({ api }: NotesWindowProps): React.JSX.Element {
   }, [loadList, readNote])
 
   useEffect(() => {
-    void loadList()
-  }, [loadList])
-
-  useEffect(() => {
     const unsubscribe = api.onChanged(({ id }) => {
       void loadList()
       const open = selectedRef.current
       if (open !== null && (id === null || id === open)) void readNote(open, true)
     })
+    const unsubscribeFocus = api.onFocus(focusNote)
     window.addEventListener('focus', refreshAll)
     return () => {
       unsubscribe()
+      unsubscribeFocus()
       window.removeEventListener('focus', refreshAll)
     }
-  }, [api, loadList, readNote, refreshAll])
+  }, [api, focusNote, loadList, readNote, refreshAll])
+
+  // After the subscriptions above: main may push a focus as soon as it has served the state.
+  useEffect(() => {
+    void loadList()
+  }, [loadList])
 
   useEffect(() => {
     document.documentElement.lang = lang

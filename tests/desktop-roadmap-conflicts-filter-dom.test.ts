@@ -145,6 +145,7 @@ function installApi(): void {
       lotOrders.push({ lotId, waves, rev });
       return Promise.resolve({ ok: true, queueRev: 5, items: [] });
     },
+    notesForCard: () => Promise.resolve([]),
     reportError: () => undefined
   };
 }

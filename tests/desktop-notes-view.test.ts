@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
 import type { Root } from "../desktop/tests-support/react-test-harness";
 import type {
   NotesWindowApi,
+  NotesWindowFocus,
   NotesWindowListed,
   NotesWindowNote,
   NotesWindowState,
@@ -97,19 +98,30 @@ interface Fake {
   copied: boolean;
   failing: Set<"readNote" | "setStepDone" | "copyCommand">;
   emit: (id: string | null) => void;
+  focus: NotesWindowFocus | null;
+  emitFocus: (focus: NotesWindowFocus) => void;
+  hasFocusListener: () => boolean;
 }
 
 function fakeApi(listing: NotesWindowListed[]): Fake {
   const calls: Record<CallKey, unknown[]> = { getState: [], readNote: [], setStepDone: [], addComment: [], copyCommand: [], copyCardId: [], reportError: [] };
   let listener: ((change: { id: string | null }) => void) | null = null;
+  let focusListener: ((focus: NotesWindowFocus) => void) | null = null;
   const fake: Fake = {
     calls,
     notes: new Map(listing.map((l) => [l.id, noteOf(l.id, { title: l.title, status: l.status, project: l.project })])),
     writeResult: null,
     copied: true,
     failing: new Set(),
-    state: () => Promise.resolve({ presentation: { lang: "en", text: {} }, notes: listing }),
+    focus: null,
+    state: () => {
+      const focus = fake.focus;
+      fake.focus = null;
+      return Promise.resolve({ presentation: { lang: "en", text: {} }, notes: listing, focus });
+    },
     emit: (id) => listener?.({ id }),
+    emitFocus: (focus) => focusListener?.(focus),
+    hasFocusListener: () => focusListener !== null,
     api: {
       getState: () => {
         calls.getState.push(null);
@@ -146,6 +158,12 @@ function fakeApi(listing: NotesWindowListed[]): Fake {
         listener = cb;
         return () => {
           listener = null;
+        };
+      },
+      onFocus: (cb) => {
+        focusListener = cb;
+        return () => {
+          focusListener = null;
         };
       }
     }
@@ -206,6 +224,67 @@ test("the list shows only the selected project, open notes grouped before closed
     select!.dispatchEvent(new Event("change", { bubbles: true }));
   });
   expect(listShape()).toEqual(["title:notes.groupOpen", "row:2222", "title:notes.groupClosed", "row:3333"]);
+});
+
+const selectedIds = (): string[] => qa(".notes-row.is-selected").map((el) => el.id.replace("notes-row-", ""));
+const shownProject = (): string => (q(".notes-project select") as HTMLSelectElement).value;
+
+test("a focus served with the first state switches to the note's project and selects the note", async () => {
+  const fake = fakeApi([listed(ID_A, { project: "alpha" }), listed(ID_B, { project: "beta" })]);
+  fake.focus = { id: ID_B, project: "beta" };
+  await mount(fake);
+  expect(shownProject()).toBe("beta");
+  expect(selectedIds()).toEqual([ID_B]);
+  expect(fake.calls.readNote).toEqual([{ id: ID_B }]);
+});
+
+test("a focus served to a list request that a newer one replaced is still applied", async () => {
+  const fake = fakeApi([listed(ID_A, { project: "alpha" }), listed(ID_B, { project: "beta" })]);
+  const first = Promise.withResolvers<NotesWindowState>();
+  const listing = [listed(ID_A, { project: "alpha" }), listed(ID_B, { project: "beta" })];
+  let asked = 0;
+  fake.state = () => (++asked === 1 ? first.promise : Promise.resolve({ presentation: { lang: "en", text: {} }, notes: listing, focus: null }));
+  await mount(fake);
+  await act(async () => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(asked, "the window's own focus asked for a second list").toBe(2);
+  expect(selectedIds()).toEqual([]);
+  await act(async () => first.resolve({ presentation: { lang: "en", text: {} }, notes: listing, focus: { id: ID_B, project: "beta" } }));
+  expect(shownProject()).toBe("beta");
+  expect(selectedIds()).toEqual([ID_B]);
+});
+
+test("a focus pushed to an open window changes project and selects the note", async () => {
+  const fake = fakeApi([listed(ID_A, { project: "alpha" }), listed(ID_B, { project: "beta" })]);
+  await mount(fake);
+  await openRow(0);
+  expect(selectedIds()).toEqual([ID_A]);
+  await act(async () => fake.emitFocus({ id: ID_B, project: "beta" }));
+  expect(shownProject()).toBe("beta");
+  expect(selectedIds()).toEqual([ID_B]);
+  expect(fake.calls.readNote.at(-1)).toEqual({ id: ID_B });
+});
+
+test("a focus pushed while the first state is being served is applied: the window listens before it asks", async () => {
+  const fake = fakeApi([listed(ID_A, { project: "alpha" }), listed(ID_B, { project: "beta" })]);
+  const listing = [listed(ID_A, { project: "alpha" }), listed(ID_B, { project: "beta" })];
+  let asked = 0;
+  fake.state = () => {
+    if (++asked === 1) fake.emitFocus({ id: ID_B, project: "beta" });
+    return Promise.resolve({ presentation: { lang: "en", text: {} }, notes: listing, focus: null });
+  };
+  await mount(fake);
+  expect(shownProject()).toBe("beta");
+  expect(selectedIds()).toEqual([ID_B]);
+});
+
+test("the window stops listening for a focus once it is unmounted", async () => {
+  const fake = fakeApi([listed(ID_A)]);
+  await mount(fake);
+  expect(fake.hasFocusListener()).toBe(true);
+  await act(async () => root.unmount());
+  expect(fake.hasFocusListener()).toBe(false);
 });
 
 test("toggling a step sends the note's current rev and the inverted done state", async () => {

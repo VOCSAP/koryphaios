@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { RoadmapItem, RoadmapKind, SessionRuntime } from '@shared/types'
+import type { NotesCardRow } from '@shared/notes-window'
 import { dependsWouldCycle, isRoadmapLocked } from '@shared/workflow'
 import { useT, type TFn } from '../i18n'
 import { useDeck } from '../store'
@@ -7,12 +8,8 @@ import { GLYPH_ACTIONS, GLYPH_BADGES, GLYPH_KINDS } from './icons'
 import { parseMarkdown, type BlockToken, type InlineToken } from '../markdown'
 import { ContextMenu } from './ContextMenu'
 
-// Roadmap item detail modal (PLAN K5): the Trello-style foreground card opened
-// by clicking a kanban card. Read view only -- editing stays in the form modal
-// owned by RoadmapView. The markdown fields are agent-written, so rendering
-// goes through the token tree of markdown.ts (React escapes every text node).
+// Agent-written markdown is tokenized before rendering so text cannot become executable markup.
 
-/** Kind marks: coloured stroke glyphs (GLYPH_KINDS, DESIGN.md §5). */
 export const KIND_ICONS: Record<RoadmapKind, React.JSX.Element> = GLYPH_KINDS
 
 function Inline({ tokens }: { tokens: InlineToken[] }): React.JSX.Element {
@@ -243,7 +240,36 @@ export function RoadmapItemModal({
   // Directive targets are stored as peer ids; the sessions list is what names them.
   const sessions = useDeck((s) => s.sessions)
   const openConflict = useDeck((s) => s.openRoadmapConflict)
+  const showToast = useDeck((s) => s.showToast)
   const [depMenu, setDepMenu] = useState<{ x: number; y: number } | null>(null)
+  const [notes, setNotes] = useState<NotesCardRow[]>([])
+
+  useEffect(() => {
+    let current = true
+    setNotes([])
+    window.api.notesForCard(item.id.slice(0, 8)).then(
+      (rows) => {
+        if (current) setNotes(rows)
+      },
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err)
+        // The phone has no Notes window to open, so its refusal is the expected answer, not a failure.
+        if (msg.includes('remote-blocked')) return
+        window.api.reportError('roadmap-item-modal', `notes for card failed: ${msg}`)
+      }
+    )
+    return () => {
+      current = false
+    }
+  }, [item.id])
+
+  const openNote = (noteId: string): void => {
+    window.api.openNotes(noteId).catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err)
+      window.api.reportError('roadmap-item-modal', `open note failed: ${msg}`)
+      showToast(`${t('notes.title')}: ${msg}`, 'error', { raw: true })
+    })
+  }
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -254,10 +280,7 @@ export function RoadmapItemModal({
   }, [onClose])
 
   const stoppable = isRoadmapLocked(item)
-  // Card 99d3a9eb, arbitrage 3: content stays readable, edit affordances
-  // don't -- shared by the pencil, launch-agent and the dependency editor
-  // below (AC1: onAddDep/onRemoveDep both write depends_on, a modification
-  // the card's "read-only for CONTENT" scope explicitly excludes).
+  // Write affordances are hidden on a closed card, not disabled as on a locked one: a closed card never becomes editable again.
   const closed = item.status === 'done' || item.status === 'archived'
 
   const depCandidates = items.filter(
@@ -277,9 +300,6 @@ export function RoadmapItemModal({
             {KIND_ICONS[item.kind]}
           </span>
           <h3>{item.title}</h3>
-          {/* Card 99d3a9eb, arbitrage 1: masked (not disabled) on a closed
-              card -- editing a done/archived card has no object, unlike the
-              locked case below which stays disabled (temporary). */}
           {!closed && (
             <button
               className="icon-btn"
@@ -345,12 +365,36 @@ export function RoadmapItemModal({
               <Markdown source={item.context} />
             </section>
           )}
+          {notes.length > 0 && (
+            <section className="rm-modal-section rm-modal-notes">
+              <h4>{t('notes.title')}</h4>
+              <div className="rm-note-links">
+                {notes.map((n) => (
+                  <button
+                    key={n.id}
+                    type="button"
+                    className={`rm-note-link${n.status === 'closed' ? ' is-closed' : ''}`}
+                    title={n.title}
+                    onClick={() => openNote(n.id)}
+                  >
+                    <span className="rm-note-link-title">{n.title}</span>
+                    <span className="rm-note-link-status">
+                      {t(n.status === 'closed' ? 'notes.statusClosed' : 'notes.statusOpen')}
+                    </span>
+                    {n.steps > 0 && (
+                      <span
+                        className={`rm-note-link-progress${n.stepsDone === n.steps ? ' is-complete' : ''}`}
+                      >
+                        {t('notes.progress', { done: n.stepsDone, total: n.steps })}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
           <section className="rm-modal-section">
             <h4>{t('roadmap.dependsOn')}</h4>
-            {/* Card 99d3a9eb, AC1: the dependency LIST is content (stays,
-                read-only) but onAddDep/onRemoveDep both write depends_on --
-                a modification, masked on a closed card same as the pencil
-                and launch-agent above. */}
             <div className="rm-dep-chips">
               {item.depends_on.map((d) => {
                 const dep = items.find((i) => i.id === d)
@@ -392,8 +436,6 @@ export function RoadmapItemModal({
         </p>
 
         <div className="rm-detail-actions">
-          {/* Card 99d3a9eb: launching an agent on a closed card has no
-              object, same masking as the edit pencil above. */}
           {!closed && (
             <button className="primary" onClick={onLaunch} disabled={stoppable}>
               {t('roadmap.launchAgent')}

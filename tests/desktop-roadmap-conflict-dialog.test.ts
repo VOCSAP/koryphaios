@@ -127,6 +127,10 @@ let root: Root;
 
 beforeEach(() => {
   resetFakeStore();
+  (window as unknown as { api: object }).api = {
+    notesForCard: () => Promise.resolve([]),
+    reportError: () => undefined
+  };
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -249,10 +253,9 @@ function openConflictOnCard(): void {
   });
 }
 
-/** The real stacking: the card's detail modal open, the dialog mounted beside it. */
-function mountOverCardModal(card: RoadmapItem, onClose: () => void): void {
+async function mountOverCardModal(card: RoadmapItem, onClose: () => void): Promise<void> {
   const noop = (): void => {};
-  act(() => {
+  await act(async () => {
     root.render(
       React.createElement(
         React.Fragment,
@@ -309,10 +312,10 @@ function pointer(el: Element, type: string, x: number, y: number): void {
   });
 }
 
-test("one Escape closes the stacked dialog only, the next one closes the card modal", () => {
+test("one Escape closes the stacked dialog only, the next one closes the card modal", async () => {
   openConflictOnCard();
   let cardClosed = 0;
-  mountOverCardModal(item({}), () => cardClosed++);
+  await mountOverCardModal(item({}), () => cardClosed++);
   expect(container.querySelector(".rm-conflict-modal")).not.toBeNull();
 
   pressEscape();
@@ -323,9 +326,9 @@ test("one Escape closes the stacked dialog only, the next one closes the card mo
   expect(cardClosed).toBe(1);
 });
 
-test("with no conflict open the dialog does not swallow Escape", () => {
+test("with no conflict open the dialog does not swallow Escape", async () => {
   let cardClosed = 0;
-  mountOverCardModal(item({}), () => cardClosed++);
+  await mountOverCardModal(item({}), () => cardClosed++);
   pressEscape();
   expect(cardClosed, "a closed dialog still intercepts Escape app-wide").toBe(1);
 });
@@ -369,9 +372,9 @@ test("over a card modal the veil lets pointer events through to the card, the di
   ).toBe("auto");
 });
 
-test("a mousedown outside the dialog closes it alone, never over a card modal", () => {
+test("a mousedown outside the dialog closes it alone, never over a card modal", async () => {
   openConflictOnCard();
-  mountOverCardModal(item({}), () => {});
+  await mountOverCardModal(item({}), () => {});
   const backdrop = () => container.querySelector(".rm-conflict-backdrop");
   act(() => {
     backdrop()!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
@@ -400,10 +403,10 @@ test("the stylesheet stacks the conflict backdrop above every other modal backdr
   expect(conflictZ!).toBeGreaterThan(modal!);
 });
 
-test("Escape inside a text field outside the dialog is left to that field", () => {
+test("Escape inside a text field outside the dialog is left to that field", async () => {
   openConflictOnCard();
   let cardClosed = 0;
-  mountOverCardModal(item({}), () => cardClosed++);
+  await mountOverCardModal(item({}), () => cardClosed++);
   const field = document.createElement("input");
   document.body.appendChild(field);
   let fieldSaw = 0;
@@ -498,8 +501,8 @@ test("arrow keys move the focused header by one step, and a reopen recentres", (
   expect(translate()).toEqual({ x: 0, y: 0 });
 });
 
-test("a conflicting card offers a labelled arbitration action next to Archive", () => {
-  mountOverCardModal(item({}), () => {});
+test("a conflicting card offers a labelled arbitration action next to Archive", async () => {
+  await mountOverCardModal(item({}), () => {});
   const actions = [...container.querySelectorAll(".rm-detail-actions button")];
   const resolve = actions.find((b) => (b.textContent ?? "").includes("roadmap.sync.resolve"));
   expect(resolve, "no arbitration button in the card's action row").toBeDefined();
@@ -516,7 +519,7 @@ test("a conflicting card offers a labelled arbitration action next to Archive", 
   expect(closeCalls[0]).toBe("card-1");
 });
 
-test("a card that is not in conflict shows no arbitration action", () => {
-  mountOverCardModal(item({ sync_state: "clean" }), () => {});
+test("a card that is not in conflict shows no arbitration action", async () => {
+  await mountOverCardModal(item({ sync_state: "clean" }), () => {});
   expect(container.textContent).not.toContain("roadmap.sync.resolve");
 });

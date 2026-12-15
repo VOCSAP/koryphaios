@@ -5,9 +5,12 @@ import { join } from 'node:path'
 import { NOTES_WINDOW_CHANNELS, NOTES_WINDOW_ERROR_MAX_BYTES } from '../desktop/src/shared/notes-window.ts'
 import type { NotesWindowPresentation, NotesWindowState } from '../desktop/src/shared/notes-window.ts'
 import { onDeckError } from '../desktop/src/main/log.ts'
+import { notesWindowBridge } from '../desktop/src/preload/notes-bridge.ts'
 import {
+  assertOpened,
   createNotesNativeAdapter,
   createNotesWindowController,
+  noteIdOf,
   notesPresentation,
   notesWindowAssets,
   type NotesWindowBrowserWindow,
@@ -17,7 +20,7 @@ import {
   type NotesWindowSession
 } from '../desktop/src/main/notes-window.ts'
 import { allowedProjects, createDeckNotes, createNotesWindowService, projectLabels, type NotesWindowService } from '../desktop/src/main/notes-window-service.ts'
-import { closeNote, createNote, type Note, type NoteResult, type NotesEnv } from '../desktop/src/main/notes-store.ts'
+import { closeNote, createNote, setStepDone, type Note, type NoteResult, type NotesEnv } from '../desktop/src/main/notes-store.ts'
 import { computeDeckProjectKey } from '../desktop/src/main/roadmap-service.ts'
 
 const KEY = 'github.com/acme/app'
@@ -141,6 +144,55 @@ describe('the notes service', () => {
     expect(service.cardIdOf({ id: note.id })).toBe('2197cc28')
     expect(service.cardIdOf({ id: other.id })).toBeNull()
     expect(service.cardIdOf({ id: uuid(77) })).toBeNull()
+  })
+
+  test('lists the notes of a card over every allowed project, open first then the newest, as card rows', () => {
+    const env = makeEnv()
+    const older = make(env, KEY, { title: 'older', card: '2197cc28', steps: [STEP, { gesture: 'Look', expected: 'A window' }] })
+    value(setStepDone(env, KEY, older.id, 1, 0, true))
+    const closed = make(env, KEY, { title: 'closed', card: '2197cc28' })
+    value(closeNote(env, KEY, closed.id, 1))
+    const newer = make(env, OTHER, { title: 'newer', card: '2197cc28' })
+    make(env, KEY, { title: 'another card', card: 'abcdef12' })
+    make(env, KEY, { title: 'no card' })
+    const service = createNotesWindowService({ env, projects: inProjects(KEY, OTHER) })
+    const rows = service.listForCard('2197cc28')
+    expect(rows.map((r) => r.title)).toEqual(['newer', 'older', 'closed'])
+    expect(rows[1]).toEqual({ id: older.id, title: 'older', status: 'open', steps: 2, stepsDone: 1 })
+    expect(rows[0]!.id).toBe(newer.id)
+    expect(service.listForCard('00000000')).toEqual([])
+    expect(createNotesWindowService({ env, projects: inProjects(KEY) }).listForCard('2197cc28').map((r) => r.title), 'a project the Deck does not allow').toEqual(['older', 'closed'])
+  })
+
+  test('cuts the notes of a card at twenty, after the open ones are put first', () => {
+    const env = makeEnv()
+    const closed = make(env, KEY, { title: 'closed but newest', card: '2197cc28' })
+    for (let i = 0; i < 21; i++) make(env, KEY, { title: `open ${i}`, card: '2197cc28' })
+    value(closeNote(env, KEY, closed.id, 1))
+    const rows = createNotesWindowService({ env, projects: inProjects(KEY) }).listForCard('2197cc28')
+    expect(rows).toHaveLength(20)
+    expect(rows.every((r) => r.status === 'open')).toBe(true)
+  })
+
+  test('refuses a card id that is not 8 lowercase hex digits before reading anything', () => {
+    const env = makeEnv()
+    make(env, KEY, { card: '2197cc28' })
+    const service = createNotesWindowService({ env, projects: inProjects(KEY) })
+    for (const bad of ['', '2197cc2', '2197cc289', '2197CC28', '../../etc', '2197cc28/..', 7, null, undefined, ['2197cc28']]) {
+      expect(() => service.listForCard(bad as string), JSON.stringify(bad)).toThrow('8 lowercase hex')
+    }
+  })
+
+  test('finds the note to focus and names its project as the window does, and nothing outside the allowed projects', () => {
+    const env = makeEnv()
+    const mine = make(env, KEY)
+    const theirs = make(env, OTHER)
+    const service = createNotesWindowService({ env, projects: inProjects(KEY) })
+    expect(service.focusOf(mine.id)).toEqual({ id: mine.id, project: 'app' })
+    expect(service.focusOf(theirs.id), 'a project the Deck does not allow').toBeNull()
+    expect(service.focusOf(uuid(77))).toBeNull()
+    expect(service.focusOf('../../etc/passwd')).toBeNull()
+    expect(createNotesWindowService({ env, projects: inProjects(KEY, OTHER) }).focusOf(theirs.id)).toEqual({ id: theirs.id, project: 'other' })
   })
 })
 
@@ -406,10 +458,15 @@ function stubService(): { service: NotesWindowService; calls: string[] } {
     setStepDone: () => (calls.push('setStepDone'), { ok: false, reason: 'not-found' }),
     addComment: () => (calls.push('addComment'), { ok: false, reason: 'not-found' }),
     commandOf: () => (calls.push('commandOf'), 'cmd'),
-    cardIdOf: () => (calls.push('cardIdOf'), '2197cc28')
+    cardIdOf: () => (calls.push('cardIdOf'), '2197cc28'),
+    focusOf: () => (calls.push('focusOf'), null),
+    listForCard: () => (calls.push('listForCard'), [])
   }
   return { service, calls }
 }
+
+/** The channels main sends to the window: no handler answers them. */
+const PUSHED: string[] = [NOTES_WINDOW_CHANNELS.changed, NOTES_WINDOW_CHANNELS.focus]
 
 describe('the window controller', () => {
   test('opens one window, raises it while it lives, restores it from the taskbar and opens another once it is gone', () => {
@@ -441,7 +498,7 @@ describe('the window controller', () => {
 
   test('registers each channel once and removes them with the window on dispose', () => {
     const { ipc, windows, controller } = harness(stubService().service)
-    const channels = Object.values(NOTES_WINDOW_CHANNELS).filter((c) => c !== NOTES_WINDOW_CHANNELS.changed)
+    const channels = Object.values(NOTES_WINDOW_CHANNELS).filter((c) => !PUSHED.includes(c))
     expect([...ipc.handlers.keys()].sort()).toEqual([...channels].sort())
     controller.open()
     controller.dispose()
@@ -456,7 +513,7 @@ describe('the window controller', () => {
     const first = windows[0]!
     controller.close()
     expect(first.destroyed).toBe(true)
-    expect(ipc.handlers.size).toBe(Object.values(NOTES_WINDOW_CHANNELS).length - 1)
+    expect(ipc.handlers.size).toBe(Object.values(NOTES_WINDOW_CHANNELS).length - PUSHED.length)
     expect(() => ipc.call(NOTES_WINDOW_CHANNELS.getState, eventOf(first))).toThrow('not the live window')
     expect(controller.open()).toBe('opened')
     expect(windows).toHaveLength(2)
@@ -621,6 +678,106 @@ describe('the window controller', () => {
     expect(windows[0]!.webContents.sent).toHaveLength(2)
   })
 
+  describe('opening on a note', () => {
+    const focusOfState = (ipc: FakeIpc, window: FakeWindow, eventOf: (w: FakeWindow) => NotesWindowIpcEvent) =>
+      (ipc.call(NOTES_WINDOW_CHANNELS.getState, eventOf(window)) as NotesWindowState).focus
+    const pushes = (window: FakeWindow) => window.webContents.sent.filter((s) => s.channel === NOTES_WINDOW_CHANNELS.focus)
+
+    test('a new window gets the note and its project once, with its first state', () => {
+      const env = makeEnv()
+      const note = make(env, OTHER)
+      const { ipc, windows, controller, eventOf, traces } = harness(createNotesWindowService({ env, projects: inProjects(KEY, OTHER) }))
+      expect(controller.open(note.id)).toBe('opened')
+      expect(focusOfState(ipc, windows[0]!, eventOf)).toEqual({ id: note.id, project: 'other' })
+      expect(focusOfState(ipc, windows[0]!, eventOf), 'served once').toBeNull()
+      expect(pushes(windows[0]!)).toEqual([])
+      expect(traces).toEqual([])
+    })
+
+    test('a window that already served its state is pushed the note, and a later state does not bring it back', () => {
+      const env = makeEnv()
+      const note = make(env, OTHER)
+      const { ipc, windows, controller, eventOf } = harness(createNotesWindowService({ env, projects: inProjects(KEY, OTHER) }))
+      controller.open()
+      expect(focusOfState(ipc, windows[0]!, eventOf)).toBeNull()
+      expect(controller.open(note.id)).toBe('raised')
+      expect(pushes(windows[0]!)).toEqual([{ channel: NOTES_WINDOW_CHANNELS.focus, payload: { id: note.id, project: 'other' } }])
+      expect(windows[0]!.calls).toEqual(['show', 'focus'])
+      expect(focusOfState(ipc, windows[0]!, eventOf), 'the operator may have moved on by the next refresh').toBeNull()
+    })
+
+    test('a window still loading keeps the note for its first state instead of being pushed one it may miss', () => {
+      const env = makeEnv()
+      const note = make(env, KEY)
+      const { ipc, windows, controller, eventOf } = harness(createNotesWindowService({ env, projects: inProjects(KEY) }))
+      controller.open()
+      expect(controller.open(note.id)).toBe('raised')
+      expect(pushes(windows[0]!)).toEqual([])
+      expect(focusOfState(ipc, windows[0]!, eventOf)).toEqual({ id: note.id, project: 'app' })
+      expect(focusOfState(ipc, windows[0]!, eventOf)).toBeNull()
+    })
+
+    test('a window opened again after it closed does not inherit the note of the previous one', () => {
+      const env = makeEnv()
+      const note = make(env, KEY)
+      const { ipc, windows, closers, controller, eventOf } = harness(createNotesWindowService({ env, projects: inProjects(KEY) }))
+      controller.open(note.id)
+      closers[0]!()
+      expect(controller.open()).toBe('opened')
+      expect(focusOfState(ipc, windows[1]!, eventOf)).toBeNull()
+    })
+
+    test('a second window that is still loading keeps the note for its own first state, even though the first window served its state', () => {
+      const env = makeEnv()
+      const note = make(env, KEY)
+      const { ipc, windows, closers, controller, eventOf } = harness(createNotesWindowService({ env, projects: inProjects(KEY) }))
+      controller.open()
+      expect(focusOfState(ipc, windows[0]!, eventOf)).toBeNull()
+      closers[0]!()
+      expect(controller.open()).toBe('opened')
+      expect(controller.open(note.id)).toBe('raised')
+      expect(pushes(windows[1]!)).toEqual([])
+      expect(focusOfState(ipc, windows[1]!, eventOf)).toEqual({ id: note.id, project: 'app' })
+    })
+
+    test('a window that cannot be created rejects the open call with a message that names nothing, and a window that opens or is raised does not', () => {
+      const { controller, failCreate } = harness(stubService().service)
+      failCreate(true)
+      expect(() => assertOpened(controller.open())).toThrow('Notes window could not be opened')
+      failCreate(false)
+      expect(() => assertOpened(controller.open())).not.toThrow()
+      expect(() => assertOpened(controller.open())).not.toThrow()
+    })
+
+    test('a note no allowed project holds opens the window without it and leaves one static trace', () => {
+      const env = makeEnv()
+      const theirs = make(env, OTHER)
+      const { ipc, windows, controller, eventOf, traces } = harness(createNotesWindowService({ env, projects: inProjects(KEY) }))
+      for (const id of [theirs.id, uuid(99), '../../etc/passwd']) {
+        traces.length = 0
+        expect(controller.open(id), id).toMatch(/opened|raised/)
+        expect(traces, id).toEqual(['notes-window: Notes window could not find the note to show, it opened without it'])
+      }
+      expect(focusOfState(ipc, windows[0]!, eventOf)).toBeNull()
+      expect(pushes(windows[0]!)).toEqual([])
+    })
+
+    test('no id means no lookup and no trace', () => {
+      const { service, calls } = stubService()
+      const { controller, traces } = harness(service)
+      controller.open()
+      controller.open(null)
+      controller.open(undefined)
+      expect(calls).toEqual([])
+      expect(traces).toEqual([])
+    })
+
+    test('the id of notes:open is a non-empty string, anything else means just open', () => {
+      expect(noteIdOf(uuid(1))).toBe(uuid(1))
+      for (const bad of ['', undefined, null, 7, {}, [uuid(1)], true]) expect(noteIdOf(bad), JSON.stringify(bad)).toBeNull()
+    })
+  })
+
   test('keeps a renderer report to its bound, neutralised, and rate limited', () => {
     let clock = 0
     const { ipc, windows, controller, eventOf, traces, details } = harness(stubService().service, { now: () => clock })
@@ -756,6 +913,90 @@ describe('the native window', () => {
     expect(traces).toEqual(['notes-window: Notes window session cleanup failed, detail in the Deck log file'])
     expect(details.join('\n')).toContain('EBUSY')
     expect(traces.join('\n')).not.toContain('secret')
+  })
+})
+
+describe('the preload bridge', () => {
+  type Listener = (event: unknown, payload: unknown) => void
+  function fakeRenderer() {
+    const invoked: Array<{ channel: string; args: unknown[] }> = []
+    const listeners = new Map<string, Listener[]>()
+    return {
+      invoked,
+      listeners,
+      ipc: {
+        invoke: <T>(channel: string, ...args: unknown[]): Promise<T> => (invoked.push({ channel, args }), Promise.resolve(undefined as T)),
+        on: (channel: string, listener: Listener) => void listeners.set(channel, [...(listeners.get(channel) ?? []), listener]),
+        removeListener: (channel: string, listener: Listener) =>
+          void listeners.set(channel, (listeners.get(channel) ?? []).filter((l) => l !== listener))
+      },
+      send: (channel: string, payload: unknown) => {
+        for (const l of listeners.get(channel) ?? []) l({}, payload)
+      }
+    }
+  }
+
+  test('every request goes to its own channel with the intent as given', () => {
+    const { ipc, invoked } = fakeRenderer()
+    const api = notesWindowBridge(ipc)
+    const id = uuid(1)
+    void api.getState()
+    void api.readNote({ id })
+    void api.setStepDone({ id, rev: 1, index: 0, done: true })
+    void api.addComment({ id, rev: 2, text: 'seen' })
+    void api.copyCommand({ id, index: 0 })
+    void api.copyCardId({ id })
+    expect(api.reportError('boom')).toBeUndefined()
+    expect(invoked).toEqual([
+      { channel: NOTES_WINDOW_CHANNELS.getState, args: [] },
+      { channel: NOTES_WINDOW_CHANNELS.readNote, args: [{ id }] },
+      { channel: NOTES_WINDOW_CHANNELS.setStepDone, args: [{ id, rev: 1, index: 0, done: true }] },
+      { channel: NOTES_WINDOW_CHANNELS.addComment, args: [{ id, rev: 2, text: 'seen' }] },
+      { channel: NOTES_WINDOW_CHANNELS.copyCommand, args: [{ id, index: 0 }] },
+      { channel: NOTES_WINDOW_CHANNELS.copyCardId, args: [{ id }] },
+      { channel: NOTES_WINDOW_CHANNELS.reportError, args: ['boom'] }
+    ])
+  })
+
+  test('a focus subscriber hears the focus channel only, and only a well formed payload', () => {
+    const { ipc, send } = fakeRenderer()
+    const heard: unknown[] = []
+    notesWindowBridge(ipc).onFocus((focus) => heard.push(focus))
+    send(NOTES_WINDOW_CHANNELS.changed, { id: uuid(1), project: 'app' })
+    expect(heard, 'a change is not a focus').toEqual([])
+    send(NOTES_WINDOW_CHANNELS.focus, { id: uuid(1), project: 'app' })
+    for (const bad of [null, undefined, 'x', {}, { id: uuid(1) }, { project: 'app' }, { id: 7, project: 'app' }, { id: uuid(1), project: 7 }]) {
+      send(NOTES_WINDOW_CHANNELS.focus, bad)
+    }
+    expect(heard).toEqual([{ id: uuid(1), project: 'app' }])
+  })
+
+  test('a change subscriber hears the change channel only, and a payload without a string id becomes null', () => {
+    const { ipc, send } = fakeRenderer()
+    const heard: unknown[] = []
+    notesWindowBridge(ipc).onChanged((change) => heard.push(change))
+    send(NOTES_WINDOW_CHANNELS.focus, { id: uuid(1), project: 'app' })
+    expect(heard, 'a focus is not a change').toEqual([])
+    send(NOTES_WINDOW_CHANNELS.changed, { id: uuid(2) })
+    send(NOTES_WINDOW_CHANNELS.changed, null)
+    send(NOTES_WINDOW_CHANNELS.changed, { id: 7 })
+    expect(heard).toEqual([{ id: uuid(2) }, { id: null }, { id: null }])
+  })
+
+  test('unsubscribing removes the one listener it added, on its own channel', () => {
+    const { ipc, listeners, send } = fakeRenderer()
+    const api = notesWindowBridge(ipc)
+    const first: unknown[] = []
+    const second: unknown[] = []
+    const stopFirst = api.onFocus((focus) => first.push(focus))
+    api.onFocus((focus) => second.push(focus))
+    api.onChanged(() => {})
+    stopFirst()
+    send(NOTES_WINDOW_CHANNELS.focus, { id: uuid(1), project: 'app' })
+    expect(first).toEqual([])
+    expect(second).toHaveLength(1)
+    expect(listeners.get(NOTES_WINDOW_CHANNELS.focus)).toHaveLength(1)
+    expect(listeners.get(NOTES_WINDOW_CHANNELS.changed), 'the change subscription is untouched').toHaveLength(1)
   })
 })
 

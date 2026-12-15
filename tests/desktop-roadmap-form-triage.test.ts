@@ -113,6 +113,7 @@ function installApi(): void {
     },
     roadmapReorder: () => Promise.resolve([]),
     roadmapArchive: () => Promise.resolve(item({})),
+    notesForCard: () => Promise.resolve([]),
     reportError: () => Promise.resolve()
   };
 }

@@ -96,13 +96,17 @@ test('notes:open opens a native window on the host: tier 1, and a paired phone n
   expect(REMOTE_BLOCKED_CHANNELS.has('notes:open')).toBe(true)
 })
 
+test('notes:for-card stays remote-blocked by the EXPLICIT floor even though it is a tier-0 read', () => {
+  expect(COMPANION_MANIFEST.notesForCard).toEqual({ kind: 'invoke', channel: 'notes:for-card' })
+  expect(CHANNEL_TIERS['notes:for-card']).toBe(0)
+  expect(EXPLICIT_REMOTE_BLOCKED_CHANNELS).toContain('notes:for-card')
+  expect(
+    REMOTE_BLOCKED_CHANNELS.has('notes:for-card'),
+    'the phone has no view of the notes: the card section there is a rejection, not a list of agent-written titles'
+  ).toBe(true)
+})
+
 test('blocked channels all exist in the manifest', () => {
-  // Positive side-effect (review round, correction 8): because
-  // REMOTE_BLOCKED_CHANNELS is the union of EXPLICIT_REMOTE_BLOCKED_CHANNELS
-  // and every tier>=3 CHANNEL_TIERS entry, this loop transitively forces
-  // every tier>=3 channel into the manifest too, not just the hand-picked
-  // explicit floor -- a tier>=3 channel with no manifest entry fails HERE,
-  // not just in the regHandle-coverage test below.
   const known = new Set(Object.values(COMPANION_MANIFEST).map((s) => s.channel))
   for (const ch of REMOTE_BLOCKED_CHANNELS) expect(known.has(ch)).toBe(true)
 })

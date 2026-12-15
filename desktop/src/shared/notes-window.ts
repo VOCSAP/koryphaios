@@ -11,7 +11,8 @@ export const NOTES_WINDOW_CHANNELS = {
   copyCommand: 'notes-window:copy-command',
   copyCardId: 'notes-window:copy-card-id',
   reportError: 'notes-window:report-error',
-  changed: 'notes-window:changed'
+  changed: 'notes-window:changed',
+  focus: 'notes-window:focus'
 } as const
 
 /** The list the window shows is cut here, open notes first. */
@@ -78,14 +79,31 @@ export interface NotesWindowPresentation {
   text: Record<string, string>
 }
 
+/** The note the window is asked to show and the label of the project it belongs to, resolved by main. */
+export interface NotesWindowFocus {
+  id: string
+  project: string
+}
+
 export interface NotesWindowState {
   presentation: NotesWindowPresentation
   notes: NotesWindowListed[]
+  /** Served once, to the first state a window asks for after it was opened on a note. */
+  focus: NotesWindowFocus | null
 }
 
 export interface NotesWindowChange {
   /** The note that changed, or null when the list or the locale did. */
   id: string | null
+}
+
+/** One note citing a roadmap card, as the card shows it. */
+export interface NotesCardRow {
+  id: string
+  title: string
+  status: NotesWindowStatus
+  steps: number
+  stepsDone: number
 }
 
 export interface NotesWindowApi {
@@ -99,4 +117,6 @@ export interface NotesWindowApi {
   reportError(message: string): void
   /** Returns the unsubscribe function. */
   onChanged(callback: (change: NotesWindowChange) => void): () => void
+  /** A raised window is asked to show a note. Returns the unsubscribe function. */
+  onFocus(callback: (focus: NotesWindowFocus) => void): () => void
 }

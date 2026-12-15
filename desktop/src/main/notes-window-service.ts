@@ -10,6 +10,8 @@ import { basename } from 'node:path'
 
 import { NOTES_LIST_MAX } from '../shared/notes-window'
 import type {
+  NotesCardRow,
+  NotesWindowFocus,
   NotesWindowListed,
   NotesWindowNote,
   NotesWindowRead,
@@ -44,6 +46,11 @@ export interface NotesWindowServiceDeps {
 
 const LABEL_MAX = 60
 const LABEL_SUFFIX_LENGTH = 6
+const CARD_ID = /^[0-9a-f]{8}$/
+const CARD_NOTES_MAX = 20
+
+const byOpenThenNewest = (a: { status: string; updatedAt: number; id: string }, b: { status: string; updatedAt: number; id: string }): number =>
+  Number(a.status !== 'open') - Number(b.status !== 'open') || b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : 1)
 
 function folderName(dir: string): string {
   return basename(dir)
@@ -76,6 +83,10 @@ export interface NotesWindowService {
   commandOf(intent: { id: string; index: number }): string | null
   /** The 8-hex card id of the note, or null. */
   cardIdOf(intent: { id: string }): string | null
+  /** The note and the label of its project among the allowed ones, or null when none holds it. */
+  focusOf(id: string): NotesWindowFocus | null
+  /** The notes citing a card, over every allowed project; throws when the argument is not 8 lowercase hex digits. */
+  listForCard(cardId: string): NotesCardRow[]
 }
 
 function refusalOf(refusal: NoteRefusal): NotesWindowRefusal {
@@ -149,8 +160,7 @@ export function createNotesWindowService(deps: NotesWindowServiceDeps): NotesWin
           })
         }
       }
-      const rank = (n: NotesWindowListed): number => (n.status === 'open' ? 0 : 1)
-      listed.sort((a, b) => rank(a) - rank(b) || b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : 1))
+      listed.sort(byOpenThenNewest)
       return listed.slice(0, deps.listMax ?? NOTES_LIST_MAX)
     },
 
@@ -176,6 +186,27 @@ export function createNotesWindowService(deps: NotesWindowServiceDeps): NotesWin
     cardIdOf({ id }) {
       const located = locate(id)
       return 'ok' in located ? null : located.note.cardId
+    },
+
+    focusOf(id) {
+      const located = locate(id)
+      return 'ok' in located ? null : { id: located.note.id, project: labelOf(located, located.key) }
+    },
+
+    listForCard(cardId) {
+      if (typeof cardId !== 'string' || !CARD_ID.test(cardId)) throw new Error('notes: a card id is 8 lowercase hex digits')
+      const rows: Array<NotesCardRow & { updatedAt: number }> = []
+      for (const key of new Set(deps.projects().map((p) => p.key))) {
+        const summaries = listNotes(env, key)
+        if (!summaries.ok) continue
+        for (const s of summaries.value) {
+          if (s.cardId === cardId) {
+            rows.push({ id: s.id, title: s.title, status: s.status, steps: s.steps, stepsDone: s.stepsDone, updatedAt: s.updatedAt })
+          }
+        }
+      }
+      rows.sort(byOpenThenNewest)
+      return rows.slice(0, CARD_NOTES_MAX).map(({ updatedAt: _updatedAt, ...row }) => row)
     }
   }
 }

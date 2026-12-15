@@ -318,6 +318,7 @@ beforeEach(() => {
     roadmapDispatch: () => Promise.resolve(dispatchResult),
     roadmapAssign: () => Promise.resolve(assignResult),
     roadmapStop: () => Promise.resolve(stopResult),
+    notesForCard: () => Promise.resolve([]),
     reportError: () => undefined,
   };
   container = document.createElement("div");

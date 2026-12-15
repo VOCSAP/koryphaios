@@ -113,7 +113,7 @@ import {
 import { createApprovalListsTick, createInboxArchive } from './inbox-archive'
 import { discardUnscopedInboxFiles, inboxHistoryFile, loadAckState, loadInboxHistory, pendingInboxCounter } from './inbox-store'
 import { createInboxActions } from './inbox-actions'
-import { createNotesNativeAdapter, createNotesWindowController, notesPresentation, notesWindowAssets } from './notes-window'
+import { assertOpened, createNotesNativeAdapter, createNotesWindowController, noteIdOf, notesPresentation, notesWindowAssets } from './notes-window'
 import { allowedProjects, createDeckNotes } from './notes-window-service'
 import { spawn as spawnProcess } from 'node:child_process'
 import {
@@ -3566,9 +3566,10 @@ app.whenReady().then(async () => {
   regHandle('companion:devices', () => companionServer!.listDevices())
   regHandle('companion:revoke', (_e, id: string) => companionServer!.revokeDevice(id))
   regHandle('companion:revoke-all', () => companionServer!.revokeAllDevices())
-  regHandle('notes:open', () => {
-    notesWindow.open()
+  regHandle('notes:open', (_e, noteId?: unknown) => {
+    assertOpened(notesWindow.open(noteIdOf(noteId)))
   })
+  regHandle('notes:for-card', (_e, cardId: unknown) => notesDeck.service.listForCard(cardId as string))
   const companionIpc = createCompanionIpc({
     auth: companionServer.auth,
     isLocal: isLocalIpcEvent,

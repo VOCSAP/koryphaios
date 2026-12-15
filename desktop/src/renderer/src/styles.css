@@ -4639,6 +4639,63 @@ body:has(.rm-modal) .rm-conflict-modal {
   padding-left: 10px;
 }
 
+/* One line per note, quieter than the Notes window's two-line row: the card is
+   the subject here, the note only a way out to it. */
+.rm-note-links {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rm-note-link {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 5px 8px;
+  font: inherit;
+  text-align: left;
+  color: var(--fg);
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.rm-note-link:hover {
+  background: var(--bg-3);
+}
+
+.rm-note-link-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+
+.rm-note-link.is-closed .rm-note-link-title {
+  color: var(--fg-dim);
+}
+
+.rm-note-link-status,
+.rm-note-link-progress {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+
+.rm-note-link-progress {
+  font-variant-numeric: tabular-nums;
+}
+
+.rm-note-link-progress.is-complete {
+  color: var(--fg);
+  font-weight: 600;
+}
+
 .rm-locked-note {
   margin: 0;
   font-size: 11.5px;

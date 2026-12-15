@@ -13,6 +13,7 @@ import { join } from 'node:path'
 import { NOTES_WINDOW_CHANNELS, NOTES_WINDOW_ERROR_MAX_BYTES } from '../shared/notes-window'
 import type {
   NotesWindowChange,
+  NotesWindowFocus,
   NotesWindowPresentation,
   NotesWindowRefusal,
   NotesWindowState
@@ -224,6 +225,16 @@ function intentOf(args: unknown[], shape: Record<string, 'string' | 'number' | '
 
 const REJECTED: NotesWindowRefusal = { ok: false, reason: 'rejected' }
 
+/** The note a `notes:open` call names: a non-empty string, anything else means "just open". */
+export function noteIdOf(arg: unknown): string | null {
+  return typeof arg === 'string' && arg !== '' ? arg : null
+}
+
+/** A window that could not be created rejects the `notes:open` call, with a message that names no path. */
+export function assertOpened(outcome: 'opened' | 'raised' | 'failed'): void {
+  if (outcome === 'failed') throw new Error('Notes window could not be opened')
+}
+
 export interface NotesWindowControllerOptions {
   ipc: NotesWindowIpcMain
   native: NotesWindowNativeAdapter
@@ -240,8 +251,8 @@ export interface NotesWindowControllerOptions {
 }
 
 export interface NotesWindowController {
-  /** Opens the window, or brings the open one to the front. */
-  open(): 'opened' | 'raised' | 'failed'
+  /** Opens the window, or brings the open one to the front, on one note when an id is given. */
+  open(noteId?: string | null): 'opened' | 'raised' | 'failed'
   /** Tells the open window a note (or, with null, the list or the locale) changed. */
   notifyChanged(id: string | null): void
   /** Closes the window and keeps the handlers, for a main window that may be reopened. */
@@ -257,6 +268,8 @@ export function createNotesWindowController(options: NotesWindowControllerOption
   const refillMs = options.rendererErrorRefillMs ?? 10_000
   const { service } = options
   let current: NotesWindowBrowserWindow | null = null
+  let pendingFocus: NotesWindowFocus | null = null
+  let stateServed = false
   let tokens = burst
   let refilledAt = now()
 
@@ -284,7 +297,9 @@ export function createNotesWindowController(options: NotesWindowControllerOption
     [NOTES_WINDOW_CHANNELS.getState]: (event, ...args) => {
       requireSender(event)
       if (args.length !== 0) return REJECTED
-      const state: NotesWindowState = { presentation: options.presentation(), notes: service.list() }
+      const state: NotesWindowState = { presentation: options.presentation(), notes: service.list(), focus: pendingFocus }
+      pendingFocus = null
+      stateServed = true
       return state
     },
     [NOTES_WINDOW_CHANNELS.readNote]: (event, ...args) => {
@@ -336,6 +351,17 @@ export function createNotesWindowController(options: NotesWindowControllerOption
     }
   }
 
+  const push = (channel: string, payload: NotesWindowChange | NotesWindowFocus): void => {
+    const window = current
+    if (window === null || window.isDestroyed()) return
+    try {
+      window.webContents.send(channel, payload)
+    } catch (error) {
+      logDetail('notes-window', 'Notes window event could not be delivered', error)
+      reportError('notes-window', 'Notes window event could not be delivered, detail in the Deck log file')
+    }
+  }
+
   function closeWindow(): void {
     const window = current
     current = null
@@ -345,11 +371,20 @@ export function createNotesWindowController(options: NotesWindowControllerOption
   for (const [channel, handler] of Object.entries(handlers)) options.ipc.handle(channel, handler)
 
   return {
-    open() {
+    open(noteId) {
+      let target: NotesWindowFocus | null = null
+      if (noteId !== undefined && noteId !== null) {
+        target = service.focusOf(noteId)
+        if (target === null) reportError('notes-window', 'Notes window could not find the note to show, it opened without it')
+      }
       if (current !== null && !current.isDestroyed()) {
         if (current.isMinimized()) current.restore()
         current.show()
         current.focus()
+        if (target !== null) {
+          if (stateServed) push(NOTES_WINDOW_CHANNELS.focus, target)
+          else pendingFocus = target
+        }
         return 'raised'
       }
       current = null
@@ -358,20 +393,14 @@ export function createNotesWindowController(options: NotesWindowControllerOption
       })
       if (created === null) return 'failed'
       current = created
+      pendingFocus = target
+      stateServed = false
       return 'opened'
     },
 
     notifyChanged(id) {
-      const window = current
-      if (window === null || window.isDestroyed()) return
       const change: NotesWindowChange = { id }
-      const contents = window.webContents
-      try {
-        contents.send(NOTES_WINDOW_CHANNELS.changed, change)
-      } catch (error) {
-        logDetail('notes-window', 'Notes window event could not be delivered', error)
-        reportError('notes-window', 'Notes window event could not be delivered, detail in the Deck log file')
-      }
+      push(NOTES_WINDOW_CHANNELS.changed, change)
     },
 
     close: closeWindow,

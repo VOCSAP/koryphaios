@@ -139,6 +139,7 @@ beforeEach(() => {
   (window as unknown as { api: object }).api = {
     roadmapSearch: () => Promise.resolve({ items: cards, facets: null }),
     roadmapList: () => Promise.resolve(cards),
+    notesForCard: () => Promise.resolve([]),
     reportError: () => undefined,
   };
   container = document.createElement("div");
@@ -195,9 +196,9 @@ test("context menu: Edit is disabled on a card locked outside in_progress, enabl
   ]);
 });
 
-function mountModal(i: RoadmapItem): void {
+async function mountModal(i: RoadmapItem): Promise<void> {
   const noop = (): void => {};
-  act(() => {
+  await act(async () => {
     root.render(
       React.createElement(RoadmapItemModal, {
         item: i,
@@ -223,9 +224,9 @@ function stopButton(): HTMLButtonElement | undefined {
   );
 }
 
-test("detail modal: Stop is offered on a card locked outside in_progress, absent on a free one", () => {
-  mountModal(STALE);
+test("detail modal: Stop is offered on a card locked outside in_progress, absent on a free one", async () => {
+  await mountModal(STALE);
   expect(["stale lock: Stop offered", stopButton() !== undefined]).toEqual(["stale lock: Stop offered", true]);
-  mountModal(FREE);
+  await mountModal(FREE);
   expect(["free card: no Stop", stopButton() !== undefined]).toEqual(["free card: no Stop", false]);
 });

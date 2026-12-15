@@ -3,6 +3,7 @@
 import type { LotAdoptRefusal, LotConflictInput, LotConflictSnapshot, LotEffectsReading, LotOwnEffectsReading } from './roadmap-lot-conflict'
 import type { WindowsPtyInfo } from './windows-pty'
 import type { CompanionCandidateRef, CompanionCandidateView, ConfirmResult } from './companion-pairing'
+import type { NotesCardRow } from './notes-window'
 
 export type SessionStatus = 'starting' | 'running' | 'exited'
 
@@ -3415,9 +3416,10 @@ export interface DeckApi {
   companionInterfaces(): Promise<CompanionInterface[]>
   companionStop(): Promise<CompanionInfo>
   companionStatus(): Promise<CompanionInfo>
-  /** Opens the operator notes window, or brings the open one to the front; desktop window only. */
-  openNotes(): Promise<void>
-  /** Remote-approval channels (PLAN N3/N4) and their live state. */
+  /** Opens the operator notes window, or brings the open one to the front, on one note when an id is given; desktop window only. */
+  openNotes(noteId?: string): Promise<void>
+  /** The notes citing a roadmap card (its 8-hex id): open first, then closed, at most 20. Desktop window only: a remote client is rejected with 'remote-blocked'. */
+  notesForCard(cardId: string): Promise<NotesCardRow[]>
   approvalChannels(): Promise<ApprovalChannelStatus[]>
   /** The pending list last pushed by `onPendingApprovals`, for a window opened after that push. */
   approvalPendingList(): Promise<Approval[]>

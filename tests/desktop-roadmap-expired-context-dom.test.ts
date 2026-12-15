@@ -129,6 +129,7 @@ function installApi(): void {
       wandDrafts.push(draft);
       return Promise.resolve("wand addendum");
     },
+    notesForCard: () => Promise.resolve([]),
     reportError: () => Promise.resolve()
   };
 }
