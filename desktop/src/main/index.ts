@@ -2258,6 +2258,16 @@ const runClearReload = (
     { contextDepositId }
   )
 
+const cacheExpiryAlert = createCacheExpiryAlert({
+  sessions: service,
+  thalposManual: getThalposManualStatus,
+  scope: () => activeScope,
+  endpoint: () => resolveBrokerEndpoint(),
+  sendAnnounce,
+  journal,
+  reportError
+})
+
 const directiveRunDeps: DirectiveRunDeps = {
   listSessions: () => service.list(),
   injectCommand: (tileId, keys, directive) => service.injectCommand(tileId, keys, directive),
@@ -2270,6 +2280,7 @@ const directiveRunDeps: DirectiveRunDeps = {
     const claudeConfigDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
     return { mode, useMagic: mode === 'on' || (mode === 'auto' && magicCompactPluginPresent(claudeConfigDir)) }
   },
+  keepWarm: cacheExpiryAlert.keepWarm,
   journal: (line) => journal.add('dispatch', line),
   reportError: (message, error) => reportError('dispatch', message, error)
 }
@@ -2989,6 +3000,7 @@ const controlDeps: DeckControlDeps = {
   getSpawnCap: () => getConfig().agentSpawnCap,
   sandboxExec: (command) => sandbox.supervisorExec(command),
   runDirective: directiveBindings.runDirective,
+  thalposManual: getThalposManualStatus,
   restartSession: async (id) => {
     await restartSessionGated(service, id, { sandboxGate, warmSandboxTranscripts, modLaunch })
   },
@@ -3842,18 +3854,7 @@ app.whenReady().then(async () => {
     }),
     INBOX_POLL_MS
   )
-  cacheExpiryTimer = setInterval(
-    createCacheExpiryAlert({
-      sessions: service,
-      thalposManual: getThalposManualStatus,
-      scope: () => activeScope,
-      endpoint: () => resolveBrokerEndpoint(),
-      sendAnnounce,
-      journal,
-      reportError
-    }).tick,
-    INBOX_POLL_MS
-  )
+  cacheExpiryTimer = setInterval(cacheExpiryAlert.tick, INBOX_POLL_MS)
   // A first read now, so a send settling before the first interval still advances the queue. Not
   // awaited: a broker that does not answer must not delay the window.
   void dispatchWatcher.tick()

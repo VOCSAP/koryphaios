@@ -32,7 +32,7 @@ import {
   parseSupervisorTrigger,
   shouldAutoSpawnSupervisor
 } from "../desktop/src/main/supervisor.ts";
-import type { CreateSessionInput } from "../desktop/src/shared/types.ts";
+import type { CreateSessionInput, ThalposStatus } from "../desktop/src/shared/types.ts";
 import {
   TEMPLATE_SESSION_FIELD_CLASS,
   templateApproval,
@@ -294,7 +294,8 @@ function makeDeps(state: { sessions: SessionRuntime[] }): DeckControlDeps & {
         pending: [],
         unreached: []
       };
-    }
+    },
+    thalposManual: () => ({ usable: true, maxHours: 12 })
   };
 }
 
@@ -2900,6 +2901,7 @@ const REVIEWED_DECK_CONTROL_DEPS = [
   "saveTemplate",
   "spawnSession",
   "spawnTemplateEntry",
+  "thalposManual",
   "waitForPeer",
   "writeEmbeddedPrompt",
   "writeTeamLeadMcpConfig"
@@ -5251,6 +5253,44 @@ test("deck_run_directive relays refused and pending targets apart from the injec
   });
 });
 
+describe("deck_run_directive keep_warm", () => {
+  async function rig(manual: ThalposStatus) {
+    const deps = makeDeps({ sessions: [] });
+    deps.thalposManual = () => manual;
+    const srv = await startDeckControl(deps);
+    servers.push(srv);
+    return { deps, srv };
+  }
+
+  test("hours reaches the directive run as its typed argument, within the thalpos bound", async () => {
+    const { deps, srv } = await rig({ usable: true, maxHours: 12 });
+    expect((await call(srv, "deck_run_directive", { directive: "keep_warm", peer_ids: ["alpha"], hours: 1.5 })).status).toBe(200);
+    expect((await call(srv, "deck_run_directive", { directive: "keep_warm", peer_ids: ["alpha"], hours: 12 })).status).toBe(200);
+    expect(deps.directiveRuns.map((run) => [run.directive, run.prompt])).toEqual([
+      ["keep_warm", "1.5"],
+      ["keep_warm", "12"]
+    ]);
+  });
+
+  test("hours above the bound thalpos reports, or a missing hours, is refused before anything is typed", async () => {
+    const { deps, srv } = await rig({ usable: true, maxHours: 5 });
+    for (const hours of [5.01, 13, undefined]) {
+      const res = await call(srv, "deck_run_directive", { directive: "keep_warm", peer_ids: ["alpha"], ...(hours === undefined ? {} : { hours }) });
+      expect(res.status, String(hours)).not.toBe(200);
+    }
+    expect(deps.directiveRuns).toEqual([]);
+  });
+
+  test("a thalpos that cannot be started by hand refuses keep_warm but still lets keep_warm_stop through", async () => {
+    const { deps, srv } = await rig({ usable: false, reason: "not-installed" });
+    const start = await call(srv, "deck_run_directive", { directive: "keep_warm", peer_ids: ["alpha"], hours: 2 });
+    expect(start.status).not.toBe(200);
+    expect(JSON.stringify(start.body)).toContain("not-installed");
+    expect((await call(srv, "deck_run_directive", { directive: "keep_warm_stop", peer_ids: ["alpha"] })).status).toBe(200);
+    expect(deps.directiveRuns.map((run) => run.directive)).toEqual(["keep_warm_stop"]);
+  });
+});
+
 test("the MCP bridge serves deck_run_directive with the card directive enum and a description within budget", async () => {
   const srv = await startDeckControl(makeDeps({ sessions: [] }));
   servers.push(srv);
@@ -5269,6 +5309,7 @@ test("the MCP bridge serves deck_run_directive with the card directive enum and 
         inputSchema: {
           properties: {
             directive?: { enum?: string[] };
+            hours?: { type?: string; minimum?: number };
             peer_ids?: { minItems?: number; maxItems?: number };
             prompt?: { maxLength?: number };
             workstream?: { maxLength?: number; pattern?: string };
@@ -5282,6 +5323,12 @@ test("the MCP bridge serves deck_run_directive with the card directive enum and 
   expect(tool, "deck_run_directive is not served by tools/list").toBeDefined();
   expect(tool!.description.length).toBeLessThanOrEqual(450);
   expect([...(tool!.inputSchema.properties.directive?.enum ?? [])].sort()).toEqual(directiveCommands().sort());
+  expect(tool!.inputSchema.properties.directive?.enum, "the served enum names the keep-warm directives").toEqual(
+    expect.arrayContaining(["keep_warm", "keep_warm_stop"])
+  );
+  expect(tool!.inputSchema.properties.hours, "hours is declared to the calling model").toEqual(
+    expect.objectContaining({ type: "number", minimum: 1 })
+  );
   expect(tool!.inputSchema.properties.peer_ids).toEqual(expect.objectContaining({ minItems: 1, maxItems: 16 }));
   expect(tool!.inputSchema.properties.prompt).toEqual(expect.objectContaining({ maxLength: 500 }));
   expect(tool!.inputSchema.properties.workstream).toEqual(expect.objectContaining({ maxLength: 64, pattern: "^[a-z0-9-]{1,64}$" }));

@@ -114,7 +114,7 @@ describe("what is told", () => {
     const sends = await w.wait(CACHE_ALERT_IDLE_MS);
     expect(sends).toHaveLength(1);
     expect(sends[0]).toMatchObject({ groupId: "group-1", secret: "secret-1", toPeerId: "peer-lead" });
-    for (const part of ['peer "peer-dev"', "idle 45 minutes", `${TOKENS} tokens`, "/keep-warm start <hours>", "1 to 12 hours", "2026-12-15T10:45:00.000Z"]) {
+    for (const part of ['peer "peer-dev"', "idle 45 minutes", `${TOKENS} tokens`, "deck_run_directive keep_warm", "with hours (1 to 12", "keep_warm_stop", "2026-12-15T10:45:00.000Z"]) {
       expect(sends[0]!.text).toContain(part);
     }
     expect(sends[0]!.text.endsWith("Notification from the Deck: do not reply to it.")).toBe(true);
@@ -133,7 +133,7 @@ describe("what is told", () => {
     const w = world(lead(), dev());
     w.state.manual = { usable: true, maxHours: 5 };
     await w.front();
-    expect((await w.wait(CACHE_ALERT_IDLE_MS))[0]!.text).toContain("1 to 5 hours");
+    expect((await w.wait(CACHE_ALERT_IDLE_MS))[0]!.text).toContain("with hours (1 to 5");
   });
 
   test("a thalpos that cannot be started by hand is said so with its reason, and no command is offered", async () => {
@@ -142,7 +142,7 @@ describe("what is told", () => {
     await w.front();
     const text = (await w.wait(CACHE_ALERT_IDLE_MS))[0]!.text;
     expect(text).toContain("thalpos cannot be started by hand on this machine (not-installed)");
-    expect(text).not.toContain("/keep-warm start");
+    expect(text).not.toContain("deck_run_directive");
   });
 
   test("the thalpos status is read only when a message is about to be sent", async () => {
@@ -312,11 +312,56 @@ describe("which tiles are told about", () => {
 
   test("a tile under keep-warm is not told, and is again once released", async () => {
     const w = world(lead(), dev());
-    w.watcher.keepWarm.add("dev");
+    w.watcher.keepWarm.add("dev", 12);
     await w.front();
     expect(await w.wait(CACHE_ALERT_IDLE_MS)).toEqual([]);
     w.watcher.keepWarm.remove("dev");
     expect(await w.wait(60_000)).toHaveLength(1);
+  });
+
+  test("a keep-warm period ends after its hours, and the tile is told once it has", async () => {
+    const w = world(lead(), dev());
+    w.watcher.keepWarm.add("dev", 1);
+    await w.front();
+    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toEqual([]);
+    expect(await w.wait(14 * 60_000)).toEqual([]);
+    expect(await w.wait(2 * 60_000)).toHaveLength(1);
+  });
+
+  test("a tile already told, put under keep-warm and still idle at its deadline, is told a second time", async () => {
+    const w = world(lead(), dev());
+    await w.front();
+    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toHaveLength(1);
+    w.watcher.keepWarm.add("dev", 1);
+    expect(await w.wait(30 * 60_000)).toEqual([]);
+    expect(await w.wait(31 * 60_000)).toHaveLength(1);
+  });
+
+  test("a tile already told, whose keep-warm is stopped while it is still idle, is told a second time", async () => {
+    const w = world(lead(), dev());
+    await w.front();
+    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toHaveLength(1);
+    w.watcher.keepWarm.add("dev", 12);
+    expect(await w.wait(10 * 60_000)).toEqual([]);
+    w.watcher.keepWarm.remove("dev");
+    expect(await w.wait(60_000)).toHaveLength(1);
+  });
+
+  test("stopping a keep-warm that was never started does not repeat an alert already told", async () => {
+    const w = world(lead(), dev());
+    await w.front();
+    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toHaveLength(1);
+    w.watcher.keepWarm.remove("dev");
+    expect(await w.wait(10 * 60_000)).toEqual([]);
+  });
+
+  test("a keep-warm started again replaces the end of the earlier period", async () => {
+    const w = world(lead(), dev());
+    w.watcher.keepWarm.add("dev", 1);
+    w.watcher.keepWarm.add("dev", 2);
+    await w.front();
+    expect(await w.wait(CACHE_ALERT_IDLE_MS + 20 * 60_000)).toEqual([]);
+    expect(await w.wait(56 * 60_000)).toHaveLength(1);
   });
 
   test("the lead is told about the supervisor-less team, the supervisor only when no lead holds the tools", async () => {
@@ -380,7 +425,7 @@ describe("what is remembered", () => {
     const w = world(lead(), dev());
     await w.tick();
     const open = w.watcher.remembered();
-    w.watcher.keepWarm.add("ghost");
+    w.watcher.keepWarm.add("ghost", 1);
     expect(w.watcher.remembered()).toBe(open + 1);
     await w.tick();
     expect(w.watcher.remembered()).toBe(open);
@@ -424,7 +469,7 @@ describe("what is remembered", () => {
 
   test("a closed tile leaves nothing behind", async () => {
     const w = world(lead(), dev());
-    w.watcher.keepWarm.add("dev");
+    w.watcher.keepWarm.add("dev", 12);
     await w.front();
     await w.wait(CACHE_ALERT_IDLE_MS);
     expect(w.watcher.remembered()).toBeGreaterThan(0);
@@ -482,7 +527,7 @@ describe("createCacheExpiryAlert", () => {
         working = false;
         await tickAt(ms);
       };
-      alert.keepWarm.add("dev");
+      alert.keepWarm.add("dev", 12);
       await frontAt(0);
       await tickAt(CACHE_ALERT_IDLE_MS);
       expect(sent).toEqual([]);

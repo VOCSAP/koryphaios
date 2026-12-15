@@ -16,7 +16,8 @@ import type {
   ModelOption,
   SandboxExecResponse,
   SessionRuntime,
-  TemplateSummary
+  TemplateSummary,
+  ThalposStatus
 } from '../shared/types'
 import type { WorktreeInfo } from './worktree-service'
 import type { TemplateInput, TemplateResolveResult } from '../shared/template'
@@ -200,6 +201,8 @@ export interface DeckControlDeps {
     excludeSupervisor?: boolean,
     options?: { contextDepositId?: string }
   ): Promise<DeckDirectiveRunResult>
+  /** Whether /keep-warm can be typed by hand, and the longest period it accepts. */
+  thalposManual(): ThalposStatus
 }
 
 export interface DeckControlServer {
@@ -906,7 +909,14 @@ export function startDeckControl(
       }
 
       case 'deck_run_directive': {
-        const { directive, peerIds, prompt, workstream, contextDepositId } = parseRunDirectiveArgs(args)
+        const { directive, peerIds, prompt, workstream, hours, contextDepositId } = parseRunDirectiveArgs(args)
+        if (directive === 'keep_warm') {
+          const thalpos = deps.thalposManual()
+          if (!thalpos.usable) throw new Error(`keep_warm is unavailable: thalpos ${thalpos.reason}`)
+          if (hours === undefined || hours > thalpos.maxHours) {
+            throw new Error(`hours must be 1 to ${thalpos.maxHours}`)
+          }
+        }
         if (restricted && directive === 'clear_reload') {
           const sessions = deps.listSessions()
           const { matched } = resolveDirectiveTargets(peerIds, sessions)
@@ -929,7 +939,7 @@ export function startDeckControl(
         const run = await deps.runDirective(
           directive,
           peerIds,
-          directive === 'clear_reload' ? workstream : prompt,
+          directive === 'clear_reload' ? workstream : directive === 'keep_warm' ? String(hours) : prompt,
           callerId,
           restricted,
           contextDepositId ? { contextDepositId } : undefined

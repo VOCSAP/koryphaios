@@ -21,7 +21,12 @@ import {
   readContextTransactionResponse,
   requireContextResumeSupport
 } from "../desktop/src/main/broker-client";
-import { DIRECTIVE_ACCEPTS_PROMPT, directiveCommands, isDirectiveCommand } from "../desktop/src/main/directive";
+import {
+  DIRECTIVE_ACCEPTS_PROMPT,
+  directiveCommands,
+  isDirectiveCommand,
+  isRoadmapDirectiveCommand
+} from "../desktop/src/main/directive";
 import { ROADMAP_TOOLS } from "../shared/roadmap-tools.ts";
 import { sessionHandoffAllowedTools } from "../desktop/src/main/session-handoff";
 import { extractBracedBody } from "./_braced-body";
@@ -55,10 +60,12 @@ interface Recorder {
   magic: { tileId: string; peerId: string; useMagic: boolean; mode: string }[];
   clearReload: { tileId: string; peerId: string; workstream: string; contextDepositId?: string }[];
   errors: { message: string; error: unknown }[];
+  keepWarm: string[];
   settle: () => Promise<void>;
 }
 
 function recorder(sessions: SessionRuntime[]): Recorder {
+  const keepWarm: string[] = [];
   const journal: string[] = [];
   const typed: { tileId: string; keys: string }[] = [];
   const magic: { tileId: string; peerId: string; useMagic: boolean; mode: string }[] = [];
@@ -82,6 +89,10 @@ function recorder(sessions: SessionRuntime[]): Recorder {
       return Promise.resolve("written" as const);
     },
     resolveMagic: () => ({ useMagic: true, mode: "auto" }),
+    keepWarm: {
+      add: (tileId, hours) => void keepWarm.push(`add ${tileId} ${hours}`),
+      remove: (tileId) => void keepWarm.push(`remove ${tileId}`)
+    },
     journal: (line) => journal.push(line),
     reportError: (message, error) => errors.push({ message, error })
   };
@@ -92,6 +103,7 @@ function recorder(sessions: SessionRuntime[]): Recorder {
     magic,
     clearReload,
     errors,
+    keepWarm,
     settle: async () => {
       await Promise.all(pending);
       await new Promise((r) => setTimeout(r, 0));
@@ -109,7 +121,7 @@ const LIVE = () => [
 
 test("a directive card and deck_run_directive reach the same targets for every directive", async () => {
   const ids = ["alpha", "twin", "gone"];
-  for (const directive of directiveCommands().filter((directive) => directive !== "clear_reload")) {
+  for (const directive of directiveCommands().filter(isRoadmapDirectiveCommand)) {
     const card = recorder(LIVE());
     const cardResult = await executeDirectiveItem(
       { id: "card-1", title: "reset the team", directive, target_peer_ids: ids },
@@ -1648,7 +1660,7 @@ test("clear_reload journals its workstream rather than a prompt", async () => {
   expect(r.journal[0]).toBe('directive /clear requested by team-lead-ab12 for alpha with workstream "night-shift"');
 });
 
-test("clear_reload is accepted only by deck_run_directive, not roadmap cards", () => {
+test("clear_reload and keep-warm are accepted only by deck_run_directive, not roadmap cards", () => {
   const schemaEnum = (name: string): string[] => {
     const tool = ROADMAP_TOOLS.find((t) => t.name === name) as
       | { inputSchema: { properties: { directive?: { enum?: string[] } } } }
@@ -1657,13 +1669,20 @@ test("clear_reload is accepted only by deck_run_directive, not roadmap cards", (
     if (!e) throw new Error(`${name} carries no directive enum`);
     return [...e].sort();
   };
-  const cardCommands = directiveCommands().filter((directive) => directive !== "clear_reload").sort();
+  const cardCommands = directiveCommands().filter(isRoadmapDirectiveCommand).sort();
   expect(cardCommands).toEqual(schemaEnum("roadmap_add"));
   expect(cardCommands).toEqual(schemaEnum("roadmap_update"));
-  expect(schemaEnum("roadmap_add")).not.toContain("clear_reload");
+  for (const deckOnly of ["clear_reload", "keep_warm", "keep_warm_stop"]) {
+    expect(schemaEnum("roadmap_add"), deckOnly).not.toContain(deckOnly);
+    expect(schemaEnum("roadmap_update"), deckOnly).not.toContain(deckOnly);
+    expect(directiveCommands(), deckOnly).toContain(deckOnly);
+  }
+  const extra: Record<string, Record<string, unknown>> = {
+    clear_reload: { workstream: "night-shift" },
+    keep_warm: { hours: 2 }
+  };
   for (const directive of directiveCommands()) {
-    const args = directive === "clear_reload" ? { directive, peer_ids: ["alpha"], workstream: "night-shift" } : { directive, peer_ids: ["alpha"] };
-    expect(parseRunDirectiveArgs(args).directive).toBe(directive);
+    expect(parseRunDirectiveArgs({ directive, peer_ids: ["alpha"], ...extra[directive] }).directive).toBe(directive);
   }
 });
 
@@ -1695,7 +1714,8 @@ test("parseRunDirectiveArgs canonicalizes peer_ids and refuses empty, malformed,
 
 test("a prompt is refused on every directive that does not declare it accepts one", () => {
   for (const d of directiveCommands()) {
-    const call = () => parseRunDirectiveArgs({ directive: d, peer_ids: ["alpha"], prompt: "focus on X" });
+    const hours = d === "keep_warm" ? { hours: 2 } : {};
+    const call = () => parseRunDirectiveArgs({ directive: d, peer_ids: ["alpha"], prompt: "focus on X", ...hours });
     if (DIRECTIVE_ACCEPTS_PROMPT[d]) expect(call().prompt).toBe("focus on X");
     else expect(call, d).toThrow(`does not accept a prompt`);
   }
@@ -1705,6 +1725,134 @@ test("a prompt is refused on every directive that does not declare it accepts on
 test("a non-string prompt is refused, a blank one is treated as absent", () => {
   expect(() => parseRunDirectiveArgs({ directive: "compact", peer_ids: ["a"], prompt: 42 })).toThrow("prompt");
   expect(parseRunDirectiveArgs({ directive: "clear", peer_ids: ["a"], prompt: "   " }).prompt).toBeUndefined();
+});
+
+test("keep_warm accepts hours in thalpos's closed grammar and nothing else", () => {
+  const hoursOf = (hours: unknown) => parseRunDirectiveArgs({ directive: "keep_warm", peer_ids: ["alpha"], hours }).hours;
+  expect(hoursOf("1")).toBe(1);
+  expect(hoursOf("5")).toBe(5);
+  expect(hoursOf("1.5")).toBe(1.5);
+  expect(hoursOf(2)).toBe(2);
+  const refused = ["0.5", "0", "-1", "1e1", "5h", "5; /clear", "5 /clear", "", " 5", ".5", "５", "Infinity", "NaN", 0.5, Number.NaN, 1e21, null, undefined, true, [2]];
+  for (const hours of refused) {
+    expect(() => hoursOf(hours), String(hours)).toThrow("hours must be");
+  }
+  expect(() => hoursOf("9".repeat(400))).toThrow("hours must be");
+});
+
+test("hours is refused on every directive but keep_warm, and keep_warm_stop takes no argument", () => {
+  for (const directive of directiveCommands().filter((d) => d !== "keep_warm")) {
+    const workstream = directive === "clear_reload" ? { workstream: "night-shift" } : {};
+    expect(() => parseRunDirectiveArgs({ directive, peer_ids: ["alpha"], hours: 2, ...workstream }), directive).toThrow(
+      "hours is only valid for keep_warm"
+    );
+  }
+  expect(parseRunDirectiveArgs({ directive: "keep_warm_stop", peer_ids: ["alpha"] })).toEqual({
+    directive: "keep_warm_stop",
+    peerIds: ["alpha"],
+    prompt: undefined,
+    workstream: undefined
+  });
+  expect(() => parseRunDirectiveArgs({ directive: "keep_warm_stop", peer_ids: ["alpha"], prompt: "now" })).toThrow(
+    "does not accept a prompt"
+  );
+});
+
+test("keep_warm and keep_warm_stop type a command built in code", async () => {
+  const start = recorder(LIVE());
+  await runDirectiveForCaller("keep_warm", ["alpha"], "1.5", "team-lead-ab12", start.deps);
+  await start.settle();
+  expect(start.typed).toEqual([{ tileId: "t1", keys: "/keep-warm start 1.5" }]);
+  expect(start.journal[0]).toBe('directive /keep-warm start requested by team-lead-ab12 for alpha with hours "1.5"');
+
+  const stop = recorder(LIVE());
+  await runDirectiveForCaller("keep_warm_stop", ["alpha"], undefined, "team-lead-ab12", stop.deps);
+  await stop.settle();
+  expect(stop.typed).toEqual([{ tileId: "t1", keys: "/keep-warm stop" }]);
+});
+
+test("keep_warm refuses at launch any hours outside the closed grammar, whatever its caller", async () => {
+  for (const hours of ["5 /clear", "5; ls", "1e1", "", undefined]) {
+    const r = recorder(LIVE());
+    const out = await runDirectiveForCaller("keep_warm", ["alpha"], hours, "team-lead-ab12", r.deps);
+    await r.settle();
+    expect(r.typed, String(hours)).toEqual([]);
+    expect(r.keepWarm, String(hours)).toEqual([]);
+    expect(out.error, String(hours)).toBe("directive execution failed");
+  }
+});
+
+test("keep_warm hours that are not a string primitive type nothing, even when their text changes between reads", async () => {
+  let reads = 0;
+  const shifting = { toString: () => (++reads === 1 ? "5" : "5 /clear") };
+  for (const hours of [shifting, new String("5"), 5, ["5"]]) {
+    const r = recorder(LIVE());
+    const out = await runDirectiveForCaller("keep_warm", ["alpha"], hours as unknown as string, "team-lead-ab12", r.deps);
+    await r.settle();
+    expect(r.typed, String(hours)).toEqual([]);
+    expect(r.keepWarm, String(hours)).toEqual([]);
+    expect(out.error, String(hours)).toBe("directive execution failed");
+  }
+});
+
+test("the keep-warm registry follows a real write, however late", async () => {
+  const written = recorder(LIVE());
+  await runDirectiveForCaller("keep_warm", ["alpha"], "2", "lead", written.deps);
+  await written.settle();
+  expect(written.keepWarm).toEqual(["add t1 2"]);
+
+  for (const outcome of ["busy-timeout", "refused-modal", "no-terminal"] as const) {
+    const refused = recorder(LIVE());
+    refused.deps.injectCommand = () => Promise.resolve(outcome);
+    await runDirectiveForCaller("keep_warm", ["alpha"], "2", "lead", refused.deps);
+    await refused.settle();
+    expect(refused.keepWarm, outcome).toEqual([]);
+  }
+
+  const rejected = recorder(LIVE());
+  rejected.deps.injectCommand = () => Promise.reject(new Error("pty gone"));
+  await runDirectiveForCaller("keep_warm", ["alpha"], "2", "lead", rejected.deps);
+  await rejected.settle();
+  expect(rejected.keepWarm).toEqual([]);
+
+  const late = recorder(LIVE());
+  let release!: () => void;
+  late.deps.injectCommand = () => new Promise((resolve) => (release = () => resolve("written")));
+  const out = await runDirectiveForCaller("keep_warm", ["alpha"], "3", "lead", late.deps, { reportWaitMs: 20 });
+  expect(out.pending).toEqual([{ tileId: "t1", peerId: "alpha" }]);
+  expect(late.keepWarm).toEqual([]);
+  release();
+  await late.settle();
+  expect(late.keepWarm).toEqual(["add t1 3"]);
+
+  const stop = recorder(LIVE());
+  await runDirectiveForCaller("keep_warm_stop", ["alpha"], undefined, "lead", stop.deps);
+  await stop.settle();
+  expect(stop.keepWarm).toEqual(["remove t1"]);
+
+  const stopRefused = recorder(LIVE());
+  stopRefused.deps.injectCommand = () => Promise.resolve("busy-timeout");
+  await runDirectiveForCaller("keep_warm_stop", ["alpha"], undefined, "lead", stopRefused.deps);
+  await stopRefused.settle();
+  expect(stopRefused.keepWarm).toEqual([]);
+});
+
+test("a registry that throws leaves the outcome written and is reported", async () => {
+  const r = recorder(LIVE());
+  r.deps.keepWarm = {
+    add: () => {
+      throw new Error("registry down");
+    },
+    remove: () => {
+      throw new Error("registry down");
+    }
+  };
+  const start = await runDirectiveForCaller("keep_warm", ["alpha"], "2", "lead", r.deps);
+  const stop = await runDirectiveForCaller("keep_warm_stop", ["alpha"], undefined, "lead", r.deps);
+  await r.settle();
+  expect(start.injected).toEqual([{ tileId: "t1", peerId: "alpha" }]);
+  expect(stop.injected).toEqual([{ tileId: "t1", peerId: "alpha" }]);
+  expect(r.errors.map((e) => e.message)).toEqual(['keep-warm registry failed for "alpha"', 'keep-warm registry failed for "alpha"']);
 });
 
 test("clear_reload accepts only a bounded lowercase workstream and no caller prompt", () => {

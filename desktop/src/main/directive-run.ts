@@ -8,6 +8,7 @@ import {
   directiveKeys,
   isDirectiveCommand,
   isRoadmapDirectiveCommand,
+  KEEP_WARM_HOURS_RE,
   type DeckDirective,
   PEER_ID_RE,
   resolveDirectiveTargets
@@ -38,6 +39,8 @@ export interface DirectiveRunDeps {
   runClearReload(tileId: string, peerId: string, workstream: string, contextDepositId?: string): Promise<DirectiveOutcome>
   /** Called once per run, and only for magic_compact. */
   resolveMagic(): { useMagic: boolean; mode: MagicCompactMode }
+  /** Called once a keep_warm or keep_warm_stop command was actually written to the tile. */
+  keepWarm: { add(tileId: string, hours: number): void; remove(tileId: string): void }
   journal(line: string): void
   reportError(message: string, error?: unknown): void
 }
@@ -221,7 +224,21 @@ export interface RunDirectiveArgs {
   peerIds: string[]
   prompt: string | undefined
   workstream: string | undefined
+  hours?: number
   contextDepositId?: string
+}
+
+function parseKeepWarmHours(directive: DeckDirective, raw: unknown): number | undefined {
+  if (directive !== 'keep_warm') {
+    if (raw !== undefined && raw !== null) throw new Error('hours is only valid for keep_warm')
+    return undefined
+  }
+  const text = typeof raw === 'number' || typeof raw === 'string' ? String(raw) : ''
+  const hours = Number(text)
+  if (!KEEP_WARM_HOURS_RE.test(text) || !Number.isFinite(hours) || hours < 1) {
+    throw new Error('hours must be a number of 1 or more, such as 2 or 1.5')
+  }
+  return hours
 }
 
 const CONTEXT_DEPOSIT_ALIASES = ['contextDepositId', 'deposit_id'] as const
@@ -261,6 +278,7 @@ export function parseRunDirectiveArgs(args: Record<string, unknown>): RunDirecti
   }
   const rawPrompt = args['prompt']
   const rawWorkstream = args['workstream']
+  const hours = parseKeepWarmHours(directive, args['hours'])
   if (directive === 'clear_reload') {
     if (rawPrompt !== undefined && rawPrompt !== null) {
       throw new Error(`directive "${directive}" does not accept a prompt`)
@@ -285,7 +303,9 @@ export function parseRunDirectiveArgs(args: Record<string, unknown>): RunDirecti
     throw new Error('prompt must be a string')
   }
   const prompt = typeof rawPrompt === 'string' ? sanitizeDirectivePrompt(rawPrompt) : ''
-  if (!prompt) return { directive, peerIds: normalizedPeerIds, prompt: undefined, workstream: undefined }
+  if (!prompt) {
+    return { directive, peerIds: normalizedPeerIds, prompt: undefined, workstream: undefined, ...(hours === undefined ? {} : { hours }) }
+  }
   if (!DIRECTIVE_ACCEPTS_PROMPT[directive]) {
     throw new Error(`directive "${directive}" does not accept a prompt`)
   }
@@ -305,6 +325,15 @@ function failedDeckDirectiveRun(deps: DirectiveRunDeps, error: unknown): DeckDir
   return { injected: [], refused: [], pending: [], unreached: [], error: 'directive execution failed' }
 }
 
+function recordKeepWarm(deps: DirectiveRunDeps, cmd: DeckDirective, t: { id: string; peerId: string }, hours: string | undefined): void {
+  try {
+    if (cmd === 'keep_warm' && hours) deps.keepWarm.add(t.id, Number(hours))
+    else if (cmd === 'keep_warm_stop') deps.keepWarm.remove(t.id)
+  } catch (e) {
+    reportDirectiveError(deps, `keep-warm registry failed for "${t.peerId}"`, e)
+  }
+}
+
 function launchDirective(
   cmd: DeckDirective,
   peerIds: string[],
@@ -319,6 +348,9 @@ function launchDirective(
     const clearReloadWorkstream = cmd === 'clear_reload' ? prompt : undefined
     if (cmd === 'clear_reload' && !clearReloadWorkstream) {
       throw new Error('clear_reload requires a workstream')
+    }
+    if (cmd === 'keep_warm' && !(typeof prompt === 'string' && KEEP_WARM_HOURS_RE.test(prompt))) {
+      throw new Error('keep_warm requires hours in the closed grammar')
     }
     const typed = prompt ? `${keys} ${prompt}` : keys
     const { matched, missing, ambiguous } = resolveDirectiveTargets(peerIds, deps.listSessions())
@@ -349,6 +381,7 @@ function launchDirective(
             } catch (e) {
               reportDirectiveError(deps, `directive journal failed for "${t.peerId}"`, e)
             }
+            if (o === 'written') recordKeepWarm(deps, cmd, t, prompt)
             return o
           },
           (e): 'error' => {
@@ -437,7 +470,8 @@ export async function runDirectiveForCaller(
     : deps
   let run: DirectiveLaunch
   try {
-    const inputNote = prompt ? ` with ${cmd === 'clear_reload' ? 'workstream' : 'prompt'} ${JSON.stringify(prompt)}` : ''
+    const inputName = cmd === 'clear_reload' ? 'workstream' : cmd === 'keep_warm' ? 'hours' : 'prompt'
+    const inputNote = prompt ? ` with ${inputName} ${JSON.stringify(prompt)}` : ''
     scopedDeps.journal(`directive ${directiveKeys(cmd)} requested by ${callerId} for ${peerIds.join(', ')}${inputNote}`)
     run = launchDirective(cmd, peerIds, prompt, `deck_run_directive by ${callerId}`, scopedDeps, options)
   } catch (e) {

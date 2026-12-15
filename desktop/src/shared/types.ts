@@ -670,7 +670,7 @@ export interface SessionSequenceView {
 }
 
 /** A directive name, never its typed text: a compact prompt stays in the main process. */
-export type SequenceWaitingDirective = RoadmapDirective | 'clear_reload'
+export type SequenceWaitingDirective = RoadmapDirective | 'clear_reload' | 'keep_warm' | 'keep_warm_stop'
 
 export type SessionSkillRefusal =
   | 'bad-request'

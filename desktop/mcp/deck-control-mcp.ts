@@ -183,22 +183,27 @@ const TOOLS = [
   {
     name: 'deck_run_directive',
     description:
-      'Run a directive on live peer tiles now, no card. clear is free, compact costs one inference, magic_compact uses the plugin, else compact. Result: injected = typed; refused = not typed: refused-modal|screen-unavailable|needs-attention|rate-limited|busy-timeout|no-terminal|error|context_resume_unsupported; pending = queued, may type later (120 s max), do not resend; magic_compact always pending; unreached = no single live tile has that peer_id.',
+      'Run a directive on live peer tiles, no card. clear is free, compact costs one inference, magic_compact uses the plugin, else compact. injected = typed; refused = not typed: refused-modal|screen-unavailable|needs-attention|rate-limited|busy-timeout|no-terminal|error|context_resume_unsupported; pending = queued, may type later (120 s), do not resend; unreached = no single live tile has that peer_id.',
     inputSchema: {
       type: 'object',
       properties: {
-        directive: { type: 'string', enum: directiveCommands() },
+        directive: {
+          type: 'string',
+          enum: directiveCommands(),
+          description: 'keep_warm: keep-warm for `hours` (Claude tiles). keep_warm_stop: ends it and the session autostart.'
+        },
+        hours: { type: 'number', minimum: 1 },
         peer_ids: {
           type: 'array',
           items: { type: 'string' },
           minItems: 1,
           maxItems: DIRECTIVE_MAX_TARGETS,
-          description: 'Target peer_ids, from list_peers.'
+          description: 'From list_peers.'
         },
         prompt: {
           type: 'string',
           maxLength: DIRECTIVE_PROMPT_MAX,
-          description: `One line, max ${DIRECTIVE_PROMPT_MAX} code points, typed after the command. Only for: ${directiveCommands()
+          description: `One line, max ${DIRECTIVE_PROMPT_MAX} code points. Only for: ${directiveCommands()
             .filter((d) => DIRECTIVE_ACCEPTS_PROMPT[d])
             .join(', ')}.`
         },
@@ -206,12 +211,12 @@ const TOOLS = [
           type: 'string',
           maxLength: CLEAR_RELOAD_WORKSTREAM_MAX,
           pattern: CLEAR_RELOAD_WORKSTREAM_RE.source,
-          description: 'Required only for clear_reload; selects its fixed recovery instruction.'
+          description: 'clear_reload only, required.'
         },
         context_deposit_id: {
           type: 'string',
           description:
-            'clear_reload with one peer_id only: the deposit_id that peer deposited, pushed back after the clear. On context_resume_unsupported nothing was cleared: do not retry; ask the operator.'
+            'clear_reload, one peer_id: the deposit_id that peer deposited. On context_resume_unsupported nothing was cleared: do not retry; ask the operator.'
         }
       },
       required: ['directive', 'peer_ids']

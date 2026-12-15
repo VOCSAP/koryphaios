@@ -1019,6 +1019,8 @@
   "tile.seqDirective.compact": "compaction",
   "tile.seqDirective.magic_compact": "compaction intelligente",
   "tile.seqDirective.clear_reload": "effacement et reprise",
+  "tile.seqDirective.keep_warm": "maintien du cache",
+  "tile.seqDirective.keep_warm_stop": "arrêt du maintien du cache",
   "tile.seqFamily.cancelled": "annulée",
   "tile.seqFamily.revoked": "reprise par un arrêt",
   "tile.seqFamily.aborted": "tour interrompu",

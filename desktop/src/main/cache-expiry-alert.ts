@@ -6,6 +6,13 @@ import type { SessionRuntime, ThalposStatus } from '../shared/types'
 export const CACHE_ALERT_IDLE_MS = 45 * 60_000
 export const CACHE_ALERT_MIN_TOKENS = 100_000
 const CLAUDE_MODEL_PREFIX = 'claude-'
+const HOUR_MS = 60 * 60_000
+
+/** Tiles the Deck put under keep-warm; `hours` is the period it asked thalpos for. */
+export interface KeepWarmRegistry {
+  add: (tileId: string, hours: number) => void
+  remove: (tileId: string) => void
+}
 
 export interface CacheExpiryHost {
   sessions: {
@@ -35,7 +42,7 @@ function alertText(alert: {
   // The peer id lands in a message an agent reads: anything outside its grammar is withheld.
   const id = PEER_ID_RE.test(alert.peerId) ? alert.peerId : 'unreadable'
   const keepWarm = alert.manual.usable
-    ? `thalpos can keep it warm: type /keep-warm start <hours> in that tile (1 to ${alert.manual.maxHours} hours, a ping about every 50 minutes). It only helps a cache that lives one hour; on an API key without promptCacheTtl "1h" the cache lives 5 minutes and keep-warm stops at its first ping.`
+    ? `thalpos can keep it warm: run deck_run_directive keep_warm on that peer with hours (1 to ${alert.manual.maxHours}, a ping about every 50 minutes); keep_warm_stop ends it. It only helps a cache that lives one hour; on an API key without promptCacheTtl "1h" the cache lives 5 minutes and keep-warm stops at its first ping.`
     : `thalpos cannot be started by hand on this machine (${alert.manual.reason}).`
   return [
     `Prompt cache alert: peer "${id}" has been idle ${alert.minutes} minutes and holds ${alert.tokens} tokens. Its prompt cache expires after one hour without a request, and the next turn would then re-read the whole context at full price. Sent ${new Date(alert.at).toISOString()}.`,
@@ -48,7 +55,7 @@ function alertText(alert: {
 
 export function createCacheExpiryWatcher(host: CacheExpiryHost): {
   tick: () => Promise<void>
-  keepWarm: { add: (tileId: string) => void; remove: (tileId: string) => void }
+  keepWarm: KeepWarmRegistry
   remembered: () => number
 } {
   const last = new Map<string, SessionRuntime['activity']>()
@@ -58,7 +65,8 @@ export function createCacheExpiryWatcher(host: CacheExpiryHost): {
   const told = new Map<string, Map<string, number>>()
   const sending = new Set<string>()
   const failing = new Set<string>()
-  const kept = new Set<string>()
+  // Tile to the epoch ms at which its keep-warm period ends.
+  const kept = new Map<string, number>()
 
   const forgetEpisode = (id: string): void => {
     idleSince.delete(id)
@@ -66,7 +74,7 @@ export function createCacheExpiryWatcher(host: CacheExpiryHost): {
   }
 
   const prune = (open: ReadonlySet<string>, recipients: ReadonlySet<string>): void => {
-    for (const id of [...last.keys(), ...kept]) {
+    for (const id of [...last.keys(), ...kept.keys()]) {
       if (open.has(id)) continue
       last.delete(id)
       kept.delete(id)
@@ -134,6 +142,11 @@ export function createCacheExpiryWatcher(host: CacheExpiryHost): {
       if (!live?.modelId.startsWith(CLAUDE_MODEL_PREFIX)) continue
       const tokens = live.contextTokens
       if (tokens === null || tokens <= CACHE_ALERT_MIN_TOKENS) continue
+      const keptUntil = kept.get(subject.id)
+      if (keptUntil !== undefined && keptUntil <= at) {
+        kept.delete(subject.id)
+        told.delete(subject.id)
+      }
       if (kept.has(subject.id) || host.sessions.hasThalposAutostart(subject.id)) continue
       const heard = told.get(subject.id) ?? new Map<string, number>()
       told.set(subject.id, heard)
@@ -161,7 +174,12 @@ export function createCacheExpiryWatcher(host: CacheExpiryHost): {
 
   return {
     tick,
-    keepWarm: { add: (tileId) => void kept.add(tileId), remove: (tileId) => void kept.delete(tileId) },
+    keepWarm: {
+      add: (tileId, hours) => void kept.set(tileId, host.now() + hours * HOUR_MS),
+      remove: (tileId) => {
+        if (kept.delete(tileId)) told.delete(tileId)
+      }
+    },
     remembered
   }
 }
@@ -178,7 +196,7 @@ export interface CacheExpiryDeps {
 
 export function createCacheExpiryAlert(deps: CacheExpiryDeps): {
   tick: () => Promise<void>
-  keepWarm: { add: (tileId: string) => void; remove: (tileId: string) => void }
+  keepWarm: KeepWarmRegistry
 } {
   const watcher = createCacheExpiryWatcher({
     sessions: deps.sessions,

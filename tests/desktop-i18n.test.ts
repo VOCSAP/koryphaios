@@ -12,6 +12,7 @@ import {
   resolveLocale,
   t,
 } from "../desktop/src/main/i18n.ts";
+import { directiveCommands } from "../desktop/src/main/directive.ts";
 
 const tmpDirs: string[] = [];
 afterEach(() => {
@@ -110,6 +111,19 @@ test("en.json key set is identical to EN_DEFAULTS", async () => {
   for (const k of Object.keys(EN_DEFAULTS)) {
     expect(enJson[k]).toBe(EN_DEFAULTS[k]);
   }
+});
+
+test("every Deck directive has a sequence-banner label in the three locale sources", async () => {
+  const dir = join(import.meta.dir, "..", "desktop", "locales");
+  const en = (await Bun.file(join(dir, "en.json")).json()) as Record<string, string>;
+  const fr = (await Bun.file(join(dir, "fr.json")).json()) as Record<string, string>;
+  const missing = directiveCommands().flatMap((directive) => {
+    const key = `tile.seqDirective.${directive}`;
+    return [["EN_DEFAULTS", EN_DEFAULTS], ["en.json", en], ["fr.json", fr]].flatMap(([source, dict]) =>
+      (dict as Record<string, string>)[key] ? [] : [`${source}: ${key}`]
+    );
+  });
+  expect(missing).toEqual([]);
 });
 
 test("fr.json key set is identical to en.json (no missing/extra keys)", async () => {

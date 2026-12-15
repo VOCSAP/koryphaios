@@ -1019,6 +1019,8 @@
   "tile.seqDirective.compact": "compaction",
   "tile.seqDirective.magic_compact": "smart compaction",
   "tile.seqDirective.clear_reload": "clear and reload",
+  "tile.seqDirective.keep_warm": "keep-warm start",
+  "tile.seqDirective.keep_warm_stop": "keep-warm stop",
   "tile.seqFamily.cancelled": "cancelled",
   "tile.seqFamily.revoked": "taken over by a stop",
   "tile.seqFamily.aborted": "turn interrupted",

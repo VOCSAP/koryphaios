@@ -6,6 +6,7 @@ import {
   DIRECTIVE_KEYS,
   directiveKeys,
   isDirectiveCommand,
+  isRoadmapDirectiveCommand,
   resolveDirectiveTargets
 } from "../desktop/src/main/directive.ts";
 import type { SessionRuntime } from "../desktop/src/shared/types";
@@ -24,7 +25,23 @@ test("directiveKeys maps each command to its code-constant keystroke", () => {
   expect(directiveKeys("clear_reload")).toBe("/clear");
   expect(directiveKeys("compact")).toBe("/compact");
   expect(directiveKeys("magic_compact")).toBe("/magic-compact");
-  expect(Object.keys(DIRECTIVE_KEYS).sort()).toEqual(["clear", "clear_reload", "compact", "magic_compact"]);
+  expect(directiveKeys("keep_warm")).toBe("/keep-warm start");
+  expect(directiveKeys("keep_warm_stop")).toBe("/keep-warm stop");
+  expect(Object.keys(DIRECTIVE_KEYS).sort()).toEqual([
+    "clear",
+    "clear_reload",
+    "compact",
+    "keep_warm",
+    "keep_warm_stop",
+    "magic_compact"
+  ]);
+});
+
+test("only clear, compact and magic_compact may be stored on a roadmap card", () => {
+  for (const cmd of ["clear", "compact", "magic_compact"]) expect(isRoadmapDirectiveCommand(cmd), cmd).toBe(true);
+  for (const cmd of ["clear_reload", "keep_warm", "keep_warm_stop", "wipe", null]) {
+    expect(isRoadmapDirectiveCommand(cmd), String(cmd)).toBe(false);
+  }
 });
 
 test("isDirectiveCommand re-validates a broker-provided value", () => {

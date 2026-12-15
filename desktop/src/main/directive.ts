@@ -1,35 +1,30 @@
-// Directive cards (CT1/CT3): pure helpers mapping a directive command to its
-// CODE-CONSTANT keystroke text and resolving a card's target_peer_ids against
-// the live sessions. No electron/node imports so `bun test` covers it directly
-// (same convention as dispatch.ts / workflow.ts).
-//
-// SECURITY (C8 / three-hostile-inputs #2): the keystroke text is a fixed code
-// constant here; a directive card's payload only ever SELECTS which constant and
-// which live tile — no broker/repo/peer string is ever typed into a PTY verbatim.
-
 import type { RoadmapDirective, SessionRuntime } from '@shared/types'
 
 /** Direct deck-control directives extend the commands persisted on roadmap cards. */
-export type DeckDirective = RoadmapDirective | 'clear_reload'
+export type DeckDirective = RoadmapDirective | 'clear_reload' | 'keep_warm' | 'keep_warm_stop'
 
-/**
- * The keystroke text the Deck types for each directive. magic_compact types
- * /magic-compact; the availability + /compact fallback decision lives in the
- * executor (CT4), not here.
- */
 export const DIRECTIVE_KEYS: Record<DeckDirective, string> = {
   clear: '/clear',
   clear_reload: '/clear',
   compact: '/compact',
-  magic_compact: '/magic-compact'
+  magic_compact: '/magic-compact',
+  keep_warm: '/keep-warm start',
+  keep_warm_stop: '/keep-warm stop'
 }
 
 export const DIRECTIVE_ACCEPTS_PROMPT: Record<DeckDirective, boolean> = {
   clear: false,
   clear_reload: false,
   compact: true,
-  magic_compact: false
+  magic_compact: false,
+  keep_warm: false,
+  keep_warm_stop: false
 }
+
+const DECK_ONLY_DIRECTIVES: ReadonlySet<DeckDirective> = new Set(['clear_reload', 'keep_warm', 'keep_warm_stop'])
+
+/** thalpos's own grammar for the hours of `/keep-warm start`; the Deck never types anything else. */
+export const KEEP_WARM_HOURS_RE = /^\d+(\.\d+)?$/
 
 export function directiveCommands(): DeckDirective[] {
   return Object.keys(DIRECTIVE_KEYS) as DeckDirective[]
@@ -44,7 +39,7 @@ export function isDirectiveCommand(cmd: unknown): cmd is DeckDirective {
 
 /** True when `cmd` may be stored on a roadmap directive card. */
 export function isRoadmapDirectiveCommand(cmd: unknown): cmd is RoadmapDirective {
-  return isDirectiveCommand(cmd) && cmd !== 'clear_reload'
+  return isDirectiveCommand(cmd) && !DECK_ONLY_DIRECTIVES.has(cmd)
 }
 
 /** The keystroke text for a directive command. */
