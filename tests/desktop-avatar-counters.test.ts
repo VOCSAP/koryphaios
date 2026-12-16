@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import type { SessionRuntime } from '../desktop/src/shared/types.ts'
-import { projectAvatarCounters } from '../desktop/src/main/avatar-counters.ts'
+import { companionSummary, projectAvatarCounters } from '../desktop/src/main/avatar-counters.ts'
+import { COMPANION_SUMMARY_MAX } from '../desktop/src/shared/companion.ts'
 import { hookAwaitedTiles } from '../desktop/src/main/hook-attention.ts'
 import { MAX_AVATAR_COUNTER, parseAvatarStateRequest } from '../desktop/src/shared/avatar-protocol.ts'
 import { AvatarState, type AvatarFace } from '../desktop/src/shared/avatar-state.ts'
@@ -178,4 +179,26 @@ test('a valid unread count is sent as is without a trace', () => {
     expect(projectAvatarCounters([], [], value, (raw) => traced.push(raw)).unread).toBe(value)
   }
   expect(traced).toEqual([])
+})
+
+test('the phone summary carries the projected counts and drops the states the phone does not show', () => {
+  const projection = projectAvatarCounters(
+    [
+      session({ id: 'working', activity: 'working' }),
+      session({ id: 'idle-shell', activity: 'idle', backgroundCounts: { subagents: 0, shells: 1 } }),
+      session({ id: 'unknown', activity: 'unknown' }),
+      session({ id: 'waiting', needsAttention: true }),
+      session({ id: 'limited', rateLimited: true }),
+      session({ id: 'exited', status: 'exited' })
+    ],
+    [],
+    3
+  )
+  expect(companionSummary(projection)).toEqual({ v: 1, working: 1, idle: 1, unknown: 1, background: 1, waiting: 1, unread: 3 })
+})
+
+test('every phone summary count is an integer between 0 and the cap, NaN included', () => {
+  const counters = { working: COMPANION_SUMMARY_MAX + 1, idle: -4, unknown: 2.9, waiting: Number.NaN, exited: 0, rateLimited: 0, background: Number.POSITIVE_INFINITY }
+  const summary = companionSummary({ counters, unread: MAX_AVATAR_COUNTER })
+  expect(summary).toEqual({ v: 1, working: COMPANION_SUMMARY_MAX, idle: 0, unknown: 2, background: COMPANION_SUMMARY_MAX, waiting: 0, unread: COMPANION_SUMMARY_MAX })
 })

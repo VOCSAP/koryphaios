@@ -1,5 +1,6 @@
 import { MAX_AVATAR_COUNTER } from '../shared/avatar-protocol'
 import type { AvatarDeckCounters } from '../shared/avatar-state'
+import { COMPANION_SUMMARY_MAX, type CompanionSummary } from '../shared/companion'
 import { awaitsModuleVerdict, type HookAwaitRow } from '../shared/hook-await'
 import type { SessionRuntime } from '../shared/types'
 import { reportError } from './log'
@@ -35,6 +36,20 @@ function boundedUnread(value: unknown, onInvalid: (value: unknown) => void): num
   onInvalid(value)
   if (typeof value !== 'number' || Number.isNaN(value) || value <= 0) return 0
   return Math.min(Math.trunc(value), MAX_AVATAR_COUNTER)
+}
+
+const boundedSummaryCount = (n: number): number => (Number.isNaN(n) ? 0 : Math.min(COMPANION_SUMMARY_MAX, Math.max(0, Math.trunc(n))))
+
+export function companionSummary({ counters, unread }: AvatarCounterProjection): CompanionSummary {
+  return {
+    v: 1,
+    working: boundedSummaryCount(counters.working),
+    idle: boundedSummaryCount(counters.idle),
+    unknown: boundedSummaryCount(counters.unknown),
+    background: boundedSummaryCount(counters.background),
+    waiting: boundedSummaryCount(counters.waiting),
+    unread: boundedSummaryCount(unread)
+  }
 }
 
 /**

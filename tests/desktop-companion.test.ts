@@ -16,6 +16,7 @@ import {
   companionHttpTimeouts,
   companionTlsOptions,
   COMPANION_STATUS_PATH,
+  COMPANION_SUMMARY_PATH,
   handleCompanionRequest,
   identityFromSocket,
   type CompanionRouteDeps
@@ -24,6 +25,7 @@ import {
   CHANNEL_TIERS,
   COMPANION_MANIFEST,
   COMPANION_MAX_PAYLOAD_BYTES,
+  type CompanionSummary,
   DEEP_LINK_APPROVAL_ID_MAX,
   EXPLICIT_REMOTE_BLOCKED_CHANNELS,
   isPrivateAddress,
@@ -1377,8 +1379,17 @@ function edge() {
   const rig = pairingRig()
   const journal: string[] = []
   const errors: unknown[] = []
-  const state = { served: 0, changes: 0 }
+  const state = {
+    served: 0,
+    changes: 0,
+    produced: 0,
+    summary: (): CompanionSummary => ({ v: 1, working: 2, idle: 1, unknown: 0, background: 3, waiting: 4, unread: 5 })
+  }
   const deps: CompanionRouteDeps = {
+    summary: () => {
+      state.produced += 1
+      return state.summary()
+    },
     auth: rig.auth,
     identityOf: (socket) => (socket as unknown as { identity: CompanionTransportIdentity | null }).identity,
     isPrivateAddress,
@@ -1460,6 +1471,90 @@ test('an admitted key is served the bundle and loses it the moment its admission
   const after = await e.call('GET', '/', { key: KEY_A })
   expect(after.body, 'a resumed TLS session still presents the certificate: the admission decides').toContain('Parastatès')
   expect(e.state.served).toBe(1)
+})
+
+test('an admitted key reads the summary as exactly the seven counter fields, whatever its body says', async () => {
+  const e = edge()
+  admit(e.rig, KEY_A)
+  const r = await e.call('POST', COMPANION_SUMMARY_PATH, { key: KEY_A }, { sessions: 'x', working: 99 })
+  expect(r.status).toBe(200)
+  expect(r.headers['content-type']).toContain('application/json')
+  expect(r.headers['cache-control']).toBe('no-store')
+  expect(JSON.parse(r.body)).toEqual({ v: 1, working: 2, idle: 1, unknown: 0, background: 3, waiting: 4, unread: 5 })
+  expect(e.state.served, 'the summary is not the bundle').toBe(0)
+})
+
+test('the summary route serialises the named fields only, so a session list handed to it cannot leave', async () => {
+  const e = edge()
+  admit(e.rig, KEY_A)
+  const counts = e.state.summary()
+  e.state.summary = () => ({ ...counts, sessions: [{ id: 'tile-secret-7', cwd: 'C:/private' }] }) as unknown as CompanionSummary
+  const r = await e.call('POST', COMPANION_SUMMARY_PATH, { key: KEY_A }, {})
+  expect(Object.keys(JSON.parse(r.body)).sort()).toEqual(['background', 'idle', 'unknown', 'unread', 'v', 'waiting', 'working'])
+  expect(r.body).not.toContain('tile-secret-7')
+})
+
+test('a key that is not admitted gets no counters on the summary path, nor does an admitted key outside POST', async () => {
+  const e = edge()
+  admit(e.rig, KEY_B)
+  for (const who of [{ key: null }, { key: KEY_A }]) {
+    const r = await e.call('POST', COMPANION_SUMMARY_PATH, who, {})
+    expect(r.headers['content-type'], `as ${who.key}`).toContain('text/html')
+    expect(r.body).not.toContain('"working"')
+  }
+  const get = await e.call('GET', COMPANION_SUMMARY_PATH, { key: KEY_B })
+  expect(get.body, 'an admitted GET stays the bundle').toBe('BUNDLE')
+  e.rig.auth.revoke(KEY_B)
+  const after = await e.call('POST', COMPANION_SUMMARY_PATH, { key: KEY_B }, {})
+  expect(after.body, 'a revoked key loses the summary at once').not.toContain('"working"')
+})
+
+test('the summary producer runs for an admitted key only, never for an absent, foreign or revoked one', async () => {
+  const e = edge()
+  admit(e.rig, KEY_B)
+  for (const key of [null, KEY_A]) await e.call('POST', COMPANION_SUMMARY_PATH, { key }, {})
+  expect(e.state.produced, 'no key and a foreign key').toBe(0)
+  await e.call('POST', COMPANION_SUMMARY_PATH, { key: KEY_B }, {})
+  expect(e.state.produced, 'the admitted key').toBe(1)
+  await e.call('GET', COMPANION_SUMMARY_PATH, { key: KEY_B })
+  expect(e.state.produced, 'an admitted GET is the bundle').toBe(1)
+  e.rig.auth.revoke(KEY_B)
+  await e.call('POST', COMPANION_SUMMARY_PATH, { key: KEY_B }, {})
+  expect(e.state.produced, 'the revoked key').toBe(1)
+})
+
+test('each admitted POST reads the producer afresh', async () => {
+  const e = edge()
+  admit(e.rig, KEY_A)
+  const first = JSON.parse((await e.call('POST', COMPANION_SUMMARY_PATH, { key: KEY_A }, {})).body)
+  const counts = e.state.summary()
+  e.state.summary = () => ({ ...counts, working: counts.working + 5, unread: 0 })
+  const second = JSON.parse((await e.call('POST', COMPANION_SUMMARY_PATH, { key: KEY_A }, {})).body)
+  expect(second.working).toBe(first.working + 5)
+  expect(second.unread).toBe(0)
+  expect(first.unread).toBe(counts.unread)
+})
+
+test('only the exact summary path answers with counters: a longer path of an admitted key is the bundle', async () => {
+  const e = edge()
+  admit(e.rig, KEY_A)
+  for (const path of [`${COMPANION_SUMMARY_PATH}/x`, `${COMPANION_SUMMARY_PATH}/`, `${COMPANION_SUMMARY_PATH}x`]) {
+    const r = await e.call('POST', path, { key: KEY_A }, {})
+    expect(r.body, path).toBe('BUNDLE')
+  }
+  expect(e.state.produced).toBe(0)
+})
+
+test('a summary that throws is one traced failure and a 500 that carries no message', async () => {
+  const e = edge()
+  admit(e.rig, KEY_A)
+  e.state.summary = () => {
+    throw new Error('journal unreadable C:/private/journal.jsonl')
+  }
+  const r = await e.call('POST', COMPANION_SUMMARY_PATH, { key: KEY_A }, {})
+  expect(r.status).toBe(500)
+  expect(JSON.parse(r.body)).toEqual({ error: 'internal' })
+  expect(e.errors).toHaveLength(1)
 })
 
 test('a peer outside the private ranges is refused before any other decision', async () => {

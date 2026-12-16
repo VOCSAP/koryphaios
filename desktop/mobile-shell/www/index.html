@@ -16,6 +16,7 @@
         --border: #333;
         --accent: #4488ff;
         --danger: #d9534f;
+        --ok: #3fb950;
       }
       @media (prefers-color-scheme: light) {
         :root {
@@ -24,6 +25,7 @@
           --fg: #1a1a1a;
           --fg-dim: #666;
           --border: #d8d8d8;
+          --ok: #1a7f37;
         }
       }
       * {
@@ -128,6 +130,36 @@
         background: var(--bg-2);
       }
       li.row.is-selected {
+        border-color: var(--accent);
+      }
+      .badges {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin: 2px 0;
+      }
+      .badge {
+        padding: 1px 8px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        color: var(--fg-dim);
+        font-size: 12px;
+        white-space: nowrap;
+      }
+      .badge-active {
+        color: var(--ok);
+        border-color: var(--ok);
+      }
+      .badge-shell {
+        color: var(--accent);
+        border-color: var(--accent);
+      }
+      .badge-alert {
+        color: var(--danger);
+        border-color: var(--danger);
+      }
+      .badge-mail {
+        color: var(--fg);
         border-color: var(--accent);
       }
       small {

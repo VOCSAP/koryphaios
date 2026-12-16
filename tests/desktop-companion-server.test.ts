@@ -140,6 +140,7 @@ async function withServer<T>(fn: (s: Started) => Promise<T>, extra: { httpTimeou
     stateDir: join(root, 'state'),
     journal: (m) => journal.push(m),
     isUtilityPty,
+    summary: () => ({ v: 1, working: 2, idle: 0, unknown: 1, background: 0, waiting: 3, unread: 4 }),
     onStatus: () => undefined,
     lan: { probe: async () => '127.0.0.1', interfaces: loopbackOnly },
     identityOf: () => who,
@@ -747,6 +748,23 @@ test('over the real listener, a browser reads the explainer, an admitted key the
     expect(status.headers['cache-control']).toBe('no-store')
     const bundle = await httpsCall(s.info.url!, 'GET', '/')
     expect(bundle.body).toBe('<!doctype html>')
+  })
+})
+
+test('over the real listener, the summary is read by an admitted key only and carries counts and nothing else', async () => {
+  await withServer(async (s) => {
+    admitKey(s.server, s.info.pairingToken!, KEY_A)
+    for (const key of [null, KEY_B]) {
+      who = key ? idOf(key) : null
+      const refused = await httpsCall(s.info.url!, 'POST', '/companion/summary', {})
+      expect(refused.headers['content-type'], `as ${key}`).toContain('text/html')
+      expect(refused.body).not.toContain('"working"')
+    }
+    who = idOf(KEY_A)
+    const read = await httpsCall(s.info.url!, 'POST', '/companion/summary', {})
+    expect(read.status).toBe(200)
+    expect(read.headers['content-type']).toContain('application/json')
+    expect(JSON.parse(read.body)).toEqual({ v: 1, working: 2, idle: 0, unknown: 1, background: 0, waiting: 3, unread: 4 })
   })
 })
 

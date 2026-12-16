@@ -141,6 +141,21 @@ class ParastatesShellPlugin : Plugin() {
         }
     }
 
+    /** What an admitted Deck says of itself. Where to ask and how to trust it come from the native store alone. */
+    @PluginMethod
+    fun deckSummary(call: PluginCall) {
+        val deckId = call.getString("deckId").orEmpty()
+        val armEpoch = call.getString("armEpoch").orEmpty()
+        val admission = CompanionAdmissionStore.of(context).get(deckId, armEpoch)
+        val resolve = { outcome: SummaryOutcome ->
+            val answer = JSObject()
+            summaryAnswerOf(outcome).forEach { (key, value) -> answer.put(key, value) }
+            call.resolve(answer)
+        }
+        if (admission == null) resolve(SummaryOutcome.NotPaired)
+        else SUMMARY_GATE.ask("$deckId:$armEpoch", { summaryOf(admission.deck) }, resolve)
+    }
+
     @PluginMethod
     fun forgetDeck(call: PluginCall) {
         try {

@@ -7,13 +7,17 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
+  ageText,
   conflictsWithSaved,
+  deckBadges,
   DECKS_KEY,
   loadDecks,
   NATIVE_ERROR_MESSAGES,
   readCompanionCode,
   recordDeck,
+  seenAfter,
   SELECTED_DECK_KEY,
+  SUMMARY_INTERVAL_MS,
 } from "../desktop/mobile-shell/src/paired-hosts.ts";
 import { openHost, openStore } from "../desktop/mobile-shell/src/platform.ts";
 import { INBOX_KEY } from "../desktop/mobile-shell/src/approval-inbox.ts";
@@ -187,6 +191,8 @@ async function onDevice(
     labels: () => string[];
     /** Every text on screen, in order. */
     texts: () => string[];
+    /** Hides or shows the page, as Android does when the app leaves or returns to the foreground. */
+    setHidden: (hidden: boolean) => Promise<void>;
     location: { href: string };
   }) => void | Promise<void>,
   options: {
@@ -226,14 +232,20 @@ async function onDevice(
   const location = { href: "" };
   const g = globalThis as { window?: unknown; document?: unknown };
   const saved = { window: g.window, document: g.document };
-  g.document = {
+  const documentListeners: Record<string, () => void> = {};
+  const page = {
     hidden: false,
     getElementById: (id: string) => nodes[id],
     createElement: node,
-    addEventListener: () => {},
+    addEventListener: (name: string, listener: () => void) => {
+      documentListeners[name] = listener;
+    },
   };
+  g.document = page;
   const shell = {
     deviceName: async () => ({ name: "phone" }),
+    // An answer that never comes: a screen under test shows no badge unless its test supplies one.
+    deckSummary: () => new Promise(() => {}),
     openHost: async (o: unknown) => void opened.push(o),
     takeApprovalId: async () => {
       if (failure) throw failure;
@@ -288,6 +300,11 @@ async function onDevice(
           .join(),
       labels: () => screen().filter((c) => c.onclick).map((c) => c.textContent),
       texts: () => screen().map((c) => c.textContent).filter(Boolean),
+      setHidden: async (hidden) => {
+        page.hidden = hidden;
+        documentListeners["visibilitychange"]?.();
+        await settle();
+      },
     });
   } finally {
     dispose?.();
@@ -626,6 +643,364 @@ describe("a paired Deck", () => {
       },
       { browser: true }
     );
+  });
+});
+
+type Counters = { working?: number; idle?: number; unknown?: number; background?: number; waiting?: number; unread?: number };
+
+/** What the native side answers for a Deck with these counters, the session word being its own classification. */
+function readingOf(session: "active" | "inactiveShell" | "inactive", counters: Counters = {}) {
+  return { state: "reading" as const, working: 0, idle: 0, unknown: 0, background: 0, waiting: 0, unread: 0, ...counters, session };
+}
+
+/** A clock that runs only when told: `pending` lists what is armed, `runNext` fires the oldest of a delay. */
+function fakeTimers() {
+  const live = new Map<number, { callback: () => void; delay: number }>();
+  let next = 0;
+  return {
+    set: (callback: () => void, delay: number) => {
+      live.set(++next, { callback, delay });
+      return next;
+    },
+    clear: (timer: unknown) => void live.delete(timer as number),
+    pending: (delay: number) => [...live.values()].filter((t) => t.delay === delay).length,
+    runNext: async (delay: number) => {
+      const [id, timer] = [...live.entries()].find(([, t]) => t.delay === delay)!;
+      live.delete(id);
+      timer.callback();
+      await settle();
+    },
+  };
+}
+
+describe("the state of each paired Deck", () => {
+  const asks = (answers: Record<string, unknown[]>, calls: string[] = []) => ({
+    calls,
+    native: () => ({
+      shell: {
+        deckSummary: async (o: { deckId: string; armEpoch: string }) => {
+          calls.push(`${o.deckId}:${o.armEpoch}`);
+          const queue = answers[o.deckId]!;
+          return queue.length > 1 ? queue.shift() : queue[0];
+        },
+      },
+    }),
+  });
+
+  test("a working tile makes the Deck active, and its mail is waiting plus unread", async () => {
+    const { native } = asks({ "deck-0": [readingOf("active", { working: 1, waiting: 1, unread: 2 })] });
+    await onDevice(savedDecks(1), "", ({ texts }) => {
+      expect(texts()).toEqual(expect.arrayContaining(["active", "Inbox 3"]));
+    }, { native });
+  });
+
+  test("with nothing working, a shell behind a tile is its own state and plain idle is inactive", async () => {
+    const { native } = asks({
+      "deck-0": [readingOf("inactiveShell", { idle: 1, background: 1 })],
+      "deck-1": [readingOf("inactive", { idle: 2 })],
+    });
+    await onDevice(savedDecks(2), "", ({ texts }) => {
+      expect(texts()).toEqual(expect.arrayContaining(["inactive, a shell is running", "inactive"]));
+      expect(texts()).not.toContain("active");
+    }, { native });
+  });
+
+  test("the mail badge is absent at zero", async () => {
+    const { native } = asks({ "deck-0": [readingOf("inactive")] });
+    await onDevice(savedDecks(1), "", ({ texts }) => {
+      expect(texts()).toContain("inactive");
+      expect(texts().filter((t) => t.startsWith("Inbox"))).toEqual([]);
+    }, { native });
+  });
+
+  test("an unreachable Deck keeps its last reading, dated, and is never shown as inactive", async () => {
+    const timers = fakeTimers();
+    const { native } = asks({ "deck-0": [readingOf("active", { working: 1, waiting: 1 }), { state: "unreachable" }] });
+    await onDevice(
+      savedDecks(1),
+      "",
+      async ({ texts }) => {
+        expect(texts()).toEqual(expect.arrayContaining(["active", "Inbox 1"]));
+        await timers.runNext(SUMMARY_INTERVAL_MS);
+        expect(texts()).toEqual(expect.arrayContaining(["unreachable", "Inbox 1"]));
+        expect(texts().some((t) => t.startsWith("last seen active, "))).toBe(true);
+        expect(texts()).not.toContain("inactive");
+        expect(texts()).not.toContain("active");
+      },
+      { native, timers }
+    );
+  });
+
+  test("a Deck never reached is unreachable with nothing to date", async () => {
+    const { native } = asks({ "deck-0": [{ state: "unreachable" }] });
+    await onDevice(savedDecks(1), "", ({ texts }) => {
+      expect(texts()).toContain("unreachable");
+      expect(texts().some((t) => t.startsWith("last seen"))).toBe(false);
+    }, { native });
+  });
+
+  test("a changed certificate and a lost pairing are named, and show no mail", async () => {
+    const { native } = asks({ "deck-0": [{ state: "certChanged" }], "deck-1": [{ state: "notPaired" }] });
+    await onDevice(savedDecks(2), "", ({ texts }) => {
+      expect(texts()).toEqual(expect.arrayContaining(["certificate changed", "no longer paired"]));
+      expect(texts().filter((t) => t.startsWith("Inbox"))).toEqual([]);
+    }, { native });
+  });
+
+  test("each Deck is asked by its id and epoch alone, again every interval while the screen is on show", async () => {
+    const timers = fakeTimers();
+    const { native, calls } = asks({ "deck-0": [readingOf("inactive")], "deck-1": [readingOf("inactive")] });
+    await onDevice(
+      savedDecks(2),
+      "",
+      async () => {
+        expect(calls.sort()).toEqual(["deck-0:arm1", "deck-1:arm1"]);
+        expect(timers.pending(SUMMARY_INTERVAL_MS)).toBe(1);
+        await timers.runNext(SUMMARY_INTERVAL_MS);
+        expect(calls).toHaveLength(4);
+        expect(timers.pending(SUMMARY_INTERVAL_MS)).toBe(1);
+      },
+      { native, timers }
+    );
+  });
+
+  test("nothing is asked once the page is hidden, and everything at once on its return", async () => {
+    const timers = fakeTimers();
+    const { native, calls } = asks({ "deck-0": [readingOf("inactive")] });
+    await onDevice(
+      savedDecks(1),
+      "",
+      async ({ setHidden }) => {
+        expect(timers.pending(SUMMARY_INTERVAL_MS)).toBe(1);
+        await setHidden(true);
+        expect(timers.pending(SUMMARY_INTERVAL_MS), "no timer stays armed while hidden").toBe(0);
+        const before = calls.length;
+        await setHidden(true);
+        expect(calls).toHaveLength(before);
+        await setHidden(false);
+        expect(calls, "returning to the foreground asks again without waiting").toHaveLength(before + 1);
+        expect(timers.pending(SUMMARY_INTERVAL_MS)).toBe(1);
+      },
+      { native, timers }
+    );
+  });
+
+  test("nothing is asked while the Approvals tab is on show", async () => {
+    const timers = fakeTimers();
+    const { native, calls } = asks({ "deck-0": [readingOf("inactive")] });
+    await onDevice(
+      savedDecks(1),
+      "",
+      async ({ press }) => {
+        await press("Approvals");
+        expect(timers.pending(SUMMARY_INTERVAL_MS)).toBe(0);
+        const before = calls.length;
+        await press("Companion");
+        expect(calls).toHaveLength(before + 1);
+        expect(timers.pending(SUMMARY_INTERVAL_MS)).toBe(1);
+      },
+      { native, timers }
+    );
+  });
+
+  test("a native call that throws leaves the Deck unreachable and its last reading kept", async () => {
+    const timers = fakeTimers();
+    let failing = false;
+    const shell = {
+      deckSummary: async () => {
+        if (failing) throw rejection("unexpected");
+        return readingOf("active", { working: 1 });
+      },
+    };
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+      await onDevice(
+        savedDecks(1),
+        "",
+        async ({ texts }) => {
+          expect(texts()).toContain("active");
+          failing = true;
+          await timers.runNext(SUMMARY_INTERVAL_MS);
+          expect(texts()).toContain("unreachable");
+          expect(texts().some((t) => t.startsWith("last seen active, "))).toBe(true);
+        },
+        { native: () => ({ shell }), timers }
+      );
+    } finally {
+      console.warn = warn;
+    }
+  });
+
+  test("closing the shell leaves no timer armed", async () => {
+    const timers = fakeTimers();
+    const { native } = asks({ "deck-0": [readingOf("inactive")] });
+    await onDevice(savedDecks(1), "", () => {
+      expect(timers.pending(SUMMARY_INTERVAL_MS)).toBe(1);
+    }, { native, timers });
+    expect(timers.pending(SUMMARY_INTERVAL_MS)).toBe(0);
+  });
+
+  test("an answer that lands after the page was hidden arms nothing", async () => {
+    const timers = fakeTimers();
+    let land: (answer: unknown) => void = () => {};
+    const shell = { deckSummary: () => new Promise((resolve) => (land = resolve)) };
+    await onDevice(
+      savedDecks(1),
+      "",
+      async ({ setHidden, texts }) => {
+        await setHidden(true);
+        land(readingOf("active", { working: 1 }));
+        await settle();
+        expect(timers.pending(SUMMARY_INTERVAL_MS)).toBe(0);
+        expect(texts(), "the late answer changed nothing on screen").not.toContain("active");
+      },
+      { native: () => ({ shell }), timers }
+    );
+  });
+
+  /** A native `deckSummary` answering each call from `answer`, which may return a promise nobody settles. */
+  const answeredBy = (answer: (deckId: string, armEpoch: string, call: number) => unknown) => {
+    const counts: Record<string, number> = {};
+    return async (o: { deckId: string; armEpoch: string }) => {
+      const key = `${o.deckId}:${o.armEpoch}`;
+      counts[key] = (counts[key] ?? 0) + 1;
+      return answer(o.deckId, o.armEpoch, counts[key]!);
+    };
+  };
+  const never = () => new Promise(() => {});
+
+  test("a Deck that never answers delays no other Deck's badge nor the next round", async () => {
+    const timers = fakeTimers();
+    const calls: string[] = [];
+    const deckSummary = answeredBy((deckId) => {
+      calls.push(deckId);
+      return deckId === "deck-0" ? never() : readingOf("active", { working: 1, unread: 2 });
+    });
+    await onDevice(
+      savedDecks(2),
+      "",
+      async ({ texts }) => {
+        expect(texts()).toEqual(expect.arrayContaining(["active", "Inbox 2"]));
+        expect(timers.pending(SUMMARY_INTERVAL_MS), "the round is armed whatever one Deck does").toBe(1);
+        await timers.runNext(SUMMARY_INTERVAL_MS);
+        expect(calls.filter((c) => c === "deck-1")).toHaveLength(2);
+        expect(calls.filter((c) => c === "deck-0")).toHaveLength(2);
+      },
+      { native: () => ({ shell: { deckSummary } }), timers }
+    );
+  });
+
+  test("an answer landing after its Deck was forgotten shows nowhere, not even when the Deck is paired again", async () => {
+    const timers = fakeTimers();
+    let land: (answer: unknown) => void = () => {};
+    const deckSummary = answeredBy((_deckId, _epoch, call) =>
+      call === 1 ? new Promise((resolve) => (land = resolve)) : never()
+    );
+    const shell = { deckSummary, forgetDeck: async () => {}, pairDeck: async () => admitted("deck-0", "arm1") };
+    await onDevice(
+      savedDecks(1),
+      "",
+      async ({ press, texts }) => {
+        await press("Forget");
+        expect(timers.pending(SUMMARY_INTERVAL_MS)).toBe(0);
+        await press("Scan a Deck QR");
+        expect(timers.pending(SUMMARY_INTERVAL_MS)).toBe(1);
+        land(readingOf("active", { working: 1, waiting: 1 }));
+        await settle();
+        expect(texts(), "the answer of the forgotten pairing was not shown").not.toContain("active");
+        expect(texts().filter((t) => t.startsWith("Inbox"))).toEqual([]);
+        expect(timers.pending(SUMMARY_INTERVAL_MS), "it armed nothing").toBe(1);
+      },
+      { native: scanning(code("deck-0", "https://10.0.0.20:8443", "arm1"), shell), timers }
+    );
+  });
+
+  test("a Deck forgotten keeps no reading for when it is paired again", async () => {
+    const deckSummary = answeredBy((_deckId, _epoch, call) => (call === 1 ? readingOf("active", { working: 1, unread: 2 }) : never()));
+    const shell = { deckSummary, forgetDeck: async () => {}, pairDeck: async () => admitted("deck-0", "arm1") };
+    await onDevice(
+      savedDecks(1),
+      "",
+      async ({ press, texts }) => {
+        expect(texts()).toEqual(expect.arrayContaining(["active", "Inbox 2"]));
+        await press("Forget");
+        await press("Scan a Deck QR");
+        expect(texts(), "the Deck is back and nothing is known of it yet").not.toContain("active");
+        expect(texts().filter((t) => t.startsWith("Inbox"))).toEqual([]);
+      },
+      { native: scanning(code("deck-0", "https://10.0.0.20:8443", "arm1"), shell) }
+    );
+  });
+
+  test("the reading of a pairing is not shown for the same Deck paired again under another epoch", async () => {
+    const deckSummary = answeredBy((_deckId, epoch) => (epoch === "arm1" ? readingOf("active", { working: 1, unread: 5 }) : never()));
+    const shell = { deckSummary, pairDeck: async () => admitted("deck-0", "arm2") };
+    await onDevice(
+      savedDecks(1),
+      "",
+      async ({ press, texts }) => {
+        expect(texts()).toContain("active");
+        await press("Scan a Deck QR");
+        expect(texts(), "the new pairing has not been heard yet").not.toContain("active");
+        expect(texts().filter((t) => t.startsWith("Inbox"))).toEqual([]);
+      },
+      { native: scanning(code("deck-0", "https://10.0.0.20:8443", "arm2"), shell) }
+    );
+  });
+
+  test("an answer to the old pairing landing after a new epoch was heard changes nothing", async () => {
+    const timers = fakeTimers();
+    let land: (answer: unknown) => void = () => {};
+    const deckSummary = answeredBy((_deckId, epoch) =>
+      epoch === "arm1" ? new Promise((resolve) => (land = resolve)) : readingOf("inactive")
+    );
+    const shell = { deckSummary, pairDeck: async () => admitted("deck-0", "arm2") };
+    await onDevice(
+      savedDecks(1),
+      "",
+      async ({ press, texts }) => {
+        await press("Scan a Deck QR");
+        expect(texts()).toContain("inactive");
+        land(readingOf("active", { working: 1, unread: 5 }));
+        await settle();
+        expect(texts()).toContain("inactive");
+        expect(texts()).not.toContain("active");
+        expect(texts().filter((t) => t.startsWith("Inbox"))).toEqual([]);
+        expect(timers.pending(SUMMARY_INTERVAL_MS)).toBe(1);
+      },
+      { native: scanning(code("deck-0", "https://10.0.0.20:8443", "arm2"), shell), timers }
+    );
+  });
+
+  test("an unreachable answer keeps the last reading and any other replaces what was known", () => {
+    const first = seenAfter(undefined, readingOf("active", { working: 2, waiting: 1 }), T0);
+    const lost = seenAfter(first, { state: "unreachable" }, T0 + 60_000);
+    expect(lost).toEqual({ health: "unreachable", last: first.last });
+    expect(seenAfter(lost, { state: "certChanged" }, T0 + 90_000).last).toBeNull();
+    expect(seenAfter(lost, { state: "notPaired" }, T0 + 90_000).last).toBeNull();
+    const back = seenAfter(lost, readingOf("inactive"), T0 + 120_000);
+    expect(back.last).toEqual({ reading: { session: "inactive", waiting: 0, unread: 0 }, at: T0 + 120_000 });
+  });
+
+  test("a stale reading is dated and a fresh one is not", () => {
+    const first = seenAfter(undefined, readingOf("inactiveShell", { background: 1, unread: 4 }), T0);
+    expect(deckBadges(first, T0 + 5_000)).toEqual({ session: { kind: "shell", text: "inactive, a shell is running" }, mail: "Inbox 4", since: "" });
+    const lost = seenAfter(first, { state: "unreachable" }, T0 + 1000);
+    expect(deckBadges(lost, T0 + 180_000)).toEqual({
+      session: { kind: "unreachable", text: "unreachable" },
+      mail: "Inbox 4",
+      since: "last seen inactive, a shell is running, 3 min ago",
+    });
+    expect(deckBadges(undefined, T0)).toEqual({ session: null, mail: null, since: "" });
+  });
+
+  test("an age is told in the coarsest unit that is not zero", () => {
+    expect(ageText(0)).toBe("just now");
+    expect(ageText(59_999)).toBe("just now");
+    expect(ageText(60_000)).toBe("1 min ago");
+    expect(ageText(59 * 60_000)).toBe("59 min ago");
+    expect(ageText(3 * 3_600_000)).toBe("3 h ago");
   });
 });
 

@@ -26,7 +26,8 @@ import {
   parseClientFrame,
   type CompanionDevice,
   type CompanionInfo,
-  type CompanionServerFrame
+  type CompanionServerFrame,
+  type CompanionSummary
 } from '../shared/companion'
 import type { CompanionEndpoint, CompanionEndpointState, CompanionInterface } from '../shared/types'
 import {
@@ -64,6 +65,8 @@ export interface CompanionDeps {
   onDeviceConnected?: (addr: string, kind: 'paired' | 'resumed') => void
   /** Whether a PTY id is a utility terminal (sandbox sign-in): its output and input stay on the Deck. */
   isUtilityPty: (id: string) => boolean
+  /** The counts an admitted phone probes; read on every request. */
+  summary: () => CompanionSummary
   /** Replaces the OS default-route probe and the interface enumeration. */
   lan?: Pick<LanDeps, 'probe' | 'interfaces'>
   /** Replaces the timer that re-reads the interfaces; returns its cancel. */
@@ -363,6 +366,7 @@ export class CompanionServer {
       identityOf,
       isPrivateAddress,
       serveBundle: (req, res) => this.serveStatic(req, res),
+      summary: this.deps.summary,
       journal: this.deps.journal,
       onCandidate: () => this.deps.onStatus(this.info),
       onError: (err) => reportError('companion', 'enrolment request failed', err)

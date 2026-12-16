@@ -13,6 +13,7 @@ import {
   type CompanionQrLabel,
   type CompanionQrV2,
 } from "../../src/shared/companion-pairing.ts";
+import type { DeckSummaryAnswer } from "./platform.ts";
 import { readJson, writeJson, type KeyValueStore } from "./storage.ts";
 
 export const DECKS_KEY = "koryphaios.companion.decks";
@@ -211,6 +212,64 @@ export const NATIVE_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   "unexpected-status": exchangeFailed("unexpected-status"),
   unexpected: exchangeFailed("unexpected"),
 };
+
+/** How often a visible Companion screen asks each Deck how it is doing. */
+export const SUMMARY_INTERVAL_MS = 15_000;
+
+export interface DeckReading {
+  session: "active" | "inactiveShell" | "inactive";
+  waiting: number;
+  unread: number;
+}
+
+/** What the phone last learned of a Deck: its health now, and the last reading it ever had. */
+export interface DeckSeen {
+  health: "reading" | "unreachable" | "certChanged" | "notPaired";
+  last: { reading: DeckReading; at: number } | null;
+}
+
+/** An unreachable Deck keeps its last reading; any other answer replaces what was known. */
+export function seenAfter(previous: DeckSeen | undefined, answer: DeckSummaryAnswer, now: number): DeckSeen {
+  if (answer.state === "reading") {
+    const { session, waiting, unread } = answer;
+    return { health: "reading", last: { reading: { session, waiting, unread }, at: now } };
+  }
+  return { health: answer.state, last: answer.state === "unreachable" ? (previous?.last ?? null) : null };
+}
+
+export interface DeckBadges {
+  session: { kind: "active" | "inactive" | "shell" | "unreachable" | "alert"; text: string } | null;
+  mail: string | null;
+  /** Under a stale reading, when it was taken. */
+  since: string;
+}
+
+export function ageText(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return "just now";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  return `${Math.floor(minutes / 60)} h ago`;
+}
+
+const SESSION_BADGE = {
+  active: { kind: "active", text: "active" },
+  inactiveShell: { kind: "shell", text: "inactive, a shell is running" },
+  inactive: { kind: "inactive", text: "inactive" },
+} as const;
+
+/** What a Deck row shows. The mail badge is absent at 0; a stale reading is dated, never presented as current. */
+export function deckBadges(seen: DeckSeen | undefined, now: number): DeckBadges {
+  if (!seen) return { session: null, mail: null, since: "" };
+  if (seen.health === "certChanged") return { session: { kind: "alert", text: "certificate changed" }, mail: null, since: "" };
+  if (seen.health === "notPaired") return { session: { kind: "alert", text: "no longer paired" }, mail: null, since: "" };
+  const reading = seen.last?.reading;
+  const waiting = reading ? reading.waiting + reading.unread : 0;
+  const mail = waiting > 0 ? `Inbox ${waiting}` : null;
+  if (seen.health === "reading" && reading) return { session: SESSION_BADGE[reading.session], mail, since: "" };
+  const since = seen.last ? `last seen ${SESSION_BADGE[seen.last.reading.session].text}, ${ageText(now - seen.last.at)}` : "";
+  return { session: { kind: "unreachable", text: "unreachable" }, mail, since };
+}
 
 /** What to tell the operator about a failed native call; "" when there is nothing to say. */
 export function nativeErrorText(error: unknown): string {

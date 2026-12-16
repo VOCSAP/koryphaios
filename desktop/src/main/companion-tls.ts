@@ -6,9 +6,11 @@ import type {
   CompanionTransportIdentity,
   ProposeResult
 } from '../shared/companion-pairing'
+import type { CompanionSummary } from '../shared/companion'
 
 export const COMPANION_PROPOSE_PATH = '/companion/v2/propose'
 export const COMPANION_STATUS_PATH = '/companion/v2/status'
+export const COMPANION_SUMMARY_PATH = '/companion/summary'
 const MAX_BODY_BYTES = 4096
 export const COMPANION_HTTP_TIMEOUT_MS = 10_000
 
@@ -83,6 +85,7 @@ export interface CompanionRouteDeps {
   identityOf: (socket: PeerSocket) => CompanionTransportIdentity | null
   isPrivateAddress: (addr: string) => boolean
   serveBundle: (req: IncomingMessage, res: ServerResponse) => void
+  summary: () => CompanionSummary
   journal: (msg: string) => void
   onCandidate: () => void
   onError: (err: unknown) => void
@@ -198,6 +201,25 @@ async function handleStatus(req: IncomingMessage, res: ServerResponse, identity:
   sendJson(res, 200, deps.auth.status(candidate, identity))
 }
 
+/** The request body is never read: the answer depends on the admitted key alone. */
+function serveSummary(res: ServerResponse, deps: CompanionRouteDeps): void {
+  try {
+    const s = deps.summary()
+    sendJson(res, 200, {
+      v: s.v,
+      working: s.working,
+      idle: s.idle,
+      unknown: s.unknown,
+      background: s.background,
+      waiting: s.waiting,
+      unread: s.unread
+    } satisfies CompanionSummary)
+  } catch (err) {
+    deps.onError(err)
+    sendJson(res, 500, { error: 'internal' })
+  }
+}
+
 export function handleCompanionRequest(req: IncomingMessage, res: ServerResponse, deps: CompanionRouteDeps): void {
   const addr = req.socket.remoteAddress ?? ''
   if (!deps.isPrivateAddress(addr)) {
@@ -220,6 +242,10 @@ export function handleCompanionRequest(req: IncomingMessage, res: ServerResponse
     return
   }
   if (identity && deps.auth.isCurrentlyAdmitted(identity)) {
+    if (req.method === 'POST' && path === COMPANION_SUMMARY_PATH) {
+      serveSummary(res, deps)
+      return
+    }
     deps.serveBundle(req, res)
     return
   }

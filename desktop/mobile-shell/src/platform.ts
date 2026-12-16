@@ -25,6 +25,20 @@ export interface PairDeckAnswer {
   evictedDeckId?: string;
 }
 
+/** What the native side learned of an admitted Deck; counters come with a reading only. */
+export type DeckSummaryAnswer =
+  | {
+      state: "reading";
+      session: "active" | "inactiveShell" | "inactive";
+      working: number;
+      idle: number;
+      unknown: number;
+      background: number;
+      waiting: number;
+      unread: number;
+    }
+  | { state: "unreachable" | "certChanged" | "notPaired" };
+
 interface CapacitorPlugins {
   Preferences?: {
     get(o: { key: string }): Promise<{ value: string | null }>;
@@ -49,6 +63,7 @@ interface CapacitorPlugins {
     stopApprovalService(): Promise<void>;
     pairDeck(o: PairDeckRequest): Promise<PairDeckAnswer>;
     openHost(o: { deckId: string; armEpoch: string; approvalId?: string }): Promise<void>;
+    deckSummary(o: { deckId: string; armEpoch: string }): Promise<DeckSummaryAnswer>;
     forgetDeck(o: { deckId: string }): Promise<void>;
     resetDeviceKey(): Promise<void>;
     deviceName(): Promise<{ name: string }>;
@@ -309,6 +324,11 @@ export async function pairDeck(o: PairDeckRequest): Promise<PairDeckAnswer> {
  */
 export async function openHost(o: { deckId: string; armEpoch: string; approvalId?: string }): Promise<void> {
   await plugins().ParastatesShell!.openHost(o);
+}
+
+/** Asks an admitted Deck how it is doing, through the native key; the page never sees a credential. */
+export async function deckSummary(o: { deckId: string; armEpoch: string }): Promise<DeckSummaryAnswer> {
+  return plugins().ParastatesShell!.deckSummary(o);
 }
 
 export async function forgetDeck(deckId: string): Promise<void> {

@@ -33,6 +33,7 @@ import { publish, subscribe, type Subscription } from "./ntfy-client.ts";
 import {
   clearDecks,
   conflictsWithSaved,
+  deckBadges,
   deckLabel,
   deckWhere,
   DECKS_KEY,
@@ -43,12 +44,16 @@ import {
   readCompanionCode,
   recordDeck,
   removeDeck,
+  seenAfter,
   selectDeck,
   selectedDeck,
+  SUMMARY_INTERVAL_MS,
   type CompanionCode,
+  type DeckSeen,
   type PairedDeck,
 } from "./paired-hosts.ts";
 import {
+  deckSummary,
   deviceName,
   eraseV1Pairing,
   forgetDeck,
@@ -63,6 +68,7 @@ import {
   startApprovalService,
   stopApprovalService,
   takeApprovalId,
+  type DeckSummaryAnswer,
   type WriteThroughStore,
 } from "./platform.ts";
 import { isDeepLinkApprovalId } from "../../src/shared/companion.ts";
@@ -103,6 +109,12 @@ let v1Found = false;
 let v1Hosts: number | null = null;
 let pairingInFlight = false;
 let resetAsked = false;
+let seen: Record<string, DeckSeen> = {};
+let summaryTimer: unknown;
+/** The Decks being asked, "" when nothing is: a change of it restarts the asking, no change leaves it alone. */
+let summaryWatch = "";
+/** Bumped at every stop, so that an answer which lands after one is dropped. */
+let summaryRun = 0;
 
 const $ = (id: string): HTMLElement => document.getElementById(id)!;
 
@@ -248,6 +260,52 @@ async function openTappedApproval(): Promise<void> {
   } catch (e) {
     setNotice(`Could not open the request: ${e instanceof Error ? e.message : String(e)}`);
   }
+}
+
+const summaryVisible = (): boolean => mode === "companion" && !document.hidden && !companionOff() && hasNativeShell();
+
+function stopSummaries(): void {
+  if (summaryTimer !== undefined) timers.clear(summaryTimer);
+  summaryTimer = undefined;
+  summaryWatch = "";
+  summaryRun += 1;
+}
+
+async function askDeck(deck: PairedDeck): Promise<DeckSummaryAnswer> {
+  try {
+    return await deckSummary({ deckId: deck.deckId, armEpoch: deck.armEpoch });
+  } catch (e) {
+    console.warn(`companion: could not ask Deck ${deck.deckId} how it is doing`, e);
+    return { state: "unreachable" };
+  }
+}
+
+const seenKey = (deck: PairedDeck): string => `${deck.deckId}:${deck.armEpoch}`;
+
+/** Each Deck's badge follows its own answer; the next round is armed before any is awaited, so no Deck sets the pace. */
+function pollSummaries(run: number, decks: PairedDeck[]): void {
+  summaryTimer = timers.set(() => pollSummaries(run, loadDecks(store).decks), SUMMARY_INTERVAL_MS);
+  for (const deck of decks) {
+    void askDeck(deck).then((answer) => {
+      if (run !== summaryRun) return;
+      seen[seenKey(deck)] = seenAfter(seen[seenKey(deck)], answer, Date.now());
+      render();
+    });
+  }
+}
+
+/** Asks the paired Decks while the Companion screen is on show, and not otherwise: nothing runs in the background. */
+function syncSummaries(): void {
+  const all = loadDecks(store).decks;
+  const paired = new Set(all.map(seenKey));
+  seen = Object.fromEntries(Object.entries(seen).filter(([key]) => paired.has(key)));
+  const decks = summaryVisible() ? all : [];
+  const watch = decks.map((deck) => `${deck.deckId}:${deck.armEpoch}`).join("|");
+  if (watch === summaryWatch) return;
+  stopSummaries();
+  if (decks.length === 0) return;
+  summaryWatch = watch;
+  pollSummaries(summaryRun, decks);
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +466,14 @@ function renderCompanion(root: HTMLElement): void {
       const row = el("li", deck.deckId === state.selected ? "row is-selected" : "row");
       const name = el("div", "grow");
       name.append(el("strong", "", deckLabel(deck)));
+      const badges = deckBadges(seen[seenKey(deck)], Date.now());
+      if (badges.session || badges.mail) {
+        const line = el("div", "badges");
+        if (badges.session) line.append(el("span", `badge badge-${badges.session.kind}`, badges.session.text));
+        if (badges.mail) line.append(el("span", "badge badge-mail", badges.mail));
+        name.append(line);
+      }
+      if (badges.since) name.append(el("small", "", badges.since));
       const where = deckWhere(deck);
       if (where) name.append(el("small", "", where));
       name.append(el("small", "", `Paired ${new Date(deck.addedAt).toLocaleString()}`));
@@ -553,6 +619,7 @@ function render(): void {
   if (graceTimer !== undefined) timers.clear(graceTimer);
   const delay = nextGraceDelay(pending, Date.now());
   graceTimer = delay === null ? undefined : timers.set(render, delay);
+  syncSummaries();
 }
 
 export async function boot(options: MobileShellBootOptions = {}): Promise<() => void> {
@@ -569,12 +636,14 @@ export async function boot(options: MobileShellBootOptions = {}): Promise<() => 
     setNotice("Android refused to start background listening: approvals only arrive while this app is open.");
   });
   if (pairing && !approvalsOff()) await startStream();
+  document.addEventListener("visibilitychange", render);
   render();
 
   onApprovalTap(() => void openTappedApproval());
   await openTappedApproval();
 
   return () => {
+    stopSummaries();
     stream?.stop();
     stream = null;
     if (graceTimer !== undefined) timers.clear(graceTimer);

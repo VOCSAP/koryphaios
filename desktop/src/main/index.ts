@@ -110,6 +110,7 @@ import {
   type ContextTransactionResponse,
   type RunInboxSigner
 } from './broker-client'
+import { companionSummary, projectAvatarCounters } from './avatar-counters'
 import { createApprovalListsTick, createInboxArchive } from './inbox-archive'
 import { discardUnscopedInboxFiles, inboxHistoryFile, loadAckState, loadInboxHistory, pendingInboxCounter } from './inbox-store'
 import { createInboxActions } from './inbox-actions'
@@ -3305,13 +3306,15 @@ const relayedInboxMessages = createStampedReader(
   () => relayInboxMessages(loadInboxHistory(sessionDir()), inboxEffects.pendingMessages(), inboxArchive.snapshot().messages)
 )
 
+const inboxUnread = pendingInboxCounter(sessionDir, inboxEffects.pendingMessages, () => ({
+  version: inboxArchive.version(),
+  messages: inboxArchive.snapshot().messages
+}))
+
 avatarClient = createAvatarClient({
   ...avatarOptions,
   pendingApprovals: () => lastPendingApprovals,
-  inboxUnread: pendingInboxCounter(sessionDir, inboxEffects.pendingMessages, () => ({
-    version: inboxArchive.version(),
-    messages: inboxArchive.snapshot().messages
-  })),
+  inboxUnread,
   inbox: {
     sources: () => ({
       approvals: lastPendingApprovals,
@@ -3570,6 +3573,7 @@ app.whenReady().then(async () => {
     label: companionDeckNames(cliContext.projectDir, hostname()),
     journal: (msg) => journal.add('session', msg),
     isUtilityPty: (id) => service.isUtilityPty(id),
+    summary: () => companionSummary(projectAvatarCounters(service.list(), lastPendingApprovals, inboxUnread())),
     onStatus: (info) => broadcast('companion:changed', info),
     onDeviceConnected: (addr, kind) => broadcast('companion:device-connected', { addr, kind })
   })

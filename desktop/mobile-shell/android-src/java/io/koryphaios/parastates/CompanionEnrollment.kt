@@ -15,6 +15,8 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.InetAddress
+import java.net.Socket
 import java.net.URI
 import java.net.URISyntaxException
 import java.net.URL
@@ -24,9 +26,12 @@ import java.security.Signature
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509KeyManager
 import javax.net.ssl.X509TrustManager
 
@@ -301,13 +306,77 @@ internal class FailedCall(val reason: EnrollmentFailure) : Exception()
 @SuppressLint("BadHostnameVerifier")
 private val ANY_HOST = HostnameVerifier { _, _ -> true }
 
-/** One POST to the pinned server with the device key; every transport failure is a [FailedCall]. */
+private val DEADLINES = Executors.newSingleThreadScheduledExecutor { task ->
+    Thread(task, "parastates-deadline").apply { isDaemon = true }
+}
+
+/**
+ * The sockets of one call. A socket added once [closeAll] ran is closed at once: registering and
+ * sweeping share a lock, so none escapes by being created while the deadline fires.
+ */
+internal class SocketTracker {
+    private val sockets = ArrayList<Socket>()
+    private var closed = false
+
+    fun add(socket: Socket) {
+        val late = synchronized(this) {
+            if (!closed) sockets += socket
+            closed
+        }
+        if (late) closeTraced(socket)
+    }
+
+    fun closeAll() {
+        val open = synchronized(this) {
+            closed = true
+            sockets.toList()
+        }
+        open.forEach { closeTraced(it) }
+    }
+
+    private fun closeTraced(socket: Socket) {
+        try {
+            socket.close()
+        } catch (e: Exception) {
+            Log.w("parastates", "companion socket close failed", e)
+        }
+    }
+}
+
+/** Hands every socket the connection opens to [onSocket], so that a deadline can close the one a read is blocked on. */
+internal class TrackingSocketFactory(
+    private val delegate: SSLSocketFactory,
+    private val onSocket: (Socket) -> Unit
+) : SSLSocketFactory() {
+    private fun <T : Socket> tracked(socket: T): T = socket.also(onSocket)
+
+    override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+    override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+    override fun createSocket(): Socket = tracked(delegate.createSocket())
+    override fun createSocket(s: Socket, host: String?, port: Int, autoClose: Boolean): Socket {
+        onSocket(s)
+        return tracked(delegate.createSocket(s, host, port, autoClose))
+    }
+    override fun createSocket(host: String?, port: Int): Socket = tracked(delegate.createSocket(host, port))
+    override fun createSocket(host: String?, port: Int, local: InetAddress?, localPort: Int): Socket =
+        tracked(delegate.createSocket(host, port, local, localPort))
+    override fun createSocket(host: InetAddress?, port: Int): Socket = tracked(delegate.createSocket(host, port))
+    override fun createSocket(address: InetAddress?, port: Int, local: InetAddress?, localPort: Int): Socket =
+        tracked(delegate.createSocket(address, port, local, localPort))
+}
+
+/**
+ * One POST to the pinned server with the device key; every transport failure is a [FailedCall].
+ * [timeoutMs] bounds each wait for data, so a server sending a byte just inside it holds the call open:
+ * [deadlineMs], when given, is the whole call's limit and closes the connection.
+ */
 internal fun postPinned(
     url: String,
     pin: String,
     keyManager: X509KeyManager,
     body: ByteArray,
-    timeoutMs: Int = TIMEOUT_MS
+    timeoutMs: Int = TIMEOUT_MS,
+    deadlineMs: Int? = null
 ): Answer {
     val trust = PinnedTrust(pin)
     val context = try {
@@ -317,8 +386,18 @@ internal fun postPinned(
         throw FailedCall(EnrollmentFailure.IDENTITY)
     }
     val conn = URL(url).openConnection() as HttpsURLConnection
+    val expired = AtomicBoolean(false)
+    val sockets = SocketTracker()
+    // disconnect() alone waits for the rest of a response the server is dripping: the sockets are closed first.
+    val deadline = deadlineMs?.let {
+        DEADLINES.schedule({
+            expired.set(true)
+            sockets.closeAll()
+            conn.disconnect()
+        }, it.toLong(), TimeUnit.MILLISECONDS)
+    }
     try {
-        conn.sslSocketFactory = context.socketFactory
+        conn.sslSocketFactory = if (deadlineMs == null) context.socketFactory else TrackingSocketFactory(context.socketFactory, sockets::add)
         conn.hostnameVerifier = ANY_HOST
         conn.connectTimeout = timeoutMs
         conn.readTimeout = timeoutMs
@@ -332,16 +411,19 @@ internal fun postPinned(
         val code = conn.responseCode
         val stream = if (code < 400) conn.inputStream else conn.errorStream
         val text = stream?.use { readBounded(it) } ?: ""
+        if (expired.get()) throw FailedCall(EnrollmentFailure.NETWORK)
         return Answer(code, text)
     } catch (e: IOException) {
         val reason = when {
             trust.refused -> EnrollmentFailure.SERVER_PIN
+            expired.get() -> EnrollmentFailure.NETWORK
             !canSign(keyManager) -> EnrollmentFailure.IDENTITY
             else -> EnrollmentFailure.NETWORK
         }
         Log.w("parastates", "companion enrolment request failed ($reason)", e)
         throw FailedCall(reason)
     } finally {
+        deadline?.cancel(false)
         conn.disconnect()
     }
 }

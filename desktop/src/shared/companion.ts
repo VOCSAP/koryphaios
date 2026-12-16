@@ -842,6 +842,21 @@ export function isPrivateAddress(addr: string | undefined | null): boolean {
   return false
 }
 
+// ----- read-only Deck summary probed by the phone -----
+
+export const COMPANION_SUMMARY_MAX = 9999
+
+/** Counts only: no session, peer or message text ever rides on this shape. */
+export interface CompanionSummary {
+  v: 1
+  working: number
+  idle: number
+  unknown: number
+  background: number
+  waiting: number
+  unread: number
+}
+
 // ----- shared status shape (main ⇄ renderer) -----
 
 export type { CompanionDevice, CompanionInfo } from './types'

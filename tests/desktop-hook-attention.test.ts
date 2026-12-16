@@ -245,16 +245,21 @@ test("the Avatar client reads the poll's last list and the Courrier's pending me
   expect(tickBody, "the broadcast list carries the Deck's own danger check, run in the isolated evaluator").toMatch(
     /enrich: createDangerEnricher\(\{\s*rulesFor: \(tileRef\) => ttsr\.dangerRulesFor\(tileRef\),\s*evaluate: \(rules, call\) => evaluateIsolated\(rules, call,/
   );
+  const inboxUnreadDeclarationPattern = /const\s+inboxUnread\s*=\s*pendingInboxCounter\s*\(/g;
+  expect(index.match(inboxUnreadDeclarationPattern) ?? [], "the factory's epoch-filtered pending list has one shared unread counter").toHaveLength(1);
+  expect(index.match(/\bpendingInboxCounter\s*\(/g) ?? [], "the Avatar and companion summary share one unread counter cache").toHaveLength(1);
+  const inboxUnreadDeclaration = index.search(inboxUnreadDeclarationPattern);
+  const inboxUnreadBody = extractParenBody(index, index.indexOf("(", inboxUnreadDeclaration));
+  expect(inboxUnreadBody, "the shared unread counter keeps the factory's epoch-filtered inputs").toMatch(
+    /^sessionDir,\s*inboxEffects\.pendingMessages,\s*\(\) => \(\{\s*version: inboxArchive\.version\(\),\s*messages: inboxArchive\.snapshot\(\)\.messages\s*\}\)$/
+  );
   const avatarClientAssignment = index.indexOf("avatarClient = createAvatarClient(");
   expect(avatarClientAssignment, "the Avatar client is assigned after scope lifecycle setup").toBeGreaterThanOrEqual(0);
   const clientBody = extractParenBody(index, index.indexOf("(", avatarClientAssignment));
   expect(clientBody).toMatch(/pendingApprovals: \(\) => lastPendingApprovals/);
-  expect(
-    clientBody.match(
-      /inboxUnread: pendingInboxCounter\(sessionDir, inboxEffects\.pendingMessages, \(\) => \(\{\s*version: inboxArchive\.version\(\),\s*messages: inboxArchive\.snapshot\(\)\.messages\s*\}\)\)/g
-    ) ?? [],
-    "the Avatar's unread count is fed by the factory's epoch-filtered pending list, in code and exactly once"
-  ).toHaveLength(1);
+  expect(clientBody, "the Avatar client receives the shared unread counter cache").toMatch(
+    /(?:^|[{,])\s*inboxUnread\s*(?::\s*inboxUnread)?\s*(?=[,}])/
+  );
 });
 
 // index.ts cannot be imported as a module: the three OS-notification producers are run from their own source
