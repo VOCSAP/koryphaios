@@ -386,6 +386,7 @@ const NOT_APP_STATE: Record<string, NotAppStateRule> = {
   "tsconfig.json": { reason: "a project or engine file name the mods working-copy check reads or refuses (the engine writes it into a plugin directory); the Deck writes none under userData" },
   "jsconfig.json": { reason: "a project config name the mods working-copy check refuses above the working copies, because the engine's runtime would read it; never written by the Deck" },
   "package.json": { reason: "a project file name the mods working-copy check refuses above the working copies, because the engine's runtime would read it; never written by the Deck" },
+  observationFile: { reason: "builds the path of thalpos's observation under Claude's configuration folder; the plugin writes it, the Deck reads and removes it, nothing lands under userData" },
 };
 
 /** index.ts hands the per-group dir builder to ipc.ts through the deps object. */
