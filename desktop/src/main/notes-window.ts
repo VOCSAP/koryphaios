@@ -64,6 +64,7 @@ export interface NotesWindowBrowserWindow {
   focus(): void
   restore(): void
   isMinimized(): boolean
+  isFocused(): boolean
   destroy(): void
   isDestroyed(): boolean
   loadFile(file: string): Promise<unknown>
@@ -311,7 +312,10 @@ export function createNotesWindowController(options: NotesWindowControllerOption
     [NOTES_WINDOW_CHANNELS.readNote]: (event, ...args) => {
       requireSender(event)
       const intent = intentOf(args, { id: 'string' })
-      return intent === null ? REJECTED : service.read(intent.id as string)
+      if (intent === null) return REJECTED
+      const result = service.read(intent.id as string)
+      if (result.ok) markSeen(result.note.id, result.note.rev)
+      return result
     },
     [NOTES_WINDOW_CHANNELS.setStepDone]: (event, ...args) => {
       requireSender(event)
@@ -354,6 +358,18 @@ export function createNotesWindowController(options: NotesWindowControllerOption
       logDetail('notes-window', 'Notes window could not copy', error)
       reportError('notes-window', 'Notes window could not copy, detail in the Deck log file')
       return { copied: false }
+    }
+  }
+
+  // The view re-reads its selected note on every change, in the background too: only a read into the
+  // focused window shows the note to the operator.
+  function markSeen(id: string, rev: number): void {
+    if (current === null || !current.isFocused()) return
+    try {
+      service.markSeen(id, rev)
+    } catch (error) {
+      logDetail('notes-window', 'Notes window could not mark a note as seen', error)
+      reportError('notes-window', 'Notes window could not mark a note as seen, detail in the Deck log file')
     }
   }
 

@@ -239,6 +239,7 @@ export function NotesWindow({ api }: NotesWindowProps): React.JSX.Element {
       onClick={() => select(n.id)}
     >
       <span className="notes-row-title" title={n.title}>
+        {n.unseen && <span className="notes-unseen-dot" role="img" aria-label={t('notes.unseen')} />}
         {n.title}
       </span>
       <span className="notes-row-meta">

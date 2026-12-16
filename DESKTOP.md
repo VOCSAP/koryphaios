@@ -282,8 +282,14 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
   from the renderer. The operator ticks a step and writes comments; the Copy
   buttons put on the clipboard a command or card id that main reads back from
   the stored note, never a text the window supplies. Note and comment text is
-  data written by an agent or the operator, never executed. Waking the author on
-  an operator's reply, the phone view and images are later lots.
+  data written by an agent or the operator, never executed. The rail button
+  counts the open notes of the allowed projects and glows while one of them was
+  created or updated by an agent and not yet selected: the note carries
+  `unseenRev`, which main clears on a read into the focused Notes window, without
+  moving `rev`, and the window marks those rows. The count is re-read on a local
+  write, on window focus and when the set of live tile directories changes, so a
+  write by another Deck on the same project shows at the next focus. Waking the
+  author on an operator's reply, the phone view and images are later lots.
 - **Team spawn (TS1–TS5)**: the supervisor composes and spawns
   whole agent teams. `deck_team_playbook` serves the hardcoded team-building
   skill (consent rule, roadmap/prompt decomposition, sizing, briefing/ack

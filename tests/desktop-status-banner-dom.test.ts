@@ -37,6 +37,7 @@ interface FakeDeckState {
   hostRoadmapMcp: HostRoadmapMcpStatus | null;
   hostRoadmapMcpRetrying: boolean;
   retryHostRoadmapMcp(): Promise<void>;
+  sessions: { cwd: string; status: string }[];
 }
 
 function initialFakeState(): FakeDeckState {
@@ -58,6 +59,7 @@ function initialFakeState(): FakeDeckState {
     hostRoadmapMcp: null,
     hostRoadmapMcpRetrying: false,
     retryHostRoadmapMcp: async () => {},
+    sessions: [],
   };
 }
 
@@ -584,7 +586,12 @@ test("a dismissed lot fact banner stays hidden until a count moves, and shows a 
 async function mountRail(): Promise<(string | null)[]> {
   const holder = window as unknown as { api?: unknown };
   const before = holder.api;
-  holder.api = { listWorktrees: async () => [], usageRead: async () => Promise.reject(new Error("no usage")) };
+  holder.api = {
+    listWorktrees: async () => [],
+    usageRead: async () => Promise.reject(new Error("no usage")),
+    notesBadge: async () => ({ open: 0, unseen: false }),
+    onNotesBadgeChanged: () => () => {},
+  };
   try {
     await act(async () => {
       root.render(React.createElement(NavRail));

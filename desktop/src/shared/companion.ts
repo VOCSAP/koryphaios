@@ -216,6 +216,8 @@ export const COMPANION_MANIFEST = {
   companionCandidates: { kind: 'invoke', channel: 'companion:candidates' },
   openNotes: { kind: 'invoke', channel: 'notes:open' },
   notesForCard: { kind: 'invoke', channel: 'notes:for-card' },
+  notesBadge: { kind: 'invoke', channel: 'notes:badge' },
+  onNotesBadgeChanged: { kind: 'event', channel: 'notes:badge-changed' },
   companionConfirm: { kind: 'invoke', channel: 'companion:confirm' },
   companionReject: { kind: 'invoke', channel: 'companion:reject' },
 
@@ -370,6 +372,7 @@ export const EXPLICIT_REMOTE_BLOCKED_CHANNELS: readonly string[] = [
   // A paired phone must not receive agent-written note titles or open host windows.
   'notes:open',
   'notes:for-card',
+  'notes:badge',
   // Sandbox trust flips, container lifecycle and the login terminal are
   // host-presence actions (the OAuth URL opens on the PC's browser anyway).
   'sandbox:patch-settings',
@@ -491,6 +494,7 @@ export const CHANNEL_TIERS: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   'companion:status': 0,
   'notes:open': 1,
   'notes:for-card': 0,
+  'notes:badge': 0,
   // Remote approvals. Reading the channel list is tier 0; everything else is
   // trust-changing: a bot token grants control of the operator's notification
   // channel, and an enrolment payload IS the operator identity.

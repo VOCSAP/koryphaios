@@ -53,6 +53,8 @@ export interface Note {
   createdAt: number
   updatedAt: number
   closedAt: number | null
+  /** The revision of the last agent write the operator has not been shown; absent once seen, so a note stored without it counts as seen. */
+  unseenRev?: number
 }
 
 export interface NoteSummary {
@@ -65,6 +67,7 @@ export interface NoteSummary {
   cardId: string | null
   addressee: string | null
   updatedAt: number
+  unseen: boolean
 }
 
 export interface NoteChange {
@@ -221,18 +224,19 @@ function parseStoredNote(raw: unknown): Note | null {
     !hasKeys(
       raw,
       ['id', 'projectKey', 'title', 'steps', 'comments', 'status', 'rev', 'addressee', 'createdAt', 'updatedAt', 'closedAt'],
-      ['cardId']
+      ['cardId', 'unseenRev']
     )
   ) {
     return null
   }
-  const { id, projectKey, title, status, rev, addressee, createdAt, updatedAt, closedAt } = raw
+  const { id, projectKey, title, status, rev, addressee, createdAt, updatedAt, closedAt, unseenRev } = raw
   const cardId = raw.cardId === undefined ? null : raw.cardId
   if (cardId !== null && (typeof cardId !== 'string' || !CARD_SHORT_PATTERN.test(cardId))) return null
   if (typeof id !== 'string' || !NOTE_ID_PATTERN.test(id)) return null
   if (cleanText(projectKey, NOTE_LIMITS.projectKey) === null || cleanText(title, NOTE_LIMITS.title) === null) return null
   if (status !== 'open' && status !== 'closed') return null
   if (!validRev(rev) || !validStamp(createdAt) || !validStamp(updatedAt)) return null
+  if (unseenRev !== undefined && (!validRev(unseenRev) || unseenRev > rev)) return null
   if (closedAt !== null && !validStamp(closedAt)) return null
   if (addressee !== null && parseAddressee(addressee) === undefined) return null
   if (!Array.isArray(raw.steps) || raw.steps.length === 0 || raw.steps.length > NOTE_LIMITS.steps) return null
@@ -265,7 +269,8 @@ function parseStoredNote(raw: unknown): Note | null {
     cardId,
     createdAt,
     updatedAt,
-    closedAt: closedAt as number | null
+    closedAt: closedAt as number | null,
+    ...(unseenRev === undefined ? {} : { unseenRev })
   }
 }
 
@@ -360,7 +365,8 @@ export function createNote(env: NotesEnv, projectKey: string, input: unknown): N
         cardId: parsed.cardId,
         createdAt: at,
         updatedAt: at,
-        closedAt: null
+        closedAt: null,
+        unseenRev: 1
       }
       write(file, note)
       return { ok: true, value: note }
@@ -408,7 +414,8 @@ export function listNotes(env: NotesEnv, projectKey: string, filter: unknown = {
       stepsDone: note.steps.filter((s) => s.done).length,
       cardId: note.cardId,
       addressee: note.addressee,
-      updatedAt: note.updatedAt
+      updatedAt: note.updatedAt,
+      unseen: note.unseenRev !== undefined
     })
   }
   summaries.sort((a, b) => b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : 1))
@@ -464,8 +471,33 @@ export function updateNote(env: NotesEnv, projectKey: string, id: string, expect
     title: parsed.title ?? note.title,
     steps: parsed.steps ? carryDone(note.steps, parsed.steps) : note.steps,
     addressee: parsed.addressee === undefined ? note.addressee : parsed.addressee,
-    cardId: parsed.cardId === undefined ? note.cardId : parsed.cardId
+    cardId: parsed.cardId === undefined ? note.cardId : parsed.cardId,
+    unseenRev: note.rev + 1
   }))
+}
+
+/** Clears the unseen mark once the operator has been shown revision `rev`. Neither rev nor updatedAt moves, so the revision an agent holds stays valid. */
+export function markNoteSeen(env: NotesEnv, projectKey: string, id: string, rev: number): NoteResult<Note> {
+  const refused = checkProjectKey(projectKey) ?? checkId(id) ?? checkRev(rev)
+  if (refused) return refused
+  const file = noteFile(env, projectKey, id)
+  if (!existsSync(dirname(file))) return { ok: false, reason: 'not-found' }
+  let cleared = false
+  const marked = withFileLock<NoteResult<Note>>(
+    file,
+    SCOPE,
+    () => {
+      const loaded = load(file, projectKey, id)
+      if (loaded.kind !== 'ok') return { ok: false, reason: loaded.kind === 'absent' ? 'not-found' : 'unreadable' }
+      const { unseenRev, ...seen } = loaded.note
+      if (unseenRev === undefined || rev < unseenRev) return { ok: true, value: loaded.note }
+      write(file, seen)
+      cleared = true
+      return { ok: true, value: seen }
+    },
+    { open: env.open, pathsInLogOnly: true }
+  )
+  return cleared ? notifyChange(env, marked) : marked
 }
 
 export function closeNote(env: NotesEnv, projectKey: string, id: string, expectedRev: number): NoteResult<Note> {

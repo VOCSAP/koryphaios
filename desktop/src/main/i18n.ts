@@ -1012,6 +1012,7 @@ export const EN_DEFAULTS: Record<string, string> = {
   'notes.groupOpen': 'Open',
   'notes.groupClosed': 'Closed',
   'notes.progress': '{done}/{total} done',
+  'notes.unseen': 'Not seen yet',
   'notes.loadFailed': 'The notes could not be loaded.',
   'notes.retry': 'Retry',
   'notes.empty': 'No notes yet. An agent writes one when it needs you to run steps by hand.',

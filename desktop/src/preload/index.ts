@@ -304,6 +304,8 @@ const api: DeckApi = {
   companionStatus: () => ipcRenderer.invoke('companion:status'),
   openNotes: (noteId) => ipcRenderer.invoke('notes:open', noteId),
   notesForCard: (cardId) => ipcRenderer.invoke('notes:for-card', cardId),
+  notesBadge: () => ipcRenderer.invoke('notes:badge'),
+  onNotesBadgeChanged: (cb) => subscribe('notes:badge-changed', () => cb()),
   approvalChannels: () => ipcRenderer.invoke('approvals:channels'),
   approvalPendingList: () => ipcRenderer.invoke('approvals:pending-list'),
   approvalConnect: (kind: 'telegram' | 'discord' | 'ntfy', args: { token?: string; server?: string }) =>

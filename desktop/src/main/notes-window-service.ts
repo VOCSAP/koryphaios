@@ -10,6 +10,7 @@ import { basename } from 'node:path'
 
 import { NOTES_LIST_MAX } from '../shared/notes-window'
 import type {
+  NotesBadge,
   NotesCardRow,
   NotesWindowFocus,
   NotesWindowListed,
@@ -23,6 +24,7 @@ import { createNotesActions } from './notes-actions'
 import {
   addComment,
   listNotes,
+  markNoteSeen,
   readNote,
   setStepDone,
   type Note,
@@ -41,6 +43,8 @@ export interface NotesWindowServiceDeps {
   env: NotesEnv
   /** The projects the window may show, the active one first; asked again at every call, so a tile that closes stops widening it. */
   projects(): NotesWindowProject[]
+  /** The same set for the rail badge, which is asked often enough to want remembered keys; `projects` when absent. */
+  badgeProjects?(): NotesWindowProject[]
   listMax?: number
 }
 
@@ -87,6 +91,10 @@ export interface NotesWindowService {
   focusOf(id: string): NotesWindowFocus | null
   /** The notes citing a card, over every allowed project; throws when the argument is not 8 lowercase hex digits. */
   listForCard(cardId: string): NotesCardRow[]
+  /** Counted over every allowed project, past the cut of `list`. */
+  badge(): NotesBadge
+  /** The operator has been shown revision `rev` of this note. */
+  markSeen(id: string, rev: number): void
 }
 
 function refusalOf(refusal: NoteRefusal): NotesWindowRefusal {
@@ -156,7 +164,8 @@ export function createNotesWindowService(deps: NotesWindowServiceDeps): NotesWin
             updatedAt: s.updatedAt,
             project: labels.get(key) ?? key,
             cardId: s.cardId,
-            addressee: s.addressee
+            addressee: s.addressee,
+            unseen: s.unseen && s.status === 'open'
           })
         }
       }
@@ -207,6 +216,23 @@ export function createNotesWindowService(deps: NotesWindowServiceDeps): NotesWin
       }
       rows.sort(byOpenThenNewest)
       return rows.slice(0, CARD_NOTES_MAX).map(({ updatedAt: _updatedAt, ...row }) => row)
+    },
+
+    badge() {
+      let open = 0
+      let unseen = false
+      for (const key of new Set((deps.badgeProjects ?? deps.projects)().map((p) => p.key))) {
+        const summaries = listNotes(env, key, { status: 'open' })
+        if (!summaries.ok) continue
+        open += summaries.value.length
+        unseen ||= summaries.value.some((s) => s.unseen)
+      }
+      return { open, unseen }
+    },
+
+    markSeen(id, rev) {
+      const located = locate(id)
+      if (!('ok' in located)) markNoteSeen(env, located.key, id, rev)
     }
   }
 }
@@ -229,11 +255,24 @@ export function allowedProjects(
 /** The Deck's notes: one env, so a write by an agent or by the operator fires the same onChange. Kept in the app state of userData, shared by every window. */
 export function createDeckNotes(
   userDataDir: string,
-  hooks: { projects(): NotesWindowProject[]; onChange?: NotesEnv['onChange'] }
+  hooks: { projects(keyOf: (dir: string) => string): NotesWindowProject[]; onChange?: NotesEnv['onChange'] },
+  keyOf: (dir: string) => string = computeDeckProjectKey
 ): { actions: ReturnType<typeof createNotesActions>; service: NotesWindowService } {
   const env: NotesEnv = { root: appStateDirOf(userDataDir), onChange: hooks.onChange }
+  // Deriving a key spawns git twice and blocks the main process. Only the badge remembers it: a remote
+  // added during the run reaches the window at once and the rail at the next start.
+  const keys = new Map<string, string>()
+  const rememberedKeyOf = (dir: string): string => {
+    let key = keys.get(dir)
+    if (key === undefined) keys.set(dir, (key = keyOf(dir)))
+    return key
+  }
   return {
-    actions: createNotesActions({ env, projectKeyOf: computeDeckProjectKey }),
-    service: createNotesWindowService({ env, projects: hooks.projects })
+    actions: createNotesActions({ env, projectKeyOf: keyOf }),
+    service: createNotesWindowService({
+      env,
+      projects: () => hooks.projects(keyOf),
+      badgeProjects: () => hooks.projects(rememberedKeyOf)
+    })
   }
 }

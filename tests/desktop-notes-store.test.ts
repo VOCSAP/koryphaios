@@ -10,6 +10,7 @@ import {
   closeNote,
   createNote,
   listNotes,
+  markNoteSeen,
   NOTE_LIMITS,
   type Note,
   type NoteResult,
@@ -602,6 +603,68 @@ describe('what the agent and the operator can change', () => {
     ])
     expect(value(listNotes(env, KEY, { status: 'open' })).map((n) => n.title)).toEqual(['older'])
     expect(value(listNotes(env, KEY, { status: 'closed' })).map((n) => n.title)).toEqual(['newer'])
+  })
+})
+
+describe('what the operator has not seen', () => {
+  const summary = (env: NotesEnv) => value(listNotes(env, KEY)).map((n) => n.unseen)
+
+  test('a new note and an agent update are unseen, on disk, until the revision shown reaches them', () => {
+    const changes: number[] = []
+    const env = makeEnv({ onChange: (c) => changes.push(c.rev) })
+    const note = make(env)
+    expect(diskNote(env.root, note.id).unseenRev).toBe(1)
+    expect(summary(env)).toEqual([true])
+
+    const seen = value(markNoteSeen(env, KEY, note.id, 1))
+    expect([seen.rev, seen.updatedAt], 'the revision an agent holds stays valid').toEqual([note.rev, note.updatedAt])
+    expect('unseenRev' in diskNote(env.root, note.id)).toBe(false)
+    expect(summary(env)).toEqual([false])
+    expect(changes).toEqual([1, 1])
+    value(markNoteSeen(env, KEY, note.id, 1))
+    expect(changes, 'nothing left to clear, nothing written').toEqual([1, 1])
+
+    value(updateNote(env, KEY, note.id, 1, { title: 'changed' }))
+    expect(diskNote(env.root, note.id).unseenRev).toBe(2)
+    value(markNoteSeen(env, KEY, note.id, 1))
+    expect(summary(env), 'the operator was shown the revision before the update').toEqual([true])
+    value(markNoteSeen(env, KEY, note.id, 2))
+    expect(summary(env)).toEqual([false])
+  })
+
+  test('the writes of the operator neither raise nor drop the mark', () => {
+    const env = makeEnv()
+    const note = make(env)
+    value(setStepDone(env, KEY, note.id, 1, 0, true))
+    value(addComment(env, KEY, note.id, 2, 'noted'))
+    expect(diskNote(env.root, note.id).unseenRev).toBe(1)
+    value(markNoteSeen(env, KEY, note.id, 3))
+    value(setStepDone(env, KEY, note.id, 3, 0, false))
+    value(addComment(env, KEY, note.id, 4, 'again'))
+    expect(summary(env)).toEqual([false])
+  })
+
+  test('a closed note can still be marked as seen', () => {
+    const env = makeEnv()
+    const note = make(env)
+    value(closeNote(env, KEY, note.id, 1))
+    value(markNoteSeen(env, KEY, note.id, 2))
+    expect(summary(env)).toEqual([false])
+  })
+
+  test('a note stored without the mark is seen, and one stored with a mark that is no revision is unreadable', () => {
+    const env = makeEnv()
+    const note = make(env)
+    const file = filesOf(env.root, note.id)[0]!
+    const { unseenRev: _unseenRev, ...older } = diskNote(env.root, note.id)
+    writeFileSync(file, JSON.stringify(older))
+    expect(summary(env)).toEqual([false])
+    writeFileSync(file, JSON.stringify({ ...older, unseenRev: 0 }))
+    expect(readNote(env, KEY, note.id)).toEqual({ ok: false, reason: 'unreadable' })
+    writeFileSync(file, JSON.stringify({ ...older, unseenRev: older.rev }))
+    expect(summary(env), 'what an agent write leaves').toEqual([true])
+    writeFileSync(file, JSON.stringify({ ...older, unseenRev: older.rev + 1 }))
+    expect(readNote(env, KEY, note.id), 'a mark no read of this revision could clear').toEqual({ ok: false, reason: 'unreadable' })
   })
 })
 

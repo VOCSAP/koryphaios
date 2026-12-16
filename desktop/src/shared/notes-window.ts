@@ -35,6 +35,8 @@ export interface NotesWindowListed {
   /** The first 8 hex of the roadmap card the note is about. */
   cardId: string | null
   addressee: string | null
+  /** Open and written by an agent since the operator last selected it. */
+  unseen: boolean
 }
 
 export interface NotesWindowStep {
@@ -95,6 +97,12 @@ export interface NotesWindowState {
 export interface NotesWindowChange {
   /** The note that changed, or null when the list or the locale did. */
   id: string | null
+}
+
+/** What the Deck rail shows of the notes: how many are open, and whether one of them is unseen. */
+export interface NotesBadge {
+  open: number
+  unseen: boolean
 }
 
 /** One note citing a roadmap card, as the card shows it. */

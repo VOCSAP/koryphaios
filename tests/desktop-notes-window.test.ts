@@ -20,7 +20,7 @@ import {
   type NotesWindowSession
 } from '../desktop/src/main/notes-window.ts'
 import { allowedProjects, createDeckNotes, createNotesWindowService, projectLabels, type NotesWindowService } from '../desktop/src/main/notes-window-service.ts'
-import { closeNote, createNote, setStepDone, type Note, type NoteResult, type NotesEnv } from '../desktop/src/main/notes-store.ts'
+import { closeNote, createNote, setStepDone, updateNote, type Note, type NoteResult, type NotesEnv } from '../desktop/src/main/notes-store.ts'
 import { computeDeckProjectKey } from '../desktop/src/main/roadmap-service.ts'
 
 const KEY = 'github.com/acme/app'
@@ -80,6 +80,25 @@ describe('the notes service', () => {
     expect(listed[0]).toMatchObject({ id: newer.id, project: 'other', cardId: '2197cc28', addressee: 'peer-4', steps: 1, stepsDone: 0, status: 'open' })
     expect(listed[1]!.id).toBe(older.id)
     expect(createNotesWindowService({ env, projects: inProjects(KEY, OTHER), listMax: 2 }).list().map((n) => n.title)).toEqual(['newer', 'older'])
+  })
+
+  test('counts the open notes of every allowed project past the cut of the list, unseen only through an open one', () => {
+    const env = makeEnv()
+    const mine = make(env, KEY, { title: 'mine' })
+    const theirs = make(env, OTHER, { title: 'theirs' })
+    const closed = make(env, KEY, { title: 'closed' })
+    value(closeNote(env, KEY, closed.id, 1))
+    const service = createNotesWindowService({ env, projects: inProjects(KEY, OTHER), listMax: 1 })
+    expect(service.badge()).toEqual({ open: 2, unseen: true })
+    service.markSeen(mine.id, 1)
+    expect(service.badge(), 'the other project still holds one').toEqual({ open: 2, unseen: true })
+    expect(
+      createNotesWindowService({ env, projects: inProjects(KEY, OTHER) }).list().map((n) => [n.title, n.unseen]),
+      'a closed note is never marked'
+    ).toEqual([['theirs', true], ['mine', false], ['closed', false]])
+    service.markSeen(theirs.id, 1)
+    expect(service.badge(), 'a closed note never seen does not count').toEqual({ open: 2, unseen: false })
+    expect(createNotesWindowService({ env, projects: inProjects(KEY) }).badge()).toEqual({ open: 1, unseen: false })
   })
 
   test('reads a note by id in the allowed projects only', () => {
@@ -309,6 +328,29 @@ describe('the Deck notes factory', () => {
       { id, rev: 2 }
     ])
   })
+
+  test('derives a project key once per directory for the badge, and afresh for the window', () => {
+    const asked: string[] = []
+    const dirsOfTiles = ['/work/app', '/work/other']
+    const { actions, service } = createDeckNotes(
+      tempDir(),
+      { projects: (keyOf) => dirsOfTiles.map((dir) => ({ key: keyOf(dir), dir })) },
+      (dir) => {
+        asked.push(dir)
+        return dir === '/work/app' ? KEY : OTHER
+      }
+    )
+    for (const cwd of ['/work/app', '/work/other', '/work/other']) {
+      actions.run(cwd, { op: 'create', title: 'T', steps: [{ gesture: 'g', expected: 'e' }] })
+    }
+    asked.length = 0
+    expect(service.badge()).toEqual({ open: 3, unseen: true })
+    expect(service.badge().open).toBe(3)
+    expect(asked).toEqual(dirsOfTiles)
+    service.list()
+    service.list()
+    expect(asked.slice(2), 'the window asks again every time').toEqual([...dirsOfTiles, ...dirsOfTiles])
+  })
 })
 
 class FakeContents {
@@ -336,6 +378,7 @@ class FakeWindow implements NotesWindowBrowserWindow {
   webContents = new FakeContents()
   calls: string[] = []
   minimized = false
+  focused = false
   destroyed = false
   listeners = new Map<string, Array<(...args: unknown[]) => void>>()
   loaded: string[] = []
@@ -362,6 +405,9 @@ class FakeWindow implements NotesWindowBrowserWindow {
   }
   isMinimized(): boolean {
     return this.minimized
+  }
+  isFocused(): boolean {
+    return this.focused
   }
   destroy(): void {
     this.calls.push('destroy')
@@ -464,7 +510,9 @@ function stubService(): { service: NotesWindowService; calls: string[] } {
     commandOf: () => (calls.push('commandOf'), 'cmd'),
     cardIdOf: () => (calls.push('cardIdOf'), '2197cc28'),
     focusOf: () => (calls.push('focusOf'), null),
-    listForCard: () => (calls.push('listForCard'), [])
+    listForCard: () => (calls.push('listForCard'), []),
+    badge: () => (calls.push('badge'), { open: 0, unseen: false }),
+    markSeen: () => void calls.push('markSeen')
   }
   return { service, calls }
 }
@@ -630,6 +678,45 @@ describe('the window controller', () => {
     expect(ipc.call(NOTES_WINDOW_CHANNELS.setStepDone, event, { id: note.id, rev: 1, index: 0, done: true })).toMatchObject({ ok: true, note: { rev: 2 } })
     expect(ipc.call(NOTES_WINDOW_CHANNELS.addComment, event, { id: note.id, rev: 2, text: 'seen' })).toMatchObject({ ok: true, note: { rev: 3 } })
     expect(ipc.call(NOTES_WINDOW_CHANNELS.setStepDone, event, { id: note.id, rev: 1, index: 0, done: false })).toEqual({ ok: false, reason: 'stale', rev: 3 })
+  })
+
+  test('a read into the focused window marks the note seen, a re-read in the background does not', () => {
+    const env = makeEnv()
+    const note = make(env)
+    const service = createNotesWindowService({ env, projects: inProjects(KEY) })
+    const { ipc, windows, controller, eventOf } = harness(service)
+    controller.open()
+    const window = windows[0]!
+    const event = eventOf(window)
+    const read = (): unknown => ipc.call(NOTES_WINDOW_CHANNELS.readNote, event, { id: note.id })
+
+    window.focused = true
+    ipc.call(NOTES_WINDOW_CHANNELS.getState, event)
+    expect(service.badge().unseen, 'opening the window shows no note').toBe(true)
+    expect(read()).toMatchObject({ ok: true, note: { rev: 1 } })
+    expect(service.badge().unseen).toBe(false)
+
+    value(updateNote(env, KEY, note.id, 1, { title: 'changed' }))
+    window.focused = false
+    expect(read()).toMatchObject({ ok: true, note: { rev: 2 } })
+    expect(service.badge().unseen, 'updated while the window was in the background').toBe(true)
+    window.focused = true
+    read()
+    expect(service.badge().unseen).toBe(false)
+  })
+
+  test('a mark that fails leaves the read answered, and is reported without its cause', () => {
+    const { service } = stubService()
+    service.read = () => ({ ok: true, note: { id: uuid(1), rev: 1 } as never })
+    service.markSeen = () => {
+      throw new Error('EACCES C:\\secret\\note')
+    }
+    const { ipc, windows, controller, eventOf, traces, details } = harness(service)
+    controller.open()
+    windows[0]!.focused = true
+    expect(ipc.call(NOTES_WINDOW_CHANNELS.readNote, eventOf(windows[0]!), { id: uuid(1) })).toMatchObject({ ok: true })
+    expect(traces).toEqual(['notes-window: Notes window could not mark a note as seen, detail in the Deck log file'])
+    expect(details.join('\n')).toContain('EACCES')
   })
 
   test('copies the stored command or card id from main, and never a text the window names', () => {

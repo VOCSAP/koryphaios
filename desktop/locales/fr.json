@@ -808,6 +808,7 @@
   "notes.groupOpen": "Ouvertes",
   "notes.groupClosed": "Closes",
   "notes.progress": "{done}/{total} faites",
+  "notes.unseen": "Pas encore vue",
   "notes.loadFailed": "Les notes n'ont pas pu être chargées.",
   "notes.retry": "Réessayer",
   "notes.empty": "Aucune note pour l'instant. Un agent en écrit une quand il a besoin que vous exécutiez des étapes à la main.",

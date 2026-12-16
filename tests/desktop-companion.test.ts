@@ -98,6 +98,13 @@ test('notes:open opens a native window on the host: tier 1, and a paired phone n
   expect(REMOTE_BLOCKED_CHANNELS.has('notes:open')).toBe(true)
 })
 
+test('the notes badge is a tier-0 read a paired phone never reaches, with its change pushed as an event', () => {
+  expect(COMPANION_MANIFEST.notesBadge).toEqual({ kind: 'invoke', channel: 'notes:badge' })
+  expect(COMPANION_MANIFEST.onNotesBadgeChanged).toEqual({ kind: 'event', channel: 'notes:badge-changed' })
+  expect(CHANNEL_TIERS['notes:badge']).toBe(0)
+  expect(REMOTE_BLOCKED_CHANNELS.has('notes:badge'), 'the count of agent-written notes stays on the host').toBe(true)
+})
+
 test('notes:for-card stays remote-blocked by the EXPLICIT floor even though it is a tier-0 read', () => {
   expect(COMPANION_MANIFEST.notesForCard).toEqual({ kind: 'invoke', channel: 'notes:for-card' })
   expect(CHANNEL_TIERS['notes:for-card']).toBe(0)

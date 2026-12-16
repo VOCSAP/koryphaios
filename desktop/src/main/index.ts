@@ -2963,8 +2963,11 @@ const cleanupTeamLeadMcpFile = (callerId: string): void => {
 }
 
 const notesDeck = createDeckNotes(app.getPath('userData'), {
-  projects: () => allowedProjects({ projectDir: getConfig().projectDir, tiles: service.list() }, computeDeckProjectKey),
-  onChange: (change) => notesWindow.notifyChanged(change.id)
+  projects: (keyOf) => allowedProjects({ projectDir: getConfig().projectDir, tiles: service.list() }, keyOf),
+  onChange: (change) => {
+    notesWindow.notifyChanged(change.id)
+    mainWindow?.webContents.send('notes:badge-changed')
+  }
 })
 const notesWindow = createNotesWindowController({
   ipc: ipcMain,
@@ -3603,6 +3606,7 @@ app.whenReady().then(async () => {
     assertOpened(notesWindow.open(noteIdOf(noteId)))
   })
   regHandle('notes:for-card', (_e, cardId: unknown) => notesDeck.service.listForCard(cardId as string))
+  regHandle('notes:badge', () => notesDeck.service.badge())
   const companionIpc = createCompanionIpc({
     auth: companionServer.auth,
     isLocal: isLocalIpcEvent,

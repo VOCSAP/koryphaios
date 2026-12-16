@@ -3,7 +3,7 @@
 import type { LotAdoptRefusal, LotConflictInput, LotConflictSnapshot, LotEffectsReading, LotOwnEffectsReading } from './roadmap-lot-conflict'
 import type { WindowsPtyInfo } from './windows-pty'
 import type { CompanionCandidateRef, CompanionCandidateView, ConfirmResult } from './companion-pairing'
-import type { NotesCardRow } from './notes-window'
+import type { NotesBadge, NotesCardRow } from './notes-window'
 
 export type SessionStatus = 'starting' | 'running' | 'exited'
 
@@ -3420,6 +3420,10 @@ export interface DeckApi {
   openNotes(noteId?: string): Promise<void>
   /** The notes citing a roadmap card (its 8-hex id): open first, then closed, at most 20. Desktop window only: a remote client is rejected with 'remote-blocked'. */
   notesForCard(cardId: string): Promise<NotesCardRow[]>
+  /** The open notes of the allowed projects, for the rail. Desktop window only: a remote client is rejected with 'remote-blocked'. */
+  notesBadge(): Promise<NotesBadge>
+  /** A note was written or seen: read `notesBadge` again. Desktop window only, never pushed to a remote client. */
+  onNotesBadgeChanged(cb: () => void): () => void
   approvalChannels(): Promise<ApprovalChannelStatus[]>
   /** The pending list last pushed by `onPendingApprovals`, for a window opened after that push. */
   approvalPendingList(): Promise<Approval[]>

@@ -31,6 +31,7 @@ interface RailState {
   recordingSince: null;
   toasts: { text: string; variant: string }[];
   showToast(text: string, variant: string): void;
+  sessions: { cwd: string; status: string }[];
 }
 
 const railStore = create<RailState>((set) => ({
@@ -44,7 +45,8 @@ const railStore = create<RailState>((set) => ({
   refreshSandbox: async () => {},
   recordingSince: null,
   toasts: [],
-  showToast: (text, variant) => set((s) => ({ toasts: [...s.toasts, { text, variant }] }))
+  showToast: (text, variant) => set((s) => ({ toasts: [...s.toasts, { text, variant }] })),
+  sessions: []
 }));
 mockStore({ useDeck: railStore as never, ...storeMockStubs });
 mock.module("@shared/status-banner", () => sharedStatusBanner);
@@ -63,7 +65,7 @@ const ID_B = "22222222-2222-4222-8222-222222222222";
 const ID_C = "33333333-3333-4333-8333-333333333333";
 
 function listed(id: string, over: Partial<NotesWindowListed> = {}): NotesWindowListed {
-  return { id, title: `note ${id.slice(0, 4)}`, status: "open", rev: 1, steps: 2, stepsDone: 0, updatedAt: 1_700_000_000_000, project: "alpha", cardId: null, addressee: null, ...over };
+  return { id, title: `note ${id.slice(0, 4)}`, status: "open", rev: 1, steps: 2, stepsDone: 0, updatedAt: 1_700_000_000_000, project: "alpha", cardId: null, addressee: null, unseen: false, ...over };
 }
 
 function noteOf(id: string, over: Partial<NotesWindowNote> = {}): NotesWindowNote {
@@ -523,6 +525,8 @@ test("a rejected openNotes from the rail is traced and toasted", async () => {
     listWorktrees: async () => [],
     usageRead: async () => Promise.reject(new Error("no usage")),
     openNotes: async () => Promise.reject(new Error("window refused")),
+    notesBadge: async () => ({ open: 0, unseen: false }),
+    onNotesBadgeChanged: () => () => {},
     reportError: (scope: string, message: string) => reports.push(`${scope}: ${message}`)
   };
   railStore.setState({ toasts: [] });
@@ -535,4 +539,140 @@ test("a rejected openNotes from the rail is traced and toasted", async () => {
   } finally {
     holder.api = before;
   }
+});
+
+test("a row the operator has not seen carries a named mark, the others none", async () => {
+  await mount(fakeApi([listed(ID_A, { unseen: true }), listed(ID_B)]));
+  expect(qa(".notes-row").map((row) => row.querySelector(".notes-unseen-dot")?.getAttribute("aria-label") ?? null)).toEqual(["notes.unseen", null]);
+});
+
+interface Rail {
+  badge: { open: number; unseen: boolean } | Error;
+  asked: number;
+  reports: string[];
+  push: (() => void) | null;
+}
+
+async function withRail(run: (rail: Rail) => Promise<void>): Promise<void> {
+  const holder = window as unknown as { api?: unknown };
+  const before = holder.api;
+  const rail: Rail = { badge: { open: 0, unseen: false }, asked: 0, reports: [], push: null };
+  holder.api = {
+    listWorktrees: async () => [],
+    usageRead: async () => Promise.reject(new Error("no usage")),
+    notesBadge: async () => {
+      rail.asked++;
+      if (rail.badge instanceof Error) throw rail.badge;
+      return rail.badge;
+    },
+    onNotesBadgeChanged: (cb: () => void) => {
+      rail.push = cb;
+      return () => {
+        rail.push = null;
+      };
+    },
+    reportError: (scope: string, message: string) => rail.reports.push(`${scope}: ${message}`)
+  };
+  try {
+    await run(rail);
+  } finally {
+    await act(async () => root.render(React.createElement("div")));
+    railStore.setState({ remote: false, sessions: [] });
+    holder.api = before;
+  }
+}
+
+const notesButton = (): HTMLElement => qa(".nav-rail-item").find((b) => b.getAttribute("title") === "nav.notes")!;
+const notesShown = (): [string | null, boolean] => [
+  notesButton().querySelector(".nav-rail-badge")?.textContent ?? null,
+  notesButton().classList.contains("is-glowing")
+];
+const mountNavRail = () => act(async () => root.render(React.createElement(NavRail)));
+
+test("the rail counts the open notes and glows while one is unseen, asking again on a push, on focus and when the live tiles move", async () => {
+  await withRail(async (rail) => {
+    await mountNavRail();
+    expect(notesShown()).toEqual([null, false]);
+
+    rail.badge = { open: 3, unseen: true };
+    await act(async () => rail.push!());
+    expect(notesShown()).toEqual(["3", true]);
+
+    rail.badge = { open: 3, unseen: false };
+    await act(async () => void window.dispatchEvent(new Event("focus")));
+    expect(notesShown()).toEqual(["3", false]);
+
+    rail.badge = { open: 120, unseen: false };
+    await act(async () => railStore.setState({ sessions: [{ cwd: "/work/app", status: "running" }] }));
+    expect(notesShown()).toEqual(["99+", false]);
+
+    const asked = rail.asked;
+    await act(async () =>
+      railStore.setState({ sessions: [{ cwd: "/work/app", status: "running" }, { cwd: "/work/gone", status: "exited" }] })
+    );
+    expect(rail.asked, "an exited tile widens no project").toBe(asked);
+
+    await act(async () => root.render(React.createElement("div")));
+    expect(rail.push === null).toBe(true);
+    window.dispatchEvent(new Event("focus"));
+    expect(rail.asked).toBe(asked);
+  });
+});
+
+test("the notes button says in its name that a note is unseen, and only then", async () => {
+  await withRail(async (rail) => {
+    const named = () => [
+      notesButton().textContent,
+      notesButton().querySelector(".notes-sr")?.textContent ?? null,
+      notesButton().getAttribute("aria-label")
+    ];
+    rail.badge = { open: 3, unseen: false };
+    await mountNavRail();
+    expect(named()).toEqual(["3nav.notes", null, null]);
+    rail.badge = { open: 3, unseen: true };
+    await act(async () => rail.push!());
+    expect(named()).toEqual(["3nav.notesnotes.unseen", "notes.unseen", null]);
+  });
+});
+
+test("a badge that cannot be read is traced without its detail and shows nothing", async () => {
+  await withRail(async (rail) => {
+    rail.badge = { open: 2, unseen: true };
+    await mountNavRail();
+    expect(notesShown()).toEqual(["2", true]);
+    rail.badge = new Error("EACCES C:/secret/userData");
+    await act(async () => rail.push!());
+    expect(notesShown()).toEqual([null, false]);
+    expect(rail.reports).toEqual(["nav-rail: the notes badge is unavailable"]);
+  });
+});
+
+test("a reply that is not a badge is left out of the rail, and traced once", async () => {
+  await withRail(async (rail) => {
+    const reply = async (value: unknown): Promise<void> => {
+      rail.badge = value as Rail["badge"];
+      await act(async () => rail.push!());
+    };
+    rail.badge = undefined as unknown as Rail["badge"];
+    await mountNavRail();
+    expect(notesShown()).toEqual([null, false]);
+    for (const malformed of [null, { open: "3", unseen: true }, { open: -1, unseen: true }, { open: 1.5, unseen: true }, { open: NaN, unseen: true }, { open: 3, unseen: "yes" }]) {
+      await reply(malformed);
+      expect(notesShown(), String(JSON.stringify(malformed))).toEqual([null, false]);
+    }
+
+    await reply({ open: 2, unseen: true });
+    await reply(undefined);
+    expect(notesShown(), "the last badge stays").toEqual(["2", true]);
+    await act(async () => railStore.setState({ sessions: [{ cwd: "/work/app", status: "running" }] }));
+    expect(rail.reports).toEqual(["nav-rail: the notes badge reply is malformed"]);
+  });
+});
+
+test("a remote client never asks for the notes badge", async () => {
+  await withRail(async (rail) => {
+    railStore.setState({ remote: true });
+    await mountNavRail();
+    expect([rail.asked, rail.push === null]).toEqual([0, true]);
+  });
 });

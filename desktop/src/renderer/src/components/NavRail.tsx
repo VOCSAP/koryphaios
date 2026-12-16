@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { inboxAwaitsAction, inboxBadgeCount, roadmapConflictCount, useDeck } from '../store'
 import { useT } from '../i18n'
 import { AmphoraGauge, GLYPHS, PithosGlyph } from './icons'
@@ -6,6 +6,7 @@ import { sessionRemainingFraction, usageTone } from '@shared/usage'
 import { sumDirty } from '@shared/worktree-count'
 import { conflictBadge, conflictReading, lotFactsText, lotQuarantineText } from '@shared/status-banner'
 import type { DeckView } from '@shared/types'
+import type { NotesBadge } from '@shared/notes-window'
 
 const VIEWS: { id: DeckView; key: string }[] = [
   { id: 'home', key: 'nav.home' },
@@ -21,6 +22,14 @@ const VIEWS: { id: DeckView; key: string }[] = [
 ]
 
 const GIT_BADGE_POLL_MS = 30_000
+
+const NO_NOTES: NotesBadge = { open: 0, unseen: false }
+
+function isNotesBadge(value: unknown): value is NotesBadge {
+  if (typeof value !== 'object' || value === null) return false
+  const { open, unseen } = value as Record<string, unknown>
+  return typeof open === 'number' && Number.isInteger(open) && open >= 0 && typeof unseen === 'boolean'
+}
 
 /**
  * Poll cadence of the sandbox auth state, and ONLY while sandbox mode is on
@@ -149,6 +158,41 @@ export function NavRail(): React.JSX.Element {
   // REC in progress: red dot on the browser entry, whatever view is active.
   const recording = useDeck((s) => s.recordingSince) !== null
 
+  // The badge counts the projects of the live tiles, so a tile opening or closing changes it. The focus
+  // refresh catches the writes of another Deck on the same project, which sends this window nothing.
+  const liveDirs = useDeck((s) => s.sessions.filter((x) => x.status !== 'exited').map((x) => x.cwd).join('\n'))
+  const [notesBadge, setNotesBadge] = useState<NotesBadge>(NO_NOTES)
+  const malformedTraced = useRef(false)
+  useEffect(() => {
+    if (remote) return
+    let stop = false
+    const refresh = (): void => {
+      window.api.notesBadge().then(
+        (next) => {
+          if (stop) return
+          if (isNotesBadge(next)) setNotesBadge(next)
+          else if (!malformedTraced.current) {
+            malformedTraced.current = true
+            window.api.reportError('nav-rail', 'the notes badge reply is malformed')
+          }
+        },
+        () => {
+          // The rejection can carry the userData path, which the phone-readable journal must not.
+          window.api.reportError('nav-rail', 'the notes badge is unavailable')
+          if (!stop) setNotesBadge(NO_NOTES)
+        }
+      )
+    }
+    refresh()
+    const unsubscribe = window.api.onNotesBadgeChanged(refresh)
+    window.addEventListener('focus', refresh)
+    return () => {
+      stop = true
+      unsubscribe()
+      window.removeEventListener('focus', refresh)
+    }
+  }, [remote, liveDirs])
+
   return (
     <nav className="nav-rail">
       {views.map((v) => (
@@ -211,7 +255,7 @@ export function NavRail(): React.JSX.Element {
       {/* A separate window that outlives any view switch, so it is never "active". */}
       {!remote && (
         <button
-          className="nav-rail-item"
+          className={`nav-rail-item${notesBadge.unseen ? ' is-glowing' : ''}`}
           title={t('nav.notes')}
           onClick={() => {
             window.api.openNotes().catch((err: unknown) => {
@@ -221,8 +265,12 @@ export function NavRail(): React.JSX.Element {
             })
           }}
         >
-          <span className="nav-rail-icon">{GLYPHS.notes}</span>
+          <span className="nav-rail-icon">
+            {GLYPHS.notes}
+            {notesBadge.open > 0 && <span className="nav-rail-badge">{notesBadge.open > 99 ? '99+' : notesBadge.open}</span>}
+          </span>
           <span className="nav-rail-label">{t('nav.notes')}</span>
+          {notesBadge.unseen && <span className="notes-sr">{t('notes.unseen')}</span>}
         </button>
       )}
       {/* Operator inbox (PLAN C12): overlay panel, not a view. */}
