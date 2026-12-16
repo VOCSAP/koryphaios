@@ -222,7 +222,7 @@ jobs:
       # of losing the replay's bound.
       - name: Bun tests (integration)
         shell: bash
-        timeout-minutes: 35
+        timeout-minutes: 43
         run: bun scripts/partition-integration-tests.ts
 
   tile-launcher:

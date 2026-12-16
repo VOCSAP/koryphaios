@@ -240,7 +240,7 @@ test("SessionRow does NOT render dot-unknown for a normal ('idle') activity sess
 };
 
 const { TerminalTile } = await import("../desktop/src/renderer/src/components/TerminalTile.tsx");
-const { getTerminal } = await import("../desktop/src/renderer/src/terminal-registry.ts");
+const { getTerminal, setWholeGrid } = await import("../desktop/src/renderer/src/terminal-registry.ts");
 // The class TerminalTile instantiates, not another copy of the package: its prototype is the one patched below.
 const { FitAddon } = (await import(
   pathToFileURL(Bun.resolveSync("@xterm/addon-fit", join(import.meta.dir, "..", "desktop", "src", "renderer", "src", "components"))).href
@@ -490,6 +490,165 @@ function laidOutHost(columnsAt: (fontSize: number) => number | undefined, rowsAt
     },
   };
 }
+
+test("TerminalTile coalesces ResizeObserver refits and cancels the pending frame on unmount", async () => {
+  type ObserverState = { callback: ResizeObserverCallback; targets: Element[]; disconnected: boolean; observer: ResizeObserver };
+  const observers: ObserverState[] = [];
+  const frames = new Map<number, FrameRequestCallback>();
+  const cancelled: number[] = [];
+  let nextFrameId = 0;
+  const saved = ["ResizeObserver", "requestAnimationFrame", "cancelAnimationFrame"].map(
+    (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const
+  );
+  class ControlledResizeObserver {
+    readonly state: ObserverState;
+    constructor(callback: ResizeObserverCallback) {
+      this.state = { callback, targets: [], disconnected: false, observer: this as unknown as ResizeObserver };
+      observers.push(this.state);
+    }
+    observe(target: Element): void {
+      this.state.targets.push(target);
+    }
+    unobserve(target: Element): void {
+      this.state.targets = this.state.targets.filter((seen) => seen !== target);
+    }
+    disconnect(): void {
+      this.state.disconnected = true;
+    }
+  }
+  Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, writable: true, value: ControlledResizeObserver });
+  Object.defineProperty(globalThis, "requestAnimationFrame", {
+    configurable: true,
+    writable: true,
+    value: (callback: FrameRequestCallback) => {
+      const id = ++nextFrameId;
+      frames.set(id, callback);
+      return id;
+    }
+  });
+  Object.defineProperty(globalThis, "cancelAnimationFrame", {
+    configurable: true,
+    writable: true,
+    value: (id: number) => {
+      cancelled.push(id);
+      frames.delete(id);
+    }
+  });
+
+  const tile = companionTile();
+  const host = laidOutHost(() => 1000);
+  const flushFrames = (): void => {
+    while (frames.size > 0) {
+      const pending = [...frames];
+      frames.clear();
+      for (const [, callback] of pending) callback(0);
+    }
+  };
+  try {
+    await tile.mount([["tile-a", false]]);
+    flushFrames();
+    host.asked.count = 0;
+    cancelled.length = 0;
+    const resize = observers.find((state) => state.targets.some((target) => target.classList.contains("tile-body")));
+    if (!resize) throw new Error("TerminalTile did not observe its host");
+
+    resize.callback([], resize.observer);
+    const firstFrame = Math.max(...frames.keys());
+    resize.callback([], resize.observer);
+    const secondFrame = Math.max(...frames.keys());
+    expect(secondFrame).toBeGreaterThan(firstFrame);
+    expect(cancelled).toContain(firstFrame);
+    expect(frames.has(firstFrame)).toBe(false);
+    expect(frames.has(secondFrame)).toBe(true);
+
+    const callback = frames.get(secondFrame);
+    if (!callback) throw new Error("the coalesced refit frame was not scheduled");
+    frames.delete(secondFrame);
+    callback(0);
+    expect(host.asked.count, "two notifications before one frame must fit once").toBe(1);
+    flushFrames();
+
+    resize.callback([], resize.observer);
+    const cleanupFrame = Math.max(...frames.keys());
+    act(() => root.render(null));
+    expect(cancelled).toContain(cleanupFrame);
+    expect(frames.has(cleanupFrame)).toBe(false);
+    expect(resize.disconnected).toBe(true);
+  } finally {
+    act(() => root.render(null));
+    host.restore();
+    tile.restore();
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete (globalThis as unknown as Record<string, unknown>)[key];
+    }
+  }
+});
+
+test("TerminalTile runs its initial fit on the first animation frame", async () => {
+  const frames = new Map<number, FrameRequestCallback>();
+  let nextFrameId = 0;
+  const saved = ["ResizeObserver", "requestAnimationFrame", "cancelAnimationFrame"].map(
+    (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const
+  );
+  class QuietResizeObserver {
+    observe(): void {}
+    unobserve(): void {}
+    disconnect(): void {}
+  }
+  Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, writable: true, value: QuietResizeObserver });
+  Object.defineProperty(globalThis, "requestAnimationFrame", {
+    configurable: true,
+    writable: true,
+    value: (callback: FrameRequestCallback) => {
+      const id = ++nextFrameId;
+      frames.set(id, callback);
+      return id;
+    }
+  });
+  Object.defineProperty(globalThis, "cancelAnimationFrame", {
+    configurable: true,
+    writable: true,
+    value: (id: number) => frames.delete(id)
+  });
+
+  const tile = companionTile();
+  const host = laidOutHost(() => 1000);
+  try {
+    await tile.mount([["tile-a", false]]);
+    const beforeFrames = host.asked.count;
+    const pending = [...frames.values()];
+    frames.clear();
+    for (const callback of pending) callback(0);
+    expect(host.asked.count - beforeFrames, "mount, config and visibility each schedule their fit").toBe(3);
+  } finally {
+    act(() => root.render(null));
+    host.restore();
+    tile.restore();
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete (globalThis as unknown as Record<string, unknown>)[key];
+    }
+  }
+});
+
+test("a whole-grid mode change refits the mounted companion tile", async () => {
+  const tile = companionTile(200, 50);
+  const host = laidOutHost((fontSize) => Math.floor(1200 / fontSize));
+  setWholeGrid("tile-a", false);
+  try {
+    await tile.mount([["tile-a", false]]);
+    await eventually(() => getTerminal("tile-a")?.cols === 200, "the record is written");
+    await nextFrame();
+    const beforeChange = host.asked.count;
+    setWholeGrid("tile-a", true);
+    expect(host.asked.count, "the live tile must fit when its whole-grid mode changes").toBeGreaterThan(beforeChange);
+  } finally {
+    setWholeGrid("tile-a", false);
+    host.restore();
+    tile.restore();
+  }
+});
 
 test("a companion tile never resizes the PTY, before or after its record is written", async () => {
   const tile = companionTile();

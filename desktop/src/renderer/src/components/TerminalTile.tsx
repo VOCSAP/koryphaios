@@ -187,9 +187,19 @@ export function TerminalTile({
   useEffect(() => {
     const host = hostRef.current
     if (!host) return
-    const ro = new ResizeObserver(() => doFit())
+    let frame: number | null = null
+    const ro = new ResizeObserver(() => {
+      if (frame !== null) cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        frame = null
+        doFit()
+      })
+    })
     ro.observe(host)
-    return () => ro.disconnect()
+    return () => {
+      if (frame !== null) cancelAnimationFrame(frame)
+      ro.disconnect()
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
