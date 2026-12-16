@@ -2051,6 +2051,9 @@ export const EN_DEFAULTS: Record<string, string> = {
   'companion.hostGoneHint':
     'The app on the PC is closed or unreachable. Relaunch it, click “Companion” and re-scan the QR code.',
   'companion.retry': 'Retry',
+  'companion.revoked': 'Device revoked',
+  'companion.revokedHint':
+    'This phone was removed from the Deck. Scan a new QR code shown by the Deck to pair it again.',
   'mobile.more': 'More',
   'mobile.paste': 'Paste',
   'mobile.pasteDenied': 'Clipboard unavailable',

@@ -18,7 +18,7 @@ import {
 } from '@shared/companion'
 import type { DeckApi } from '@shared/types'
 
-export type RemoteState = 'connecting' | 'connected' | 'disconnected'
+export type RemoteState = 'connecting' | 'connected' | 'disconnected' | 'revoked'
 
 // Shared with the Android shell, which seeds this key to resume a host.
 const CRED_KEY = COMPANION_CRED_STORAGE_KEY
@@ -49,8 +49,10 @@ export function remoteState(): RemoteState {
   return state
 }
 
+/** `cb` gets the current state at once: a revocation can land before anyone subscribes. */
 export function onRemoteState(cb: (s: RemoteState) => void): () => void {
   stateListeners.add(cb)
+  cb(state)
   return () => {
     stateListeners.delete(cb)
   }
@@ -151,7 +153,9 @@ function openSocket(auth: { cred: string }): Promise<void> {
           return
       }
     }
-    sock.onclose = () => {
+    sock.onclose = (e) => {
+      // 4403: the admission is lost, and every further upgrade would be refused.
+      if (e.code === 4403) setState('revoked')
       if (!settled) {
         settled = true
         reject(new Error('companion connection refused'))
@@ -173,7 +177,7 @@ function teardown(): void {
 
 let reconnecting = false
 async function attemptReconnect(): Promise<void> {
-  if (reconnecting) return
+  if (reconnecting || state === 'revoked') return
   const cred = sessionStorage.getItem(CRED_KEY)
   if (!cred) {
     setState('disconnected')
@@ -191,10 +195,11 @@ async function attemptReconnect(): Promise<void> {
       return
     } catch {
       // next attempt; a denied cred also lands here (fresh app run PC-side).
+      if (remoteState() === 'revoked') break
     }
   }
   reconnecting = false
-  setState('disconnected')
+  if (remoteState() !== 'revoked') setState('disconnected')
 }
 
 /** Manual retry from the disconnected overlay. */

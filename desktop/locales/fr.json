@@ -1755,6 +1755,8 @@
   "companion.hostGone": "Hôte déconnecté",
   "companion.hostGoneHint": "L'app sur le PC est fermée ou injoignable. Relance-la, clique « Compagnon » et rescanne le QR code.",
   "companion.retry": "Réessayer",
+  "companion.revoked": "Appareil révoqué",
+  "companion.revokedHint": "Ce téléphone a été retiré du Deck. Rescanne un QR code affiché par le Deck pour l'appairer à nouveau.",
   "mobile.more": "Plus",
   "mobile.paste": "Coller",
   "mobile.pasteDenied": "Presse-papiers inaccessible",

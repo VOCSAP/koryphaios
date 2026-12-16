@@ -109,6 +109,43 @@ test("init reads the replication state a push missed, and keeps a push that arri
   expect(useDeck.getState().roadmapSync).toEqual(syncState("local"));
 });
 
+// Mutants: onRemoteState tells only later changes to a new subscriber; init() writes "connected" over the link state.
+// The shim's revoked state is terminal for this module record: no other test here may need a live link.
+test("init shows a revocation that landed before the store subscribed", async () => {
+  class Socket {
+    static readonly OPEN = 1;
+    static last: Socket;
+    readyState = 1;
+    onopen: (() => void) | null = null;
+    onmessage: ((e: { data: string }) => void) | null = null;
+    onclose: ((e: { code: number }) => void) | null = null;
+    constructor() {
+      Socket.last = this;
+    }
+    send(): void {}
+  }
+  const holder = window as unknown as { api: unknown; __companionRemote?: boolean };
+  const realSocket = globalThis.WebSocket;
+  (globalThis as { WebSocket: unknown }).WebSocket = Socket;
+  try {
+    const shim = await import("../desktop/src/renderer/src/remote-api.ts");
+    sessionStorage.setItem(sharedCompanion.COMPANION_CRED_STORAGE_KEY, "cred-init");
+    const connected = shim.connectRemoteApi();
+    Socket.last.onmessage!({ data: JSON.stringify({ t: "welcome", cred: "" }) });
+    await connected;
+    // The bootstrap reads answer from the fake api; only the link is under test.
+    holder.api = api;
+    Socket.last.onclose!({ code: 4403 });
+    await useDeck.getState().init();
+    expect(useDeck.getState().remoteLink).toBe("revoked");
+  } finally {
+    holder.api = api;
+    delete holder.__companionRemote;
+    (globalThis as { WebSocket: unknown }).WebSocket = realSocket;
+    useDeck.setState({ remote: false, mobile: false, remoteLink: null });
+  }
+});
+
 // Mutant: inboxAwaitsAction counting every pending approval again.
 test("an information is counted by the Courrier badge but never lights the attention glow", () => {
   const pending = (informational: boolean) => ({ informational }) as never;

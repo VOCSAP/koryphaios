@@ -3,7 +3,6 @@ import { sanitizeGlowColor } from '@shared/palette'
 import { SANDBOX_BUILD_PTY_ID, type DesignPickEvent, type PickNote } from '@shared/types'
 import { formatPickDetails } from '@shared/pick-prompt'
 import { pickNoteToCardSeed } from '@shared/pick-card'
-import { GLYPH_BADGES } from './icons'
 import { useDeck } from '../store'
 import { useT, type TFn } from '../i18n'
 import { PickContextDialog } from './PickContextDialog'
@@ -42,7 +41,7 @@ import { UsageLimitsModal } from './UsageLimitsModal'
 import { MobileNav } from './MobileNav'
 import { MobileAgents } from './MobileAgents'
 import { RoadmapList } from './RoadmapList'
-import { retryRemoteConnection } from '../remote-api'
+import { RemoteLinkOverlay } from './RemoteLinkOverlay'
 import { KeyBar } from './KeyBar'
 
 /** Thin indirection so the mobile home view shares the agents key bar. */
@@ -95,34 +94,6 @@ function deliverDesignPick(prompt: string): void {
   }
 }
 
-/** Companion link overlay (PLAN MB1/MB2): reconnecting curtain, and the
- * terminal "host disconnected" screen of the ephemeral session model. */
-function RemoteLinkOverlay(): React.JSX.Element | null {
-  const t = useT()
-  const remote = useDeck((s) => s.remote)
-  const remoteLink = useDeck((s) => s.remoteLink)
-  if (!remote || remoteLink === 'connected' || remoteLink === null) return null
-  return (
-    <div className="remote-overlay" role="alert">
-      {remoteLink === 'connecting' ? (
-        <>
-          <div className="remote-overlay-icon">{GLYPH_BADGES.torchLit}</div>
-          <h2>{t('companion.reconnecting')}</h2>
-        </>
-      ) : (
-        <>
-          <div className="remote-overlay-icon">{GLYPH_BADGES.torchOut}</div>
-          <h2>{t('companion.hostGone')}</h2>
-          <p>{t('companion.hostGoneHint')}</p>
-          <button className="primary" onClick={() => retryRemoteConnection()}>
-            {t('companion.retry')}
-          </button>
-        </>
-      )}
-    </div>
-  )
-}
-
 export function App(): React.JSX.Element {
   const t = useT()
   const init = useDeck((s) => s.init)
@@ -150,6 +121,7 @@ export function App(): React.JSX.Element {
   const inboxOpen = useDeck((s) => s.inboxOpen)
   const initError = useDeck((s) => s.initError)
   const remote = useDeck((s) => s.remote)
+  const revoked = useDeck((s) => s.remoteLink === 'revoked')
   const mobile = useDeck((s) => s.mobile)
   const companionOpen = useDeck((s) => s.companionOpen)
   const usageOpen = useDeck((s) => s.usageOpen)
@@ -290,12 +262,23 @@ export function App(): React.JSX.Element {
   }, [searchOpen, openSearch])
 
   if (!config) {
-    // Bootstrap splash shown before init() resolves (config + locale dict load
-    // together), so there is no dictionary to translate against yet -- which is
-    // also why the failure text below is hardcoded bilingual (PLAN O4): a
-    // broken i18n invoke is precisely one of the ways init() can fail.
+    // Bootstrap splash: config and the locale dict load together, and a broken
+    // or revoked bridge keeps both from arriving, so these texts are hardcoded
+    // bilingual.
+    const fr = (navigator.language || '').toLowerCase().startsWith('fr')
+    if (revoked) {
+      return (
+        <div className="loading loading-error" role="alert">
+          <h2>{fr ? 'Appareil révoqué' : 'Device revoked'}</h2>
+          <p className="error-boundary-detail">
+            {fr
+              ? "Ce téléphone a été retiré du Deck. Rescanne un QR code affiché par le Deck pour l'appairer à nouveau."
+              : 'This phone was removed from the Deck. Scan a new QR code shown by the Deck to pair it again.'}
+          </p>
+        </div>
+      )
+    }
     if (initError) {
-      const fr = (navigator.language || '').toLowerCase().startsWith('fr')
       return (
         <div className="loading loading-error" role="alert">
           <h2>{fr ? 'Échec du démarrage' : 'Startup failed'}</h2>

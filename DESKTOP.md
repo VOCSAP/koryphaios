@@ -880,7 +880,8 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
     non-admitted key. The client sends `{t:'hello', cred}` and receives
     `{t:'welcome', cred:''}`; the credential is never born of the hello. Close
     4401: hello timeout, wrong sequence or invalid frame, resume refused. Close
-    4403: the admission is lost.
+    4403: the admission is lost; the page shows its revoked screen and does not
+    reconnect.
   - The native client must check `deckId`, `armEpoch` and `ref` against the QR
     and against the fingerprint it computes locally from its own Keystore key.
   - Confirmation code, computed on both sides and never sent: the first 8 bytes

@@ -694,7 +694,7 @@ export const useDeck = create<DeckState>((set, get) => ({
     const mobile =
       remote &&
       (window.matchMedia?.('(pointer: coarse)').matches === true || window.innerWidth < 700)
-    set({ initError: null, remote, mobile, remoteLink: remote ? 'connected' : null })
+    set({ initError: null, remote, mobile })
     let hydratePending = (): Promise<void> => Promise.resolve()
     if (remote) {
       onRemoteState((s) => set({ remoteLink: s }))

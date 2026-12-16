@@ -63,6 +63,48 @@ test.each([["desktop"], ["mobile"]] as const)("App, %s shell: Details on the ban
   });
 });
 
+test("App puts the revoked screen over the startup failure and in both shells", () => {
+  const out = runProbe([
+    "import { GlobalRegistrator } from '@happy-dom/global-registrator';",
+    "GlobalRegistrator.register();",
+    "const api = new Proxy({}, { get: (_t, key) => {",
+    "  if (typeof key !== 'string') return undefined;",
+    "  if (key.startsWith('on')) return () => () => {};",
+    "  if (key === 'reportError') return () => {};",
+    "  return () => Promise.resolve(undefined);",
+    "} });",
+    "(window as unknown as { api: unknown }).api = api;",
+    `const { act, React, createRoot } = await import(${JSON.stringify(harnessPath)});`,
+    `const { useDeck } = await import(${JSON.stringify(storePath)});`,
+    `const { App } = await import(${JSON.stringify(appPath)});`,
+    "const el = document.createElement('div');",
+    "document.body.appendChild(el);",
+    "const root = createRoot(el);",
+    "await act(async () => root.render(React.createElement(App)));",
+    "const read = () => ({",
+    "  mobile: !!el.querySelector('.app-mobile'),",
+    "  overlay: !!el.querySelector('.remote-overlay-revoked'),",
+    "  text: el.querySelector('[role=alert] h2')?.textContent ?? '',",
+    "  buttons: el.querySelectorAll('[role=alert] button').length,",
+    "});",
+    "const shown: unknown[] = [];",
+    "await act(async () => useDeck.setState({ config: null, initError: 'host disconnected', remote: true, remoteLink: 'revoked' }));",
+    "shown.push(read());",
+    "for (const mobile of [false, true]) {",
+    "  await act(async () => useDeck.setState({ config: {} as never, initError: null, mobile, remote: true, remoteLink: 'revoked' }));",
+    "  shown.push(read());",
+    "}",
+    "console.log(JSON.stringify(shown));",
+    "process.exit(0);",
+  ]);
+  const overlay = { overlay: true, text: "companion.revoked", buttons: 0 };
+  expect(out, "each way App can render shows the revocation").toEqual([
+    { mobile: false, overlay: false, text: "Device revoked", buttons: 0 },
+    { ...overlay, mobile: false },
+    { ...overlay, mobile: true },
+  ]);
+});
+
 test("App keeps the mobile layout height stable while the visual viewport zooms", () => {
   const out = runProbe([
     "import { GlobalRegistrator } from '@happy-dom/global-registrator';",

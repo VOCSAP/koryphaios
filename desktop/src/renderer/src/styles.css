@@ -9453,6 +9453,11 @@ body:has(.rm-modal) .rm-conflict-modal {
   background: color-mix(in srgb, var(--bg) 92%, transparent);
   backdrop-filter: blur(3px);
 }
+/* A revoked device keeps no view of the Deck it lost. */
+.remote-overlay-revoked {
+  background: var(--bg);
+  backdrop-filter: none;
+}
 .remote-overlay-icon {
   font-size: 48px;
 }

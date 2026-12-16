@@ -159,22 +159,12 @@ export function RoadmapFilterChips({
 
   return (
     <div className="rm-filter-chips">
-      {/* Permanent control (never gated behind chips.length): the operator
-          must be able to hide inactive cards without any other filter
-          active, and without opening the collapsible panel. The count in the
-          label (review B1) is the ONLY signal that cards are hidden at all --
-          without it, a card an operator just parked can vanish from the
-          board with nothing on screen explaining why. torchOut/torchLit
-          already name "reconnecting/host gone" in App.tsx's RemoteLinkOverlay,
-          mounted as a SIBLING of this view in both the desktop and mobile
-          trees (App.tsx), so it can be in the DOM at the same time as this
-          badge/chip -- reused anyway (team-lead's call, deck-design pass, no
-          icon in the registry fits "deliberately set aside" better). The
-          overlay is a full-screen MODAL, `position:fixed; inset:0; z-index:
-          5000` at 92% opacity with a 3px blur (styles.css's `.remote-overlay`)
-          -- it visually covers and obscures everything beneath it while
-          mounted, so the two glyphs are never both READABLE at once, even
-          though both may exist in the DOM simultaneously. */}
+      {/* Permanent control, never gated behind chips.length: inactive cards
+          must stay hideable with no other filter active and the panel closed.
+          The count in the label is the only on-screen sign that cards are
+          hidden. torchOut/torchLit also mark the companion link screens, which
+          cover the whole window while they show, so the two meanings are never
+          readable at once. */}
       <button
         type="button"
         className={`rm-filter-chip rm-filter-chip-toggle${hideInactive ? ' is-on' : ''}`}
