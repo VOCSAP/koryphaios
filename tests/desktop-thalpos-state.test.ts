@@ -19,6 +19,7 @@ import {
   acceptsProtection,
   classifyEntryName,
   createOrphanCollector,
+  createStartSlotCollector,
   isObservation,
   observationFile,
   readObservation,
@@ -29,6 +30,8 @@ import {
   type ValidatedConfigRoot,
 } from "../desktop/src/main/thalpos-state";
 import { fileIdentityMismatch, readBounded } from "../desktop/src/shared/ttsr-fs";
+import { deskSessionFileName, startSlotToken } from "../desktop/src/main/desk-session";
+import { writeCacheAtomic } from "../shared/peer-cache";
 
 // Copied from the thalpos plugin's state-v1 fixtures.
 const STATE_V1_FIXTURES = {
@@ -443,6 +446,162 @@ test("one pass runs at a time, and stop closes the handles for good", async () =
 test("the default directory reader collects an orphan", async () => {
   const path = file(OBS, FINAL, OLD);
   const made = createOrphanCollector({ root, now: () => NOW, report: () => {} });
+  await made.pass();
+  await made.stop();
+  expect(existsSync(path)).toBe(false);
+});
+
+const slotName = (observerId: string) => deskSessionFileName(startSlotToken(observerId));
+const observer = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
+function peersFile(name: string, ageMs: number, dir = join(root, "peers")): string {
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, name);
+  writeFileSync(path, "x");
+  age(path, ageMs);
+  return path;
+}
+
+function slotCollector(extra: Partial<Parameters<typeof createStartSlotCollector>[0]> = {}) {
+  const io = countedDirs();
+  const reports: string[] = [];
+  let now: number = NOW;
+  const made = createStartSlotCollector({
+    peersDir: join(root, "peers"),
+    now: () => now,
+    report: (detail) => reports.push(detail),
+    openDir: io.openDir,
+    ...extra,
+  });
+  return { ...made, io, reports, advance: (ms: number) => (now += ms) };
+}
+
+/** The name the hook's own writer gives the file it renames into `name`. */
+async function temporaryOf(name: string): Promise<string> {
+  let written = "";
+  await writeCacheAtomic(name, "x", {
+    writeFile: async (path: unknown) => void (written = String(path)),
+    rename: async () => {},
+    unlink: async () => {},
+    sleep: async () => {},
+  } as unknown as Parameters<typeof writeCacheAtomic>[2]);
+  return written;
+}
+
+test("only a session-start slot or its write temporary, older than a day, leaves the peers folder", async () => {
+  const removed = [peersFile(slotName(OBS), OLD), peersFile(await temporaryOf(slotName(observer(2))), OLD)];
+  const kept = [
+    peersFile(slotName(OTHER), DAY),
+    peersFile(slotName(LAST), HOUR),
+    peersFile(await temporaryOf(slotName(observer(3))), HOUR),
+    peersFile(deskSessionFileName("tile-1"), OLD),
+    peersFile(deskSessionFileName(OBS), OLD),
+    peersFile("peer-id-abc-def.txt", OLD),
+    // An id of its own: a case-insensitive disk would give the other spelling the same file.
+    peersFile(slotName("AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"), OLD),
+    peersFile(slotName("not-an-observer"), OLD),
+    peersFile(await temporaryOf(deskSessionFileName("tile-1")), OLD),
+    peersFile(await temporaryOf(deskSessionFileName(OBS)), OLD),
+    peersFile(await temporaryOf("peer-id-abc-def.txt"), OLD),
+    peersFile(`${slotName(OTHER)}.0123456789a.tmp`, OLD),
+    peersFile(`${slotName(OTHER)}.0123456789abc.tmp`, OLD),
+    peersFile(`${slotName(OTHER)}.ABCDEF012345.tmp`, OLD),
+    peersFile(`${slotName(OTHER)}.0123456789ab.tmp.bak`, OLD),
+    peersFile(`x${slotName(OTHER)}`, OLD),
+  ];
+  const folderSlot = join(root, "peers", slotName(observer(1)));
+  mkdirSync(folderSlot);
+  age(folderSlot, OLD);
+  const run = slotCollector();
+  await run.pass();
+  await run.stop();
+  expect(removed.filter((path) => existsSync(path))).toEqual([]);
+  expect(kept.filter((path) => !existsSync(path))).toEqual([]);
+  expect(existsSync(folderSlot)).toBe(true);
+  expect(run.reports).toHaveLength(1);
+});
+
+test.each(["peers", "parent"])("a peers folder reached through a link at %s is left alone", async (level) => {
+  const real = join(root, "real", "peers");
+  const path = peersFile(slotName(OBS), OLD, real);
+  const link = join(root, "link");
+  symlinkSync(level === "peers" ? real : join(root, "real"), link, "junction");
+  const run = slotCollector({ peersDir: level === "peers" ? link : join(link, "peers") });
+  await run.pass();
+  await run.stop();
+  expect(existsSync(path)).toBe(true);
+  expect(run.reports).toHaveLength(1);
+});
+
+test("an unusable peers folder is refused before the disk is touched, and an absent one is no problem", async () => {
+  let lookups = 0;
+  const unusable = slotCollector({
+    peersDir: "relative/peers",
+    lstat: (target): BigIntStats => {
+      lookups++;
+      return lstatSync(target, { bigint: true });
+    },
+  });
+  await unusable.pass();
+  expect([lookups, unusable.io.reads, unusable.reports.length]).toEqual([0, 0, 1]);
+  const absent = slotCollector();
+  await absent.pass();
+  expect([absent.io.reads, absent.reports]).toEqual([0, []]);
+});
+
+test("each pass consumes at most 64 entries and attempts at most 16 removals, and the end is reached", async () => {
+  // Sorted ahead of the slots, so a traversal restarted at every pass would never get past them.
+  for (let n = 0; n < 100; n++) peersFile(`aaa-${String(n).padStart(3, "0")}.txt`, OLD);
+  const slots = Array.from({ length: 40 }, (_, n) => peersFile(slotName(observer(n)), OLD));
+  const run = slotCollector();
+  const passes: number[][] = [];
+  let reads = 0;
+  let left = slots.length;
+  for (let pass = 0; pass < 8; pass++) {
+    await run.pass();
+    const remaining = slots.filter((path) => existsSync(path)).length;
+    passes.push([run.io.reads - reads, left - remaining]);
+    reads = run.io.reads;
+    left = remaining;
+  }
+  expect(passes.slice(0, 4)).toEqual([[64, 0], [52, 16], [16, 16], [8, 8]]);
+  expect(passes.slice(4)).toEqual([[0, 0], [0, 0], [0, 0], [0, 0]]);
+  expect([run.io.maxOpen, run.io.open]).toEqual([1, 0]);
+});
+
+test("a finished walk of the peers folder starts again an hour later, not before", async () => {
+  peersFile(slotName(LAST), HOUR);
+  const run = slotCollector();
+  await run.pass();
+  const late = peersFile(slotName(OBS), OLD);
+  run.advance(HOUR - 1);
+  await run.pass();
+  expect(existsSync(late)).toBe(true);
+  run.advance(1);
+  await run.pass();
+  expect(existsSync(late)).toBe(false);
+});
+
+test("stop closes the peers folder, between passes or under one, and later passes do nothing", async () => {
+  for (let n = 0; n < 100; n++) peersFile(`aaa-${String(n).padStart(3, "0")}.txt`, OLD);
+  const between = slotCollector();
+  await between.pass();
+  expect(between.io.open).toBe(1);
+  await between.stop();
+  await between.pass();
+  expect([between.io.open, between.io.reads]).toEqual([0, 64]);
+
+  const under = slotCollector();
+  const running = under.pass();
+  await under.stop();
+  await running;
+  expect(under.io.open).toBe(0);
+  expect(under.io.reads).toBeLessThan(64);
+});
+
+test("the default directory reader collects a slot", async () => {
+  const path = peersFile(slotName(OBS), OLD);
+  const made = createStartSlotCollector({ peersDir: join(root, "peers"), now: () => NOW, report: () => {} });
   await made.pass();
   await made.stop();
   expect(existsSync(path)).toBe(false);

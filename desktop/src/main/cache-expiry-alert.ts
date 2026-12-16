@@ -1,25 +1,23 @@
 import type { AnnounceDeps, BrokerEndpoint, SendAnnounceParams } from './broker-client'
 import { ANNOUNCE_TIMEOUT_MS, recipientsOf, singleFlight } from './context-alert'
 import { PEER_ID_RE } from './directive'
+import { acceptsProtection, type ObserverIds, type Reading, type ThalposObservationV1 } from './thalpos-state'
 import type { SessionRuntime, ThalposStatus } from '../shared/types'
 
 export const CACHE_ALERT_IDLE_MS = 45 * 60_000
 export const CACHE_ALERT_MIN_TOKENS = 100_000
 const CLAUDE_MODEL_PREFIX = 'claude-'
-const HOUR_MS = 60 * 60_000
-
-/** Tiles the Deck put under keep-warm; `hours` is the period it asked thalpos for. */
-export interface KeepWarmRegistry {
-  add: (tileId: string, hours: number) => void
-  remove: (tileId: string) => void
-}
 
 export interface CacheExpiryHost {
   sessions: {
     list: () => readonly SessionRuntime[]
     hasDeckLeadTools: (id: string) => boolean
-    hasThalposAutostart: (id: string) => boolean
+    /** The observation the tile's current process publishes, or null while its conversation is unknown. */
+    observedIds: (id: string) => ObserverIds | null
   }
+  readObservation: (ids: ObserverIds) => Reading
+  /** An observation file that was refused, once until it reads otherwise. */
+  reportObservation: (error: Error) => void
   /** Called only when a message is about to be sent. */
   thalposManual: () => ThalposStatus
   scope: () => { groupId: string; secret: string }
@@ -55,7 +53,6 @@ function alertText(alert: {
 
 export function createCacheExpiryWatcher(host: CacheExpiryHost): {
   tick: () => Promise<void>
-  keepWarm: KeepWarmRegistry
   remembered: () => number
 } {
   const last = new Map<string, SessionRuntime['activity']>()
@@ -65,19 +62,26 @@ export function createCacheExpiryWatcher(host: CacheExpiryHost): {
   const told = new Map<string, Map<string, number>>()
   const sending = new Set<string>()
   const failing = new Set<string>()
-  // Tile to the epoch ms at which its keep-warm period ends.
-  const kept = new Map<string, number>()
+  // Tile to the protecting document of its last reading, which vouches for one tick without a file.
+  const lastProtecting = new Map<string, ThalposObservationV1>()
+  // Tiles protected at the last reading of the episode, and those whose episode already had its re-send.
+  const shielded = new Set<string>()
+  const rearmed = new Set<string>()
+  const refused = new Set<string>()
 
   const forgetEpisode = (id: string): void => {
     idleSince.delete(id)
     told.delete(id)
+    lastProtecting.delete(id)
+    shielded.delete(id)
+    rearmed.delete(id)
   }
 
   const prune = (open: ReadonlySet<string>, recipients: ReadonlySet<string>): void => {
-    for (const id of [...last.keys(), ...kept.keys()]) {
+    for (const id of [...last.keys(), ...refused]) {
       if (open.has(id)) continue
       last.delete(id)
-      kept.delete(id)
+      refused.delete(id)
       forgetEpisode(id)
     }
     for (const pair of failing) {
@@ -113,6 +117,35 @@ export function createCacheExpiryWatcher(host: CacheExpiryHost): {
     }
   }
 
+  const protects = (id: string, at: number): boolean => {
+    const ids = host.sessions.observedIds(id)
+    const reading = ids ? host.readObservation(ids) : null
+    const previous = lastProtecting.get(id)
+    lastProtecting.delete(id)
+    if (reading?.kind !== 'refused') refused.delete(id)
+    else if (!refused.has(id)) {
+      refused.add(id)
+      host.reportObservation(new Error(`tile ${id}: ${reading.reason}`))
+    }
+    if (!ids || !reading || reading.kind === 'refused') return false
+    if (reading.kind === 'ok') {
+      if (!acceptsProtection(reading.doc, ids, at)) return false
+      lastProtecting.set(id, reading.doc)
+      return true
+    }
+    // A renewal renames over the file, so one missing reading keeps the previous lease, never a longer one.
+    return previous !== undefined && acceptsProtection(previous, ids, at)
+  }
+
+  // Protection lost by a tile someone was already told about makes it news again, once per episode.
+  const followProtection = (id: string, protectedNow: boolean): void => {
+    if (protectedNow) shielded.add(id)
+    else if (shielded.delete(id) && !rearmed.has(id) && (told.get(id)?.size ?? 0) > 0) {
+      rearmed.add(id)
+      told.delete(id)
+    }
+  }
+
   const tick = async (): Promise<void> => {
     const sessions = host.sessions.list()
     const able = sessions.filter((s) => host.sessions.hasDeckLeadTools(s.id))
@@ -138,16 +171,14 @@ export function createCacheExpiryWatcher(host: CacheExpiryHost): {
       const since = idleSince.get(subject.id)
       const live = subject.liveStatus
       const peerId = subject.peerId
-      if (since === undefined || at - since < CACHE_ALERT_IDLE_MS || !peerId || subject.status === 'exited') continue
+      if (since === undefined || !peerId || subject.status === 'exited') continue
       if (!live?.modelId.startsWith(CLAUDE_MODEL_PREFIX)) continue
       const tokens = live.contextTokens
       if (tokens === null || tokens <= CACHE_ALERT_MIN_TOKENS) continue
-      const keptUntil = kept.get(subject.id)
-      if (keptUntil !== undefined && keptUntil <= at) {
-        kept.delete(subject.id)
-        told.delete(subject.id)
-      }
-      if (kept.has(subject.id) || host.sessions.hasThalposAutostart(subject.id)) continue
+      // Read from the idle front on, so a renewal at the limit itself still has a previous reading.
+      const protectedNow = protects(subject.id, at)
+      followProtection(subject.id, protectedNow)
+      if (protectedNow || at - since < CACHE_ALERT_IDLE_MS) continue
       const heard = told.get(subject.id) ?? new Map<string, number>()
       told.set(subject.id, heard)
       let text: string | null = null
@@ -170,22 +201,17 @@ export function createCacheExpiryWatcher(host: CacheExpiryHost): {
   }
 
   const remembered = (): number =>
-    [...told.values()].reduce((sum, heard) => sum + 1 + heard.size, last.size + idleSince.size + kept.size + failing.size)
+    [...told.values()].reduce(
+      (sum, heard) => sum + 1 + heard.size,
+      last.size + idleSince.size + failing.size + lastProtecting.size + shielded.size + rearmed.size + refused.size
+    )
 
-  return {
-    tick,
-    keepWarm: {
-      add: (tileId, hours) => void kept.set(tileId, host.now() + hours * HOUR_MS),
-      remove: (tileId) => {
-        if (kept.delete(tileId)) told.delete(tileId)
-      }
-    },
-    remembered
-  }
+  return { tick, remembered }
 }
 
 export interface CacheExpiryDeps {
   sessions: CacheExpiryHost['sessions']
+  readObservation: CacheExpiryHost['readObservation']
   thalposManual: CacheExpiryHost['thalposManual']
   scope: CacheExpiryHost['scope']
   endpoint: CacheExpiryHost['endpoint']
@@ -194,12 +220,11 @@ export interface CacheExpiryDeps {
   reportError: (scope: string, message: string, error: unknown) => void
 }
 
-export function createCacheExpiryAlert(deps: CacheExpiryDeps): {
-  tick: () => Promise<void>
-  keepWarm: KeepWarmRegistry
-} {
+export function createCacheExpiryAlert(deps: CacheExpiryDeps): { tick: () => Promise<void> } {
   const watcher = createCacheExpiryWatcher({
     sessions: deps.sessions,
+    readObservation: deps.readObservation,
+    reportObservation: (error) => deps.reportError('thalpos', 'a keep-warm observation was refused', error),
     thalposManual: deps.thalposManual,
     scope: deps.scope,
     endpoint: deps.endpoint,
@@ -208,8 +233,5 @@ export function createCacheExpiryAlert(deps: CacheExpiryDeps): {
     reportRefusal: (error) => deps.reportError('announce', 'a cache expiry alert could not be told to the lead', error),
     now: () => Date.now()
   })
-  return {
-    tick: singleFlight(watcher.tick, (error) => deps.reportError('announce', 'the cache expiry alert tick failed', error)),
-    keepWarm: watcher.keepWarm
-  }
+  return { tick: singleFlight(watcher.tick, (error) => deps.reportError('announce', 'the cache expiry alert tick failed', error)) }
 }

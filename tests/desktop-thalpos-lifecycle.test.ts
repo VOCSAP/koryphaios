@@ -1,8 +1,10 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startThalposLifecycle } from "../desktop/src/main/thalpos-lifecycle";
+import { CACHE_ALERT_IDLE_MS, createCacheExpiryAlert } from "../desktop/src/main/cache-expiry-alert";
+import type { SessionRuntime } from "../desktop/src/shared/types";
 import { reachedWithin } from "./_bounded-await";
 
 const OBSERVER = "0f8fad5b-d9cb-469f-a165-70867728950e";
@@ -37,6 +39,7 @@ function start(extra: Partial<Deps> = {}) {
         seen.remove = remove;
       },
     },
+    peersDir: join(root, "peers"),
     periodMs: 10_000,
     report: (detail) => seen.reports.push(detail),
     warn: (message) => seen.warnings.push(message),
@@ -140,9 +143,123 @@ test("a removal asked for while quitting waits until the collector closed its fo
   expect(existsSync(path)).toBe(false);
 });
 
-test("an unusable configuration folder turns cleanup and collection off, with a trace", async () => {
+test("an unusable configuration folder turns observation off with a trace, and every reading is absent", async () => {
   const made = start({ env: { CLAUDE_CONFIG_DIR: "relative" } });
   expect([made.seen.warnings.length, made.seen.remove]).toEqual([1, null]);
+  expect(made.read({ observerId: OBSERVER, sessionId: "s1" })).toEqual({ kind: "absent" });
+  await made.stop();
+});
+
+test.each([
+  ["a usable", (): Record<string, string> => ({ CLAUDE_CONFIG_DIR: root })],
+  ["an unusable", (): Record<string, string> => ({ CLAUDE_CONFIG_DIR: "relative" })],
+])("old session-start slots are collected at once with %s configuration folder", async (_name, env) => {
+  const peers = join(root, "peers");
+  mkdirSync(peers, { recursive: true });
+  const slot = join(peers, `desk-session-start-${OBSERVER}.txt`);
+  writeFileSync(slot, "x");
+  const seconds = (Date.now() - DAY - 1_000) / 1000;
+  utimesSync(slot, seconds, seconds);
+  const made = start({ env: env() });
+  let waiting = true;
+  try {
+    await reachedWithin(
+      (async () => {
+        while (waiting && existsSync(slot)) await new Promise((resolve) => setImmediate(resolve));
+      })(),
+      "the first slot pass"
+    );
+  } finally {
+    waiting = false;
+  }
+  await made.stop();
+});
+
+test("a slot pass runs per period, and stop waits for the one in flight", async () => {
+  const slots = { passes: 0, stops: 0, finish: () => {} };
+  const timer = { tick: () => {} };
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const made = start({
+    createCollector: () => ({ pass: async () => {}, stop: async () => {} }),
+    createSlotCollector: () => ({
+      pass: () => {
+        slots.passes++;
+        return new Promise<void>((resolve) => (slots.finish = resolve));
+      },
+      stop: async () => {
+        slots.stops++;
+      },
+    }),
+    schedule: (tick) => {
+      timer.tick = tick;
+      return () => {};
+    },
+  });
+  timer.tick();
+  expect(slots.passes, "a period during a pass starts none").toBe(1);
+  slots.finish();
+  await settle();
+  timer.tick();
+  expect(slots.passes).toBe(2);
+  let stopped = false;
+  const done = made.stop().then(() => {
+    stopped = true;
+  });
+  await settle();
+  expect([slots.stops, stopped]).toEqual([1, false]);
+  slots.finish();
+  await reachedWithin(done, "the stop");
+});
+
+test("what the lifecycle reads is what silences the cache alert", async () => {
+  const ids = { observerId: OBSERVER, sessionId: "s1" };
+  const made = start();
+  const folder = join(root, "thalpos", "state-v1", OBSERVER);
+  mkdirSync(folder, { recursive: true });
+  const T0 = Date.parse("2026-12-15T10:00:00.000Z");
+  const tile = (id: string, role: string, activity: "working" | "idle") =>
+    ({ id, name: id, peerId: `peer-${id}`, role, status: "running", activity, liveStatus: { modelId: "claude-x", contextTokens: 150_000 } }) as unknown as SessionRuntime;
+  let activity: "working" | "idle" = "working";
+  const sent: string[] = [];
+  const alert = createCacheExpiryAlert({
+    sessions: {
+      list: () => [tile("lead", "team-lead", "working"), tile("dev", "developer", activity)],
+      hasDeckLeadTools: (id) => id === "lead",
+      observedIds: () => ids,
+    },
+    readObservation: made.read,
+    thalposManual: () => ({ usable: true, maxHours: 12 }),
+    scope: () => ({ groupId: "group-1", secret: "secret-1" }),
+    endpoint: () => ({ url: "http://127.0.0.1:1", token: null }),
+    sendAnnounce: async (params) => {
+      sent.push(params.toPeerId!);
+      return { sent: 1 };
+    },
+    journal: { add: () => {} },
+    reportError: (_scope, message) => sent.push(message),
+  });
+  const tickAt = async (ms: number): Promise<void> => {
+    setSystemTime(new Date(T0 + ms));
+    await alert.tick();
+  };
+  const publish = (ms: number): void => {
+    const now = T0 + ms;
+    const doc = { v: 1, ...ids, observedAtMs: now, phase: "scheduled", source: "manual", untilMs: now + 3_600_000, nextPingAtMs: now + 1 };
+    writeFileSync(join(folder, "s1.json"), JSON.stringify(doc));
+  };
+  try {
+    await tickAt(0);
+    activity = "idle";
+    await tickAt(0);
+    publish(CACHE_ALERT_IDLE_MS);
+    await tickAt(CACHE_ALERT_IDLE_MS);
+    expect(sent).toEqual([]);
+    rmSync(join(folder, "s1.json"));
+    await tickAt(CACHE_ALERT_IDLE_MS + 60_000);
+    expect(sent).toEqual(["peer-lead"]);
+  } finally {
+    setSystemTime();
+  }
   await made.stop();
 });
 

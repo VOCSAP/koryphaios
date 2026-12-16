@@ -205,6 +205,7 @@ import { createSessionWithWorktree, restartSessionGated } from './create-session
 import { hasEnabledMods, LaunchAttemptRegistry, prepareLaunchModPlan, prepareRestorePlans } from './mod-launch-plan'
 import { detectThalpos, detectThalposManual } from './thalpos-detect'
 import { startThalposLifecycle } from './thalpos-lifecycle'
+import { PEERS_DIR } from './desk-session'
 import { activeClaudePlugins, enabledModsFromLock, ensureModWorkingCopy, listLockedMods, loadModsLock, verifyModWorkingCopy } from './mods-working-copy'
 import { SandboxService, type SandboxLaunch } from './sandbox-service'
 import {
@@ -927,6 +928,7 @@ service.setThalposDetector(getThalposStatus)
 const thalpos = startThalposLifecycle({
   env: process.env,
   sessions: service,
+  peersDir: PEERS_DIR,
   periodMs: DECK_POLL_CADENCE_MS,
   report: (detail, error) =>
     reportError('thalpos', 'keep-warm observation files could not be cleaned up', new Error(detail, { cause: error })),
@@ -2271,6 +2273,7 @@ const runClearReload = (
 
 const cacheExpiryAlert = createCacheExpiryAlert({
   sessions: service,
+  readObservation: thalpos.read,
   thalposManual: getThalposManualStatus,
   scope: () => activeScope,
   endpoint: () => resolveBrokerEndpoint(),
@@ -2291,7 +2294,6 @@ const directiveRunDeps: DirectiveRunDeps = {
     const claudeConfigDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
     return { mode, useMagic: mode === 'on' || (mode === 'auto' && magicCompactPluginPresent(claudeConfigDir)) }
   },
-  keepWarm: cacheExpiryAlert.keepWarm,
   journal: (line) => journal.add('dispatch', line),
   reportError: (message, error) => reportError('dispatch', message, error)
 }

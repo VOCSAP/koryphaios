@@ -20,6 +20,8 @@ const OBSERVER_ID = new RegExp(`^${UUID}$`)
 const SESSION_SEGMENT = /^[A-Za-z0-9-]{1,64}$/
 const FINAL_NAME = /^[A-Za-z0-9-]{1,64}\.json$/
 const TEMP_NAME = new RegExp(`^[A-Za-z0-9-]{1,64}\\.json\\.tmp-${UUID}$`)
+// The slot, and the temporary its writer renames into it.
+const START_SLOT_NAME = new RegExp(`^desk-session-start-${UUID}\\.txt(?:\\.[0-9a-f]{12}\\.tmp)?$`)
 const KEYS = ['v', 'observerId', 'sessionId', 'observedAtMs', 'phase', 'source', 'untilMs', 'nextPingAtMs'] as const
 const PHASES: readonly unknown[] = ['inactive', 'scheduled', 'in-flight', 'waiting']
 const SOURCES: readonly unknown[] = ['manual', 'autostart']
@@ -121,13 +123,19 @@ export function acceptsProtection(doc: ThalposObservationV1, expected: ObserverI
   return doc.observedAtMs <= nowMs + FUTURE_TOLERANCE_MS && nowMs - doc.observedAtMs < LEASE_MS
 }
 
+/** Every folder from the drive or filesystem root down to `folder` included. */
+function foldersDownTo(folder: string): string[] {
+  const folders = [resolve(folder)]
+  while (dirname(folders[0]!) !== folders[0]) folders.unshift(dirname(folders[0]!))
+  return folders
+}
+
 /**
  * Every folder from the drive or filesystem root down to `<root>/thalpos/state-v1`, then the observer's when one
  * is named: a link anywhere on the way would lead elsewhere.
  */
 function protocolFolders(root: string, observerId?: string): string[] {
-  const folders = [resolve(root)]
-  while (dirname(folders[0]!) !== folders[0]) folders.unshift(dirname(folders[0]!))
+  const folders = foldersDownTo(root)
   const stateDir = join(root, 'thalpos', 'state-v1')
   folders.push(join(root, 'thalpos'), stateDir)
   if (observerId !== undefined) folders.push(join(stateDir, observerId))
@@ -267,6 +275,17 @@ export function removeObserverFiles(root: ValidatedConfigRoot, observerId: strin
   }
 }
 
+/** One report per kind of problem: a broken tree must not grow the log or this set. */
+function reportingOnce(report: Report): (kind: string, detail: string, error?: unknown) => void {
+  const reported = new Set<string>()
+  return (kind, detail, error) => {
+    const key = `${kind}:${errnoOf(error) ?? ''}`
+    if (reported.has(key)) return
+    reported.add(key)
+    report(detail, error)
+  }
+}
+
 type OpenFolder = {
   reader: DirReader
   folders: string[]
@@ -290,8 +309,6 @@ export function createOrphanCollector(deps: {
   const lstat = deps.lstat ?? realLstat
   const openDir = deps.openDir ?? ((path: string) => opendir(path, { bufferSize: 1 }))
   const topFolders = protocolFolders(deps.root)
-  // One report per kind of problem: a broken tree must not grow the log or this set.
-  const reported = new Set<string>()
   let top: DirReader | null = null
   let current: OpenFolder | null = null
   let nextScanAt = 0
@@ -299,12 +316,7 @@ export function createOrphanCollector(deps: {
   let stopped = !isAbsoluteLocalPath(deps.root)
   if (stopped) deps.report('orphan collection refused: the configuration folder is not usable')
 
-  const once = (kind: string, detail: string, error?: unknown): void => {
-    const key = `${kind}:${errnoOf(error) ?? ''}`
-    if (reported.has(key)) return
-    reported.add(key)
-    deps.report(detail, error)
-  }
+  const once = reportingOnce(deps.report)
   const cutoff = (): bigint => BigInt(Math.floor(deps.now() - ORPHAN_AGE_MS))
 
   const close = async (reader: DirReader): Promise<void> => {
@@ -434,6 +446,104 @@ export function createOrphanCollector(deps: {
     stop: async () => {
       stopped = true
       if (!running) await closeAll()
+    }
+  }
+}
+
+/**
+ * Removes the session-start slots a crashed Deck left in the peers folder, and the temporaries of an interrupted
+ * write, once a day old, under the collector's bounds. A running tile's slot may go too: the conversation it names
+ * is already followed in memory.
+ */
+export function createStartSlotCollector(deps: {
+  peersDir: string
+  now: () => number
+  report: Report
+  openDir?: (path: string) => Promise<DirReader>
+  lstat?: Lstat
+  canonicalize?: (path: string) => string
+}): { pass: () => Promise<void>; stop: () => Promise<void> } {
+  const lstat = deps.lstat ?? realLstat
+  const openDir = deps.openDir ?? ((path: string) => opendir(path, { bufferSize: 1 }))
+  const folders = foldersDownTo(deps.peersDir)
+  const peersDir = folders.at(-1)!
+  const once = reportingOnce(deps.report)
+  let reader: DirReader | null = null
+  let seen: FileIdentity[] = []
+  let nextScanAt = 0
+  let running = false
+  let stopped = !isAbsoluteLocalPath(deps.peersDir)
+  if (stopped) deps.report('session-start slot collection refused: the peers folder is not usable')
+
+  const close = async (): Promise<void> => {
+    const open = reader
+    reader = null
+    try {
+      await open?.close()
+    } catch (error) {
+      once('close', 'the peers folder handle did not close', error)
+    }
+  }
+
+  const collect = (path: string): number => {
+    let attempts = 0
+    try {
+      const cutoffMs = BigInt(Math.floor(deps.now() - ORPHAN_AGE_MS))
+      const verdict = checkProtocolFile(path, folders, seen, cutoffMs, lstat)
+      if (verdict === 'not-a-file') once(verdict, `${path} is not a regular file, kept`)
+      if (verdict === 'future') once(verdict, `${path} is dated ahead of the clock, kept`)
+      if (verdict !== 'remove') return 0
+      attempts = 1
+      unlinkIfPresent(path)
+    } catch (error) {
+      once('remove', `${path} could not be removed`, error)
+    }
+    return attempts
+  }
+
+  const walk = async (): Promise<void> => {
+    if (reader === null) {
+      if (deps.now() < nextScanAt) return
+      const identities = inspectFolders(folders, lstat, deps.canonicalize)
+      if (identities === null) {
+        nextScanAt = deps.now() + RESCAN_MS
+        return
+      }
+      seen = identities
+      reader = await openDir(peersDir)
+    }
+    let consumed = 0
+    let removals = 0
+    while (!stopped && consumed < PASS_ENTRY_BUDGET && removals < PASS_REMOVAL_BUDGET) {
+      const entry = await reader.read()
+      if (entry === null) {
+        await close()
+        nextScanAt = deps.now() + RESCAN_MS
+        return
+      }
+      consumed++
+      if (START_SLOT_NAME.test(entry.name)) removals += collect(join(peersDir, entry.name))
+    }
+  }
+
+  return {
+    pass: async () => {
+      if (running || stopped) return
+      running = true
+      try {
+        await walk()
+      } catch (error) {
+        once('walk', 'the peers folder cannot be walked', error)
+        await close()
+        nextScanAt = deps.now() + RESCAN_MS
+      } finally {
+        if (stopped) await close()
+        running = false
+      }
+    },
+    stop: async () => {
+      stopped = true
+      if (!running) await close()
     }
   }
 }

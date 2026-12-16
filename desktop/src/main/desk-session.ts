@@ -18,7 +18,7 @@ import { reportError } from './log'
 import { fileIdentityMismatch, readBounded } from '../shared/ttsr-fs'
 import { CONTEXT_CLEAR_ROTATION_WAIT_MS } from '../../../shared/context-timing'
 
-const PEERS_DIR = join(homedir(), '.claude', 'peers')
+export const PEERS_DIR = join(homedir(), '.claude', 'peers')
 const MAX_BACKCHANNEL_BYTES = 4096
 
 /** Mirror of shared/peer-cache.ts:sanitizeSessionId -- non-[A-Za-z0-9-] to '_', cap 64. */

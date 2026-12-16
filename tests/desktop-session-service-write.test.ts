@@ -1070,38 +1070,7 @@ test.each([
   ["the tile is not a Claude launch", { ...THALPOS_BASE, create: { command: "codex" } }]
 ] as [string, ThalposSetup][])("a tile never exports THALPOS_AUTOSTART, nor inherits the Deck's value, when %s", (_name, setup) => {
   for (const spawn of ["fresh", "resume"] as const) {
-    const marked: boolean[] = [];
-    expect(thalposTile(setup, spawn, (service, id) => marked.push(service.hasThalposAutostart(id))) || "", `${spawn} spawn`).toBe("");
-    expect(marked, `${spawn} mark`).toEqual([false]);
-  }
-});
-
-test.each(["fresh", "resume"] as const)("a %s tile that exported THALPOS_AUTOSTART is marked until a respawn that does not export it", (spawn) => {
-  const setup: ThalposSetup = { ...THALPOS_BASE, config: { thalposAutostart: true } };
-  const marked: boolean[] = [];
-  thalposTile(setup, spawn, (service, id) => {
-    marked.push(service.hasThalposAutostart(id));
-    setup.config.thalposAutostart = false;
-    service.restoreFrom(service.captureSessions().map((def) => ({ ...def })));
-    marked.push(service.hasThalposAutostart(id));
-  });
-  expect(marked).toEqual([true, false]);
-});
-
-test("closing a tile drops its THALPOS_AUTOSTART mark", async () => {
-  const home = mkdtempSync(join(tmpdir(), "kory-pty-thalpos-close-"));
-  const service = createSessionService(home, join(home, "project"), { thalposAutostart: true });
-  service.setThalposDetector(() => THALPOS_USABLE);
-  try {
-    const tile = service.create({});
-    expect(service.hasThalposAutostart(tile.id)).toBe(true);
-    (service as unknown as { runtime: Map<string, { needsAttention: boolean }> }).runtime.get(tile.id)!.needsAttention = true;
-    await service.remove(tile.id);
-    expect(service.hasThalposAutostart(tile.id)).toBe(false);
-  } finally {
-    service.closeAll();
-    for (const pty of sessionPtys.splice(0)) pty.exit();
-    rmSync(home, { recursive: true, force: true });
+    expect(thalposTile(setup, spawn) || "", `${spawn} spawn`).toBe("");
   }
 });
 
@@ -1216,6 +1185,18 @@ describe("the thalpos observer of a Claude process", () => {
       expect(followed()?.sessionId).toBe("cleared");
       say(observerId, "compacted", "compact");
       expect(followed()).toEqual({ observerId, sessionId: "compacted" });
+    });
+  });
+
+  test("a followed conversation outlives its slot, which the collector may remove from a long-lived tile", () => {
+    withService(({ service, say, slot, poll }) => {
+      const { id } = service.create({});
+      const observerId = exported()!;
+      say(observerId, "first", "startup");
+      poll();
+      rmSync(slot(observerId));
+      poll();
+      expect(service.observedIds(id)).toEqual({ observerId, sessionId: "first" });
     });
   });
 

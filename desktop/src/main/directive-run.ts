@@ -39,8 +39,6 @@ export interface DirectiveRunDeps {
   runClearReload(tileId: string, peerId: string, workstream: string, contextDepositId?: string): Promise<DirectiveOutcome>
   /** Called once per run, and only for magic_compact. */
   resolveMagic(): { useMagic: boolean; mode: MagicCompactMode }
-  /** Called once a keep_warm or keep_warm_stop command was actually written to the tile. */
-  keepWarm: { add(tileId: string, hours: number): void; remove(tileId: string): void }
   journal(line: string): void
   reportError(message: string, error?: unknown): void
 }
@@ -325,15 +323,6 @@ function failedDeckDirectiveRun(deps: DirectiveRunDeps, error: unknown): DeckDir
   return { injected: [], refused: [], pending: [], unreached: [], error: 'directive execution failed' }
 }
 
-function recordKeepWarm(deps: DirectiveRunDeps, cmd: DeckDirective, t: { id: string; peerId: string }, hours: string | undefined): void {
-  try {
-    if (cmd === 'keep_warm' && hours) deps.keepWarm.add(t.id, Number(hours))
-    else if (cmd === 'keep_warm_stop') deps.keepWarm.remove(t.id)
-  } catch (e) {
-    reportDirectiveError(deps, `keep-warm registry failed for "${t.peerId}"`, e)
-  }
-}
-
 function launchDirective(
   cmd: DeckDirective,
   peerIds: string[],
@@ -381,7 +370,6 @@ function launchDirective(
             } catch (e) {
               reportDirectiveError(deps, `directive journal failed for "${t.peerId}"`, e)
             }
-            if (o === 'written') recordKeepWarm(deps, cmd, t, prompt)
             return o
           },
           (e): 'error' => {

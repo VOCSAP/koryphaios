@@ -60,12 +60,10 @@ interface Recorder {
   magic: { tileId: string; peerId: string; useMagic: boolean; mode: string }[];
   clearReload: { tileId: string; peerId: string; workstream: string; contextDepositId?: string }[];
   errors: { message: string; error: unknown }[];
-  keepWarm: string[];
   settle: () => Promise<void>;
 }
 
 function recorder(sessions: SessionRuntime[]): Recorder {
-  const keepWarm: string[] = [];
   const journal: string[] = [];
   const typed: { tileId: string; keys: string }[] = [];
   const magic: { tileId: string; peerId: string; useMagic: boolean; mode: string }[] = [];
@@ -89,10 +87,6 @@ function recorder(sessions: SessionRuntime[]): Recorder {
       return Promise.resolve("written" as const);
     },
     resolveMagic: () => ({ useMagic: true, mode: "auto" }),
-    keepWarm: {
-      add: (tileId, hours) => void keepWarm.push(`add ${tileId} ${hours}`),
-      remove: (tileId) => void keepWarm.push(`remove ${tileId}`)
-    },
     journal: (line) => journal.push(line),
     reportError: (message, error) => errors.push({ message, error })
   };
@@ -103,7 +97,6 @@ function recorder(sessions: SessionRuntime[]): Recorder {
     magic,
     clearReload,
     errors,
-    keepWarm,
     settle: async () => {
       await Promise.all(pending);
       await new Promise((r) => setTimeout(r, 0));
@@ -1777,7 +1770,6 @@ test("keep_warm refuses at launch any hours outside the closed grammar, whatever
     const out = await runDirectiveForCaller("keep_warm", ["alpha"], hours, "team-lead-ab12", r.deps);
     await r.settle();
     expect(r.typed, String(hours)).toEqual([]);
-    expect(r.keepWarm, String(hours)).toEqual([]);
     expect(out.error, String(hours)).toBe("directive execution failed");
   }
 });
@@ -1790,69 +1782,8 @@ test("keep_warm hours that are not a string primitive type nothing, even when th
     const out = await runDirectiveForCaller("keep_warm", ["alpha"], hours as unknown as string, "team-lead-ab12", r.deps);
     await r.settle();
     expect(r.typed, String(hours)).toEqual([]);
-    expect(r.keepWarm, String(hours)).toEqual([]);
     expect(out.error, String(hours)).toBe("directive execution failed");
   }
-});
-
-test("the keep-warm registry follows a real write, however late", async () => {
-  const written = recorder(LIVE());
-  await runDirectiveForCaller("keep_warm", ["alpha"], "2", "lead", written.deps);
-  await written.settle();
-  expect(written.keepWarm).toEqual(["add t1 2"]);
-
-  for (const outcome of ["busy-timeout", "refused-modal", "no-terminal"] as const) {
-    const refused = recorder(LIVE());
-    refused.deps.injectCommand = () => Promise.resolve(outcome);
-    await runDirectiveForCaller("keep_warm", ["alpha"], "2", "lead", refused.deps);
-    await refused.settle();
-    expect(refused.keepWarm, outcome).toEqual([]);
-  }
-
-  const rejected = recorder(LIVE());
-  rejected.deps.injectCommand = () => Promise.reject(new Error("pty gone"));
-  await runDirectiveForCaller("keep_warm", ["alpha"], "2", "lead", rejected.deps);
-  await rejected.settle();
-  expect(rejected.keepWarm).toEqual([]);
-
-  const late = recorder(LIVE());
-  let release!: () => void;
-  late.deps.injectCommand = () => new Promise((resolve) => (release = () => resolve("written")));
-  const out = await runDirectiveForCaller("keep_warm", ["alpha"], "3", "lead", late.deps, { reportWaitMs: 20 });
-  expect(out.pending).toEqual([{ tileId: "t1", peerId: "alpha" }]);
-  expect(late.keepWarm).toEqual([]);
-  release();
-  await late.settle();
-  expect(late.keepWarm).toEqual(["add t1 3"]);
-
-  const stop = recorder(LIVE());
-  await runDirectiveForCaller("keep_warm_stop", ["alpha"], undefined, "lead", stop.deps);
-  await stop.settle();
-  expect(stop.keepWarm).toEqual(["remove t1"]);
-
-  const stopRefused = recorder(LIVE());
-  stopRefused.deps.injectCommand = () => Promise.resolve("busy-timeout");
-  await runDirectiveForCaller("keep_warm_stop", ["alpha"], undefined, "lead", stopRefused.deps);
-  await stopRefused.settle();
-  expect(stopRefused.keepWarm).toEqual([]);
-});
-
-test("a registry that throws leaves the outcome written and is reported", async () => {
-  const r = recorder(LIVE());
-  r.deps.keepWarm = {
-    add: () => {
-      throw new Error("registry down");
-    },
-    remove: () => {
-      throw new Error("registry down");
-    }
-  };
-  const start = await runDirectiveForCaller("keep_warm", ["alpha"], "2", "lead", r.deps);
-  const stop = await runDirectiveForCaller("keep_warm_stop", ["alpha"], undefined, "lead", r.deps);
-  await r.settle();
-  expect(start.injected).toEqual([{ tileId: "t1", peerId: "alpha" }]);
-  expect(stop.injected).toEqual([{ tileId: "t1", peerId: "alpha" }]);
-  expect(r.errors.map((e) => e.message)).toEqual(['keep-warm registry failed for "alpha"', 'keep-warm registry failed for "alpha"']);
 });
 
 test("clear_reload accepts only a bounded lowercase workstream and no caller prompt", () => {

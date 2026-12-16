@@ -397,7 +397,6 @@ export class SessionService extends EventEmitter {
   private sessionHandoffLaunches = new Map<string, SessionHandoffLaunch>()
   private thalposDetector: (() => ThalposStatus) | null = null
   private thalposTraced = new Set<string>()
-  private thalposAutostartTiles = new Set<string>()
   private peerTelemetryPublisher: TileTelemetryPublisher | null = null
   /**
    * The thalpos observer of each spawned Claude process, keyed by that process's life. `sessionId` is null until
@@ -1343,7 +1342,6 @@ export class SessionService extends EventEmitter {
       this.activityTrackers.delete(id)
       this.pendingPrompt.delete(id)
       this.deckLeadPluginTiles.delete(id)
-      this.thalposAutostartTiles.delete(id)
       this.dropStatusFile(def)
       this.defs = this.defs.filter((d) => d.id !== id)
       this.dropTileFeed(id)
@@ -1939,11 +1937,6 @@ export class SessionService extends EventEmitter {
     return this.deckLeadPluginTiles.has(id)
   }
 
-  /** True while the tile's last spawn exported THALPOS_AUTOSTART. */
-  hasThalposAutostart(id: string): boolean {
-    return this.thalposAutostartTiles.has(id)
-  }
-
   setLocked(id: string, locked: boolean): void {
     const r = this.runtime.get(id)
     if (!r) throw new Error(`unknown session: ${id}`)
@@ -2426,10 +2419,8 @@ export class SessionService extends EventEmitter {
     }
     if (!sandboxed && isClaudeLaunch(base)) sessionEnv.CLAUDE_PEERS_DEPOSIT_CAPABILITY = mintDepositCapability()
     if (!sandboxed && isClaudeLaunch(base)) sessionEnv.THALPOS_OBSERVER_ID = randomUUID()
-    this.thalposAutostartTiles.delete(def.id)
     if (!sandboxed && isClaudeLaunch(base) && cfg.thalposAutostart === true && this.thalposDetector?.().usable === true) {
       sessionEnv.THALPOS_AUTOSTART = '1'
-      this.thalposAutostartTiles.add(def.id)
       if (!this.thalposTraced.has(def.id)) {
         this.thalposTraced.add(def.id)
         logInfo('thalpos', `THALPOS_AUTOSTART exported to the tile "${def.name}"`)

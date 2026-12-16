@@ -5,6 +5,9 @@ import { reportError } from './log'
 export const THALPOS_PLUGIN_KEY = 'thalpos@choregos'
 export const THALPOS_MIN_CLI_VERSION = '2.1.303'
 export const THALPOS_MIN_PLUGIN_VERSION = '0.2.0'
+// From this release on the whole plugin, keep-warm commands included, asks for a later Claude Code.
+const THALPOS_OBSERVATION_PLUGIN_VERSION = '0.3.0'
+const THALPOS_OBSERVATION_MIN_CLI_VERSION = '2.1.348'
 export const THALPOS_DEFAULT_MAX_HOURS = 12
 
 export interface ThalposDetectInput {
@@ -99,9 +102,9 @@ function detect(input: ThalposDetectInput, requireAutostart: boolean): ThalposSt
   if (!Array.isArray(entries) || entries.length === 0) return { usable: false, reason: 'not-installed' }
   const userEntries = entries.filter((entry): entry is Record<string, unknown> => isRecord(entry) && entry.scope === 'user')
   if (userEntries.length === 0) return { usable: false, reason: 'not-installed' }
-  if (!userEntries.some((entry) => typeof entry.version === 'string' && meetsMinimum(entry.version, THALPOS_MIN_PLUGIN_VERSION))) {
-    return { usable: false, reason: 'plugin-too-old' }
-  }
+  const installedAtLeast = (minimum: string): boolean =>
+    userEntries.some((entry) => typeof entry.version === 'string' && meetsMinimum(entry.version, minimum))
+  if (!installedAtLeast(THALPOS_MIN_PLUGIN_VERSION)) return { usable: false, reason: 'plugin-too-old' }
 
   const settings = readJsonObject(join(configDir, 'settings.json'), readFile, report)
   if (settings.kind === 'unreadable') return { usable: false, reason: 'settings-unreadable' }
@@ -110,7 +113,8 @@ function detect(input: ThalposDetectInput, requireAutostart: boolean): ThalposSt
     return { usable: false, reason: 'disabled' }
   }
 
-  if (cliVersion !== undefined && !meetsMinimum(cliVersion, THALPOS_MIN_CLI_VERSION)) return { usable: false, reason: 'cli-too-old' }
+  const minimumCli = installedAtLeast(THALPOS_OBSERVATION_PLUGIN_VERSION) ? THALPOS_OBSERVATION_MIN_CLI_VERSION : THALPOS_MIN_CLI_VERSION
+  if (cliVersion !== undefined && !meetsMinimum(cliVersion, minimumCli)) return { usable: false, reason: 'cli-too-old' }
 
   const options = pluginOptions(settings.value)
   if (requireAutostart && options.autostart !== true) return { usable: false, reason: 'autostart-off' }

@@ -7,6 +7,7 @@ import {
   type CacheExpiryHost,
 } from "../desktop/src/main/cache-expiry-alert.ts";
 import type { SendAnnounceParams } from "../desktop/src/main/broker-client.ts";
+import type { ObserverIds, Reading, ThalposObservationV1 } from "../desktop/src/main/thalpos-state.ts";
 import type { SessionRuntime, ThalposStatus } from "../desktop/src/shared/types.ts";
 
 type Activity = "working" | "idle" | "unknown";
@@ -51,12 +52,27 @@ function runtime(tile: Tile): SessionRuntime {
   } as unknown as SessionRuntime;
 }
 
+const IDS: ObserverIds = { observerId: "0f8fad5b-d9cb-469f-a165-70867728950e", sessionId: "s1" };
+
+/** What the plugin publishes at `now` while it keeps the cache warm. */
+function published(ids: ObserverIds, now: number, over: Partial<ThalposObservationV1> = {}): ThalposObservationV1 {
+  return { v: 1, ...ids, observedAtMs: now, phase: "scheduled", source: "manual", untilMs: now + 3_600_000, nextPingAtMs: now + 1, ...over };
+}
+
+type Heat = (ids: ObserverIds, now: number) => Reading;
+const warm: Heat = (ids, now) => ({ kind: "ok", doc: published(ids, now) });
+const absent: Heat = () => ({ kind: "absent" });
+const replaced: Heat = () => ({ kind: "replaced" });
+const refused: Heat = () => ({ kind: "refused", reason: "not a state-v1 document" });
+
 function world(...tiles: Tile[]) {
   const state = {
     tiles,
     now: T0,
     tools: new Set(["lead", "lead2", "supervisor"]),
-    autostart: new Set<string>(),
+    observed: new Map<string, ObserverIds>(),
+    heat: absent as Heat,
+    observationReports: [] as Error[],
     manual: { usable: true, maxHours: 12 } as ThalposStatus,
     manualCalls: 0,
     answer: async (): Promise<{ sent: number }> => ({ sent: 1 }),
@@ -68,8 +84,10 @@ function world(...tiles: Tile[]) {
     sessions: {
       list: () => state.tiles.map(runtime),
       hasDeckLeadTools: (id) => state.tools.has(id),
-      hasThalposAutostart: (id) => state.autostart.has(id),
+      observedIds: (id) => state.observed.get(id) ?? null,
     },
+    readObservation: (ids) => state.heat(ids, state.now),
+    reportObservation: (error) => state.observationReports.push(error),
     thalposManual: () => {
       state.manualCalls++;
       return state.manual;
@@ -303,67 +321,6 @@ describe("which tiles are told about", () => {
     expect(await w.wait(10 * CACHE_ALERT_IDLE_MS)).toEqual([]);
   });
 
-  test("a tile launched with THALPOS_AUTOSTART is not told", async () => {
-    const w = world(lead(), dev());
-    w.state.autostart.add("dev");
-    await w.front();
-    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toEqual([]);
-  });
-
-  test("a tile under keep-warm is not told, and is again once released", async () => {
-    const w = world(lead(), dev());
-    w.watcher.keepWarm.add("dev", 12);
-    await w.front();
-    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toEqual([]);
-    w.watcher.keepWarm.remove("dev");
-    expect(await w.wait(60_000)).toHaveLength(1);
-  });
-
-  test("a keep-warm period ends after its hours, and the tile is told once it has", async () => {
-    const w = world(lead(), dev());
-    w.watcher.keepWarm.add("dev", 1);
-    await w.front();
-    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toEqual([]);
-    expect(await w.wait(14 * 60_000)).toEqual([]);
-    expect(await w.wait(2 * 60_000)).toHaveLength(1);
-  });
-
-  test("a tile already told, put under keep-warm and still idle at its deadline, is told a second time", async () => {
-    const w = world(lead(), dev());
-    await w.front();
-    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toHaveLength(1);
-    w.watcher.keepWarm.add("dev", 1);
-    expect(await w.wait(30 * 60_000)).toEqual([]);
-    expect(await w.wait(31 * 60_000)).toHaveLength(1);
-  });
-
-  test("a tile already told, whose keep-warm is stopped while it is still idle, is told a second time", async () => {
-    const w = world(lead(), dev());
-    await w.front();
-    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toHaveLength(1);
-    w.watcher.keepWarm.add("dev", 12);
-    expect(await w.wait(10 * 60_000)).toEqual([]);
-    w.watcher.keepWarm.remove("dev");
-    expect(await w.wait(60_000)).toHaveLength(1);
-  });
-
-  test("stopping a keep-warm that was never started does not repeat an alert already told", async () => {
-    const w = world(lead(), dev());
-    await w.front();
-    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toHaveLength(1);
-    w.watcher.keepWarm.remove("dev");
-    expect(await w.wait(10 * 60_000)).toEqual([]);
-  });
-
-  test("a keep-warm started again replaces the end of the earlier period", async () => {
-    const w = world(lead(), dev());
-    w.watcher.keepWarm.add("dev", 1);
-    w.watcher.keepWarm.add("dev", 2);
-    await w.front();
-    expect(await w.wait(CACHE_ALERT_IDLE_MS + 20 * 60_000)).toEqual([]);
-    expect(await w.wait(56 * 60_000)).toHaveLength(1);
-  });
-
   test("the lead is told about the supervisor-less team, the supervisor only when no lead holds the tools", async () => {
     const supervisor: Tile = { id: "supervisor", peerId: "peer-supervisor", supervisor: true };
     const withLead = world(supervisor, lead(), dev());
@@ -372,6 +329,126 @@ describe("which tiles are told about", () => {
     const bare = world(supervisor, lead("bare"), dev());
     await bare.front();
     expect((await bare.wait(CACHE_ALERT_IDLE_MS)).map((s) => s.toPeerId)).toEqual(["peer-supervisor"]);
+  });
+});
+
+describe("a tile thalpos keeps warm", () => {
+  /** An idle episode about to reach the limit, the tile's conversation known. */
+  async function followed(heat: Heat) {
+    const w = world(lead(), dev());
+    w.state.observed.set("dev", IDS);
+    await w.front();
+    w.state.heat = heat;
+    return w;
+  }
+
+  test("it is not told while its observation vouches for the cache, and is told when there is no file", async () => {
+    const kept = await followed(warm);
+    expect(await kept.wait(CACHE_ALERT_IDLE_MS)).toEqual([]);
+    expect(await kept.wait(CACHE_ALERT_IDLE_MS)).toEqual([]);
+    const bare = await followed(absent);
+    expect(await bare.wait(CACHE_ALERT_IDLE_MS)).toHaveLength(1);
+  });
+
+  test.each([
+    ["waiting", (now: number) => ({ phase: "waiting" as const, nextPingAtMs: null, observedAtMs: now })],
+    ["inactive", () => ({ phase: "inactive" as const, source: null, untilMs: null, nextPingAtMs: null })],
+    ["past its deadline", (now: number) => ({ observedAtMs: now - 10_000, untilMs: now, nextPingAtMs: now - 1 })],
+    ["as old as the lease", (now: number) => ({ observedAtMs: now - 45_000 })],
+    ["dated ahead of the clock", (now: number) => ({ observedAtMs: now + 5_001 })],
+    ["published for another conversation", () => ({ sessionId: "s2" })],
+    ["published by another process", () => ({ observerId: "7c9e6679-7425-40de-944b-e07fc1f90ae7" })],
+  ])("an observation that is %s protects nothing", async (_name, over) => {
+    const w = await followed((ids, now) => ({ kind: "ok", doc: published(ids, now, over(now)) }));
+    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toHaveLength(1);
+  });
+
+  test.each([
+    ["a new conversation", { ...IDS, sessionId: "s2" }],
+    ["a new process", { ...IDS, observerId: "7c9e6679-7425-40de-944b-e07fc1f90ae7" }],
+  ])("%s does not inherit the lease read for the previous one", async (_name, next) => {
+    const w = await followed(warm);
+    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toEqual([]);
+    w.state.observed.set("dev", next);
+    w.state.heat = absent;
+    expect(await w.wait(10_000)).toHaveLength(1);
+  });
+
+  test.each([
+    ["no file", absent],
+    ["a file replaced under the read", replaced],
+  ])("one reading with %s is bridged by the previous lease, and a second is not", async (_name, gap) => {
+    const w = await followed(warm);
+    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toEqual([]);
+    w.state.heat = gap;
+    expect(await w.wait(10_000)).toEqual([]);
+    w.state.heat = warm;
+    expect(await w.wait(10_000)).toEqual([]);
+    w.state.heat = gap;
+    expect(await w.wait(10_000)).toEqual([]);
+    expect(await w.wait(10_000)).toHaveLength(1);
+  });
+
+  test("the reading at the idle limit itself is bridged by one taken just before it", async () => {
+    const w = await followed(warm);
+    expect(await w.wait(CACHE_ALERT_IDLE_MS - 10_000)).toEqual([]);
+    w.state.heat = absent;
+    expect(await w.wait(10_000)).toEqual([]);
+  });
+
+  test("a missing file is never bridged past the lease of the last document", async () => {
+    const stale = await followed(warm);
+    expect(await stale.wait(CACHE_ALERT_IDLE_MS)).toEqual([]);
+    stale.state.heat = absent;
+    expect(await stale.wait(45_000)).toHaveLength(1);
+
+    const ended = await followed((ids, now) => ({ kind: "ok", doc: published(ids, now, { untilMs: now + 5_000 }) }));
+    expect(await ended.wait(CACHE_ALERT_IDLE_MS)).toEqual([]);
+    ended.state.heat = absent;
+    expect(await ended.wait(10_000)).toHaveLength(1);
+  });
+
+  test("a refused file is bridged by no lease, and is reported once until it reads otherwise", async () => {
+    const w = await followed(warm);
+    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toEqual([]);
+    w.state.heat = refused;
+    expect(await w.wait(10_000)).toHaveLength(1);
+    await w.wait(10_000);
+    await w.wait(10_000);
+    expect(w.state.observationReports.map((error) => error.message)).toEqual(["tile dev: not a state-v1 document"]);
+    w.state.heat = absent;
+    await w.wait(10_000);
+    w.state.heat = refused;
+    await w.wait(10_000);
+    expect(w.state.observationReports).toHaveLength(2);
+  });
+
+  test("a tile already told, then protected, then unprotected is told once more, and only once in the episode", async () => {
+    const w = await followed(absent);
+    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toHaveLength(1);
+    const cycle = async (): Promise<SendAnnounceParams[]> => {
+      w.state.heat = warm;
+      expect(await w.wait(10_000)).toEqual([]);
+      w.state.heat = absent;
+      // Past the lease, so the first missing reading is not bridged.
+      return w.wait(60_000);
+    };
+    expect(await cycle()).toHaveLength(1);
+    expect(await cycle()).toEqual([]);
+    await w.front();
+    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toHaveLength(1);
+    expect(await cycle()).toHaveLength(1);
+  });
+
+  test("protection lost before anyone was told spends no re-send", async () => {
+    const w = await followed(warm);
+    expect(await w.wait(CACHE_ALERT_IDLE_MS)).toEqual([]);
+    w.state.heat = absent;
+    expect(await w.wait(60_000)).toHaveLength(1);
+    w.state.heat = warm;
+    expect(await w.wait(10_000)).toEqual([]);
+    w.state.heat = absent;
+    expect(await w.wait(60_000)).toHaveLength(1);
   });
 });
 
@@ -421,16 +498,6 @@ describe("a lead that cannot be told", () => {
 });
 
 describe("what is remembered", () => {
-  test("a keep-warm mark of an id that is not an open tile is dropped by the next tick", async () => {
-    const w = world(lead(), dev());
-    await w.tick();
-    const open = w.watcher.remembered();
-    w.watcher.keepWarm.add("ghost", 1);
-    expect(w.watcher.remembered()).toBe(open + 1);
-    await w.tick();
-    expect(w.watcher.remembered()).toBe(open);
-  });
-
   test("a refusal is forgotten once its tile is gone", async () => {
     const w = world(lead(), dev());
     w.state.answer = async () => {
@@ -467,12 +534,31 @@ describe("what is remembered", () => {
     expect(w.watcher.remembered()).toBeLessThan(during);
   });
 
-  test("a closed tile leaves nothing behind", async () => {
+  test.each([
+    ["protected", warm],
+    ["told, protected, then refused", refused],
+  ])("a closed tile leaves nothing behind, one last read as %s", async (_name, last) => {
     const w = world(lead(), dev());
-    w.watcher.keepWarm.add("dev", 12);
+    w.state.observed.set("dev", IDS);
     await w.front();
     await w.wait(CACHE_ALERT_IDLE_MS);
+    w.state.heat = warm;
+    await w.wait(10_000);
+    w.state.heat = last;
+    await w.wait(10_000);
     expect(w.watcher.remembered()).toBeGreaterThan(0);
+    w.state.tiles = [];
+    await w.tick();
+    expect(w.watcher.remembered()).toBe(0);
+  });
+
+  test("a tile that was refused, took the lead tools and closed leaves nothing behind", async () => {
+    const w = world(lead(), dev());
+    w.state.observed.set("dev", IDS);
+    w.state.heat = refused;
+    await w.front();
+    w.state.tools.add("dev");
+    await w.tick();
     w.state.tiles = [];
     await w.tick();
     expect(w.watcher.remembered()).toBe(0);
@@ -481,7 +567,8 @@ describe("what is remembered", () => {
 
 describe("createCacheExpiryAlert", () => {
   const deps = (list: () => SessionRuntime[], sent: SendAnnounceParams[], journal: string[][], errors: unknown[][]) => ({
-    sessions: { list, hasDeckLeadTools: (id: string) => id === "lead", hasThalposAutostart: () => false },
+    sessions: { list, hasDeckLeadTools: (id: string) => id === "lead", observedIds: (): ObserverIds | null => null },
+    readObservation: (): Reading => ({ kind: "absent" }),
     thalposManual: (): ThalposStatus => ({ usable: true, maxHours: 12 }),
     scope: () => ({ groupId: "group-1", secret: "secret-1" }),
     endpoint: () => ({ url: "http://127.0.0.1:1", token: null }),
@@ -512,32 +599,20 @@ describe("createCacheExpiryAlert", () => {
     }
   });
 
-  test("keepWarm.add silences a tile and keepWarm.remove lets its next idle front be told", async () => {
-    try {
-      let working = true;
-      const sent: SendAnnounceParams[] = [];
-      const alert = createCacheExpiryAlert(deps(() => [lead(), dev({ activity: working ? "working" : "idle" })].map(runtime), sent, [], []));
-      const tickAt = async (ms: number): Promise<void> => {
-        setSystemTime(new Date(T0 + ms));
-        await alert.tick();
-      };
-      const frontAt = async (ms: number): Promise<void> => {
-        working = true;
-        await tickAt(ms);
-        working = false;
-        await tickAt(ms);
-      };
-      alert.keepWarm.add("dev", 12);
-      await frontAt(0);
-      await tickAt(CACHE_ALERT_IDLE_MS);
-      expect(sent).toEqual([]);
-      alert.keepWarm.remove("dev");
-      await frontAt(CACHE_ALERT_IDLE_MS + 60_000);
-      await tickAt(2 * CACHE_ALERT_IDLE_MS + 60_000);
-      expect(sent).toHaveLength(1);
-    } finally {
-      setSystemTime();
-    }
+  test("a refused observation is reported under thalpos with a static message and the reason in the error", async () => {
+    let tiles = [lead(), dev({ activity: "working" })];
+    const errors: unknown[][] = [];
+    const alert = createCacheExpiryAlert({
+      ...deps(() => tiles.map(runtime), [], [], errors),
+      sessions: { list: () => tiles.map(runtime), hasDeckLeadTools: (id: string) => id === "lead", observedIds: () => IDS },
+      readObservation: (): Reading => ({ kind: "refused", reason: "not a state-v1 document" }),
+    });
+    await alert.tick();
+    tiles = [lead(), dev()];
+    await alert.tick();
+    expect(errors.map(([scope, message, error]) => [scope, message, (error as Error).message])).toEqual([
+      ["thalpos", "a keep-warm observation was refused", "tile dev: not a state-v1 document"],
+    ]);
   });
 
   test("a failing tick is reported with its scope and message, and the next tick runs", async () => {

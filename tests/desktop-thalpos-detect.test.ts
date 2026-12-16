@@ -229,6 +229,25 @@ describe('detectThalpos: CLI version', () => {
     const h = harness({ [SETTINGS]: enabledSettings(), [INSTALLED]: installedList })
     expect(h.detect(undefined).usable).toBe(true)
   })
+
+  test.each([
+    [['0.2.0'], '2.1.303', true],
+    [['0.2.9'], '2.1.303', true],
+    [['0.3.0'], '2.1.347', false],
+    [['0.3.0'], '2.1.348', true],
+    [['0.3.1'], '2.1.347', false],
+    [['0.2.0', '0.3.0'], '2.1.347', false]
+  ] as const)('with thalpos %p installed, CLI %p is usable=%p, typed by hand or not', (installed, version, usable) => {
+    const entries = installed.map((plugin) => ({ scope: 'user', version: plugin }))
+    const files = {
+      [SETTINGS]: enabledSettings(),
+      [INSTALLED]: JSON.stringify({ version: 2, plugins: { [THALPOS_PLUGIN_KEY]: entries } })
+    }
+    const expected = usable ? { usable: true, maxHours: THALPOS_DEFAULT_MAX_HOURS } : { usable: false, reason: 'cli-too-old' }
+    expect(harness(files).detect(version)).toEqual(expected as ReturnType<typeof detectThalpos>)
+    const manual = detectThalposManual({ configDir: CONFIG_DIR, cliVersion: version, readFile: (path) => files[path] })
+    expect(manual).toEqual(expected as ReturnType<typeof detectThalposManual>)
+  })
 })
 
 describe('detectThalpos: max_hours', () => {
