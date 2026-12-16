@@ -1907,7 +1907,7 @@ const backfillRevs = db.transaction(() => {
   syncMetaSet("rev_seq", String(seq));
   return rows.length;
 });
-const backfilled = backfillRevs();
+const backfilled = backfillRevs.immediate();
 if (backfilled > 0) log.info(`migration: numbered ${backfilled} roadmap row(s) into the replication sequence`);
 
 const backfillContextDocumentRevs = db.transaction(() => {
@@ -2130,7 +2130,7 @@ db.transaction(() => {
     db.run("DROP TABLE roadmap_queue_state_by_project");
   }
   db.run("UPDATE roadmap_items SET lot_id = ? WHERE queue IS NOT NULL AND lot_id IS NULL", [DEFAULT_ROADMAP_LOT_ID]);
-})();
+}).immediate();
 
 db.run(`
   CREATE TRIGGER roadmap_rev_ai AFTER INSERT ON roadmap_items BEGIN
@@ -3859,7 +3859,7 @@ function sweepClosedLots(nowMs: number = Date.now()): { purged: number; failures
   for (const lot of expired) {
     const named = { project_key: lot.project_key, lot_id: lot.id };
     try {
-      drop(lot.project_key, lot.id);
+      drop.immediate(lot.project_key, lot.id);
       swept.purged += 1;
       log.info(`purged a closed lot (>${CLOSED_LOT_TTL_DAYS}d)`, named);
     } catch (e) {
@@ -8473,7 +8473,7 @@ function handleRoadmapUpsert(
       }
       drainLotPendingFacts();
       return written;
-    })();
+    }).immediate();
     if (compareContentRevision && write.changes === 0) {
       return {
         error: formatRoadmapStaleSaveError("the card changed since it was opened; reload it before saving again"),
@@ -8639,7 +8639,7 @@ function handleRoadmapUpsert(
     const queueBefore = BROKER_MODE === "replica" && createdRank !== null ? queueRowsOf(projectKey) : [];
     runInsert();
     if (BROKER_MODE === "replica" && createdRank !== null) journalRankMove(projectKey, queueBefore, id, createdRank);
-  })();
+  }).immediate();
   return upsertResponse(id, author);
 }
 
@@ -8710,7 +8710,7 @@ function handleRoadmapArchive(
       [author.operator_id ?? null, new Date().toISOString(), by, body.id]
     );
     drainLotPendingFacts();
-  })();
+  }).immediate();
   if (BROKER_MODE === "replica") unnameTerminalCard(existing.project_key, body.id);
   return { item: getRoadmapItem(body.id)! };
 }
@@ -9237,7 +9237,7 @@ function handleRoadmapReorder(
       clearRankOnlyDirty(projectKey);
     }
   });
-  reorderTx();
+  reorderTx.immediate();
 
   const rows = db
     .query(
@@ -9397,7 +9397,7 @@ function handleRoadmapLotCreate(
     });
     return lot;
   });
-  return { lot: create() };
+  return { lot: create.immediate() };
 }
 
 function handleRoadmapLotList(
@@ -9556,7 +9556,7 @@ function handleRoadmapLotRename(body: RoadmapLotRenameRequest): RoadmapLotRename
     });
     return { lot: { ...lot, name: named.name, created_by: shownCreator(lot) } };
   });
-  return rename();
+  return rename.immediate();
 }
 
 /**
@@ -9606,7 +9606,7 @@ function handleRoadmapLotClose(body: RoadmapLotShutRequest): RoadmapLotShutRespo
       released: released.map((card) => card.id),
     };
   });
-  return close();
+  return close.immediate();
 }
 
 /**
@@ -9702,7 +9702,7 @@ function handleRoadmapLotOrder(body: RoadmapLotOrderRequest): RoadmapLotOrderRes
       .all(projectKey, lotId) as RoadmapRow[];
     return { lot_id: lotId, queue_rev: lotQueueRev(projectKey, lotId), items: rows.map(rowToRoadmapItem) };
   });
-  return order();
+  return order.immediate();
 }
 
 const isExpectedEpoch = (value: unknown, min: number): value is number =>
@@ -10066,7 +10066,7 @@ function handleRoadmapLotMove(
     });
     return { items: ids.map((id) => getRoadmapItem(id)!) };
   });
-  return move();
+  return move.immediate();
 }
 
 /** Full export of a project's roadmap (archived included) for backup/migration. */
@@ -10559,7 +10559,7 @@ function handleRoadmapImport(
     return { imported, skipped };
   });
   try {
-    return importAll(items);
+    return importAll.immediate(items);
   } catch (e) {
     if (!(e instanceof ImportRefused)) throw e;
     const route = placement ? "/roadmap/import-lots" : "/roadmap/import";
@@ -13320,7 +13320,7 @@ function handleRoadmapQueueDelta(
     return { ok: true, response: queueDeltaResponse(stored, false) };
   });
   try {
-    return apply();
+    return apply.immediate();
   } catch (error) {
     log.error(`${route}: queue delta write failed`, error);
     return { error: "queue delta write failed", status: 500 };
@@ -13566,7 +13566,7 @@ function judgeLotQueueMutation(
       [replicaId, projectKey, mutationId, payloadHash, defaultRevBefore, queueRev(projectKey), JSON.stringify(record)]
     );
     return { ok: true, response: lotQueueDeltaResponse(record, false) };
-  })();
+  }).immediate();
 }
 
 // --- Autonomous lot mutations: version 3 of the queue delta, behind LOT_OFFLINE_UPSTREAM ---
@@ -14189,7 +14189,7 @@ function applyAutonomousLotMutation(
     const settle = db.transaction(() =>
       settleAutonomousMutation(parsed.delta, text, payloadHash, replicaId, projectKey, mutationId)
     );
-    const result = settle();
+    const result = settle.immediate();
     return "error" in result ? refused(result) : result;
   } catch (error) {
     if (error instanceof LotMutationConflictFull) {
@@ -14491,7 +14491,7 @@ function applyLotResolution(
   const canonical = readLotDecision(route, decision);
   if (typeof canonical !== "string") return canonical;
   try {
-    const result = db.transaction(() => settleLotResolution(decision, canonical, by, relay))();
+    const result = db.transaction(() => settleLotResolution(decision, canonical, by, relay)).immediate();
     return "error" in result ? tracedResolutionRefusal(route, result) : result;
   } catch (error) {
     log.error(`${route}: lot resolution write failed`, error);
@@ -15238,7 +15238,7 @@ function withApplying<T>(fn: () => T): T {
       syncMetaSet("applying", "0");
     }
   });
-  return tx() as T;
+  return tx.immediate() as T;
 }
 
 /** The replica's own identity upstream: persisted, so a restart keeps its relays. */

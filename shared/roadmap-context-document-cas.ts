@@ -214,7 +214,7 @@ export function createSqliteRoadmapContextDocumentCasStore(
         | null;
       return row ? { context: row.context, contentRev: row.content_rev } : null;
     },
-    replace,
+    replace: replace.immediate,
   };
 }
 

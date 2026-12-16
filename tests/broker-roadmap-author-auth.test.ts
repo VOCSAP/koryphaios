@@ -1152,6 +1152,52 @@ describe("operator proof nonces across a restart", () => {
     }
   });
 
+  const WRITER_HOLDS_MS = 1000;
+  type Door = [name: string, route: string, request: () => Promise<Record<string, unknown>>];
+  const doors: Door[] = [
+    ["a patch", "/roadmap/upsert", async () => ({ id: cardId, description: "patched behind a writer" })],
+    ["a create", "/roadmap/upsert", async () => ({ title: "created behind a writer" })],
+    [
+      "an import",
+      "/roadmap/import",
+      async () => ({ items: [{ id: crypto.randomUUID(), kind: "feature", title: "imported behind a writer" }] }),
+    ],
+    [
+      "a context deport",
+      "/roadmap/context-document/deport",
+      async () => {
+        const card = await post<UpsertRes>(`${after.url}/roadmap/upsert`, {
+          project_key: PK,
+          by: "unregistered-fixture",
+          title: "deport target",
+          context: "documentable context",
+        });
+        return { id: card.body.item.id, targets: ["body"] };
+      },
+    ],
+  ];
+
+  // A second broker's startup recreates the FTS triggers on the shared file, so the
+  // first broker's next write reconnects the FTS table inside its own transaction: a
+  // read, then a lock upgrade SQLite refuses at once unless the transaction began
+  // immediate. Nothing may write through `after` between the twin and the request.
+  test.each(doors)("%s waits out another writer after a second broker started on the database", async (_name, route, request) => {
+    const body = { project_key: PK, by: "unregistered-fixture", ...(await request()) };
+    await stopBroker(await startBroker({ CLAUDE_PEERS_DB: before.dbPath }, { trustedOperators: [FIXTURE_OPERATOR.publicKey] }));
+    const writer = openBrokerDb(before.dbPath);
+    try {
+      writer.run("BEGIN IMMEDIATE");
+      const pending = post<{ error?: string }>(`${after.url}${route}`, body);
+      // A refused lock upgrade answers at once; a waiting writer answers after the release.
+      await Promise.race([pending, Bun.sleep(WRITER_HOLDS_MS)]);
+      writer.run("ROLLBACK");
+      const answer = await pending;
+      expect({ status: answer.status, error: answer.body.error }).toEqual({ status: 200, error: undefined });
+    } finally {
+      writer.close();
+    }
+  });
+
   test("a proof whose nonce cannot be recorded is refused 503 and the failure reaches the broker log", async () => {
     const db = openBrokerDb(before.dbPath);
     try {

@@ -26,3 +26,5 @@ paths:
   Why: `Number(null)` is 0, so an absent queue position becomes position 0.
 - A `createLogger` added in a `shared/` module passes `mirrorToConsole: false` and writes its console line to stderr.
   Why: `server.ts` imports `shared/` and its stdout is the MCP protocol; the default mirror sends `info` to stdout.
+- A transaction that writes `roadmap_items` is opened with `.immediate()`.
+  Why: a deferred one that reads before it writes (the FTS5 reconnect after another broker's startup DDL is such a read) gets `SQLITE_BUSY` without waiting for `busy_timeout`.
