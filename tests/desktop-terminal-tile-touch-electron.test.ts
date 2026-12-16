@@ -160,10 +160,18 @@ app.whenReady().then(async () => {
     }
     const touchPoints = (type, points) => send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' || type === 'touchCancel' ? [] : points })
     const touch = (type, x, y) => touchPoints(type, [{ x, y }])
-    const fling = async (x, y0, y1) => {
-      await touch('touchStart', x, y0)
-      for (let i = 1; i <= 8; i++) { await sleep(12); await touch('touchMove', x, y0 + ((y1 - y0) * i) / 8) }
-      await touch('touchEnd')
+    // Event timestamps preserve fling velocity even when CDP round trips are slow under Xvfb.
+    const scrollFling = async (x, y0, y1) => {
+      const started = Date.now() / 1000
+      await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: y0 }], timestamp: started })
+      for (let i = 1; i <= 8; i++) {
+        await send('Input.dispatchTouchEvent', {
+          type: 'touchMove',
+          touchPoints: [{ x, y: y0 + ((y1 - y0) * i) / 8 }],
+          timestamp: started + (0.012 * i)
+        })
+      }
+      await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [], timestamp: started + 0.108 })
     }
     const hostListeners = async () => {
       const { result } = await send('Runtime.evaluate', { expression: 'window.__host' })
@@ -176,9 +184,8 @@ app.whenReady().then(async () => {
       while (!done(seen) && Date.now() < deadline) { await sleep(25); seen = await hostListeners() }
       return seen
     }
-    // True once the expression holds, false after 2 s; the assertion names it.
-    const evUntil = async (expression) => {
-      const deadline = Date.now() + 2000
+    const evUntil = async (expression, timeout = 2000) => {
+      const deadline = Date.now() + timeout
       while (!(await ev(expression))) {
         if (Date.now() > deadline) return false
         await sleep(25)
@@ -211,22 +218,26 @@ app.whenReady().then(async () => {
     await ev('window.__unmountHome(); 0')
 
     step('mount')
+    const ptySubsBeforeMount = await ev('(window.__ptySubs || []).length')
     await ev('window.__mount(true)')
-    await sleep(300)
-    await ev("window.__host = document.querySelector('.tile-body'); window.__pty({ id: 's1', data: Array.from({ length: 3000 }, (_, i) => 'line ' + i).join('\\\\r\\\\n') }); new Promise((r) => setTimeout(r, 300))")
+    const s1Ready = await evUntil("(window.__ptySubs || []).length > " + ptySubsBeforeMount + " && document.querySelector('.tile[data-session-id=s1] .xterm-viewport') !== null", 8000)
+    if (!s1Ready) throw new Error('tile s1 did not add a PTY subscription and mount its viewport within 8000 ms')
+    await ev("window.__host = document.querySelector('.tile-body'); window.__pty({ id: 's1', data: Array.from({ length: 3000 }, (_, i) => 'line ' + i).join('\\\\r\\\\n') }); 0")
     out.page = await ev('(() => { const s = document.scrollingElement; const r = { scrollHeight: s.scrollHeight, clientHeight: s.clientHeight }; s.scrollTop = 50; r.written = s.scrollTop; s.scrollTop = 0; r.reset = s.scrollTop; return r })()')
+    const scrollbackReady = await evUntil('(() => { const v = ' + vp + '; return v && v.scrollHeight > v.clientHeight && v.scrollTop === v.scrollHeight - v.clientHeight })()', 8000)
+    if (!scrollbackReady) throw new Error('xterm scrollback did not overflow and settle at its bottom within 8000 ms')
     const g = await ev('(() => { const v = ' + vp + '; const r = v.getBoundingClientRect(); return { top: r.top, height: r.height, scrollTop: v.scrollTop, bottom: v.scrollHeight - v.clientHeight } })()')
     out.geometry = g
     const x = 195, high = g.top + 60, low = g.top + g.height - 60
 
     step('boundary')
-    await fling(x, low, high)
+    await scrollFling(x, low, high)
     await sleep(600)
     out.boundary = { scrolled: await ev(pageScrollers), viewport: await ev(vp + '.scrollTop') }
 
     step('inertia')
     const start = await ev(vp + '.scrollTop')
-    await fling(x, high, low)
+    await scrollFling(x, high, low)
     const samples = []
     for (let i = 0; i < 8; i++) { samples.push(await ev(vp + '.scrollTop')); await sleep(60) }
     out.inertia = { start, samples, focusAfter: await ev('document.activeElement && (document.activeElement.className || document.activeElement.tagName)') }
