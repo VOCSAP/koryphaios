@@ -1032,11 +1032,13 @@ test(
   "before any upstream is bound, a page announcing no offline lots places lots as any replica does",
   async () => {
     let card = "";
-    rewrite = withoutOfflineLots;
+    let lot = "";
     try {
-      await furtherPulls(1);
-      sql(replica, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
-      const lot = upstreamLot();
+      await whileAPullTravels(async () => {
+        sql(replica, "DELETE FROM roadmap_sync_meta WHERE key = 'lot_upstream_broker_id'");
+        lot = upstreamLot();
+        rewrite = withoutOfflineLots;
+      });
 
       await until("the lot is adopted", () => replicaHasLot(lot));
       card = await upstreamCard("locked before any binding");
