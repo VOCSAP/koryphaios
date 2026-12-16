@@ -23,6 +23,7 @@ import { sanitizeGlowColor } from '@shared/palette'
 import { sanitizeLinkPatch } from '@shared/link-policy'
 import { loadConfig, saveConfig } from './store'
 import { buildAppMenu } from './menu'
+import { applyAppMenu } from './app-menu'
 import { rendererMenuActions, SAVE_TEMPLATE_ITEM_ID } from './menu-template'
 import { safeExternalUrl } from './external-url'
 import { SessionService, type DirectiveOutcome } from './session-service'
@@ -3551,8 +3552,10 @@ app.whenReady().then(async () => {
     const locale = resolveLocale(config.locale, app.getLocale())
     const shippedDir = app.isPackaged ? join(process.resourcesPath, 'locales') : join(app.getAppPath(), 'locales')
     const dict = loadDict(locale, [shippedDir, join(app.getPath('userData'), 'locales')])
-    Menu.setApplicationMenu(
-      buildAppMenu(rendererMenuActions(toRenderer), (key) => dict[key] ?? key, service.captureSessions().length > 0)
+    applyAppMenu(
+      buildAppMenu(rendererMenuActions(toRenderer), (key) => dict[key] ?? key, service.captureSessions().length > 0),
+      (menu) => Menu.setApplicationMenu(menu),
+      [() => notesWindow.dropMenu()]
     )
   }
   rebuildAppMenu()

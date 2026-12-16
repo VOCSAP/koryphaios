@@ -67,6 +67,7 @@ export interface NotesWindowBrowserWindow {
   destroy(): void
   isDestroyed(): boolean
   loadFile(file: string): Promise<unknown>
+  setMenu(menu: null): void
 }
 
 export interface NotesWindowSession {
@@ -138,6 +139,9 @@ export function createNotesNativeAdapter<W extends NotesWindowBrowserWindow>(opt
         reportError('notes-window', 'Notes window setup failed, detail in the Deck log file')
         return null
       }
+      // The window would otherwise carry the application menu, whose entries and
+      // accelerators act on the Deck. macOS has one app-wide menu and ignores this.
+      window.setMenu(null)
       const contents = window.webContents
       contents.setWindowOpenHandler(() => ({ action: 'deny' }))
       window.on('ready-to-show', () => {
@@ -255,6 +259,8 @@ export interface NotesWindowController {
   open(noteId?: string | null): 'opened' | 'raised' | 'failed'
   /** Tells the open window a note (or, with null, the list or the locale) changed. */
   notifyChanged(id: string | null): void
+  /** Takes the application menu off the open window, for use after each time it is set. */
+  dropMenu(): void
   /** Closes the window and keeps the handlers, for a main window that may be reopened. */
   close(): void
   dispose(): void
@@ -396,6 +402,10 @@ export function createNotesWindowController(options: NotesWindowControllerOption
       pendingFocus = target
       stateServed = false
       return 'opened'
+    },
+
+    dropMenu() {
+      if (current !== null && !current.isDestroyed()) current.setMenu(null)
     },
 
     notifyChanged(id) {

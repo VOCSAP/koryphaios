@@ -340,6 +340,10 @@ class FakeWindow implements NotesWindowBrowserWindow {
   listeners = new Map<string, Array<(...args: unknown[]) => void>>()
   loaded: string[] = []
   loadFails = false
+  menus: null[] = []
+  setMenu(menu: null): void {
+    this.menus.push(menu)
+  }
   on(event: string, listener: (...args: unknown[]) => void): void {
     this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener])
   }
@@ -844,6 +848,22 @@ describe('the native window', () => {
     expect(prevented).toBe(true)
     expect(window.webContents.openHandler!()).toEqual({ action: 'deny' })
     expect(closed).toBe(0)
+  })
+
+  test('drops the application menu, whose entries and accelerators act on the Deck', () => {
+    const { adapter } = native()
+    expect(built(adapter).menus).toEqual([null])
+  })
+
+  test('drops the menu of the open window on demand, and leaves a gone window alone', () => {
+    const { controller, windows } = harness(stubService().service)
+    controller.dropMenu()
+    controller.open()
+    controller.dropMenu()
+    expect(windows[0]!.menus).toEqual([null])
+    windows[0]!.destroyed = true
+    controller.dropMenu()
+    expect(windows[0]!.menus).toEqual([null])
   })
 
   test('shows when ready, refuses navigation, and clears its storage once closed', async () => {
