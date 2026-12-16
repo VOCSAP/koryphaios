@@ -57,6 +57,11 @@ class FakeWindow {
   destroyed = false
   shown = false
   readonly prevented: string[] = []
+  readonly menus: unknown[] = []
+
+  setMenu(menu: null): void {
+    this.menus.push(menu)
+  }
 
   on(event: string, listener: Listener): void {
     this.listeners.set(event, listener)
@@ -230,7 +235,7 @@ test('the controller reports a window that fails during setup as failed, without
   const verdicts: string[] = []
   const controller = createApprovalWindowController({
     ipc: { handle: (channel, handler) => handlers.set(channel, handler), removeHandler: (channel) => { handlers.delete(channel) } },
-    native: { open: (_generation, lifecycle) => lifecycle.failed(), close: () => {}, endpoint: () => null },
+    native: { open: (_generation, lifecycle) => lifecycle.failed(), close: () => {}, endpoint: () => null, dropMenu: () => {} },
     reportError: (_scope, message) => { reports.push(message) },
     presentation: () => presentation
   })
@@ -378,7 +383,7 @@ test('answers failed, with no verdict and the reader freed, when the native wind
     const reports: string[] = []
     const controller = createApprovalWindowController({
       ipc: { handle: () => {}, removeHandler: () => {} },
-      native: { open, close: () => {}, endpoint: () => null },
+      native: { open, close: () => {}, endpoint: () => null, dropMenu: () => {} },
       reportError: (_scope, message) => { reports.push(message) },
       presentation: () => presentation
     })
@@ -569,6 +574,26 @@ test('gives every opened window its own non-persistent partition', () => {
   const [first, second] = constructed.map((options) => options.webPreferences.partition)
   expect(first).not.toBe(second)
   for (const partition of [first!, second!]) expect(partition.startsWith('persist:')).toBe(false)
+})
+
+test('keeps the reader without the application menu, at creation and after each menu rebuild', () => {
+  const { controller, windows } = harness()
+  controller.dropMenu()
+  controller.open(document)
+  const window = windows[0]!
+  expect(window.menus, 'a reader that keeps the inherited menu exposes Deck actions and Reload, which refuses the request').toEqual([null])
+
+  controller.dropMenu()
+  expect(window.menus, 'each menu rebuild re-attaches the menu, so it is dropped again').toEqual([null, null])
+
+  window.destroy()
+  controller.dropMenu()
+  expect(window.menus, 'a destroyed window throws on setMenu').toEqual([null, null])
+
+  window.fire('close')
+  controller.open(document)
+  controller.dropMenu()
+  expect(windows[1]!.menus, 'a destroyed window still listed must not keep the live one from dropping its menu').toEqual([null, null])
 })
 
 test('destroys the window once a verdict is accepted', async () => {

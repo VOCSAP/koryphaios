@@ -3555,7 +3555,7 @@ app.whenReady().then(async () => {
     applyAppMenu(
       buildAppMenu(rendererMenuActions(toRenderer), (key) => dict[key] ?? key, service.captureSessions().length > 0),
       (menu) => Menu.setApplicationMenu(menu),
-      [() => notesWindow.dropMenu()]
+      [() => notesWindow.dropMenu(), () => approvalReader.dropMenu()]
     )
   }
   rebuildAppMenu()

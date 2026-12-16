@@ -72,6 +72,7 @@ export interface ApprovalWindowBrowserWindow {
   isDestroyed(): boolean
   getBounds(): ApprovalWindowRect
   loadFile(file: string): Promise<unknown>
+  setMenu(menu: null): void
 }
 
 export interface ApprovalWindowLifecycle {
@@ -83,6 +84,7 @@ export interface ApprovalWindowNativeAdapter {
   open(generation: number, lifecycle: ApprovalWindowLifecycle): void
   close(generation: number): void
   endpoint(generation: number): ApprovalWindowWebContents | null
+  dropMenu(): void
 }
 
 export interface ApprovalWindowSession {
@@ -256,6 +258,8 @@ export function createApprovalNativeAdapter<W extends ApprovalWindowBrowserWindo
           }
         })
         windows.set(generation, window)
+        // The inherited application menu acts on the Deck, and its Reload refuses the pending request.
+        window.setMenu(null)
         window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
         cancelShowTimeout = (options.setTimer ?? realTimer)(() => {
           options.reportError('approval-window', `Approval window did not show within ${APPROVAL_WINDOW_SHOW_TIMEOUT_MS} ms`)
@@ -316,6 +320,11 @@ export function createApprovalNativeAdapter<W extends ApprovalWindowBrowserWindo
     },
     endpoint(generation) {
       return windows.get(generation)?.webContents ?? null
+    },
+    dropMenu() {
+      for (const window of windows.values()) {
+        if (!window.isDestroyed()) window.setMenu(null)
+      }
     }
   }
 }
@@ -406,6 +415,7 @@ function verdictIntent(args: unknown[]): { generation: number; fingerprint: stri
 
 export function createApprovalWindowController(options: ApprovalWindowControllerOptions): {
   open(document: ApprovalDocument, onVerdict?: (verdict: ApprovalVerdict) => void): { kind: 'opened'; generation: number } | { kind: 'busy' } | { kind: 'failed' }
+  dropMenu(): void
   dispose(): void
 } {
   const reportError = options.reportError ?? deckReportError
@@ -566,6 +576,9 @@ export function createApprovalWindowController(options: ApprovalWindowController
       }
       opening = false
       return setupFailed ? { kind: 'failed' } : { kind: 'opened', generation }
+    },
+    dropMenu() {
+      options.native.dropMenu()
     },
     dispose() {
       options.ipc.removeHandler(APPROVAL_WINDOW_CHANNELS.getState)
