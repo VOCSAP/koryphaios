@@ -3,6 +3,7 @@
 import { test, expect, mock, spyOn, beforeAll, afterAll, beforeEach } from 'bun:test'
 import { createHash, X509Certificate } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createServer as httpsCreateServer, request as httpsRequest, type Server as HttpsServer } from 'node:https'
 import { connect as netConnect, createServer as netServer, type AddressInfo } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
@@ -766,6 +767,70 @@ test('over the real listener, the summary is read by an admitted key only and ca
     expect(read.headers['content-type']).toContain('application/json')
     expect(JSON.parse(read.body)).toEqual({ v: 1, working: 2, idle: 0, unknown: 1, background: 0, waiting: 3, unread: 4 })
   })
+})
+
+test('the production listener uses the device key read from its request socket', async () => {
+  const expectedSummary = { v: 1 as const, working: 2, idle: 0, unknown: 1, background: 0, waiting: 3, unread: 4 }
+  let handleRequest: ((req: IncomingMessage, res: ServerResponse) => void) | undefined
+  const server = new CompanionServer({
+    staticDir: join(root, 'static'),
+    stateDir: join(root, 'state'),
+    journal: () => undefined,
+    isUtilityPty,
+    summary: () => expectedSummary,
+    onStatus: () => undefined,
+    lan: { probe: async () => '127.0.0.1', interfaces: loopbackOnly },
+    createServer: ((...args: Parameters<typeof httpsCreateServer>) => {
+      handleRequest = args[1] as typeof handleRequest
+      return httpsCreateServer(...args)
+    }) as typeof httpsCreateServer
+  })
+  const device = await generateCert([{ name: 'commonName', value: 'device' }], { keySize: 2048, algorithm: 'sha256' })
+  const certificate = new X509Certificate(device.cert)
+  const fingerprint = createHash('sha256').update(certificate.publicKey.export({ type: 'spki', format: 'der' })).digest('hex')
+  const info = await reachedWithin(server.start(ONLY), 'start()')
+  try {
+    admitKey(server, info.pairingToken!, fingerprint)
+    const requestHandler = handleRequest
+    if (!requestHandler) throw new Error('the production listener did not install its request handler')
+    const readSummary = (raw?: Buffer) => {
+      let status = 0
+      let headers: Record<string, string> = {}
+      let body = ''
+      const getPeerCertificate = mock((_detailed: boolean) => (raw ? { raw } : {}))
+      const response = {
+        headersSent: false,
+        writeHead(code: number, nextHeaders: Record<string, string>) {
+          status = code
+          headers = nextHeaders
+          this.headersSent = true
+          return this
+        },
+        end(chunk = '') {
+          body += String(chunk)
+          return this
+        }
+      }
+      requestHandler(
+        { method: 'POST', url: '/companion/summary', socket: { remoteAddress: '127.0.0.1', getPeerCertificate } } as unknown as IncomingMessage,
+        response as unknown as ServerResponse
+      )
+      return { status, headers, body, getPeerCertificate }
+    }
+
+    const admitted = readSummary(certificate.raw)
+    expect(admitted.getPeerCertificate).toHaveBeenCalledWith(true)
+    expect(admitted.status).toBe(200)
+    expect(admitted.headers['content-type']).toContain('application/json')
+    expect(JSON.parse(admitted.body)).toEqual(expectedSummary)
+
+    const refused = readSummary()
+    expect(refused.getPeerCertificate).toHaveBeenCalledWith(true)
+    expect(refused.headers['content-type']).toContain('text/html')
+    expect(refused.body).not.toContain('"working"')
+  } finally {
+    await reachedWithin(server.stop(true), 'stop()')
+  }
 })
 
 // ----- two listeners, one Deck -----
