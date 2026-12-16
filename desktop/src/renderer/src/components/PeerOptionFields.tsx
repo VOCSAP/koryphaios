@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { ProviderCatalog } from '@shared/models'
-import { CLODEX_PROVIDER_ID, favKey } from '@shared/models'
+import { CLODEX_PROVIDER_ID, favKey, modelValue } from '@shared/models'
 import { mergeRoleChoices, sanitizeRole, TEAM_LEAD_ROLE } from '@shared/role'
 import { useDeck } from '../store'
 import { useT } from '../i18n'
@@ -136,7 +136,7 @@ export function RoleField({
 
 function pickLabel(catalogs: ProviderCatalog[], pick: ModelPick): string {
   const catalog = catalogs.find((c) => c.id === (pick.providerId ?? 'anthropic'))
-  const entry = catalog?.models.find((m) => m.id === pick.model)
+  const entry = catalog?.models.find((m) => modelValue(m) === pick.model || m.id === pick.model)
   return entry?.label ?? pick.model
 }
 

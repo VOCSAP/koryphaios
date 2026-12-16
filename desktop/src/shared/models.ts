@@ -43,6 +43,13 @@ export interface ModelEntry {
   id: string
   /** Display label; defaults to the id. */
   label?: string
+  /** Bridge only: the provider's own name for the model, stored in place of the id so a retarget needs no edit. */
+  alias?: string
+}
+
+/** What a pick stores, pins and hands to --model. */
+export function modelValue(entry: ModelEntry): string {
+  return entry.alias ?? entry.id
 }
 
 /**
@@ -341,7 +348,7 @@ export function resolveFavorites(
     if (!parsed) continue
     const catalog = byId.get(parsed.providerId)
     if (!catalog || !catalog.available) continue
-    const model = catalog.models.find((m) => m.id === parsed.modelId)
+    const model = catalog.models.find((m) => modelValue(m) === parsed.modelId)
     if (model) out.push({ key, catalog, model })
   }
   return out

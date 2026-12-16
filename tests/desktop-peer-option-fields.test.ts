@@ -95,7 +95,10 @@ const CATALOGS: ProviderCatalog[] = [
     kind: "bridge",
     cli: "claude",
     available: true,
-    models: [{ id: "gpt-5", label: "GPT-5" }],
+    models: [
+      { id: "gpt-5", label: "GPT-5" },
+      { id: "clodex:openai-oauth:gpt-6.2-sol", alias: "sol", label: "sol · GPT-6.2 Sol" }
+    ],
     bridge: { installed: true, serverUp: true, patch: "fresh" }
   }
 ];
@@ -250,6 +253,34 @@ test("choosing a clodex model stores model and bridge, and reveals Context Size 
   expect(latest.bridge).toBe("clodex");
   expect(contextNumber()?.value).toBe("200");
   expect(latest.clodexContextTokens).toBeUndefined();
+});
+
+test("choosing an aliased clodex model stores the alias, not the id it names today", async () => {
+  await mountCard({ name: "dev" });
+  await chooseModel("OpenAI", "sol · GPT-6.2 Sol");
+  expect(latest.model).toBe("sol");
+  expect(latest.bridge).toBe("clodex");
+});
+
+test("a card storing the alias, or the full id it names, shows and marks the same row", async () => {
+  for (const model of ["sol", "clodex:openai-oauth:gpt-6.2-sol"]) {
+    await mountCard({ name: "dev", model, bridge: "clodex" });
+    expect(container.querySelector(".mp-current .mp-model-name")?.textContent, model).toBe("sol · GPT-6.2 Sol");
+    await click(container.querySelector(".mp-current"));
+    await click(byText(".mp-provider-head", "OpenAI"));
+    const marked = Array.from(container.querySelectorAll(".mp-model.is-selected")).map((r) => r.querySelector(".mp-model-name")?.textContent);
+    expect(marked, model).toEqual(["sol · GPT-6.2 Sol"]);
+  }
+});
+
+test("pinning an aliased clodex model stores a favorite keyed by the alias", async () => {
+  const patches: unknown[] = [];
+  fakeUseDeck.setState({ updateConfig: (async (patch: unknown) => void patches.push(patch)) as never });
+  await mountCard({ name: "dev" });
+  await click(container.querySelector(".mp-current"));
+  await click(byText(".mp-provider-head", "OpenAI"));
+  await click(byText(".mp-model", "sol · GPT-6.2 Sol").querySelector(".mp-star"));
+  expect(patches).toEqual([{ modelFavorites: ["clodex:sol"] }]);
 });
 
 test("leaving clodex for an Anthropic model drops bridge and the Context Size it carried", async () => {

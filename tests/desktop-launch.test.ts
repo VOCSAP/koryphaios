@@ -18,6 +18,7 @@ import {
 import {
   buildSessionCommand,
   buildSessionCommandLine,
+  modelInArgs,
   claudeSettingsIssue,
   createMissingDirTracker,
   DECK_LEAD_PLUGIN_DIRNAME,
@@ -464,6 +465,21 @@ test("resume forks prev into new id and never re-passes args/agent/model", () =>
   expect(line).toBe("claude run --resume \"id-old\" --fork-session --session-id \"id-new\"");
   expect(line).not.toContain("--agent");
   expect(line).not.toContain("--model");
+});
+
+test("resume emits resumeModel as --model, and drops a value outside the allow-list", () => {
+  const resume = (resumeModel: string) =>
+    buildSessionCommandLine({ baseCommand: "claude run", sessionId: "id-new", prevSessionId: "id-old", resumeModel, mode: "resume" });
+  expect(resume("sol")).toBe('claude run --resume "id-old" --fork-session --session-id "id-new" --model "sol"');
+  expect(resume('sol" ; rm -rf /')).not.toContain("--model");
+});
+
+test("modelInArgs reads the model a fresh launch of the same args would run on", () => {
+  expect(modelInArgs('--agent "reviewer" --model "sol" --verbose')).toBe("sol");
+  expect(modelInArgs("--model=terra")).toBe("terra");
+  expect(modelInArgs("--model sol --model luna"), "the CLI keeps the last one").toBe("luna");
+  expect(modelInArgs("--append-system-prompt '--model opus'"), "a quoted value is not a flag").toBeUndefined();
+  expect(modelInArgs("--verbose")).toBeUndefined();
 });
 
 test("resume without a prevSessionId degrades to a fresh launch", () => {

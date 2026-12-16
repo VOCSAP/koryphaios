@@ -70,6 +70,11 @@ export interface SessionCommandInput {
   /** Extra launch args appended on a fresh launch only (e.g. "--agent foo"). */
   args?: string
   /**
+   * `--model` of a resume, for a tile whose stored model must win over the one
+   * --fork-session restores from the transcript. A fresh launch carries it in args.
+   */
+  resumeModel?: string
+  /**
    * Reasoning effort level for `--effort`. Re-passed on BOTH fresh and resume
    * (unlike --agent/--model, --effort is not auto-restored by --fork-session).
    * Empty/undefined => omit the flag entirely (Claude's default effort).
@@ -144,6 +149,23 @@ function renderDeckFlags(flags: readonly DeckFlag[], dialect: ShellDialect): str
 
 function deckFlagsArgv(flags: readonly DeckFlag[]): string[] {
   return flags.flatMap((flag) => (flag.value === undefined ? [flag.name] : [flag.name, flag.value]))
+}
+
+/** The model a fresh launch of these free args hands the CLI, which keeps the last `--model`. */
+export function modelInArgs(args: string): string | undefined {
+  const parsed = parseArgvText(args.trim())
+  if (!parsed.ok) return undefined
+  let model: string | undefined
+  parsed.argv.forEach((token, i) => {
+    if (token === '--model') model = parsed.argv[i + 1]
+    else if (token.startsWith('--model=')) model = token.slice('--model='.length)
+  })
+  return model
+}
+
+function resumeModelFlags(model?: string): DeckFlag[] {
+  const m = sanitizeFlagValue(model ?? '')
+  return m ? [{ name: '--model', value: m }] : []
 }
 
 /**
@@ -427,7 +449,8 @@ function composeLaunch(input: SessionCommandInput): Launch {
   ]
 
   if (input.mode === 'resume' && input.prevSessionId) {
-    // No args / --agent / --model: Claude auto-restores them on --fork-session.
+    // No args / --agent: Claude auto-restores them on --fork-session, and the
+    // model too unless resumeModel overrides it.
     // --effort, --mcp-config, --strict-mcp-config, --disallowedTools and
     // --settings are the exceptions (not auto-restored). --append-system-prompt-file
     // is restored from the transcript's prompt snapshot; re-passing it does not duplicate it.
@@ -441,6 +464,7 @@ function composeLaunch(input: SessionCommandInput): Launch {
         { name: '--resume', value: input.prevSessionId },
         { name: '--fork-session' },
         { name: '--session-id', value: input.sessionId },
+        ...resumeModelFlags(input.resumeModel),
         ...effortFlags(input.effort),
         ...settingsFlags(input.settings)
       ],

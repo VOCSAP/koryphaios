@@ -15,6 +15,7 @@ import {
   FRONTIER_IDS,
   parseFavKey,
   resolveFavorites,
+  modelValue,
   sanitizeTarget,
   sanitizeUtilityTarget,
   targetKey,
@@ -255,4 +256,14 @@ test("resolveFavorites: a bridge favorite resolves like any other, and vanishes 
     favs
   );
   expect(idle.map((r) => r.key)).toEqual(["anthropic:sonnet"]);
+});
+
+test("a pin on an aliased bridge model is keyed by the alias, so it survives a retarget", () => {
+  const target = (id: string) =>
+    buildCatalogs({ ...NONE, claude: true }, [], bridge(UP, [{ id, alias: "sol", label: "sol" }]));
+  for (const id of ["clodex:openai-oauth:gpt-5.6-sol", "clodex:openai-oauth:gpt-6.2-sol"]) {
+    const [pin] = resolveFavorites(target(id), ["clodex:sol"]);
+    expect(pin && modelValue(pin.model), id).toBe("sol");
+    expect(resolveFavorites(target(id), [`clodex:${id}`]), "the row would render this pin unstarred").toEqual([]);
+  }
 });

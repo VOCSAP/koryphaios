@@ -19,6 +19,7 @@ import {
   type ClodexDeps
 } from "../desktop/src/main/clodex-bridge.ts";
 import { sanitizeFlagValue } from "../desktop/src/main/session-command.ts";
+import { modelValue } from "../desktop/src/shared/models.ts";
 
 const HOME = "/tmp/clodex-home";
 const MANIFEST = join(HOME, "patch-state.json");
@@ -77,11 +78,33 @@ test("parseClodexModels: alias prefixes the label, displayName/modelId/id fall b
     { id: "clodex:openai-oauth:aliased", alias: "mini", modelId: "gpt-5-mini" }
   ]);
   expect(parseClodexModels(raw)).toEqual([
-    { id: "clodex:openai-oauth:gpt-5.6-sol", label: "sol · GPT-5.6 Sol" },
+    { id: "clodex:openai-oauth:gpt-5.6-sol", label: "sol · GPT-5.6 Sol", alias: "sol" },
     { id: "clodex:openai-oauth:gpt-5.1", label: "GPT-5.1" },
     { id: "clodex:openai-oauth:bare", label: "clodex:openai-oauth:bare" },
-    { id: "clodex:openai-oauth:aliased", label: "mini · gpt-5-mini" }
+    { id: "clodex:openai-oauth:aliased", label: "mini · gpt-5-mini", alias: "mini" }
   ]);
+});
+
+test("an alias --model would reject is not offered as the value, the id stays", () => {
+  const raw = JSON.stringify([{ id: "clodex:ok:one", alias: "semi;rm -rf /" }]);
+  expect(parseClodexModels(raw).map(modelValue)).toEqual(["clodex:ok:one"]);
+});
+
+test("an alias two models share stays with the first one, so both remain selectable", () => {
+  const raw = JSON.stringify([
+    { id: "clodex:ok:one", alias: "sol" },
+    { id: "clodex:ok:two", alias: "sol" }
+  ]);
+  expect(parseClodexModels(raw).map(modelValue)).toEqual(["sol", "clodex:ok:two"]);
+});
+
+test("a value opening on punctuation is read as an option by the CLI, so it is neither an id nor an alias", () => {
+  const raw = JSON.stringify([
+    { id: "--dangerously-skip-permissions" },
+    { id: "clodex:ok:one", alias: "-p" },
+    { id: "clodex:ok:two", alias: "/model" }
+  ]);
+  expect(parseClodexModels(raw).map(modelValue)).toEqual(["clodex:ok:one", "clodex:ok:two"]);
 });
 
 test("parseClodexModels drops every id --model would reject, plus duplicates and non-objects", () => {
@@ -116,7 +139,7 @@ test("parseClodexModels throws on a non-JSON payload and on a JSON non-array", (
   expect(() => parseClodexModels(JSON.stringify({ models: [] }))).toThrow(/array/);
 });
 
-test("CLODEX_MODEL_ID_RE accepts exactly the ids sanitizeFlagValue lets reach --model", () => {
+test("CLODEX_MODEL_ID_RE agrees with sanitizeFlagValue on values opening on a letter or digit", () => {
   const samples = [
     "clodex:openai-oauth:gpt-5.6-sol",
     "sonnet[1m]",

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { ModelTarget } from '@shared/graph'
-import type { ProviderCatalog } from '@shared/models'
-import { CLODEX_PROVIDER_ID, favKey, resolveFavorites, toggleFavorite } from '@shared/models'
+import type { ModelEntry, ProviderCatalog } from '@shared/models'
+import { CLODEX_PROVIDER_ID, favKey, modelValue, resolveFavorites, toggleFavorite } from '@shared/models'
 import { useDeck } from '../store'
 import { useT } from '../i18n'
 import { GLYPH_BADGES, GLYPH_PROVIDERS } from './icons'
@@ -86,9 +86,12 @@ export function ModelPicker({
     void updateConfig({ modelFavorites: toggleFavorite(favorites, key) })
   }
 
-  const row = (catalog: ProviderCatalog, modelId: string, label: string): React.JSX.Element => {
+  const row = (catalog: ProviderCatalog, model: ModelEntry): React.JSX.Element => {
+    const modelId = modelValue(model)
+    const label = model.label ?? model.id
     const key = favKey(catalog.id, modelId)
-    const isSelected = selected.includes(key)
+    // An entry stored under the full id still belongs to the row its alias names.
+    const isSelected = selected.includes(key) || selected.includes(favKey(catalog.id, model.id))
     const isFav = favorites.includes(key)
     return (
       <div
@@ -163,7 +166,7 @@ export function ModelPicker({
             {idle && <div className="mp-provider-hint">{t('models.bridgeServerDown')}</div>}
             {!idle && open[c.id] && (
               <div className="mp-models">
-                {c.models.map((m) => row(c, m.id, m.label ?? m.id))}
+                {c.models.map((m) => row(c, m))}
               </div>
             )}
           </div>
@@ -171,7 +174,7 @@ export function ModelPicker({
       })}
       <div className="mp-separator" />
       {pinned.length === 0 && <div className="mp-empty">{t('models.noFavorites')}</div>}
-      {pinned.map((f) => row(f.catalog, f.model.id, f.model.label ?? f.model.id))}
+      {pinned.map((f) => row(f.catalog, f.model))}
     </div>
   )
 }

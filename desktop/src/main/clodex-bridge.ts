@@ -1,11 +1,11 @@
 // clodex is a PROVIDER, not a CLI: its `clodex-claude` wrapper launches the
 // operator's real `claude` binary against a local proxy, so an OpenAI model
-// reaches a session as `--model clodex:<provider>:<model>` on a Claude Code
-// command line. Offering that section means answering four questions: is the
-// wrapper on PATH, is the proxy up, which models does the current clodex
-// config resolve to, and does the patched binary still match the installed
-// claude. All IO is injected so the decisions are exercised under `bun test`
-// without electron and without spawning anything.
+// reaches a session as `--model <alias>` or `--model clodex:<provider>:<model>`
+// on a Claude Code command line. Offering that section means answering four
+// questions: is the wrapper on PATH, is the proxy up, which models does the
+// current clodex config resolve to, and does the patched binary still match the
+// installed claude. All IO is injected so the decisions are exercised under
+// `bun test` without electron and without spawning anything.
 
 import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
@@ -25,8 +25,11 @@ const CLODEX_BIN = 'clodex'
 /** The binary the wrapper patches; its version decides the patch freshness. */
 const CLAUDE_BIN = 'claude'
 
-/** Same allow-list as sanitizeFlagValue: an id ends up on a shell command line. */
-export const CLODEX_MODEL_ID_RE = /^[A-Za-z0-9._:@/[\]-]{1,128}$/
+/**
+ * sanitizeFlagValue's allow-list, since the value ends up on a shell command
+ * line, opening on a letter or digit: the CLI reads a leading dash as an option.
+ */
+export const CLODEX_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/[\]-]{0,127}$/
 
 /** A picker section stays scannable; a runaway config cannot flood it. */
 export const MAX_CLODEX_MODELS = 20
@@ -109,10 +112,11 @@ export function readPatchedClaude(deps: Pick<ClodexDeps, 'readFile' | 'env'>): P
 
 /**
  * Parse one `clodex models --json` line (an array of resolved model metadata)
- * into picker entries. The id is what reaches `--model`, so an entry whose id
- * is missing, mistyped or outside the flag allow-list is DROPPED rather than
- * shown: picking it would silently produce a command line without a model.
- * An unparseable or non-array payload throws — the caller traces it.
+ * into picker entries. The alias, else the id, is what reaches `--model`: an
+ * entry whose id is missing, mistyped or outside the flag allow-list is DROPPED
+ * rather than shown, since picking it would silently produce a command line
+ * without a model, and an alias outside that list is ignored for the same
+ * reason. An unparseable or non-array payload throws — the caller traces it.
  */
 export function parseClodexModels(raw: string): ModelEntry[] {
   const parsed: unknown = JSON.parse(raw)
@@ -121,6 +125,7 @@ export function parseClodexModels(raw: string): ModelEntry[] {
   }
   const out: ModelEntry[] = []
   const seen = new Set<string>()
+  const aliases = new Set<string>()
   for (const item of parsed) {
     if (out.length >= MAX_CLODEX_MODELS) break
     if (!item || typeof item !== 'object') continue
@@ -138,7 +143,9 @@ export function parseClodexModels(raw: string): ModelEntry[] {
     const label = alias
       ? `${alias} · ${displayName ?? nonEmpty(entry.modelId) ?? id}`
       : (displayName ?? id)
-    out.push({ id, label })
+    const usable = alias && CLODEX_MODEL_ID_RE.test(alias) && !aliases.has(alias) ? alias : undefined
+    if (usable) aliases.add(usable)
+    out.push({ id, label, ...(usable ? { alias: usable } : {}) })
   }
   return out
 }

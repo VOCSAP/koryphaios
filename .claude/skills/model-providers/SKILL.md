@@ -41,9 +41,20 @@ like CLI detection), `shared/models.ts` (`CLODEX_PROVIDER_ID`, `BridgeState`,
 `buildCatalogs`), `ModelPicker.tsx`/`CreateMenu.tsx` (section rendering,
 greyed-idle state). Rules:
 
-- **The `--model` value is the clodex `id`, never the `alias`** — an alias is
-  only recognized by a PATCHED `claude` binary; the label may show the alias,
-  the flag never does.
+- **The `--model` value is the clodex `alias` when the model has one, else the
+  `id`** (`modelValue`, `shared/models.ts`): that value is what templates,
+  workspaces and favorites store, so retargeting an alias in clodex needs no
+  edit on the Deck side. A resumed bridged tile gets `--model` again, because
+  `--resume --fork-session` otherwise restores the model of the transcript
+  (which also means a mid-session `/model` is overwritten on restore).
+  - Measured (Claude Code 2.1.348, clodex 2.25.0, print mode, through
+    `clodex-claude`): a bare alias is accepted end to end, with no `claude`
+    patch involved.
+  - NOT verified: an interactive PTY launch (only print mode is measured), which
+    model actually answers under an alias, and the alias on an older `claude`
+    without `clodex patch`.
+  - The running proxy keeps the routes it loaded at start: a new target is
+    refused (400 "model route ... is unavailable") until it restarts.
 - **Headless points never take a bridge target.** They spawn the plain CLI, so
   a bridge model there would silently answer from the wrong provider:
   `sanitizeUtilityTarget` clamps any stored target and every headless

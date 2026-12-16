@@ -4132,3 +4132,107 @@ test("a restored lead that cannot hold the crown loses it before the uniqueness 
   expect(svc.captureSessions().filter((d) => d.lead), "one lead only").toHaveLength(1);
   expect(reports.some((text) => text.includes("the crown was refused for a restored tile") && text.includes("Claude Code")), "the refusal and its cause are traced").toBe(true);
 });
+
+/** Launches a tile, gives it a transcript, crashes it and restarts it. */
+async function crashAndResume(
+  svc: InstanceType<typeof SessionService>,
+  home: string,
+  input: Parameters<InstanceType<typeof SessionService>["create"]>[0]
+): Promise<void> {
+  const tile = svc.create(input);
+  const [runtime] = svc.list();
+  const projects = join(home, ".claude", "projects", encodeProjectDir(runtime!.cwd));
+  mkdirSync(projects, { recursive: true });
+  writeFileSync(join(projects, `${runtime!.sessionId}.jsonl`), "{}\n", "utf-8");
+  spawned.at(-1)!.exit(1);
+  await svc.restart(tile.id);
+}
+
+test("a resumed clodex tile is given its stored model again, which the transcript would otherwise override", async () => {
+  const { svc, home } = setup({ platform: "linux" });
+  await crashAndResume(svc, home, { model: "sol", bridge: "clodex" });
+  expect(lastLine(), "the path under test is the resume").toContain("--resume");
+  expect(lastLine()).toContain("clodex-claude");
+  expect(lastLine()).toContain('--model "sol"');
+});
+
+test("a resumed tile without the bridge leaves the model to the transcript", async () => {
+  const { svc, home } = setup({ platform: "linux" });
+  await crashAndResume(svc, home, { model: "opus" });
+  expect(lastLine(), "the path under test is the resume").toContain("--resume");
+  expect(lastLine()).not.toContain("--model");
+});
+
+test("a resumed clodex tile whose stored model the flag allow-list refuses says so instead of dropping it silently", async () => {
+  const { svc, home } = setup({ platform: "linux" });
+  const reports: string[] = [];
+  onDeckError((_scope, text) => reports.push(text));
+  try {
+    await crashAndResume(svc, home, { args: '--model "x y"', bridge: "clodex" });
+  } finally {
+    onDeckError(() => {});
+  }
+  expect(lastLine(), "the path under test is the resume").toContain("--resume");
+  expect(lastLine()).not.toContain("--model");
+  expect(reports.some((text) => text.includes("resume model value refused by the flag allow-list"))).toBe(true);
+});
+
+test("a resumed clodex tile whose args no longer parse is not launched, and the refusal is traced", () => {
+  const { svc, home } = setup({ platform: "linux" });
+  svc.create({ model: "sol", bridge: "clodex" });
+  const saved = svc.captureSessions();
+  const [runtime] = svc.list();
+  const projects = join(home, ".claude", "projects", encodeProjectDir(runtime!.cwd));
+  mkdirSync(projects, { recursive: true });
+  writeFileSync(join(projects, `${saved[0]!.sessionId}.jsonl`), "{}\n", "utf-8");
+  saved[0]!.args = '--model "sol';
+  const reports: string[] = [];
+  onDeckError((_scope, text) => reports.push(text));
+  spawned.length = 0;
+  try {
+    svc.restoreFrom(saved);
+  } finally {
+    onDeckError(() => {});
+  }
+  expect(spawned).toHaveLength(0);
+  expect(reports.some((text) => text.includes("contains an unterminated quote"))).toBe(true);
+});
+
+test("a resumed tile without the bridge keeps the transcript model even when its command is the clodex wrapper", async () => {
+  const { svc, home } = setup({ platform: "linux" });
+  await crashAndResume(svc, home, { model: "sol", command: "clodex-claude" });
+  expect(lastLine(), "the path under test is the resume").toContain("--resume");
+  expect(lastLine()).toContain("clodex-claude");
+  expect(lastLine()).not.toContain("--model");
+});
+
+test("a resumed bridged tile whose command has no claude binary to wrap is given no bridged model", async () => {
+  const { svc, home } = setup({ platform: "linux" });
+  await crashAndResume(svc, home, { model: "sol", bridge: "clodex", command: "my-launcher" });
+  expect(lastLine(), "the path under test is the resume").toContain("--resume");
+  expect(lastLine()).toContain("my-launcher");
+  expect(lastLine()).not.toContain("--model");
+});
+
+test("a resumed bridged tile under the sandbox, where the bridge is ignored, is given no bridged model", async () => {
+  const sbx = mkdtempSync(join(tmpdir(), "kory-sbx-peers-"));
+  tmpDirs.push(sbx);
+  const { svc, home } = setup({ sandboxPeersDir: sbx, platform: "linux" });
+  const commands: string[] = [];
+  svc.setSandboxProvider(
+    () => ({
+      engine: "docker",
+      containerId: "sandbox",
+      wrap: (_tileId: string, _sessionId: string, command: string) => {
+        commands.push(command);
+        return command;
+      },
+      cleanup: () => Promise.resolve()
+    }) as never,
+    undefined,
+    () => sbx
+  );
+  await crashAndResume(svc, home, { model: "sol", bridge: "clodex" });
+  expect(commands.at(-1), "the path under test is the resume").toContain("--resume");
+  expect(commands.at(-1)).not.toContain("--model");
+});
