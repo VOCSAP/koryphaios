@@ -9,24 +9,13 @@ name: desktop-build
 on:
   push:
     paths:
+      # Everything the matrix tests or typechecks, not desktop/ alone. '*' does
+      # not cross '/': '*.ts' is every root TypeScript file and nothing below.
       - 'desktop/**'
-      # The desktop no longer owns all the code its tests cover: the notify
-      # channels, the broker and shared/ are exercised by the same matrix, so a
-      # change there must trigger it too — otherwise a cross-platform break in
-      # them lands unseen.
       - 'notify/**'
       - 'shared/**'
       - 'tests/**'
-      - 'broker.ts'
-      # Card f4a3ed1e, reviewer 2026-08-28: server.ts and cli.ts are exercised
-      # by tests this workflow now runs (server-*.test.ts,
-      # mcp-roadmap-ack.test.ts spawns `bun server.ts` directly) but neither
-      # file triggered this workflow at all -- a commit touching only
-      # server.ts ran no job. scripts/** is what DECIDES which tests run in
-      # both bun-tests steps; a change there changes CI behaviour with
-      # nothing to trigger a run that would show it.
-      - 'server.ts'
-      - 'cli.ts'
+      - '*.ts'
       - 'scripts/**'
       - '.github/workflows/desktop-build.yml'
       # The compiler, the typescript6 alias and the Bun pin live in the root
@@ -35,20 +24,24 @@ on:
       - 'package.json'
       - 'bun.lock'
       - '.bun-version'
+      - 'bunfig.toml'
+      - 'tsconfig.json'
+      - 'tsconfig.core.json'
   pull_request:
     paths:
       - 'desktop/**'
       - 'notify/**'
       - 'shared/**'
       - 'tests/**'
-      - 'broker.ts'
-      - 'server.ts'
-      - 'cli.ts'
+      - '*.ts'
       - 'scripts/**'
       - '.github/workflows/desktop-build.yml'
       - 'package.json'
       - 'bun.lock'
       - '.bun-version'
+      - 'bunfig.toml'
+      - 'tsconfig.json'
+      - 'tsconfig.core.json'
 
 jobs:
   build:

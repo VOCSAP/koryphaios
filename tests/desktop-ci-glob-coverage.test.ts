@@ -1551,6 +1551,53 @@ test("mutation proof: a step that does not use setup-bun at all is never flagged
   expect(usesSetupBun(text)).toBe(false);
 });
 
+const REAL_ROOT_TS_FILES = readdirSync(REPO_ROOT).filter((f) => f.endsWith(".ts"));
+
+/** Why a push or a pull request touching one of `rootTsFiles` could start no job. */
+function pathsFilterProblems(workflowText: string, rootTsFiles: string[]): string[] {
+  const workflow = Bun.YAML.parse(workflowText) as { on?: Record<string, { paths?: unknown } | null> };
+  const problems = ["broker.ts", "server.ts"]
+    .filter((f) => !rootTsFiles.includes(f))
+    .map((f) => `root listing lacks ${f}`);
+  for (const trigger of ["push", "pull_request"]) {
+    const paths = workflow.on?.[trigger]?.paths;
+    if (!Array.isArray(paths) || paths.length === 0) {
+      problems.push(`${trigger}: no paths list`);
+      continue;
+    }
+    const entries = paths.map(String);
+    // A `!` entry subtracts from the earlier ones, which the match below cannot see.
+    problems.push(...entries.filter((e) => e.startsWith("!")).map((e) => `${trigger}: negated entry ${e}`));
+    const patterns = entries.map(globToRegex);
+    problems.push(
+      ...rootTsFiles.filter((f) => !patterns.some((p) => p.test(f))).map((f) => `${trigger}: ${f} matches no entry`),
+    );
+  }
+  return problems;
+}
+
+test("every root .ts file starts desktop-build.yml on both push and pull_request", () => {
+  expect(
+    pathsFilterProblems(REAL_WORKFLOW_TEXT, REAL_ROOT_TS_FILES),
+    "the paths: filters of desktop-build.yml must cover every root .ts file: a commit touching only an uncovered one runs no test on any OS",
+  ).toEqual([]);
+});
+
+test("mutation proof: the paths filter check reports each way a trigger can lose a root file", () => {
+  const roots = ["broker.ts", "server.ts"];
+  const workflow = (push: string, pullRequest: string) => `on:\n  push:${push}\n  pull_request:${pullRequest}\n`;
+  const all = "\n    paths: ['*.ts']";
+  const check = (pullRequest: string) => pathsFilterProblems(workflow(all, pullRequest), roots);
+
+  expect(check(all)).toEqual([]);
+  expect(check("\n    paths: ['broker.ts']")).toEqual(["pull_request: server.ts matches no entry"]);
+  expect(check("\n    paths: ['*.ts', '!server.ts']")).toEqual(["pull_request: negated entry !server.ts"]);
+  for (const unusable of ["", "\n    paths:", "\n    paths: []", "\n    paths: '*.ts'"]) {
+    expect(check(unusable), JSON.stringify(unusable)).toEqual(["pull_request: no paths list"]);
+  }
+  expect(pathsFilterProblems(workflow(all, all), [])).toEqual(["root listing lacks broker.ts", "root listing lacks server.ts"]);
+});
+
 test("mutation proof: the floor rejects a collapsed or truncated directory listing (0 or fewer-than-3 files), instead of the offenders check silently reading it as 0 offenders", () => {
   const collapsed: string[] = [];
   const truncated = ["desktop-build.yml"];
