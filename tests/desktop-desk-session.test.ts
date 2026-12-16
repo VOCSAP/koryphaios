@@ -1,5 +1,5 @@
 import { test, expect, afterEach } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -30,6 +30,43 @@ afterEach(() => {
       // best-effort
     }
   }
+});
+
+test("a back-channel file past its byte bound or not a regular file is refused with one trace per tile", () => {
+  const peers = tmpPeers();
+  const traces: string[] = [];
+  onDeckError((_scope, text) => traces.push(text));
+  try {
+    const padded = (bytes: number) => "real-id".padEnd(bytes, " ");
+    writeFileSync(deskSessionPath("at-bound", peers), padded(4_096), "utf-8");
+    writeFileSync(deskSessionPath("oversized", peers), padded(4_097), "utf-8");
+    mkdirSync(deskSessionPath("folder", peers));
+    expect(readDeskSession("at-bound", peers)).toEqual({ sid: "real-id", source: "register" });
+    for (const token of ["oversized", "oversized", "folder"]) expect(readDeskSession(token, peers), token).toBeNull();
+    expect(traces.length, traces.join("\n")).toBe(2);
+  } finally {
+    onDeckError(() => {});
+  }
+});
+
+test("a back-channel that cannot be read is reported once per tile, never swallowed", () => {
+  const traces: string[] = [];
+  onDeckError((_scope, text) => traces.push(text));
+  try {
+    // A NUL in the path makes the open itself throw, on every host.
+    const unreadable = `peers${String.fromCharCode(0)}`;
+    for (let read = 0; read < 2; read++) expect(readDeskSession("unreadable", unreadable)).toBeNull();
+    expect(traces.length, traces.join("\n")).toBe(1);
+  } finally {
+    onDeckError(() => {});
+  }
+});
+
+test.skipIf(process.platform === "win32")("a linked back-channel file is not followed (needs file symlinks, not win32)", () => {
+  const peers = tmpPeers();
+  writeFileSync(join(peers, "elsewhere"), "real-id-123", "utf-8");
+  symlinkSync(join(peers, "elsewhere"), deskSessionPath("linked", peers), "file");
+  expect(readDeskSession("linked", peers)).toBeNull();
 });
 
 test("sanitizeToken mirrors sanitizeSessionId (non [A-Za-z0-9-] -> _, cap 64)", () => {

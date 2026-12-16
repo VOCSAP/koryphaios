@@ -204,6 +204,7 @@ import { listAgents } from './agents'
 import { createSessionWithWorktree, restartSessionGated } from './create-session'
 import { hasEnabledMods, LaunchAttemptRegistry, prepareLaunchModPlan, prepareRestorePlans } from './mod-launch-plan'
 import { detectThalpos, detectThalposManual } from './thalpos-detect'
+import { startThalposLifecycle } from './thalpos-lifecycle'
 import { activeClaudePlugins, enabledModsFromLock, ensureModWorkingCopy, listLockedMods, loadModsLock, verifyModWorkingCopy } from './mods-working-copy'
 import { SandboxService, type SandboxLaunch } from './sandbox-service'
 import {
@@ -923,6 +924,14 @@ const prewarmThalposStatus = async (shell: string): Promise<void> => {
   if (hostClaudeVersion(shell) === null) throw new Error('Claude Code version unavailable after prewarm')
 }
 service.setThalposDetector(getThalposStatus)
+const thalpos = startThalposLifecycle({
+  env: process.env,
+  sessions: service,
+  periodMs: DECK_POLL_CADENCE_MS,
+  report: (detail, error) =>
+    reportError('thalpos', 'keep-warm observation files could not be cleaned up', new Error(detail, { cause: error })),
+  warn: (message) => logWarn('thalpos', message)
+})
 const sandbox = new SandboxService({
   projectDir: cliContext.projectDir,
   projectKey: computeDeckProjectKey(cliContext.projectDir),
@@ -3926,6 +3935,8 @@ const runBeforeQuit = createBeforeQuitHandler({
         avatarDetach = avatarClient?.stop() ?? Promise.resolve()
       }
     },
+    // Ahead of 'service': from this call on, the removals service.stop() asks for wait for the collector.
+    { label: 'thalpos', timeoutMs: 2_000, run: () => thalpos.stop() },
     { label: 'service', run: () => service.stop() },
     {
       label: 'serve',

@@ -75,8 +75,10 @@ import {
   liveRotationId,
   readDeskSession,
   readDeskSessionId,
+  startSlotToken,
   waitForClearDeskSessionRotation
 } from './desk-session'
+import type { ObserverIds } from './thalpos-state'
 import {
   clearStatusFile,
   clearStatusLineCache,
@@ -397,6 +399,12 @@ export class SessionService extends EventEmitter {
   private thalposTraced = new Set<string>()
   private thalposAutostartTiles = new Set<string>()
   private peerTelemetryPublisher: TileTelemetryPublisher | null = null
+  /**
+   * The thalpos observer of each spawned Claude process, keyed by that process's life. `sessionId` is null until
+   * the process wrote one, '' once a /resume left it unknown.
+   */
+  private observers = new Map<object, { tileId: string; observerId: string; peersDir: string; sessionId: string | null }>()
+  private removeObserver: (observerId: string) => void = () => {}
 
   constructor(
     private getConfig: () => AppConfig,
@@ -966,6 +974,55 @@ export class SessionService extends EventEmitter {
     for (const def of this.defs) void this.peerTelemetryPublisher?.stop(def.id)
     this.pty.killAll()
     this.dropAllTileFeeds()
+    this.releaseObservers()
+  }
+
+  setObserverRemover(remove: (observerId: string) => void): void {
+    this.removeObserver = remove
+  }
+
+  /** The observation this tile's current process publishes, once its conversation is known. */
+  observedIds(tileId: string): ObserverIds | null {
+    const life = this.pty.life(tileId)
+    const observer = life === null ? undefined : this.observers.get(life)
+    if (!observer?.sessionId) return null
+    return { observerId: observer.observerId, sessionId: observer.sessionId }
+  }
+
+  /**
+   * Follows the conversation of each running process, and hands over the observer of each one that ended with no
+   * kill left to acknowledge.
+   */
+  private pollObservers(): void {
+    for (const [life, observer] of this.observers) {
+      if (this.pty.life(observer.tileId) === life) {
+        const record = readDeskSession(startSlotToken(observer.observerId), observer.peersDir)
+        const followed = observer.sessionId
+        if (followed !== null && record?.source === 'resume' && record.sid !== followed) {
+          // Not null: the record stays in its slot, and the next poll would adopt it as a first write.
+          observer.sessionId = ''
+        } else {
+          const next = liveRotationId(record, followed ?? '', followed !== null)
+          if (next) observer.sessionId = next
+        }
+      } else if (!this.pty.hasRetired(observer.tileId)) {
+        this.observers.delete(life)
+        this.dropObserverFiles(observer)
+      }
+    }
+  }
+
+  /** The observer's slot, then its observation folder. */
+  private dropObserverFiles(observer: { observerId: string; peersDir: string }): void {
+    clearDeskSessionId(startSlotToken(observer.observerId), observer.peersDir)
+    this.removeObserver(observer.observerId)
+  }
+
+  /** Disowns every observer before its folder is handed over. */
+  private releaseObservers(): void {
+    const observers = [...this.observers.values()]
+    this.observers.clear()
+    for (const observer of observers) this.dropObserverFiles(observer)
   }
 
   list(): SessionRuntime[] {
@@ -2263,6 +2320,7 @@ export class SessionService extends EventEmitter {
       KORY_PERMISSION_LEASE: '',
       CLAUDE_PEERS_DEPOSIT_CAPABILITY: '',
       THALPOS_AUTOSTART: '',
+      THALPOS_OBSERVER_ID: '',
       KORY_APPROVAL_MODULE: koryModuleServed ? '1' : '',
       KORY_TURN_SIGNAL_URL: koryModuleServed && this.turnSignalUrl !== null ? this.turnSignalUrl : '',
       ...(fallbackInjected ? { KORY_STATUS_FALLBACK: '1' } : null)
@@ -2367,6 +2425,7 @@ export class SessionService extends EventEmitter {
       r.liveStatusAttentionAt = 0
     }
     if (!sandboxed && isClaudeLaunch(base)) sessionEnv.CLAUDE_PEERS_DEPOSIT_CAPABILITY = mintDepositCapability()
+    if (!sandboxed && isClaudeLaunch(base)) sessionEnv.THALPOS_OBSERVER_ID = randomUUID()
     this.thalposAutostartTiles.delete(def.id)
     if (!sandboxed && isClaudeLaunch(base) && cfg.thalposAutostart === true && this.thalposDetector?.().usable === true) {
       sessionEnv.THALPOS_AUTOSTART = '1'
@@ -2407,6 +2466,10 @@ export class SessionService extends EventEmitter {
         ({ id, cols, rows }) => this.screenGuard.start(id, cols, rows)
       )
       const spawnedLife = this.pty.life(def.id)
+      if (spawnedLife !== null && sessionEnv.THALPOS_OBSERVER_ID !== '') {
+        const observerId = sessionEnv.THALPOS_OBSERVER_ID
+        this.observers.set(spawnedLife, { tileId: def.id, observerId, peersDir: this.peersDirFor(def), sessionId: null })
+      }
       if (spawnedLife !== null && sessionEnv.KORY_TURN_SIGNAL_URL !== '') {
         this.turnSignalSources.set(spawnedLife, sessionEnv.KORY_TURN_SIGNAL_URL)
         this.tileFeed(def.id)
@@ -2872,6 +2935,7 @@ export class SessionService extends EventEmitter {
       if (r && this.pollLiveStatus(def, r)) changed = true
     }
     if (changed) this.broadcast()
+    this.pollObservers()
     void this.refreshPeerIds()
   }
 

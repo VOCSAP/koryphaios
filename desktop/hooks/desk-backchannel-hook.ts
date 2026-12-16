@@ -1,5 +1,6 @@
 import { resolveBrokerEndpoint } from "../src/main/broker-client.ts";
-import { readSessionIdentityFile, sanitizeSessionId, writeDeskSessionFile, type DeskSessionSource } from "../../shared/peer-cache.ts";
+import { startSlotToken } from "../src/main/desk-session.ts";
+import { readSessionIdentityFile, sanitizeSessionId, writeDeskSessionFile, writeDeskSessionFileStrict, type DeskSessionSource } from "../../shared/peer-cache.ts";
 import { buildCompactReanchorContext, fetchCompactGroupPeers, reanchorAfterCompaction } from "./compact-reanchor.ts";
 
 /** SessionStart payload fields this hook consumes (others ignored). */
@@ -79,6 +80,8 @@ async function main(): Promise<void> {
   if (id) {
     try {
       await writeDeskSessionFile(token, { sid: id, source });
+      const observerId = process.env.THALPOS_OBSERVER_ID || "";
+      if (observerId) await writeDeskSessionFileStrict(startSlotToken(observerId), { sid: id, source });
     } catch (error) {
       traceCompactReanchor(`Kory desk backchannel: ${error instanceof Error ? error.message : String(error)}`);
     }

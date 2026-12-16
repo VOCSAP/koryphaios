@@ -127,13 +127,10 @@ export interface DeskSessionRecord {
 
 /**
  * Write the Deck back-channel file, as JSON {sid, source}, for an
- * already-resolved token. No-op when the token or the sid is empty.
- * Best-effort: failures are silent so callers never break their own flow.
- * Shared by writeDeskSessionId (env-driven, from server.ts at /register) and
- * the SessionStart hook (payload-driven, which also fires on /clear and
- * compaction -- the rotations server.ts cannot observe).
+ * already-resolved token. No-op when the token or the sid is empty; a failed
+ * write throws, for a caller that reports it.
  */
-export async function writeDeskSessionFile(
+export async function writeDeskSessionFileStrict(
   token: string,
   record: DeskSessionRecord,
   home: string = homedir(),
@@ -141,13 +138,27 @@ export async function writeDeskSessionFile(
   const safeToken = sanitizeSessionId(token);
   const id = (record.sid ?? "").trim();
   if (!safeToken || !id) return;
+  const cacheDir = join(home, ".claude", "peers");
+  await mkdir(cacheDir, { recursive: true });
+  await writeCacheAtomic(
+    join(cacheDir, deskSessionFileName(safeToken)),
+    JSON.stringify({ sid: id, source: record.source }),
+  );
+}
+
+/**
+ * Best-effort form of the strict write: failures are silent so callers never
+ * break their own flow. Shared by writeDeskSessionId (env-driven, from
+ * server.ts at /register) and the SessionStart hook (payload-driven, which also
+ * fires on /clear and compaction -- the rotations server.ts cannot observe).
+ */
+export async function writeDeskSessionFile(
+  token: string,
+  record: DeskSessionRecord,
+  home: string = homedir(),
+): Promise<void> {
   try {
-    const cacheDir = join(home, ".claude", "peers");
-    await mkdir(cacheDir, { recursive: true });
-    await writeCacheAtomic(
-      join(cacheDir, deskSessionFileName(safeToken)),
-      JSON.stringify({ sid: id, source: record.source }),
-    );
+    await writeDeskSessionFileStrict(token, record, home);
   } catch {
     // best-effort: the Deck falls back to transcript discovery if absent
   }

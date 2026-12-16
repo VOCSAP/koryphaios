@@ -6,6 +6,7 @@ import { extractBracedBody } from "./_braced-body";
 import { reachedWithin } from "./_bounded-await";
 import type { TileHold } from "../desktop/src/main/tile-injector.ts";
 import { validPtyDimensions } from "../desktop/src/main/pty-manager.ts";
+import { deskSessionFileName, startSlotToken } from "../desktop/src/main/desk-session.ts";
 import { initDeckLog, onDeckError } from "../desktop/src/main/log.ts";
 import { fromWorkspaceSessions, toWorkspaceSessions } from "../desktop/src/main/workspace-session-map.ts";
 import { LaunchAttemptRegistry } from "../desktop/src/main/mod-launch-plan.ts";
@@ -1102,6 +1103,185 @@ test("closing a tile drops its THALPOS_AUTOSTART mark", async () => {
     for (const pty of sessionPtys.splice(0)) pty.exit();
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+describe("the thalpos observer of a Claude process", () => {
+  const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+  function withService(
+    run: (kit: {
+      service: InstanceType<typeof SessionService>;
+      removed: string[];
+      say: (observerId: string, sid: string, source: string) => void;
+      slot: (observerId: string) => string;
+      register: (tileId: string, sid: string) => void;
+      poll: () => void;
+    }) => void
+  ): void {
+    const home = mkdtempSync(join(tmpdir(), "kory-pty-observer-"));
+    const service = createSessionService(home, join(home, "project"));
+    const removed: string[] = [];
+    service.setObserverRemover((observerId) => removed.push(observerId));
+    const peers = join(home, ".claude", "peers");
+    mkdirSync(peers, { recursive: true });
+    const write = (token: string, sid: string, source: string) =>
+      writeFileSync(join(peers, deskSessionFileName(token)), JSON.stringify({ sid, source }), "utf-8");
+    try {
+      run({
+        service,
+        removed,
+        // The slot the SessionStart hook of one process writes, and the one any claude-peers register overwrites.
+        say: (observerId, sid, source) => write(startSlotToken(observerId), sid, source),
+        slot: (observerId) => join(peers, deskSessionFileName(startSlotToken(observerId))),
+        register: (tileId, sid) => write(tileId, sid, "register"),
+        // The service's own timer callback.
+        poll: () => (service as unknown as { pollPeerIds(): void }).pollPeerIds()
+      });
+    } finally {
+      service.closeAll();
+      for (const pty of sessionPtys.splice(0)) pty.exit();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  const exported = (): string | undefined => sessionPtys.at(-1)!.env.THALPOS_OBSERVER_ID;
+
+  test("every host Claude spawn exports its own observer id, any other spawn exports none", () => {
+    const inherited = process.env.THALPOS_OBSERVER_ID;
+    process.env.THALPOS_OBSERVER_ID = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+    try {
+      withService(({ service }) => {
+        service.create({});
+        const first = exported();
+        service.create({});
+        const second = exported();
+        service.restoreFrom(service.captureSessions().map((def) => ({ ...def })));
+        const respawned = sessionPtys.slice(-2).map((pty) => pty.env.THALPOS_OBSERVER_ID);
+        const ids = [first, second, ...respawned];
+        for (const id of ids) expect(id).toMatch(UUID_V4);
+        expect(new Set([...ids, process.env.THALPOS_OBSERVER_ID]).size).toBe(5);
+        service.create({ command: "codex" });
+        expect(exported() || "").toBe("");
+        service.setSandboxProvider(
+          () => ({ wrap: (_tile: string, _session: string, command: string) => command, cleanup: async () => {} }) as never,
+          undefined,
+          () => "/sandbox/peers"
+        );
+        service.create({});
+        expect(exported() || "").toBe("");
+      });
+    } finally {
+      if (inherited === undefined) delete process.env.THALPOS_OBSERVER_ID;
+      else process.env.THALPOS_OBSERVER_ID = inherited;
+    }
+  });
+
+  test("a register from a child claude never associates a conversation, before or after the tile's own record", () => {
+    withService(({ service, say, register, poll }) => {
+      const { id } = service.create({});
+      register(id, "child");
+      poll();
+      expect(service.observedIds(id), "a register alone").toBeNull();
+      register(id, "child");
+      say(exported()!, "parent", "startup");
+      poll();
+      expect(service.observedIds(id)?.sessionId).toBe("parent");
+      register(id, "child");
+      poll();
+      expect(service.observedIds(id)?.sessionId).toBe("parent");
+    });
+  });
+
+  test("a process is followed from its first write, then through /clear and compaction only, and /resume loses it", () => {
+    withService(({ service, say, poll }) => {
+      const { id } = service.create({});
+      const observerId = exported()!;
+      const followed = () => {
+        poll();
+        return service.observedIds(id);
+      };
+      expect(followed()).toBeNull();
+      say(observerId, "first", "startup");
+      expect(followed()).toEqual({ observerId, sessionId: "first" });
+      say(observerId, "child", "startup");
+      expect(followed()?.sessionId, "a later startup is no rotation").toBe("first");
+      say(observerId, "first", "resume");
+      expect(followed()?.sessionId, "resuming the conversation already followed").toBe("first");
+      say(observerId, "other", "resume");
+      expect(followed(), "/resume into another conversation").toBeNull();
+      expect(followed(), "the same record read again").toBeNull();
+      say(observerId, "third", "startup");
+      expect(followed(), "a later write that is no rotation").toBeNull();
+      say(observerId, "cleared", "clear");
+      expect(followed()?.sessionId).toBe("cleared");
+      say(observerId, "compacted", "compact");
+      expect(followed()).toEqual({ observerId, sessionId: "compacted" });
+    });
+  });
+
+  test("a late write of the previous process never reaches the one that replaced it", () => {
+    withService(({ service, say, poll }) => {
+      const { id } = service.create({});
+      const oldId = exported()!;
+      say(oldId, "old", "startup");
+      poll();
+      service.restoreFrom(service.captureSessions().map((def) => ({ ...def })));
+      say(oldId, "old", "compact");
+      poll();
+      expect(service.observedIds(id)).toBeNull();
+      say(exported()!, "new", "startup");
+      poll();
+      expect(service.observedIds(id)).toEqual({ observerId: exported()!, sessionId: "new" });
+    });
+  });
+
+  test("a replaced process vouches for nothing, and its folder is handed over once its kill is acknowledged", () => {
+    withService(({ service, removed, say, slot, poll }) => {
+      const { id } = service.create({});
+      const oldId = exported()!;
+      const oldPty = sessionPtys.at(-1)!;
+      say(oldId, "first", "startup");
+      poll();
+      service.restoreFrom(service.captureSessions().map((def) => ({ ...def })));
+      expect(service.observedIds(id), "before the new process wrote anything").toBeNull();
+      poll();
+      expect(removed, "the old process has not exited yet").toEqual([]);
+      oldPty.exit();
+      poll();
+      poll();
+      expect(removed).toEqual([oldId]);
+      expect(existsSync(slot(oldId)), "its slot goes with its folder").toBe(false);
+
+      const newId = exported()!;
+      say(newId, "second", "startup");
+      poll();
+      expect(service.observedIds(id)).toEqual({ observerId: newId, sessionId: "second" });
+      sessionPtys.at(-1)!.exit(1);
+      expect(service.observedIds(id), "an exited process").toBeNull();
+      expect(removed).toEqual([oldId]);
+      poll();
+      expect(removed).toEqual([oldId, newId]);
+    });
+  });
+
+  test("stopping hands over every minted folder, each one already disowned", () => {
+    withService(({ service, say, slot, poll }) => {
+      const tiles = [service.create({}).id, service.create({}).id];
+      const minted = sessionPtys.slice(-2).map((pty) => pty.env.THALPOS_OBSERVER_ID!);
+      for (const observerId of minted) say(observerId, "first", "startup");
+      poll();
+      const seen: string[] = [];
+      service.setObserverRemover((observerId) => {
+        seen.push(observerId);
+        // A second sweep from inside the cleanup finds nothing left to hand over.
+        (service as unknown as { releaseObservers(): void }).releaseObservers();
+      });
+      service.stop();
+      expect(seen).toEqual(minted);
+      expect(tiles.map((id) => service.observedIds(id))).toEqual([null, null]);
+      expect(minted.map((observerId) => existsSync(slot(observerId)))).toEqual([false, false]);
+    });
+  });
 });
 
 test("SessionService.closeAll retries a retired PTY after its final definition is removed", async () => {

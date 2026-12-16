@@ -1,5 +1,5 @@
 import { test, expect, describe, afterEach } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -14,6 +14,7 @@ import {
   liveRotationId,
   readDeskSession,
   readDeskSessionId,
+  startSlotToken,
   waitForClearDeskSessionRotation,
 } from "../desktop/src/main/desk-session.ts";
 import { transcriptExists, encodeProjectDir } from "../desktop/src/main/session-transcript.ts";
@@ -37,7 +38,7 @@ afterEach(() => {
   }
 });
 
-async function runDeskBackchannelHook(home: string, source: string, sessionId: string, brokerUrl: string) {
+async function runDeskBackchannelHook(home: string, source: string, sessionId: string, brokerUrl: string, observerId = "obs-replay") {
   const child = Bun.spawn([process.execPath, DESK_BACKCHANNEL_HOOK_PATH], {
     stdin: Buffer.from(JSON.stringify({ source, session_id: sessionId })),
     stdout: "pipe",
@@ -46,6 +47,7 @@ async function runDeskBackchannelHook(home: string, source: string, sessionId: s
       HOME: home,
       USERPROFILE: home,
       CLAUDE_PEERS_DESK_SESSION: "tile-replay",
+      THALPOS_OBSERVER_ID: observerId,
       CLAUDE_PEERS_ROLE: "developer",
       CLAUDE_PEERS_BROKER_URL: brokerUrl,
       CLAUDE_PEERS_OFFLINE_REPLICA: "false",
@@ -363,12 +365,33 @@ test("noncompact hook sources write the backchannel without additionalContext", 
       expect(stderr).toBe("");
       expect(stdout).toBe("");
       expect(readDeskSession("tile-replay", join(home, ".claude", "peers"))).toEqual({ sid: `${source}-session`, source: writtenSource });
+      expect(readDeskSession(startSlotToken("obs-replay"), join(home, ".claude", "peers")), "the hook's own slot").toEqual({
+        sid: `${source}-session`,
+        source: writtenSource,
+      });
     }
 
     expect(requests).toEqual([]);
   } finally {
     broker.stop(true);
   }
+});
+
+test("a hook with no observer id writes the tile's slot only", async () => {
+  const home = tmpHome();
+  const { exitCode, stderr } = await runDeskBackchannelHook(home, "startup", "sid-1", "http://127.0.0.1:1", "");
+  expect([exitCode, stderr]).toEqual([0, ""]);
+  expect(readdirSync(join(home, ".claude", "peers"))).toEqual([deskSessionFileName("tile-replay")]);
+});
+
+test("a slot that cannot be written is traced on stderr without failing the hook", async () => {
+  const home = tmpHome();
+  const peers = join(home, ".claude", "peers");
+  mkdirSync(join(peers, deskSessionFileName(startSlotToken("obs-replay"))), { recursive: true });
+  const { exitCode, stderr } = await runDeskBackchannelHook(home, "startup", "sid-1", "http://127.0.0.1:1");
+  expect(exitCode).toBe(0);
+  expect(stderr).toContain("Kory desk backchannel:");
+  expect(readDeskSessionId("tile-replay", peers)).toBe("sid-1");
 });
 
 describe("writeDeskSessionFile", () => {
@@ -378,6 +401,12 @@ describe("writeDeskSessionFile", () => {
     const f = join(home, ".claude", "peers", deskSessionFileName("tile-A"));
     expect(existsSync(f)).toBe(true);
     expect(JSON.parse(readFileSync(f, "utf-8"))).toEqual({ sid: "id-123", source: "clear" });
+  });
+
+  test("never throws into its caller when the write fails", async () => {
+    const home = tmpHome();
+    mkdirSync(join(home, ".claude", "peers", deskSessionFileName("tile-A")), { recursive: true });
+    await expect(writeDeskSessionFile("tile-A", { sid: "id-123", source: "register" }, home)).resolves.toBeUndefined();
   });
 
   test("is a no-op when token is empty", async () => {

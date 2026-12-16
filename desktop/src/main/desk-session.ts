@@ -11,13 +11,15 @@
 // is unit-testable under bun. The filename + token sanitization MUST match
 // shared/peer-cache.ts (deskSessionFileName / sanitizeSessionId).
 
-import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { reportError } from './log'
+import { fileIdentityMismatch, readBounded } from '../shared/ttsr-fs'
 import { CONTEXT_CLEAR_ROTATION_WAIT_MS } from '../../../shared/context-timing'
 
 const PEERS_DIR = join(homedir(), '.claude', 'peers')
+const MAX_BACKCHANNEL_BYTES = 4096
 
 /** Mirror of shared/peer-cache.ts:sanitizeSessionId -- non-[A-Za-z0-9-] to '_', cap 64. */
 export function sanitizeToken(token: string | undefined | null): string {
@@ -33,6 +35,15 @@ export function deskSessionFileName(token: string): string {
 
 export function deskSessionPath(token: string, peersDir: string = PEERS_DIR): string {
   return join(peersDir, deskSessionFileName(token))
+}
+
+/**
+ * The token of the slot only the Deck plugin's SessionStart hook writes: the register of a claude-peers server, a
+ * child claude's included, never reaches it. Named after the observer of one process, so that a late write of the
+ * process it replaced lands elsewhere.
+ */
+export function startSlotToken(observerId: string): string {
+  return `start-${observerId}`
 }
 
 /**
@@ -65,6 +76,15 @@ export interface DeskSessionRecord {
 }
 
 const reportedCorruptTokens = new Set<string>()
+const reportedRefusedTokens = new Set<string>()
+// What readBounded answers when the writer renamed a new record over the one being opened.
+const REPLACED_REASON = fileIdentityMismatch({ dev: 0n, ino: 1n }, { dev: 0n, ino: 2n })
+
+function traceRefused(token: string, why: string): void {
+  if (reportedRefusedTokens.has(token)) return
+  reportedRefusedTokens.add(token)
+  reportError('session', 'a desk-session back-channel file was refused', new Error(`tile ${token}: ${why}`))
+}
 
 export const DESK_SESSION_SOURCES: ReadonlySet<string> = new Set(['register', 'startup', 'resume', 'clear', 'compact'])
 export const CLEAR_BACKCHANNEL_ROTATION_WAIT_MS = CONTEXT_CLEAR_ROTATION_WAIT_MS
@@ -87,9 +107,10 @@ export interface ClearDeskSessionWaitOptions {
 export function readDeskSession(token: string, peersDir: string = PEERS_DIR): DeskSessionRecord | null {
   if (!sanitizeToken(token)) return null
   try {
-    const full = deskSessionPath(token, peersDir)
-    if (!existsSync(full)) return null
-    const raw = readFileSync(full, 'utf8').trim()
+    const file = readBounded(deskSessionPath(token, peersDir), { cap: MAX_BACKCHANNEL_BYTES })
+    if (file.kind === 'refused' && file.reason !== REPLACED_REASON) traceRefused(token, file.reason)
+    if (file.kind !== 'ok') return null
+    const raw = file.bytes.toString('utf8').trim()
     if (!raw) return null
     if (!raw.startsWith('{')) return isPlausibleSessionId(raw) ? { sid: raw, source: 'register' } : null
     let parsed: { sid?: unknown; source?: unknown }
@@ -108,7 +129,8 @@ export function readDeskSession(token: string, peersDir: string = PEERS_DIR): De
         ? (parsed.source as DeskSessionSource)
         : 'startup'
     return { sid: parsed.sid, source }
-  } catch {
+  } catch (error) {
+    traceRefused(token, error instanceof Error ? error.message : String(error))
     return null
   }
 }
