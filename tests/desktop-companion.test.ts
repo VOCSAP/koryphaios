@@ -1877,7 +1877,7 @@ test('the device code derives from the key fingerprint and the candidate id', as
 // The phone's tests need the Android SDK, so their vectors are read as text here.
 test('the phone tests pin the same device code vectors as the Deck', () => {
   const kotlin = readFileSync(
-    join(import.meta.dir, '..', 'desktop', 'mobile-shell', 'android-src', 'test', 'java', 'io', 'koryphaios', 'parastates', 'CompanionPairingActivityTest.kt'),
+    join(import.meta.dir, '..', 'desktop', 'mobile-shell', 'android', 'app', 'src', 'test', 'java','io', 'koryphaios', 'parastates', 'CompanionPairingActivityTest.kt'),
     'utf8'
   )
   const pinned = [...kotlin.matchAll(/Triple\("([0-9a-f]{64})", "([A-Za-z0-9_-]+)", "(\d{6})"\)/g)].map((m) => m.slice(1))

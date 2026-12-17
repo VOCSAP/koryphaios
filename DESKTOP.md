@@ -906,7 +906,7 @@ Electron + React 19 + zustand, xterm terminals over node-pty. Sources in
   lifecycles, separate threat models. The shell's logic is pure TypeScript
   under `bun test`; it keeps the public descriptor of each Deck and hands the
   native side a `deckId` and an `armEpoch`. The companion Kotlin in
-  `android-src/` decides the rest (enrolment, the admission store, endpoint
+  `mobile-shell/android/` decides the rest (enrolment, the admission store, endpoint
   order, pins, the client key) and has its own JVM tests. Resuming a host needs
   no change on this side: `connectRemoteApi` boots from a stored credential,
   which the native viewer seeds into the pinned page under

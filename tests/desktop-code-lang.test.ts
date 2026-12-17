@@ -170,6 +170,7 @@ const ACCEPTED_UNMAPPED: Record<string, string> = {
   ogg: "binary audio asset, never highlighted",
   txt: "plain text, no grammar to apply (also the extension of non-source fixtures that source scanners must skip)",
   lock: "lockfiles of different formats share it (bun.lock is JSONC, Cargo.lock is TOML and resolves by its exact name), so the extension names no grammar",
+  gradle: "Groovy build scripts, and the Deck ships no Groovy grammar; a neighbouring grammar would mis-colour them",
 };
 /**
  * The DOMAIN the scan must still cover, not its sensitivity. Raising

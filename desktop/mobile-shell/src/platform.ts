@@ -57,7 +57,7 @@ interface CapacitorPlugins {
   CapacitorBarcodeScanner?: {
     scanBarcode(o: { hint: number }): Promise<{ ScanResult?: string }>;
   };
-  /** Our own plugin — see android-src/. Absent in a browser. */
+  /** Our own plugin, ParastatesShellPlugin. Absent in a browser. */
   ParastatesShell?: {
     startApprovalService(o: { server: string; topic: string; token: string }): Promise<void>;
     stopApprovalService(): Promise<void>;

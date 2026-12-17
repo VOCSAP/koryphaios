@@ -150,9 +150,7 @@ The shell runs on **Capacitor 8** (`@capacitor/core`, `android`, `cli` and
 `preferences` on `^8.0.0`, `@capacitor/barcode-scanner` on `^3.1.0`). Those
 five move as ONE: the scanner's major is pinned to Capacitor's by its peer
 range (1.x → core 6, 2.x → ≥ 7, 3.x → ≥ 8), so a partial bump does not resolve
-at all. The repo shipped exactly that state for a while — scanner `^2` against
-core `^6` — and because `android/` is generated rather than committed (§5.3),
-nothing ever failed until someone ran `npm install`.
+at all.
 
 ### 5.1 What you need beyond §1
 
@@ -171,8 +169,8 @@ The SDK/JDK numbers above are not folklore: they are the defaults declared in
 `minSdkVersion`, `sourceCompatibility`). When you bump the Capacitor major,
 re-read that file rather than this table — and then fix this table.
 
-**Gradle itself is not installed by hand**: `npx cap add android` generates a
-Gradle *wrapper* (`./gradlew`) that fetches the right version.
+**Gradle itself is not installed by hand**: the tracked wrapper
+(`android/gradlew`) fetches the right version.
 
 Versions move. Treat the table as the floor and check
 [capacitorjs.com → Environment Setup](https://capacitorjs.com/docs/getting-started/environment-setup)
@@ -187,94 +185,37 @@ reproduce (`BACKLOG.md` §3.2).
 
 ```bash
 cd desktop/mobile-shell
-npm install                       # Capacitor CLI + plugins
-npm run build                     # Bun bundles src/ -> www/dist/app.js
-npx cap add android               # generates android/ (gitignored: it IS a build artefact)
-
-cp -r android-src/java/* android/app/src/main/java/
-rm android/app/src/main/java/io/koryphaios/parastates/MainActivity.java
-
-# then the four edits inside android/ described below:
-#   1. the Kotlin plugin        (android/build.gradle + android/app/build.gradle)
-#   2. minSdkVersion = 29       (android/variables.gradle)
-#   3. the two libraries        (android/app/build.gradle)
-#   4. the manifest merge       (android/app/src/main/AndroidManifest.xml)
-
-npx cap sync
+npm ci                             # Capacitor CLI + plugins
+npm run build                      # Bun bundles src/ -> www/dist/app.js
+npx cap sync android               # web assets + the generated Gradle glue
 npx cap run android --target <id>  # builds, installs and launches
 ```
 
-Every edit below lands in `android/`, which is generated and gitignored (§5.3):
-they are lost on the next `cap add android` and have to be redone from here.
-All four were established by an actual build, not by reading.
+`android/` is the native project itself, tracked in git: never run
+`cap add android` over it. What it sets on top of Capacitor's template, to keep
+through a Capacitor upgrade:
 
-**1. The Kotlin plugin.** The project Capacitor generates is **Java-only**,
-while all of `android-src/` is Kotlin. Without this, the `.kt` files are copied
-in and simply never compiled — and the app builds "successfully" without a
-single one of its native capabilities. In `android/build.gradle`, next to the
-AGP classpath:
+- the Kotlin Gradle plugin (`android/build.gradle`, `android/app/build.gradle`).
+  Without it the `.kt` files are skipped and the build still succeeds, with none
+  of the app's native capabilities;
+- `minSdkVersion = 29` (`android/variables.gradle`), the reason next to the
+  value;
+- `androidx.biometric`, `androidx.webkit` and the unit-test settings
+  (`android/app/build.gradle`);
+- the permissions, service, receiver and activities of
+  `android/app/src/main/AndroidManifest.xml`;
+- `MainActivity.kt` in place of the template's `MainActivity.java`.
 
-```gradle
-classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.1.20'
-```
+### 5.3 What `cap sync` regenerates
 
-and at the top of `android/app/build.gradle`:
+`npx cap sync android` rewrites `android/capacitor.settings.gradle` and
+`android/app/capacitor.build.gradle`, both tracked, and recreates the ignored
+web assets, `capacitor.config.json` and the Cordova plugin folder that Gradle
+needs. A fresh clone therefore syncs once before its first Gradle run. Commit
+the two tracked files when a plugin change alters them.
 
-```gradle
-apply plugin: 'org.jetbrains.kotlin.android'
-```
-
-`cap add android` also generates its own `MainActivity.java` in the same
-package as the `MainActivity.kt` you copy in. Two classes, one name: Kotlin
-fails with `Redeclaration`. Delete the generated `.java`, as the `rm` above
-does — the `.kt` is the real one, with the biometric gate and the hidden
-recent-apps thumbnail (`FLAG_SECURE` below API 33 only).
-
-**2. `minSdkVersion = 29`,** raised from the 24 Capacitor 8 defaults to, in
-`android/variables.gradle`. `@capacitor/barcode-scanner` 3.1.0 pulls
-`io.ionic.libs:ionbarcode-android`, whose own floor is 26 and would already
-refuse a lower manifest merge, but that is not why the floor sits at 29:
-`CompanionWebView`'s certificate pinning calls
-`SslCertificate.getX509Certificate()`, API 29+. 29 is the project's real floor
-for as long as certificate pinning is a feature.
-
-**3. The two Gradle dependencies are not optional.** Capacitor brings
-`androidx.core` and neither of these, so a build without them fails on
-unresolved references — in `android/app/build.gradle`:
-
-```gradle
-dependencies {
-    // MainActivity: the biometric gate on launch and on resume.
-    implementation "androidx.biometric:biometric:1.1.0"
-    // CompanionWebView: addDocumentStartJavaScript, the only API that
-    // guarantees the resume credential is in place before the page's script.
-    // Capacitor 8 already pins a webkit version in variables.gradle; reuse it
-    // rather than hardcoding a second, older one next to it.
-    implementation "androidx.webkit:webkit:$androidxWebkitVersion"
-}
-```
-
-Both resolved and compiled under compileSdk 36: `biometric` at the pinned
-1.1.0, `webkit` at the 1.14.0 `androidxWebkitVersion` carries.
-
-**4. The manifest merge**: every block of
-`android-src/AndroidManifest-additions.xml` into
-`android/app/src/main/AndroidManifest.xml`. The `<service>`, `<receiver>` and
-`<activity>` go inside the existing `<application>`; the permissions at
-manifest level, before `<application>`. `INTERNET` is already there — do not
-add it twice.
-
-An existing local `android/` needs the `.kt` files copied again AND the
-`ApprovalTapActivity` and `CompanionPairingActivity` manifest blocks merged
-before its next build.
-
-### 5.3 Why `android/` is copied into rather than committed
-
-`npx cap add android` *generates* the Gradle project, so it is a build artefact
-and is gitignored. What the repo keeps is the part Capacitor cannot generate —
-`android-src/` — which is copied in afterwards. The trade is that a Capacitor
-upgrade regenerates a clean project and the copy step is repeated, instead of a
-generated tree rotting in git.
+Signing material never goes into git: `android/.gitignore` excludes keystores,
+signing property files and `google-services.json`.
 
 ### 5.4 Verifying without a phone
 
@@ -287,26 +228,23 @@ cd desktop/mobile-shell && bunx tsc --noEmit -p tsconfig.json
 cd desktop/mobile-shell && npm run build                 # proves the bundle builds
 ```
 
-What this does **not** cover is every line of `android-src/`. The first real
-build is where an `androidx` signature change or a missing dependency shows up;
-it is also where a plain Kotlin error does. That build has now been run once,
-and it found one: `CompanionWebView.kt` declared **two** `companion object` in
-the same class, which Kotlin forbids and which no amount of reading had caught
-in months. Treat a green TypeScript suite as saying nothing at all about the
-Kotlin;
-`BACKLOG.md` §3.2 lists what to expect and the field checks that need a phone.
+What this does **not** cover is every line of Kotlin. The first real build is
+where an `androidx` signature change or a missing dependency shows up; it is
+also where a plain Kotlin error does. Treat a green TypeScript suite as saying
+nothing at all about the Kotlin; `BACKLOG.md` §3.2 lists what to expect and the
+field checks that need a phone.
 
-The companion Kotlin also has JVM unit tests, in `android-src/test/`. Unlike the
-commands above, they need the SDK and the `android/` project of §5.2, and a
-first run online to fetch junit and org.json. From `desktop/mobile-shell`:
+The Kotlin has JVM unit tests, in `android/app/src/test/`. They need the SDK,
+the `cap sync` of §5.2 and a first run online to fetch junit and org.json. From
+`desktop/mobile-shell`, after `npm run build` and `npx cap sync android`:
 
 ```bash
-cp -r android-src/java/* android/app/src/main/java/
-android/gradlew -p android -I ../android-src/jvm-test.init.gradle :app:testDebugUnitTest --tests 'io.koryphaios.parastates.*'
+android/gradlew -p android :app:testDebugUnitTest
+android/gradlew -p android :app:assembleDebug :app:lintDebug
 ```
 
-Keep `--tests`: it makes a run where `-I` was forgotten fail, instead of passing
-on the generated project's own test.
+`assembleDebug` does not run lint: `lintDebug` is what reports a call above
+`minSdk`.
 
 ### 5.5 A shareable APK
 
@@ -327,9 +265,9 @@ no signing setup in this repo yet, and no store listing (`BACKLOG.md` §3.2).
 | `winCodeSign` / `Sub items Errors: 2` on `package:win` | Enable Windows Developer Mode or use an elevated PowerShell (§3) |
 | `deck-control MCP script missing -- run \`npm run build:mcp\`` | The deck-plugin bundles weren't built (Bun missing?): run `npm run build:mcp` |
 | Peers see each other but messages arrive late | Channel flag missing: launch with `--dangerously-load-development-channels server:claude-peers` (§4) |
-| Android build: `Unresolved reference: biometric` / `webkit` | The two Gradle dependencies were not added (§5.2) |
+| Gradle: `capacitor-cordova-android-plugins` not found | `npx cap sync android` was not run on this clone (§5.3) |
 | Android build: `Unsupported class file major version` / AGP refuses the JDK | Wrong JDK — Capacitor 8 wants **21** (§5.1). Beware a shell opened BEFORE you changed `JAVA_HOME`: it still carries the old value, and `java -version` in it will lie to you |
-| `cap add android` or Gradle cannot find the SDK | `ANDROID_HOME` unset, or the API 36 platform not installed (§5.1) |
+| `cap sync` or Gradle cannot find the SDK | `ANDROID_HOME` unset, or the API 36 platform not installed (§5.1) |
 | `npm install` in `mobile-shell` fails with `ERESOLVE` on `@capacitor/barcode-scanner` | The scanner's major is tied to Capacitor's: 1.x peers on core 6, 2.x on ≥ 7, 3.x on ≥ 8. Bumping one without the other is unsatisfiable, and no lockfile hides it |
 | `cap` refuses to run / `engines` warning about Node | The Capacitor 8 CLI wants Node ≥ 22, above the repo's own ≥ 20 (§5.1) |
 | `npx cap run android` finds no target | Device without USB debugging, or no AVD created |

@@ -1067,7 +1067,7 @@ probable du malentendu.
    `approval_pairing_codes`, liaison inseree dans `approval_channels`.
    **Cle : `operator_id`.** Le telephone s'appaire donc a une PERSONNE, ni a un
    Deck ni au broker. L'app Android recoit par ce chemin
-   (`desktop/mobile-shell/android-src/java/io/koryphaios/parastates/ApprovalService.kt`).
+   (`desktop/mobile-shell/android/app/src/main/java/io/koryphaios/parastates/ApprovalService.kt`).
 2. **Compagnon LAN (le meme telephone, autre role).** Symbole :
    `CompanionServer` dans `desktop/src/main/companion-server.ts`. En-tete
    mesure : demarre **sur action explicite de l'operateur**, jeton d'appairage

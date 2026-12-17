@@ -1408,7 +1408,7 @@ describe("the Android side, read as text", () => {
   const read = (path: string) => readFileSync(new URL(`../desktop/mobile-shell/${path}`, import.meta.url), "utf8");
   // Commented-out code must not satisfy a scan.
   const kotlin = (name: string) =>
-    read(`android-src/java/io/koryphaios/parastates/${name}.kt`).replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+    read(`android/app/src/main/java/io/koryphaios/parastates/${name}.kt`).replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
   const plugin = kotlin("ParastatesShellPlugin");
   const platform = read("src/platform.ts");
 
@@ -1472,7 +1472,7 @@ describe("the Android side, read as text", () => {
   });
 
   test("the activity a notification tap lands on is not exported", () => {
-    const manifest = read("android-src/AndroidManifest-additions.xml");
+    const manifest = read("android/app/src/main/AndroidManifest.xml");
     const block = only(manifest, /(<activity\s+android:name="\.ApprovalTapActivity"[^>]*>)/g);
     expect(block, "any app could hand the shell an approval id through an exported ApprovalTapActivity").toContain(
       'android:exported="false"'
@@ -1506,7 +1506,7 @@ describe("the Android side, read as text", () => {
   ];
 
   test("a connectedDevice service declares one of the permissions Android requires for that type", () => {
-    const manifest = read("android-src/AndroidManifest-additions.xml").replace(/<!--[\s\S]*?-->/g, "");
+    const manifest = read("android/app/src/main/AndroidManifest.xml").replace(/<!--[\s\S]*?-->/g, "");
     expect(manifest, "the fixture must still declare a connectedDevice service").toMatch(
       /android:foregroundServiceType="connectedDevice"/
     );

@@ -48,7 +48,7 @@ src/            decision logic — pure, under `bun test`
   platform.ts         the native seam, with a fallback where a browser has one
   app.ts              DOM wiring only
 www/            index.html + the built bundle (www/dist is gitignored)
-android-src/    the Kotlin Capacitor does not generate — see its README
+android/        the native Android project, Kotlin and its tests included -- see its README
 ```
 
 ## Companion mode: several Decks

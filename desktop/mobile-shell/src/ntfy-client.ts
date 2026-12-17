@@ -1,6 +1,6 @@
 // The foreground transport only: Android Doze suspends network access from a
 // WebView with the screen off, so passive listening while asleep is handled by
-// the native foreground service in android-src/ instead.
+// the native foreground service, ApprovalService, instead.
 // Both legs are outgoing — the phone opens no port and publishes no address.
 
 import { createLineSplitter, parseStreamLine, type NtfyMessage } from "./approval-inbox.ts";

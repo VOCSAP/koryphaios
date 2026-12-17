@@ -17,7 +17,7 @@ const config: CapacitorConfig = {
   webDir: 'www',
   server: {
     // A paired Deck uses a self-signed cert, pinned natively from the
-    // fingerprint in its QR (android-src/…/CompanionWebView.kt). Cleartext
+    // fingerprint in its QR (CompanionWebView). Cleartext
     // stays off: the QR parser refuses a plain-http host in the first place.
     cleartext: false,
     androidScheme: 'https'

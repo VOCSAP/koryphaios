@@ -623,7 +623,7 @@ Validation Android (aucun test possible ici — pas de SDK) :
       `@capacitor/barcode-scanner` est déclarée mais jamais exercée ici ; sans
       elle, l'app retombait sur un `prompt()` demandant de retaper 250 à 450
       caractères à la main.
-- [ ] Le projet **compile** (`cap add android` + copie de `android-src/`).
+- [ ] Le projet **compile** (`cap sync android` puis `gradlew assembleDebug`).
 - [ ] **Écran éteint 8 h** : une approbation arrive toujours. C'est LE test du
       choix `connectedDevice` plutôt que `dataSync` (plafonné à 6 h/24 h) ;
       un échec vers la 6ᵉ heure signerait un mauvais type de service.
@@ -655,7 +655,7 @@ Robustesse et exploitation :
 - [x] **MB6 — coquille Android : COMPILE** (2026-07-29, poste Windows avec SDK
       36 + JDK 21). `assembleDebug` produit un APK debug de 55 Mo (35 Mo à un
       `minSdk` plus bas ; AGP stocke le dex non compressé dès `minSdk` >= 28).
-      Le Kotlin d'`android-src/` est désormais vérifié par la machine, plus
+      Le Kotlin de `mobile-shell/android/` est désormais vérifié par la machine, plus
       seulement relu. Reste à valider : l'exécution sur device (§ ci-dessous).
 
       Ce que le premier build a effectivement trouvé, à comparer aux
@@ -675,7 +675,7 @@ Robustesse et exploitation :
       Prédictions d'origine, conservées pour mémoire :
   - **Dépendances Gradle** : `androidx.biometric` et `androidx.webkit` ne
     viennent pas avec Capacitor et sont à ajouter (documentées dans
-    `android-src/README.md`). Omission trouvée en re-vérifiant, corrigée.
+    `android/README.md`). Omission trouvée en re-vérifiant, corrigée.
   - **Signatures d'API** : les versions d'`androidx.*` bougent ; un
     `WebViewFeature`/`BiometricPrompt` renommé se verra à la compilation.
   - ~~**`shouldOverrideUrlLoading(WebView, WebResourceRequest)` est API 24+**
