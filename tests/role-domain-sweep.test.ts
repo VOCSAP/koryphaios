@@ -93,7 +93,7 @@ export function findRoleWritesOutsideHandleRegister(src: string): string[] {
   // unnormalized role. Their regions are located by their parameter list, not
   // by a signature-line brace: their signatures span several lines.
   const regions: { start: number; end: number }[] = [{ start: fnStart, end: fnEnd }];
-  for (const needle of ["const federationSyncTx = db.transaction(", "function upsertMirror("]) {
+  for (const needle of ["const federationSyncTx = writeTx(", "function upsertMirror("]) {
     const at = src.indexOf(needle);
     if (at === -1) {
       failures.push(`${needle} not found in broker.ts -- has the federation writer been renamed?`);

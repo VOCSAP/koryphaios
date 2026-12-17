@@ -39,6 +39,7 @@ function sliceAuth(): ReturnType<typeof createApprovalAuth> {
     queryAll: <T,>(): T[] => [],
     run: (): void => {},
     instanceOnTile: (): boolean => false,
+    onOperatorRecordFailed: (): void => {},
     resolveTrustedOperator: (): string => op.publicKey,
     rememberNonce: (): NonceVerdict => "fresh",
   });
@@ -103,6 +104,7 @@ const registerHandleApprovalAdd = await evaluate<{
   const { approvalAuth, approvalWhere, approvalTileWhere, stampInsert, assertStampSessionRef, isAuthError,
           validateApprovalDraft, db, rowToApproval, APPROVAL_MAX_PENDING,
           resolveReplyRoute, APPROVAL_NOTIF_TTL_HOURS, randomUUID, notifyRegistry, log } = env
+  const writeTx = (body) => db.transaction(body)
 ${HANDLE_APPROVAL_ADD}
   return { handleApprovalAdd }
 }

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { get, groupId, livePid, mintRunCredential, post, registerAttestedInstance, runInboxProof, sha256Hex, startBroker, stopBroker, type TestBroker, openBrokerDb } from "./_helper.ts";
+import { behindWriter, get, groupId, livePid, mintRunCredential, post, registerAttestedInstance, runInboxProof, sha256Hex, startBroker, stopBroker, type TestBroker, openBrokerDb } from "./_helper.ts";
 import { INBOX_GATES } from "../shared/approval.ts";
 
 interface Peer {
@@ -1442,4 +1442,19 @@ describe("untracked reply policy", () => {
     const health = await get<{ untracked_reply_version?: number }>(`${broker.url}/health`);
     expect(health.body.untracked_reply_version).toBe(1);
   });
+});
+
+test("a tracked send waits for another writer of the database instead of failing", async () => {
+  const delegator = await register("writer-wait-bob", "/writer-wait-bob");
+  const delegate = await register("writer-wait-alice", "/writer-wait-alice");
+  const { answer, waited } = await behindWriter(broker, () =>
+    post<{ ok: boolean; error?: string }>(`${broker.url}/send-message`, {
+      from_token: delegator.instance_token,
+      to_peer_id: delegate.peer_id,
+      text: "tracked behind a writer",
+      deadline_sec: 60,
+      task_label: "writer wait",
+    })
+  );
+  expect({ status: answer.status, error: answer.body.error, waited }).toEqual({ status: 200, error: undefined, waited: true });
 });

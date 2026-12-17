@@ -8,6 +8,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  behindWriter,
   createNamedLot,
   FIXTURE_OPERATOR_ID,
   get,
@@ -906,3 +907,9 @@ test("a dispatch request table written before lots keeps its pending request for
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("a named request waits for another writer of the database instead of failing", async () => {
+  const held = await heldLot();
+  const { answer, waited } = await behindWriter(broker, () => ask(held.lead, { lot_id: held.lot.lotId }));
+  expect({ status: answer.status, error: answer.body.error, waited }).toEqual({ status: 200, error: undefined, waited: true });
+});

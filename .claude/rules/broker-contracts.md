@@ -26,5 +26,7 @@ paths:
   Why: `Number(null)` is 0, so an absent queue position becomes position 0.
 - A `createLogger` added in a `shared/` module passes `mirrorToConsole: false` and writes its console line to stderr.
   Why: `server.ts` imports `shared/` and its stdout is the MCP protocol; the default mirror sends `info` to stdout.
-- A transaction that writes `roadmap_items` is opened with `.immediate()`.
+- A transaction that writes is opened with `writeTx` in `broker.ts`, or takes `.immediate` in `shared/`; `tests/sqlite-write-transaction-discipline.test.ts` lists every other `.transaction` mention in `broker.ts` and `shared/`.
   Why: a deferred one that reads before it writes (the FTS5 reconnect after another broker's startup DDL is such a read) gets `SQLITE_BUSY` without waiting for `busy_timeout`.
+- A write that runs after an operator proof spends its nonce, so a failure there loses the proof; the `approval_operators` upsert is logged and passed over, a handler's own writes are not.
+  Why: the nonce is committed on its own, and the client signs a new one on each call.

@@ -1,6 +1,6 @@
 import { test, expect, beforeAll, afterAll } from "bun:test";
 import { Database } from "bun:sqlite";
-import { startBroker, stopBroker, post, type TestBroker, openBrokerDb } from "./_helper.ts";
+import { startBroker, stopBroker, post, type TestBroker, openBrokerDb, behindWriter } from "./_helper.ts";
 import {
   buildRoadmapAppendHeader,
   planRoadmapContextAppend,
@@ -775,4 +775,23 @@ test("a refused deportation dates nothing and creates no document", async () => 
   expect(after.context).toBe("body context kept");
   const docs = await listDocuments({ id: item.id, include_documents: false });
   expect((docs.body as DocumentListResponse).document_count).toBe(0);
+});
+
+test("a synced document waits for another writer of the database instead of failing", async () => {
+  const id = "document-writer-wait";
+  const at = "2026-09-23T14:00:00.000Z";
+  const { answer, waited } = await behindWriter(lowCap, () =>
+    postLow("/roadmap/context-document/sync/push", {
+      replica_id: "replica-low",
+      document: {
+        id,
+        roadmap_item_id: "card-writer-wait",
+        project_key: PK,
+        created_by: "cli:document-host:document-user",
+        created_at: at,
+        units: [{ id: `${id}-unit`, source_target: "body", raw: "x", deported_at: at, position: 0 }],
+      },
+    })
+  );
+  expect({ status: answer.status, waited }).toEqual({ status: 200, waited: true });
 });

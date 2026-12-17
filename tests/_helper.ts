@@ -218,6 +218,50 @@ export function openBrokerDb(dbPath: string, options: { readonly?: boolean } = {
   return db;
 }
 
+/** A health probe silent this long: the broker's event loop sits in SQLite's busy handler. */
+const BROKER_STALL_MS = 250;
+
+async function brokerStalls(url: string): Promise<boolean> {
+  try {
+    await (await fetch(`${url}/health`, { signal: AbortSignal.timeout(BROKER_STALL_MS) })).arrayBuffer();
+    return false;
+  } catch (error) {
+    if ((error as Error).name === "TimeoutError") return true;
+    throw error;
+  }
+}
+
+/**
+ * Runs `send` while a second connection holds the write lock of the broker's database, and releases it
+ * once the request is answered or the broker is stuck waiting for that lock, however late the request
+ * arrives. `waited` is false for an answer given under the lock, as a refused lock upgrade is. A door
+ * that writes before its transaction waits on that write, so this proves nothing about such a door.
+ */
+export async function behindWriter<T>(
+  b: Pick<TestBroker, "dbPath" | "url">,
+  send: () => Promise<T>
+): Promise<{ answer: T; waited: boolean }> {
+  const writer = openBrokerDb(b.dbPath);
+  try {
+    writer.run("BEGIN IMMEDIATE");
+    let answered = false;
+    const pending = send().finally(() => {
+      answered = true;
+    });
+    // Below the default test timeout, so that this failure is the one reported.
+    const giveUpAt = Date.now() + 4000;
+    while (!answered && !(await brokerStalls(b.url))) {
+      if (Date.now() > giveUpAt) throw new Error("the request was neither answered nor seen waiting for the write lock");
+      await Bun.sleep(10);
+    }
+    const waited = !answered;
+    writer.run("ROLLBACK");
+    return { answer: await reachedWithin(pending, "the answer after the write lock is released", 3000), waited };
+  } finally {
+    writer.close();
+  }
+}
+
 export async function stopBroker(b: TestBroker): Promise<void> {
   try {
     b.proc.kill();

@@ -88,6 +88,7 @@ function fakeDb(seed: {
     run(): void {
       /* the last_seen_at upsert; nothing to observe */
     },
+    onOperatorRecordFailed(): void {},
     resolveTrustedOperator(operatorId: string) {
       const publicKey = trustedOperators[operatorId];
       return publicKey ?? { error: "operator-not-trusted", status: 403 };
@@ -205,6 +206,7 @@ describe("approvalWhere is the single clause producer", () => {
       queryOne: <T,>(): T => legacyRow as T,
       queryAll: <T,>(): T[] => [],
       run: (): void => {},
+      onOperatorRecordFailed: (): void => {},
       resolveTrustedOperator: (): string => "trusted",
       rememberNonce: (): NonceVerdict => "fresh",
     });
@@ -458,6 +460,22 @@ describe("authentication still refuses what it always refused", () => {
     expect(auth.authorizeQuery(signed({ project_key: "repo-a" }, op), "list")).toEqual(refusal);
   });
 
+  test("an operator record that cannot be written leaves the proof accepted and traces the failure", () => {
+    const op = newOperator();
+    const { deps } = fakeDb({ operators: { [op.id]: op.cred.publicKey } });
+    const locked = new Error("database is locked");
+    const traced: unknown[] = [];
+    const auth = createApprovalAuth({
+      ...deps,
+      run: (): void => {
+        throw locked;
+      },
+      onOperatorRecordFailed: (error) => traced.push(error),
+    });
+    expect(isAuthError(auth.authorizeQuery(signed({ project_key: "repo-a" }, op), "list"))).toBe(false);
+    expect(traced).toEqual([locked]);
+  });
+
   test("a verdict other than fresh is refused, so a store still answering a boolean cannot accept a proof", () => {
     const op = newOperator();
     const { deps } = fakeDb({ operators: { [op.id]: op.cred.publicKey }, nonceVerdict: true as never });
@@ -524,6 +542,7 @@ describe("the gateway path, the one scope with no credential", () => {
       },
       queryAll: <T,>(): T[] => [],
       run: (): void => {},
+      onOperatorRecordFailed: (): void => {},
       resolveTrustedOperator: (): string | { error: string; status: number } =>
         trusted ? "trusted" : { error: "operator-not-trusted", status: 403 },
       rememberNonce: (): NonceVerdict => "fresh",

@@ -18,6 +18,7 @@ import {
   mintRunCredential,
   registerAttestedInstance,
   operatorInboxProof,
+  behindWriter,
 } from "./_helper.ts";
 import { INBOX_GATES } from "../shared/approval.ts";
 import type { PeerTelemetrySnapshot } from "../shared/peer-telemetry.ts";
@@ -1161,3 +1162,15 @@ test("a replica shows the telemetry of a mirrored peer as the upstream observed 
     proxy.intercept = null;
   }
 }, 40_000);
+
+test("a sync waits for another writer of the database instead of failing", async () => {
+  const phrase = crypto.randomUUID();
+  const group = { id: await groupId(phrase), hash: await sha256Hex(phrase) };
+  // The group is read before anything is written, which only a group outside the trusted defaults is.
+  const body = syncBody({
+    groups: [{ group_id: group.id, group_secret_hash: group.hash }],
+    peers: [relayPeer({ relay_ref: ref("writer-wait"), peer_id: "writer-wait", group_id: group.id })],
+  });
+  const { answer, waited } = await behindWriter(upstream, () => sync(upstream, body));
+  expect({ status: answer.status, error: answer.body.error, waited }).toEqual({ status: 200, error: undefined, waited: true });
+});

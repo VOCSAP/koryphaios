@@ -910,6 +910,14 @@ db.run("PRAGMA journal_mode = WAL");
 db.run("PRAGMA busy_timeout = 3000");
 db.run("PRAGMA foreign_keys = ON");
 
+/**
+ * Every transaction that writes takes the write lock at BEGIN: a deferred one that reads first gets
+ * SQLITE_BUSY at once beside another writer, without waiting for busy_timeout.
+ */
+function writeTx<A extends unknown[], R>(body: (...args: A) => R) {
+  return db.transaction(body).immediate;
+}
+
 db.run(`
   CREATE TABLE IF NOT EXISTS groups (
     group_id TEXT PRIMARY KEY,
@@ -1559,7 +1567,7 @@ if (
   const from = performance.now();
   const { facts } = db.query("SELECT COUNT(*) AS facts FROM roadmap_lot_facts").get() as { facts: number };
   log.info(`lot facts: filling the head tables from ${facts} stored facts`);
-  db.transaction(() => {
+  writeTx(() => {
     db.run(
       `INSERT OR IGNORE INTO roadmap_lot_fact_cites
          SELECT g.project_key, g.lot_id, p.value FROM roadmap_lot_facts g, json_each(g.parents) p
@@ -1765,7 +1773,7 @@ db.run(
 );
 // The pull cursors. A row written with no trigger to number it takes the next number at start.
 function numberUnsequenced(table: string, column: string, order: string): void {
-  db.transaction(() => {
+  writeTx(() => {
     const rows = db.query(`SELECT rowid AS id FROM ${table} WHERE ${column} = 0 ORDER BY ${order}`).all() as { id: number }[];
     let { last } = db.query(`SELECT COALESCE(MAX(${column}), 0) AS last FROM ${table}`).get() as { last: number };
     for (const row of rows) db.run(`UPDATE ${table} SET ${column} = ? WHERE rowid = ?`, [++last, row.id]);
@@ -1893,7 +1901,7 @@ for (const ddl of DISPATCH_OPERATIONS_DDL) db.run(ddl);
 // exclusive (`rev > since_rev`, starting at 0) -- left at 0 they would be
 // invisible to every replica forever. Numbered once, in rowid order, from the
 // same sequence the triggers use.
-const backfillRevs = db.transaction(() => {
+const backfillRevs = writeTx(() => {
   const rows = db
     .query("SELECT rowid AS rid FROM roadmap_items WHERE rev = 0 ORDER BY rowid")
     .all() as { rid: number }[];
@@ -1907,10 +1915,10 @@ const backfillRevs = db.transaction(() => {
   syncMetaSet("rev_seq", String(seq));
   return rows.length;
 });
-const backfilled = backfillRevs.immediate();
+const backfilled = backfillRevs();
 if (backfilled > 0) log.info(`migration: numbered ${backfilled} roadmap row(s) into the replication sequence`);
 
-const backfillContextDocumentRevs = db.transaction(() => {
+const backfillContextDocumentRevs = writeTx(() => {
   const rows = db
     .query("SELECT rowid AS rid FROM roadmap_context_documents WHERE sync_rev = 0 ORDER BY rowid")
     .all() as { rid: number }[];
@@ -2042,7 +2050,7 @@ for (const column of [
 // serves an older broker on this database: its insert names no lot.
 const queueUpstreamColumns = db.query("PRAGMA table_info(roadmap_queue_upstream)").all() as { name: string }[];
 const queueUpstreamHasNoLot = queueUpstreamColumns.length > 0 && !queueUpstreamColumns.some((c) => c.name === "lot_id");
-db.transaction(() => {
+writeTx(() => {
   if (queueUpstreamHasNoLot) db.run("ALTER TABLE roadmap_queue_upstream RENAME TO roadmap_queue_upstream_by_project");
   db.run(`
     CREATE TABLE IF NOT EXISTS roadmap_queue_upstream (
@@ -2108,7 +2116,7 @@ for (const name of [
 // default lot without a new card revision, queue revision or dirty mark.
 const queueStateColumns = db.query("PRAGMA table_info(roadmap_queue_state)").all() as { name: string }[];
 const queueStateHasNoLot = queueStateColumns.length > 0 && !queueStateColumns.some((c) => c.name === "lot_id");
-db.transaction(() => {
+writeTx(() => {
   if (queueStateHasNoLot) db.run("ALTER TABLE roadmap_queue_state RENAME TO roadmap_queue_state_by_project");
   // Each lot of a project is versioned as a whole: a delta names the revision
   // it was written against. A lot that never held a card has no row, which
@@ -2130,7 +2138,7 @@ db.transaction(() => {
     db.run("DROP TABLE roadmap_queue_state_by_project");
   }
   db.run("UPDATE roadmap_items SET lot_id = ? WHERE queue IS NOT NULL AND lot_id IS NULL", [DEFAULT_ROADMAP_LOT_ID]);
-}).immediate();
+})();
 
 db.run(`
   CREATE TRIGGER roadmap_rev_ai AFTER INSERT ON roadmap_items BEGIN
@@ -3158,7 +3166,7 @@ function cleanStalePeers(): void {
 // Must clear BOTH FK directions before deleting the peer row (messages.from_token
 // and messages.to_token both reference peers), and the three deletes must land
 // together: an abrupt death in between would leave a peer without its sessions.
-const purgeDormantPeerTx = db.transaction((instance_token: string) => {
+const purgeDormantPeerTx = writeTx((instance_token: string) => {
   db.run("DELETE FROM messages WHERE from_token = ? OR to_token = ?", [instance_token, instance_token]);
   db.run("DELETE FROM peer_sessions WHERE instance_token = ?", [instance_token]);
   db.run("DELETE FROM peers WHERE instance_token = ?", [instance_token]);
@@ -3635,7 +3643,7 @@ function executionRefOf(projectKey: string, lotId: string, epoch: number): strin
  */
 function drainLotPendingFacts(ahead?: { project_key: string; lot_id: string }): void {
   if (db.query("SELECT 1 FROM roadmap_lot_pending_facts WHERE blocked_code IS NULL LIMIT 1").get() === null) return;
-  db.transaction(() => {
+  writeTx(() => {
     const most = ahead ? LOT_WRITE_DRAIN_MAX : LOT_DRAIN_MAX;
     const rows = db
       .query(
@@ -3662,7 +3670,7 @@ function drainLotPendingFacts(ahead?: { project_key: string; lot_id: string }): 
       const { project_key, lot_id, execution_ref, operator_id, operation_id, card_id } = send;
       try {
         // Nested, so that a failure undoes this row's writes alone.
-        const written = db.transaction(() => {
+        const written = writeTx(() => {
           const writer = {
             fact_id: randomUUID(),
             origin_broker_id: BROKER_ID,
@@ -3695,7 +3703,7 @@ function drainLotPendingFacts(ahead?: { project_key: string; lot_id: string }): 
         });
       }
     }
-  }).immediate();
+  })();
 }
 
 /** The send of one card, after what its execution already told. The caller holds the transaction. */
@@ -3757,7 +3765,7 @@ function settleLotExecution(execution: LotExecution): LotExecution {
   const reason = lotExecutionInterruption(lotExecutionPresence(execution), Date.now(), LOT_EXECUTION_TTL_SEC * 1000);
   if (reason === null) return execution;
   const at = new Date().toISOString();
-  db.transaction(() => {
+  writeTx(() => {
     db.run(
       `UPDATE roadmap_lot_executions SET state = 'interrupted', interrupted_at = ?, interrupted_reason = ?
         WHERE project_key = ? AND lot_id = ? AND epoch = ? AND state = 'running'`,
@@ -3779,7 +3787,7 @@ function settleLotExecution(execution: LotExecution): LotExecution {
  * is chosen and no fact removed. A read that fails stops the start.
  */
 function recordStoredOriginCollisions(): void {
-  db.transaction(() => {
+  writeTx(() => {
     const found = db
       .query(
         `SELECT project_key, lot_id, execution_ref, MIN(lower(origin_broker_id)) AS one, MAX(lower(origin_broker_id)) AS two
@@ -3843,7 +3851,7 @@ function sweepClosedLots(nowMs: number = Date.now()): { purged: number; failures
       closedLotExpired(lot.closed_at, nowMs, CLOSED_LOT_TTL_DAYS) &&
       (lot.kept_at === null || closedLotExpired(lot.kept_at, nowMs, CLOSED_LOT_TTL_DAYS))
   );
-  const drop = db.transaction((projectKey: string, lotId: string): void => {
+  const drop = writeTx((projectKey: string, lotId: string): void => {
     // updated_at stays: leaving an expired lot says nothing new about a card.
     db.run("UPDATE roadmap_items SET lot_id = NULL, queue = NULL WHERE project_key = ? AND lot_id = ?", [
       projectKey,
@@ -3859,7 +3867,7 @@ function sweepClosedLots(nowMs: number = Date.now()): { purged: number; failures
   for (const lot of expired) {
     const named = { project_key: lot.project_key, lot_id: lot.id };
     try {
-      drop.immediate(lot.project_key, lot.id);
+      drop(lot.project_key, lot.id);
       swept.purged += 1;
       log.info(`purged a closed lot (>${CLOSED_LOT_TTL_DAYS}d)`, named);
     } catch (e) {
@@ -4346,7 +4354,7 @@ function recordMessage(
 
 // Message insert + activity refresh + heuristic ack land atomically: an abrupt
 // broker death mid-sequence must not leave a message without its bookkeeping.
-const recordMessageTx = db.transaction(recordMessage);
+const recordMessageTx = writeTx(recordMessage);
 
 const purgeOldUndeliveredStmt = db.prepare(
   `DELETE FROM messages
@@ -4632,7 +4640,7 @@ function handleRegister(body: RegisterRequest): RegisterResponse | { error: stri
     }
     const keyHeldByOther =
       session !== null && session.instance_token !== token && rowHoldsSessionKey(session.instance_token);
-    db.transaction(() => {
+    writeTx(() => {
       updateActiveOnRegister.run(
         body.pid,
         body.pid,
@@ -4688,7 +4696,7 @@ function handleRegister(body: RegisterRequest): RegisterResponse | { error: stri
   const registerNewInstance = (opts: { associate: boolean }): RegisterResponse => {
     const token = randomUUID();
     const peerId = deriveDefaultId(body.host, body.cwd, groupId);
-    db.transaction(() => {
+    writeTx(() => {
       insertPeer.run(
         token,
         peerId,
@@ -5578,7 +5586,7 @@ type UntrackedSend = { policy: UntrackedReplyPolicy; expectsReply: boolean };
 
 // The decision and the insertion share one transaction: two concurrent sends cannot both see the
 // same history. Only ids, tokens and the group are compared.
-const recordUnlessUnanswered = db.transaction(
+const recordUnlessUnanswered = writeTx(
   (
     sender: MessageSender,
     target: MessageTarget,
@@ -5744,7 +5752,7 @@ function messageForTask(
   return { target, text: body.text };
 }
 
-const createDelegatedTaskTx = db.transaction(
+const createDelegatedTaskTx = writeTx(
   (
     sender: MessageSender,
     target: MessageTarget,
@@ -5789,7 +5797,7 @@ const createDelegatedTaskTx = db.transaction(
   }
 );
 
-const closeDelegatedTaskTx = db.transaction(
+const closeDelegatedTaskTx = writeTx(
   (
     row: DelegatedTaskRow,
     sender: MessageSender,
@@ -5812,7 +5820,7 @@ const closeDelegatedTaskTx = db.transaction(
   }
 );
 
-const rearmDelegatedTaskTx = db.transaction(
+const rearmDelegatedTaskTx = writeTx(
   (
     row: DelegatedTaskRow,
     sender: MessageSender,
@@ -6010,7 +6018,7 @@ const attachNoticeBody = (taskId: string): string => `A deadline was attached to
 
 type AttachedTaskResult = { row: DelegatedTaskRow; push: DeckPush | null; alreadyTracked: boolean } | null;
 
-const attachDelegatedTaskTx = db.transaction(
+const attachDelegatedTaskTx = writeTx(
   (source: AttachedSourceRow, sender: MessageSender, target: MessageTarget, deadlineSec: number, nowMs: number): AttachedTaskResult => {
     const existing = db.query(
       "SELECT * FROM delegated_tasks WHERE group_id = ? AND source_message_id = ?"
@@ -6196,7 +6204,7 @@ function reserveDelegationEvent(
   );
 }
 
-const markTaskOverdueTx = db.transaction(
+const markTaskOverdueTx = writeTx(
   (row: DelegatedTaskRow, nowMs: number): { pushes: DeckPush[]; delegateMissing: boolean } | null => {
     const decisionDueMs = (row.due_at_ms ?? nowMs) + row.lead_silence_sec * 1000;
     const at = new Date(nowMs).toISOString();
@@ -6235,7 +6243,7 @@ const SETTLE_REASON_TEXT: Record<TaskSettleReason, string> = {
  * `emit` false settles the state alone: the fallback after a failed
  * notification, so a persistent inbox error cannot make every tick retry.
  */
-const settleTaskTx = db.transaction(
+const settleTaskTx = writeTx(
   (row: DelegatedTaskRow, target: TaskSettlement, reason: TaskSettleReason, nowMs: number, emit: boolean): DeckPush[] | null => {
     const at = new Date(nowMs).toISOString();
     const timeGuard =
@@ -8464,7 +8472,7 @@ function handleRoadmapUpsert(
       ? directiveWaveRefusal(existing.project_key, body.id!, next.kind, next.queue)
       : null;
     if (waveRefusal !== null) return { error: waveRefusal, status: 400 };
-    const write = db.transaction(() => {
+    const write = writeTx(() => {
       const queueBefore = movesRank ? queueRowsOf(existing.project_key) : [];
       const written = runUpdate();
       if (movesRank && written.changes > 0) journalRankMove(existing.project_key, queueBefore, body.id!, next.queue);
@@ -8473,7 +8481,7 @@ function handleRoadmapUpsert(
       }
       drainLotPendingFacts();
       return written;
-    }).immediate();
+    })();
     if (compareContentRevision && write.changes === 0) {
       return {
         error: formatRoadmapStaleSaveError("the card changed since it was opened; reload it before saving again"),
@@ -8635,11 +8643,11 @@ function handleRoadmapUpsert(
   const createdRank = queueForStatus(createStatus, body.queue ?? null);
   const createWaveRefusal = directiveWaveRefusal(projectKey, id, createKind, createdRank);
   if (createWaveRefusal !== null) return { error: createWaveRefusal, status: 400 };
-  db.transaction(() => {
+  writeTx(() => {
     const queueBefore = BROKER_MODE === "replica" && createdRank !== null ? queueRowsOf(projectKey) : [];
     runInsert();
     if (BROKER_MODE === "replica" && createdRank !== null) journalRankMove(projectKey, queueBefore, id, createdRank);
-  }).immediate();
+  })();
   return upsertResponse(id, author);
 }
 
@@ -8695,7 +8703,7 @@ function handleRoadmapArchive(
     };
   }
 
-  db.transaction(() => {
+  writeTx(() => {
     db.run(
       `UPDATE roadmap_items SET
          status = 'archived',
@@ -8710,7 +8718,7 @@ function handleRoadmapArchive(
       [author.operator_id ?? null, new Date().toISOString(), by, body.id]
     );
     drainLotPendingFacts();
-  }).immediate();
+  })();
   if (BROKER_MODE === "replica") unnameTerminalCard(existing.project_key, body.id);
   return { item: getRoadmapItem(body.id)! };
 }
@@ -9202,7 +9210,7 @@ function handleRoadmapReorder(
   // never opened with "last operator who signed a write", which stops
   // meaning anything once everyone carries it. The field tracks the write
   // that moves a card FORWARD, not its position in a list.
-  const reorderTx = db.transaction(() => {
+  const reorderTx = writeTx(() => {
     const ranksBefore = new Map<string, number>();
     const queueBefore: { id: string; queue: number }[] = [];
     if (BROKER_MODE === "replica") {
@@ -9237,7 +9245,7 @@ function handleRoadmapReorder(
       clearRankOnlyDirty(projectKey);
     }
   });
-  reorderTx.immediate();
+  reorderTx();
 
   const rows = db
     .query(
@@ -9376,7 +9384,7 @@ function handleRoadmapLotCreate(
   const { name } = named;
   // The colour is picked from every open lot, read in the transaction that
   // inserts: a list from the caller or a stale one gives two lots one colour.
-  const create = db.transaction((): RoadmapLot => {
+  const create = writeTx((): RoadmapLot => {
     const open = db
       .query("SELECT color FROM roadmap_lots WHERE project_key = ? AND closed_at IS NULL")
       .all(write.projectKey) as { color: number | null }[];
@@ -9397,7 +9405,7 @@ function handleRoadmapLotCreate(
     });
     return lot;
   });
-  return { lot: create.immediate() };
+  return { lot: create() };
 }
 
 function handleRoadmapLotList(
@@ -9433,7 +9441,7 @@ function handleRoadmapLotGrant(
     return invalidLotRequest("lot_id must name a lot other than the default one");
   }
   if (typeof toPeerId !== "string" || !toPeerId) return invalidLotRequest("to_peer_id is required");
-  const grant = db.transaction((): RoadmapLotGrantResponse | LotRouteRefusal => {
+  const grant = writeTx((): RoadmapLotGrantResponse | LotRouteRefusal => {
     const holding = db
       .query(
         "SELECT group_id FROM roadmap_lot_executions WHERE project_key = ? AND lot_id = ? AND state <> 'closed'"
@@ -9548,7 +9556,7 @@ function handleRoadmapLotRename(body: RoadmapLotRenameRequest): RoadmapLotRename
   const { projectKey, lotId } = request;
   const named = readLotName(body.name);
   if ("error" in named) return named;
-  const rename = db.transaction((): RoadmapLotRenameResponse | LotRouteRefusal => {
+  const rename = writeTx((): RoadmapLotRenameResponse | LotRouteRefusal => {
     const lot = openRoadmapLot(projectKey, lotId);
     if ("error" in lot) return lot;
     journaledLotWrite(projectKey, [lotId], [], () => {
@@ -9556,7 +9564,7 @@ function handleRoadmapLotRename(body: RoadmapLotRenameRequest): RoadmapLotRename
     });
     return { lot: { ...lot, name: named.name, created_by: shownCreator(lot) } };
   });
-  return rename.immediate();
+  return rename();
 }
 
 /**
@@ -9568,7 +9576,7 @@ function handleRoadmapLotClose(body: RoadmapLotShutRequest): RoadmapLotShutRespo
   const request = resolveNamedLotWrite(body, route);
   if ("error" in request) return request;
   const { author, projectKey, lotId } = request;
-  const close = db.transaction((): RoadmapLotShutResponse | LotRouteRefusal => {
+  const close = writeTx((): RoadmapLotShutResponse | LotRouteRefusal => {
     const lot = openRoadmapLot(projectKey, lotId);
     if ("error" in lot) return lot;
     const judged = judgeNamedLot(projectKey, lotId, lotExecutionSubject(author), { kind: "restructure" }, route, "the lot");
@@ -9606,7 +9614,7 @@ function handleRoadmapLotClose(body: RoadmapLotShutRequest): RoadmapLotShutRespo
       released: released.map((card) => card.id),
     };
   });
-  return close.immediate();
+  return close();
 }
 
 /**
@@ -9625,7 +9633,7 @@ function handleRoadmapLotOrder(body: RoadmapLotOrderRequest): RoadmapLotOrderRes
   const ids = waves.flat();
   if (ids.length > ROADMAP_REORDER_MAX) return invalidLotRequest(`waves exceed the ${ROADMAP_REORDER_MAX}-item cap`);
   if (new Set(ids).size !== ids.length) return invalidLotRequest("waves contain duplicates");
-  const order = db.transaction((): RoadmapLotOrderResponse | LotRouteRefusal => {
+  const order = writeTx((): RoadmapLotOrderResponse | LotRouteRefusal => {
     const lot = openRoadmapLot(projectKey, lotId);
     if ("error" in lot) return lot;
     const judged = judgeNamedLot(projectKey, lotId, lotExecutionSubject(author), { kind: "restructure" }, route, "the queue");
@@ -9702,7 +9710,7 @@ function handleRoadmapLotOrder(body: RoadmapLotOrderRequest): RoadmapLotOrderRes
       .all(projectKey, lotId) as RoadmapRow[];
     return { lot_id: lotId, queue_rev: lotQueueRev(projectKey, lotId), items: rows.map(rowToRoadmapItem) };
   });
-  return order.immediate();
+  return order();
 }
 
 const isExpectedEpoch = (value: unknown, min: number): value is number =>
@@ -9748,7 +9756,7 @@ function handleRoadmapLotExecutionState(
     window = proven;
   }
   const projectKey = window?.project_key ?? request.projectKey;
-  const read = db.transaction((): RoadmapLotExecutionStateResponse => {
+  const read = writeTx((): RoadmapLotExecutionStateResponse => {
     const execution = isNamedRoadmapLot(lotId) ? openLotExecution(projectKey, lotId) : null;
     const ranked = db
       .query(
@@ -9815,7 +9823,7 @@ function handleRoadmapLotExecutionConfirmBranch(
     return invalidLotRequest("digest must be the 64 hex characters the execution state gave");
   }
   const digest = body.digest;
-  const confirm = db.transaction((): RoadmapLotConfirmBranchResponse | LotRouteRefusal => {
+  const confirm = writeTx((): RoadmapLotConfirmBranchResponse | LotRouteRefusal => {
     const state = lotBranchState(projectKey, lotId);
     if (state === null) return invalidLotRequest("branches are read on a broker with offline lots only");
     if (state.quarantined) return quarantineRefusal(route, lotId);
@@ -9857,7 +9865,7 @@ function handleRoadmapLotExecutionResume(
     typeof body.group_secret_hash === "string" ? body.group_secret_hash : null
   );
   if (secretError) return refusedLotAuthor(secretError);
-  const resume = db.transaction((): RoadmapLotResumeResponse | LotRouteRefusal => {
+  const resume = writeTx((): RoadmapLotResumeResponse | LotRouteRefusal => {
     const peer = db
       .query("SELECT instance_token FROM peers WHERE group_id = ? AND peer_id = ? AND status = 'active' AND via IS NULL")
       .get(groupId, toPeerId) as { instance_token: string } | null;
@@ -9913,7 +9921,7 @@ function handleRoadmapLotExecutionClose(
     return invalidLotRequest("confirm_card_ids must be an array of card ids");
   }
   const seen = confirmed === undefined ? null : new Set(confirmed);
-  const close = db.transaction((): RoadmapLotCloseResponse | LotRouteRefusal => {
+  const close = writeTx((): RoadmapLotCloseResponse | LotRouteRefusal => {
     const judged = judgeNamedLot(
       projectKey,
       lotId,
@@ -9964,7 +9972,7 @@ function handleRoadmapLotExecutionRemoveSend(
     return invalidLotRequest("expected_epoch must name the lot's open epoch, 0 on the default queue");
   }
   if (typeof cardId !== "string" || !cardId) return invalidLotRequest("card_id is required");
-  const remove = db.transaction((): RoadmapLotRemoveSendResponse | LotRouteRefusal => {
+  const remove = writeTx((): RoadmapLotRemoveSendResponse | LotRouteRefusal => {
     if (named) {
       const judged = judgeNamedLot(
         projectKey,
@@ -10012,7 +10020,7 @@ function handleRoadmapLotMove(
       return invalidLotRequest(`${field} must be a lot id or null`);
     }
   }
-  const move = db.transaction((): RoadmapLotMoveResponse | LotRouteRefusal => {
+  const move = writeTx((): RoadmapLotMoveResponse | LotRouteRefusal => {
     if (to !== null && to !== DEFAULT_ROADMAP_LOT_ID) {
       const lot = db
         .query("SELECT closed_at FROM roadmap_lots WHERE project_key = ? AND id = ?")
@@ -10066,7 +10074,7 @@ function handleRoadmapLotMove(
     });
     return { items: ids.map((id) => getRoadmapItem(id)!) };
   });
-  return move.immediate();
+  return move();
 }
 
 /** Full export of a project's roadmap (archived included) for backup/migration. */
@@ -10280,7 +10288,7 @@ function handleRoadmapImport(
        (${ROADMAP_IMPORT_COLUMNS.join(", ")})
      VALUES (${ROADMAP_IMPORT_COLUMNS.map(() => "?").join(", ")})`
   );
-  const importAll = db.transaction((rows: Partial<RoadmapItem>[]) => {
+  const importAll = writeTx((rows: Partial<RoadmapItem>[]) => {
     const dependencyIds = [...new Set([...projectRoadmapIds(projectKey), ...rows.map((it) => it.id!.trim())])];
     const skipped: string[] = [];
     const skipCodes = new Map<string, ImportSkipCode>();
@@ -10559,7 +10567,7 @@ function handleRoadmapImport(
     return { imported, skipped };
   });
   try {
-    return importAll.immediate(items);
+    return importAll(items);
   } catch (e) {
     if (!(e instanceof ImportRefused)) throw e;
     const route = placement ? "/roadmap/import-lots" : "/roadmap/import";
@@ -11019,7 +11027,7 @@ function handleFederationSync(
  * ack, then answer with the directory and the waiting messages -- computed
  * AFTER the ack so an acked message never rides the same response.
  */
-const federationSyncTx = db.transaction(
+const federationSyncTx = writeTx(
   (
     replicaId: string,
     groups: FederationSyncRequest["groups"],
@@ -12207,7 +12215,7 @@ function insertLotFact(fact: LotFact, fingerprint: string, replicaId: string | n
     ...(fact.kind === "start" ? [...fact.frontier.seen_facts, ...fact.frontier.accepted_closed_predecessors] : []),
   ]);
   const { project_key, lot_id, fact_id } = fact;
-  db.transaction(() => {
+  writeTx(() => {
     // A fact written here is exempt: a collision already stored must not keep this broker from ending its own run.
     if (!writtenHere) {
       const other = db
@@ -12401,7 +12409,7 @@ function handleRoadmapSyncFacts(
     if ("error" in read) return refuse(read.error, read.code, index);
     facts.push(read);
   }
-  const ingest = db.transaction((): RoadmapSyncFactsResponse => {
+  const ingest = writeTx((): RoadmapSyncFactsResponse => {
     const response: RoadmapSyncFactsResponse = { accepted: [], replayed: [], diverged: [] };
     // `index` is the last fact the batch adds to the lot, `starts` those of its starts.
     const grown = new Map<string, { projectKey: string; lotId: string; index: number; starts: number[] }>();
@@ -12868,7 +12876,7 @@ function handleRoadmapContextDocumentSyncPush(
       status: 400,
     };
   }
-  const accept = db.transaction(() => insertOrVerifyImmutableContextDocument(document));
+  const accept = writeTx(() => insertOrVerifyImmutableContextDocument(document));
   const result = accept() as ImmutableContextDocumentResult;
   if (!result.ok) return result;
   return { document: getRoadmapContextDocumentSyncRow(document.id)! };
@@ -13205,7 +13213,7 @@ function handleRoadmapQueueDelta(
   }
   const payloadHash = createHash("sha256").update(canonicalQueueDelta(projectKey, expected, ops)).digest("hex");
 
-  const apply = db.transaction((): QueueDeltaResult => {
+  const apply = writeTx((): QueueDeltaResult => {
     const receipt = db
       .query(
         "SELECT payload_hash, response FROM roadmap_queue_receipts WHERE replica_id = ? AND project_key = ? AND mutation_id = ?"
@@ -13320,7 +13328,7 @@ function handleRoadmapQueueDelta(
     return { ok: true, response: queueDeltaResponse(stored, false) };
   });
   try {
-    return apply.immediate();
+    return apply();
   } catch (error) {
     log.error(`${route}: queue delta write failed`, error);
     return { error: "queue delta write failed", status: 500 };
@@ -13413,7 +13421,7 @@ function judgeLotQueueMutation(
     named: { lot_id?: string; item_id?: string } = {}
   ): LotQueueDeltaResult => ({ ok: false, conflict: { error: "conflict", reason, lot_revs: lotRevs(), ...named } });
 
-  return db.transaction((): LotQueueDeltaResult => {
+  return writeTx((): LotQueueDeltaResult => {
     const receipt = db
       .query(
         "SELECT payload_hash, response FROM roadmap_queue_receipts WHERE replica_id = ? AND project_key = ? AND mutation_id = ?"
@@ -13566,7 +13574,7 @@ function judgeLotQueueMutation(
       [replicaId, projectKey, mutationId, payloadHash, defaultRevBefore, queueRev(projectKey), JSON.stringify(record)]
     );
     return { ok: true, response: lotQueueDeltaResponse(record, false) };
-  }).immediate();
+  })();
 }
 
 // --- Autonomous lot mutations: version 3 of the queue delta, behind LOT_OFFLINE_UPSTREAM ---
@@ -14186,10 +14194,10 @@ function applyAutonomousLotMutation(
   }
   const payloadHash = createHash("sha256").update(text).digest("hex");
   try {
-    const settle = db.transaction(() =>
+    const settle = writeTx(() =>
       settleAutonomousMutation(parsed.delta, text, payloadHash, replicaId, projectKey, mutationId)
     );
-    const result = settle.immediate();
+    const result = settle();
     return "error" in result ? refused(result) : result;
   } catch (error) {
     if (error instanceof LotMutationConflictFull) {
@@ -14491,7 +14499,7 @@ function applyLotResolution(
   const canonical = readLotDecision(route, decision);
   if (typeof canonical !== "string") return canonical;
   try {
-    const result = db.transaction(() => settleLotResolution(decision, canonical, by, relay)).immediate();
+    const result = writeTx(() => settleLotResolution(decision, canonical, by, relay))();
     return "error" in result ? tracedResolutionRefusal(route, result) : result;
   } catch (error) {
     log.error(`${route}: lot resolution write failed`, error);
@@ -14513,7 +14521,7 @@ function recordLotResolution(route: string, decision: RoadmapLotResolutionDecisi
   if (oversize) return refused(400, "lot_resolution_invalid", oversize);
   const { project_key, conflict_id, revision, resolution_id, resolution } = decision;
   const digest = createHash("sha256").update(canonical).digest("hex");
-  return db.transaction((): LotResolutionResult => {
+  return writeTx((): LotResolutionResult => {
     const named = db
       .query("SELECT digest, refused FROM roadmap_lot_pending_resolutions WHERE resolution_id = ?")
       .get(resolution_id) as { digest: string; refused: string | null } | null;
@@ -15230,7 +15238,7 @@ let syncTimer: ReturnType<typeof setTimeout> | null = null;
  * would clear it a second time anyway.
  */
 function withApplying<T>(fn: () => T): T {
-  const tx = db.transaction(() => {
+  const tx = writeTx(() => {
     syncMetaSet("applying", "1");
     try {
       return fn();
@@ -15238,7 +15246,7 @@ function withApplying<T>(fn: () => T): T {
       syncMetaSet("applying", "0");
     }
   });
-  return tx.immediate() as T;
+  return tx() as T;
 }
 
 /** The replica's own identity upstream: persisted, so a restart keeps its relays. */
@@ -17710,7 +17718,7 @@ function heldLotFactRanges(): [string, string, number][] {
 
 /** Marks facts written here as held upstream, and leaves the sent cursor on the last one before the first that is not. */
 function markLotFactsShared(seqs: readonly number[]): void {
-  db.transaction(() => {
+  writeTx(() => {
     db.run("UPDATE roadmap_lot_facts SET shared = 1 WHERE seq IN (SELECT value FROM json_each(?))", [JSON.stringify(seqs)]);
     const { seq } = db
       .query(
@@ -18871,7 +18879,7 @@ function upsertMirror(
  * whose mechanic A would mark the queue to that very mirror delivered without
  * sending it. Returns what to ack and what to push, once committed.
  */
-const applyFederationTx = db.transaction(
+const applyFederationTx = writeTx(
   (
     body: FederationSyncResponse,
     upstreamId: string,
@@ -19038,7 +19046,7 @@ type QueuedRow = {
 };
 
 /** Removes a queued row and tells its sender why, from the Deck sentinel like the lock sweep does. */
-const dropQueuedMessageTx = db.transaction((row: QueuedRow, text: string, now: string): number => {
+const dropQueuedMessageTx = writeTx((row: QueuedRow, text: string, now: string): number => {
   db.run("DELETE FROM messages WHERE id = ?", [row.id]);
   const res = insertMessage.run(DECK_INSTANCE_TOKEN, row.from_token, row.group_id, text, now);
   updateLastActivity.run(now, row.from_token);
@@ -19199,7 +19207,7 @@ async function federationPass(): Promise<void> {
  * what a failed pass does once the outage has outlived the grace, and what a
  * 404 does when the upstream turns out not to federate.
  */
-const dropFederationTx = db.transaction(
+const dropFederationTx = writeTx(
   (
     now: string,
     reason: string
@@ -19461,7 +19469,7 @@ type RunInboxRow = {
 
 // IMMEDIATE takes the write lock at the first statement, so a second broker on
 // the same database cannot read the same cursor and deliver the batch twice.
-const drainRunInboxTx = db.transaction(
+const drainRunInboxTx = writeTx(
   (
     sessionId: string,
     operatorId: string,
@@ -19484,7 +19492,7 @@ const drainRunInboxTx = db.transaction(
   }
 );
 
-const purgeRunInboxSessionTx = db.transaction(
+const purgeRunInboxSessionTx = writeTx(
   (sessionId: string, operatorId: string, runRef: string, groupId: string, now: string): number => {
     gcDeadRunInboxSessions.run(operatorId, runRef, groupId, `-${OPERATOR_INBOX_SESSION_TTL_MIN} minutes`);
     // A session that never drained is created here, under the same lock, so the
@@ -19503,7 +19511,7 @@ function handleRunInboxDrain(
   const admitted = admitRunRead(body, "inbox-drain");
   if ("error" in admitted) return admitted;
   const { operator_id: operatorId, run_ref: runRef } = admitted.scope;
-  const { rows, entries } = drainRunInboxTx.immediate(
+  const { rows, entries } = drainRunInboxTx(
     body.session_id as string,
     operatorId,
     runRef,
@@ -19541,7 +19549,7 @@ function handleRunInboxPurge(
   }
   if (body.scope !== "session") return { error: `unknown scope '${body.scope}'`, status: 400 };
 
-  return { deleted: purgeRunInboxSessionTx.immediate(body.session_id, operatorId, runRef, groupId, new Date().toISOString()) };
+  return { deleted: purgeRunInboxSessionTx(body.session_id, operatorId, runRef, groupId, new Date().toISOString()) };
 }
 
 /**
@@ -20075,6 +20083,7 @@ const approvalAuth = createApprovalAuth({
       status: trust.status,
     });
   },
+  onOperatorRecordFailed: (error) => log.warn("approval operator record not written", error),
   rememberNonce: (nonce, nowSec) => operatorNonces.remember(nonce, nowSec),
   resolveInstanceBinding: bindingByRef,
   instanceOnTile: (instanceToken, groupId, tileHash) =>
@@ -20474,7 +20483,7 @@ function handleApprovalAdd(
   const id = randomUUID();
   const createdAt = now.toISOString();
   const notifExpiresAt = new Date(now.getTime() + ttlHours * 3600_000).toISOString();
-  const superseded = db.transaction((): ApprovalRow[] => {
+  const superseded = writeTx((): ApprovalRow[] => {
     db.run(
       `INSERT INTO pending_approvals
          (id, ${stamped.columns.join(", ")}, origin_host, origin_user, group_id, from_peer,
@@ -21286,7 +21295,7 @@ type ReplyOutcome =
 
 // IMMEDIATE takes the write lock at the first statement, so a second broker on
 // the same database cannot answer the same entry twice.
-const replyToMessageEntryTx = db.transaction(
+const replyToMessageEntryTx = writeTx(
   (
     key: { operatorId: string; runRef: string; groupId: string; messageId: number; sentAt: string },
     replyId: string,
@@ -21368,7 +21377,7 @@ function handleOperatorInboxReply(
     return { error: "sent_at must be a string of at most 64 characters", status: 400 };
   }
   const now = new Date().toISOString();
-  const outcome = replyToMessageEntryTx.immediate(
+  const outcome = replyToMessageEntryTx(
     {
       operatorId: admitted.scope.operator_id,
       runRef: admitted.scope.run_ref,
@@ -21467,7 +21476,7 @@ function handleApprovalDelivered(
   const now = new Date().toISOString();
   let marked = 0;
   const runRef = requestedRunRef(body);
-  const tx = db.transaction(() => {
+  const tx = writeTx(() => {
     for (const id of ids.slice(0, 200)) {
       marked += db.run(
         `UPDATE pending_approvals SET delivered_at = ?
@@ -21975,7 +21984,7 @@ function handleApprovalTokenRevoke(
   const now = new Date().toISOString();
   if (typeof body.token_id === "string" && body.token_id) {
     const tokenId = body.token_id;
-    const revokeRootAndMandates = db.transaction(() => {
+    const revokeRootAndMandates = writeTx(() => {
       const r = db.run(
         "UPDATE approval_session_tokens SET revoked_at = ? WHERE token_id = ? AND operator_id = ? AND revoked_at IS NULL",
         [now, tokenId, auth.operator_id]
@@ -21986,7 +21995,7 @@ function handleApprovalTokenRevoke(
   }
   if (typeof body.session_ref === "string" && body.session_ref) {
     const sessionRef = body.session_ref;
-    const revokeSessionAndMandates = db.transaction(() => {
+    const revokeSessionAndMandates = writeTx(() => {
       const r = db.run(
         "UPDATE approval_session_tokens SET revoked_at = ? WHERE session_ref = ? AND operator_id = ? AND revoked_at IS NULL",
         [now, sessionRef, auth.operator_id]
@@ -22673,7 +22682,7 @@ async function handleDispatchRequestAdd(
   }
   const projectKey = peer.projectKey;
 
-  const park = db.transaction((): DispatchRequestRow | LotRouteRefusal => {
+  const park = writeTx((): DispatchRequestRow | LotRouteRefusal => {
     let held: LotExecution | null = null;
     if (lotId !== null) {
       const admitted = admitLotWaveRequest(peer.peerId, String(body.instance_token).trim(), projectKey, lotId);

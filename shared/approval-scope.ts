@@ -198,6 +198,8 @@ export interface ApprovalAuthDeps {
   run(sql: string, params: unknown[]): void;
   resolveTrustedOperator(operatorId: string): AuthResult<string>;
   onTrustRefused?: (refusal: AuthError) => void;
+  /** `approval_operators` could not be written; the proof stands. */
+  onOperatorRecordFailed(error: unknown): void;
   /** The broker owns the replay record; skew alone would not stop a replay. */
   rememberNonce(nonce: string, nowSec: number): NonceVerdict;
   /**
@@ -524,12 +526,17 @@ export function createApprovalAuth(deps: ApprovalAuthDeps): ApprovalAuth {
 
     if (proof.kind === "operator") {
       const at = new Date().toISOString();
-      deps.run(
-        `INSERT INTO approval_operators (operator_id, public_key, label, created_at, last_seen_at)
-         VALUES (?, ?, '', ?, ?)
-         ON CONFLICT(operator_id) DO UPDATE SET last_seen_at = excluded.last_seen_at`,
-        [proof.operator_id, knownKey, at, at]
-      );
+      // An observed registry that authorizes nothing: failing here would burn the nonce of a good proof.
+      try {
+        deps.run(
+          `INSERT INTO approval_operators (operator_id, public_key, label, created_at, last_seen_at)
+           VALUES (?, ?, '', ?, ?)
+           ON CONFLICT(operator_id) DO UPDATE SET last_seen_at = excluded.last_seen_at`,
+          [proof.operator_id, knownKey, at, at]
+        );
+      } catch (error) {
+        deps.onOperatorRecordFailed(error);
+      }
     }
     return {
       operator_id: proof.operator_id,
