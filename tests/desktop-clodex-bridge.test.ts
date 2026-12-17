@@ -425,7 +425,7 @@ test("probeClodex: a non-zero `clodex models --json` exit is traced with its cod
 
 test("probeClodex: a model listing that cannot be spawned is traced, other steps survive", async () => {
   const { deps, rec } = makeDeps({
-    results: { [CHECK_CMD]: { code: 0, stdout: "" } },
+    results: { [CHECK_CMD]: { code: 0, stdout: "" }, [VERSION_CMD]: { code: 0, stdout: "2.1.338 (Claude Code)" } },
     runThrows: [MODELS_CMD],
     manifest: null
   });
@@ -435,17 +435,49 @@ test("probeClodex: a model listing that cannot be spawned is traced, other steps
   expect(rec.errors.length).toBe(1);
 });
 
-test("probeClodex: no manifest means patch 'none' without asking claude for its version", async () => {
-  const { deps, rec } = makeDeps({
+const noManifest = (version: string) =>
+  makeDeps({
     results: {
       [CHECK_CMD]: { code: 0, stdout: "" },
-      [MODELS_CMD]: { code: 0, stdout: ONE_MODEL }
+      [MODELS_CMD]: { code: 0, stdout: ONE_MODEL },
+      [VERSION_CMD]: { code: 0, stdout: `${version} (Claude Code)` }
     },
     manifest: null
   });
-  const result = await probeClodex(deps);
-  expect(result.state.patch).toBe("none");
-  expect(rec.runs).toEqual([CHECK_CMD, MODELS_CMD]);
+
+test("probeClodex: no manifest is 'not-needed' from the release clodex cannot patch", async () => {
+  for (const version of ["2.1.339", "2.1.1000", "2.2.0", "3.0.0"]) {
+    const { deps, rec } = noManifest(version);
+    expect((await probeClodex(deps)).state.patch, version).toBe("not-needed");
+    expect(rec.errors).toEqual([]);
+  }
+});
+
+test("probeClodex: no manifest is 'none' on a release clodex can still patch", async () => {
+  for (const version of ["2.1.338", "2.1.99", "2.0.400"]) {
+    const { deps, rec } = noManifest(version);
+    expect((await probeClodex(deps)).state.patch, version).toBe("none");
+    expect(rec.errors).toEqual([]);
+  }
+});
+
+test("patchStateFor: an outdated manifest is 'not-needed' once the installed claude cannot be patched", () => {
+  const manifest = JSON.stringify({ claudeVersion: "2.1.266" });
+  expect(patchStateFor(manifest, "2.1.351 (Claude Code)")).toBe("not-needed");
+  expect(patchStateFor("{ truncated", "2.1.351")).toBe("not-needed");
+  expect(patchStateFor(manifest, "2.1.338")).toBe("stale");
+});
+
+test("probeClodex: an unreadable manifest does not matter on a release clodex cannot patch", async () => {
+  const { deps, rec } = makeDeps({
+    results: {
+      [CHECK_CMD]: { code: 0, stdout: "" },
+      [MODELS_CMD]: { code: 0, stdout: ONE_MODEL },
+      [VERSION_CMD]: { code: 0, stdout: "2.1.339 (Claude Code)" }
+    },
+    readThrows: true
+  });
+  expect((await probeClodex(deps)).state.patch).toBe("not-needed");
   expect(rec.errors).toEqual([]);
 });
 
@@ -453,7 +485,8 @@ test("probeClodex: an unreadable manifest is traced and leaves the patch state '
   const { deps, rec } = makeDeps({
     results: {
       [CHECK_CMD]: { code: 0, stdout: "" },
-      [MODELS_CMD]: { code: 0, stdout: ONE_MODEL }
+      [MODELS_CMD]: { code: 0, stdout: ONE_MODEL },
+      [VERSION_CMD]: { code: 0, stdout: "2.1.338 (Claude Code)" }
     },
     readThrows: true
   });

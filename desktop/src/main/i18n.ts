@@ -1933,7 +1933,7 @@ export const EN_DEFAULTS: Record<string, string> = {
   'models.bridgeServerDown':
     'clodex is installed but no proxy server answers — run `clodex server --proxy`.',
   'models.bridgePatchStale':
-    'Claude Code binary not patched for these models — run `clodex patch` (needed for /model and subagents).',
+    'Claude Code binary not patched for these models — run `clodex patch`.',
   'settings.catModels': 'Models',
   'settings.catBroker': 'Broker',
   'settings.brokerTokenMissing': 'Replication requires a bearer token shared with the upstream broker; without it the replica will report the upstream as unreachable.',

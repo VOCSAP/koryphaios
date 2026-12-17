@@ -124,6 +124,8 @@ import { assembleSkillSequence, SKILL_MOMENTS, type SkillMoment, type StopMode }
 import { createTileTurnFeed, type TileTurnFeed } from './tile-turn-feed'
 import type { TileRef, TurnSignalServer } from './turn-signal-server'
 import { isToolNameList } from '../shared/tool-names'
+import { isUnpatchableClaude } from './clodex-bridge'
+import { hostClaudeVersion, prewarmClaudeVersion } from './usage-service'
 import { assertClodexContextInput, clodexContextEnv, isClodexContextTokens } from '../shared/clodex-context'
 import { readFileIfExists, readPatchedClaude, staleClodexProxy, type ClodexDeps, type ClodexStaleCheck } from './clodex-bridge'
 
@@ -698,6 +700,15 @@ export class SessionService extends EventEmitter {
     this.hostSupportsKoryTelemetry = provider
   }
 
+  private hostClaudeVersion: (shell: string) => string | null = hostClaudeVersion
+  /** Resolves once the version probe of `shell` is done, joining one already running. */
+  private hostClaudeVersionSettled: (shell: string) => Promise<void> = prewarmClaudeVersion
+
+  setHostClaudeVersionProvider(provider: (shell: string) => string | null, settled = this.hostClaudeVersionSettled): void {
+    this.hostClaudeVersion = provider
+    this.hostClaudeVersionSettled = settled
+  }
+
   private tileLauncherPath: (() => string) | null = null
   private readonly tileLauncherMissing = createMissingDirTracker()
 
@@ -729,10 +740,19 @@ export class SessionService extends EventEmitter {
 
   private patchedClaudePath(tileId: string): string | undefined {
     const patched = readPatchedClaude(this.clodexManifest)
-    if (this.clodexManifestFailing.check(patched.ok)) {
-      const code = patched.ok ? undefined : (patched.err as NodeJS.ErrnoException | undefined)?.code
-      reportError('clodex', 'the clodex patch manifest names no usable claude.exe; clodex tiles resolve claude themselves', patched.ok ? undefined : `tile ${tileId}: ${patched.reason}${code ? ` ${code}` : ''}`)
+    const shell = this.getConfig().shell
+    const judge = (): void => {
+      // A build `clodex patch` cannot edit never gets a manifest.
+      const noneExpected = !patched.ok && patched.reason === 'absent' && isUnpatchableClaude(this.hostClaudeVersion(shell))
+      if (this.clodexManifestFailing.check(patched.ok || noneExpected)) {
+        const code = patched.ok ? undefined : (patched.err as NodeJS.ErrnoException | undefined)?.code
+        reportError('clodex', 'the clodex patch manifest names no usable claude.exe; clodex tiles resolve claude themselves', patched.ok ? undefined : `tile ${tileId}: ${patched.reason}${code ? ` ${code}` : ''}`)
+      }
     }
+    // A tile restored at startup can spawn before the version probe has answered; a failed probe is traced by the probe.
+    if (!patched.ok && patched.reason === 'absent' && this.hostClaudeVersion(shell) === null) {
+      void this.hostClaudeVersionSettled(shell).then(judge, judge)
+    } else judge()
     return patched.ok ? patched.path : undefined
   }
 

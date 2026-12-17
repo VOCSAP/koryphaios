@@ -3826,7 +3826,11 @@ function clodexWorld(opts: { shell?: string; scopeEnv?: Record<string, string>; 
   });
   const reads: string[] = [];
   world.svc.setClodexManifest({ readFile: (path) => (reads.push(path), readFileIfExists(path)), env: { CLODEX_HOME: clodexHome } });
-  const manifest = (body: string): void => writeFileSync(join(clodexHome, "patch-state.json"), body);
+  const manifest = (body: string | null): void => {
+    const path = join(clodexHome, "patch-state.json");
+    if (body === null) rmSync(path, { force: true });
+    else writeFileSync(path, body);
+  };
   manifest(JSON.stringify({ binaryPath: exe, claudeVersion: "2.1.266" }));
   return { ...world, exe, bin, reads, manifest };
 }
@@ -3961,7 +3965,7 @@ test("the shared check carries what a catalog read saw over to the tile launch",
     write({ modelAliases: [], lastModel: "a" }, -10);
     await detectClis("", { probe: async () => false });
     await getCatalogs([], "", {
-      clodexProbe: async () => ({ state: { installed: true, serverUp: true, patch: "fresh" }, models: [] })
+      clodexProbe: async () => ({ state: { installed: true, serverUp: true, patch: "not-needed" }, models: [] })
     });
 
     const { svc } = setup({ platform: "linux", shell: "/bin/sh", realClodexStale: true });
@@ -3976,6 +3980,54 @@ test("the shared check carries what a catalog read saw over to the tile launch",
     if (before === undefined) delete process.env.CLODEX_HOME;
     else process.env.CLODEX_HOME = before;
   }
+});
+
+test.skipIf(process.platform !== "win32")("a clodex tile reports no missing patch manifest on a claude clodex cannot patch, and spawns the same way (Windows only)", () => {
+  const { svc, manifest, exe } = clodexWorld();
+  const kinds = (reports: string[]) => reports.filter((text) => text.startsWith("the clodex patch manifest"));
+  let version: string | null = "2.1.339";
+  svc.setHostClaudeVersionProvider(() => version);
+  const launch = () => kinds(reportsDuring(() => svc.create({ command: "clodex-claude" })).reports);
+
+  manifest("");
+  expect(launch(), "a present manifest that does not parse is still reported").toHaveLength(1);
+  manifest(JSON.stringify({ binaryPath: exe }));
+  launch();
+  manifest(null);
+  expect(launch()).toEqual([]);
+  expect(clodexKeys(spawned.at(-1)!.env)).toEqual({});
+  version = "2.1.338";
+  expect(launch(), "a claude clodex can still patch").toHaveLength(1);
+});
+
+test.skipIf(process.platform !== "win32")("a missing patch manifest is judged once the startup version probe settles (Windows only)", async () => {
+  const run = async (resolved: string | null, probeFails = false) => {
+    const { svc, manifest } = clodexWorld();
+    manifest(null);
+    let version: string | null = null;
+    const probe = Promise.withResolvers<void>();
+    svc.setHostClaudeVersionProvider(() => version, () => probe.promise);
+    const reports: string[] = [];
+    const count = () => reports.filter((text) => text.startsWith("the clodex patch manifest")).length;
+    onDeckError((_scope, text) => reports.push(text));
+    try {
+      svc.create({ command: "clodex-claude" });
+      svc.create({ command: "clodex-claude" });
+      const atSpawn = count();
+      version = resolved;
+      if (probeFails) probe.reject(new Error("probe"));
+      else probe.resolve();
+      await Promise.allSettled([probe.promise]);
+      return { atSpawn, settled: count() };
+    } finally {
+      onDeckError(() => {});
+    }
+  };
+
+  expect(await run("2.1.351"), "a build clodex cannot patch").toEqual({ atSpawn: 0, settled: 0 });
+  expect(await run("2.1.338"), "one report for the two tiles").toEqual({ atSpawn: 0, settled: 1 });
+  expect(await run(null), "the probe read no version").toEqual({ atSpawn: 0, settled: 1 });
+  expect(await run(null, true), "the probe rejected").toEqual({ atSpawn: 0, settled: 1 });
 });
 
 test.skipIf(process.platform !== "win32")("a clodex manifest that names no usable claude.exe is reported once per episode and sets nothing (Windows only)", () => {

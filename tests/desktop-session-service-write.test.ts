@@ -103,6 +103,7 @@ function createSessionService(
   );
   service.setTileSettingsFileProvider(() => join(home, "tile-settings.json"));
   service.setClodexStaleCheck(() => null);
+  service.setHostClaudeVersionProvider(() => "2.1.351");
   return service;
 }
 
@@ -1612,6 +1613,7 @@ async function withBridgeService(
   );
   service.setTileSettingsFileProvider(() => join(home, "tile-settings.json"));
   service.setClodexStaleCheck(() => null);
+  service.setHostClaudeVersionProvider(() => "2.1.351");
   if (sandboxed) {
     service.setSandboxProvider(
       () => ({ wrap: (_tile: string, _session: string, command: string) => { probe.commands.push(command); return "wrapped"; }, cleanup: async () => {} }) as never,

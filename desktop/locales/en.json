@@ -1653,7 +1653,7 @@
   "models.bridgeRestart": "The clodex proxy started before its model config changed; restart it, or an alias may resolve to the wrong model.",
   "models.bridge": "via clodex",
   "models.bridgeServerDown": "clodex is installed but no proxy server answers — run `clodex server --proxy`.",
-  "models.bridgePatchStale": "Claude Code binary not patched for these models — run `clodex patch` (needed for /model and subagents).",
+  "models.bridgePatchStale": "Claude Code binary not patched for these models — run `clodex patch`.",
   "settings.catModels": "Models",
   "settings.catBroker": "Broker",
   "settings.brokerTokenMissing": "Replication requires a bearer token shared with the upstream broker; without it the replica will report the upstream as unreachable.",

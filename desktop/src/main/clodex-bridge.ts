@@ -152,6 +152,15 @@ export function parseClodexModels(raw: string): ModelEntry[] {
   return out
 }
 
+/** From this release Claude Code is compiled ahead of time: `clodex patch` has nothing to edit. */
+const FIRST_UNPATCHABLE_CLAUDE = '2.1.339'
+
+/** Whether `versionText`, a version or a `claude --version` line, names such a build. */
+export function isUnpatchableClaude(versionText: string | null): boolean {
+  const version = versionText === null ? undefined : SEMVER_RE.exec(versionText)?.[0]
+  return !!version && version.localeCompare(FIRST_UNPATCHABLE_CLAUDE, undefined, { numeric: true }) >= 0
+}
+
 /**
  * Compare the claude version recorded by `clodex patch` with the installed
  * one. 'none' = never patched, 'unknown' = one of the two could not be read
@@ -162,6 +171,7 @@ export function patchStateFor(
   manifestJson: string | null,
   claudeVersionOutput: string | null
 ): BridgeState['patch'] {
+  if (isUnpatchableClaude(claudeVersionOutput)) return 'not-needed'
   if (manifestJson === null) return 'none'
   let manifest: unknown
   try {
@@ -183,16 +193,6 @@ export function patchStateFor(
 }
 
 async function probePatchState(deps: ClodexDeps): Promise<BridgeState['patch']> {
-  const path = clodexManifestPath(deps.env)
-  let manifest: string | null
-  try {
-    manifest = deps.readFile(path)
-  } catch (err) {
-    deps.onError(SCOPE, `patch manifest ${path} could not be read`, err)
-    return 'unknown'
-  }
-  if (manifest === null) return 'none'
-
   let version: string | null = null
   try {
     const result = await deps.run(CLAUDE_BIN, ['--version'])
@@ -200,6 +200,16 @@ async function probePatchState(deps: ClodexDeps): Promise<BridgeState['patch']> 
     else deps.onError(SCOPE, `\`claude --version\` exited with code ${result.code}`)
   } catch (err) {
     deps.onError(SCOPE, '`claude --version` could not be run', err)
+  }
+  if (isUnpatchableClaude(version)) return 'not-needed'
+
+  const path = clodexManifestPath(deps.env)
+  let manifest: string | null
+  try {
+    manifest = deps.readFile(path)
+  } catch (err) {
+    deps.onError(SCOPE, `patch manifest ${path} could not be read`, err)
+    return 'unknown'
   }
 
   const state = patchStateFor(manifest, version)

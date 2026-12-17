@@ -36,8 +36,9 @@ export interface BridgeState {
   /**
    * Whether the `claude` binary the wrapper patched still matches the
    * installed one: a stale/absent patch means model aliases are not honoured.
+   * 'not-needed' = the installed build cannot be patched and needs no patch.
    */
-  patch: 'fresh' | 'stale' | 'none' | 'unknown'
+  patch: 'fresh' | 'stale' | 'none' | 'unknown' | 'not-needed'
 }
 
 export interface ModelEntry {
