@@ -21,6 +21,7 @@ import {
   type TestBroker,
   openBrokerDb,
   seedLotExecution,
+  behindWriter,
 } from "./_helper.ts";
 import { buildAuthProof, deriveOperatorId, generateCredential } from "../shared/approval.ts";
 import { COUNT_QUERIES_HEADER, PLAN_LOG_ENV, QUERY_COUNT_HEADER } from "./_query-count.ts";
@@ -8341,3 +8342,13 @@ test("a resolution of 501 changes is refused on either door before any lot it na
   }
   expect(heldBy(project)).toEqual(before);
 }, 30_000);
+
+test("a batch of lot facts waits for another writer of the database instead of failing", async () => {
+  const project = queueProject("writer-wait");
+  const { answer, waited } = await behindWriter(offline, () => pushFacts(offline, [sendFact(project, "writer-wait-fact")]));
+  expect({ status: answer.status, accepted: answer.body.accepted, waited }).toEqual({
+    status: 200,
+    accepted: ["writer-wait-fact"],
+    waited: true,
+  });
+});

@@ -1458,3 +1458,26 @@ test("a tracked send waits for another writer of the database instead of failing
   );
   expect({ status: answer.status, error: answer.body.error, waited }).toEqual({ status: 200, error: undefined, waited: true });
 });
+
+test("a lead's send under the untracked reply rule waits for another writer of the database", async () => {
+  const boss = await register("writer-wait-lead-bob", "/writer-wait-lead-bob");
+  const worker = await register("writer-wait-lead-alice", "/writer-wait-lead-alice");
+  // The lead is let through only to a peer that has written since its own last send.
+  expect((await sendAs(worker, boss)).body.ok).toBeTrue();
+  const { answer, waited } = await behindWriter(broker, () => sendAs(boss, worker, lead));
+  expect({ status: answer.status, error: answer.body.error, waited }).toEqual({ status: 200, error: undefined, waited: true });
+});
+
+test("attaching a delegation waits for another writer of the database instead of failing", async () => {
+  const delegator = await register("writer-wait-attach-bob", "/writer-wait-attach-bob");
+  const delegate = await register("writer-wait-attach-alice", "/writer-wait-attach-alice");
+  const source = await sendAs(delegator, delegate);
+  const { answer, waited } = await behindWriter(broker, () =>
+    post<{ already_tracked?: boolean; error?: string }>(`${broker.url}/delegations/attach`, {
+      from_token: delegator.instance_token,
+      message_id: source.body.message_id,
+      deadline_sec: 60,
+    })
+  );
+  expect({ status: answer.status, already: answer.body.already_tracked, waited }).toEqual({ status: 200, already: false, waited: true });
+});
