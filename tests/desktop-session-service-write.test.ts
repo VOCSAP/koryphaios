@@ -102,6 +102,7 @@ function createSessionService(
     home
   );
   service.setTileSettingsFileProvider(() => join(home, "tile-settings.json"));
+  service.setClodexStaleCheck(() => null);
   return service;
 }
 
@@ -1610,6 +1611,7 @@ async function withBridgeService(
     }
   );
   service.setTileSettingsFileProvider(() => join(home, "tile-settings.json"));
+  service.setClodexStaleCheck(() => null);
   if (sandboxed) {
     service.setSandboxProvider(
       () => ({ wrap: (_tile: string, _session: string, command: string) => { probe.commands.push(command); return "wrapped"; }, cleanup: async () => {} }) as never,

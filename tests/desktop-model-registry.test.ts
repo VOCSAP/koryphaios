@@ -5,6 +5,9 @@
 // login shell.
 
 import { test, expect, beforeEach } from "bun:test";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   announceModelsChanged,
   buildDetectCommand,
@@ -166,7 +169,7 @@ test("detectClodex: a probe that throws is absorbed into a not-installed state",
 
 test("getCatalogs: the bridge section is always emitted, carrying its probed state", async () => {
   await detectClis("", { probe: async () => false });
-  const live = await getCatalogs([], "", { clodexProbe: async () => BRIDGE_UP });
+  const live = await getCatalogs([], "", { clodexProbe: async () => BRIDGE_UP, clodexStale: () => null });
   const clodex = live.find((c) => c.id === CLODEX_PROVIDER_ID)!;
   expect(clodex.kind).toBe("bridge");
   expect(clodex.available).toBe(true);
@@ -185,11 +188,55 @@ test("getCatalogs: the bridge section is always emitted, carrying its probed sta
 test("getCatalogs: refresh re-probes the bridge, a plain call reuses the cache", async () => {
   await detectClis("", { probe: async () => false });
   const { probe, calls } = countingProbe(BRIDGE_UP);
-  await getCatalogs([], "", { clodexProbe: probe });
-  await getCatalogs([], "", { clodexProbe: probe });
+  await getCatalogs([], "", { clodexProbe: probe, clodexStale: () => null });
+  await getCatalogs([], "", { clodexProbe: probe, clodexStale: () => null });
   expect(calls()).toBe(1);
-  await getCatalogs([], "", { clodexProbe: probe, refresh: true });
+  await getCatalogs([], "", { clodexProbe: probe, refresh: true, clodexStale: () => null });
   expect(calls()).toBe(2);
+});
+
+test("getCatalogs: with no check injected, the files of the running proxy decide restartNeeded", async () => {
+  const home = mkdtempSync(join(tmpdir(), "kory-clodex-stale-"));
+  const before = process.env.CLODEX_HOME;
+  process.env.CLODEX_HOME = home;
+  try {
+    const startedAt = new Date("2026-01-02T03:04:05.000Z");
+    const written = new Date(startedAt.getTime() + 10_000);
+    const record = { mode: "proxy", port: 17645, pid: process.pid, caPath: "ca.pem", startedAt: startedAt.toISOString() };
+    writeFileSync(join(home, "server-runtime.json"), JSON.stringify([record]));
+    writeFileSync(join(home, "config.json"), JSON.stringify({ modelAliases: [] }));
+    utimesSync(join(home, "config.json"), written, written);
+
+    await detectClis("", { probe: async () => false });
+    const catalogs = await getCatalogs([], "", { clodexProbe: async () => BRIDGE_UP });
+    expect(catalogs.find((c) => c.id === CLODEX_PROVIDER_ID)!.bridge!.restartNeeded).toBe(true);
+  } finally {
+    if (before === undefined) delete process.env.CLODEX_HOME;
+    else process.env.CLODEX_HOME = before;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("getCatalogs: a stale proxy is flagged on every read, over the cached probe, and only while the proxy is up", async () => {
+  await detectClis("", { probe: async () => false });
+  const { probe, calls } = countingProbe(BRIDGE_UP);
+  let stale: string | null = null;
+  let checks = 0;
+  const bridge = async (clodexProbe: () => Promise<ClodexProbeResult>) => {
+    const catalogs = await getCatalogs([], "", { clodexProbe, clodexStale: () => (checks++, stale) });
+    return catalogs.find((c) => c.id === CLODEX_PROVIDER_ID)!.bridge!;
+  };
+
+  expect(await bridge(probe)).toEqual(BRIDGE_UP.state);
+  stale = "11:1";
+  expect(await bridge(probe)).toEqual({ ...BRIDGE_UP.state, restartNeeded: true });
+  expect(calls(), "the probe stays cached").toBe(1);
+
+  resetDetectCache();
+  await detectClis("", { probe: async () => false });
+  const checksBefore = checks;
+  expect(await bridge(async () => BRIDGE_OFF)).toEqual(BRIDGE_OFF.state);
+  expect(checks, "no proxy, nothing to compare").toBe(checksBefore);
 });
 
 /** Fills both caches, counting every CLI probe so a blunt reset is visible. */

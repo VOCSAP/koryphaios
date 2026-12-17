@@ -1927,6 +1927,8 @@ export const EN_DEFAULTS: Record<string, string> = {
     'No provider available — install claude / codex / gemini, or add a local endpoint in Settings.',
   'models.noFavorites': 'No favorites yet — expand a provider and star a model.',
   'models.local': 'local',
+  'models.bridgeRestart':
+    'The clodex proxy started before its model config changed; restart it, or an alias may resolve to the wrong model.',
   'models.bridge': 'via clodex',
   'models.bridgeServerDown':
     'clodex is installed but no proxy server answers — run `clodex server --proxy`.',

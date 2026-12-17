@@ -88,6 +88,7 @@ const { STATUS_SILENCE_MS, STALE_STATUS_FILE_MS } = await import("../desktop/src
 const { onDeckError } = await import("../desktop/src/main/log.ts");
 const { buildLaunchScript, sandboxifyEnv } = await import("../desktop/src/main/sandbox-command.ts");
 const { readFileIfExists } = await import("../desktop/src/main/clodex-bridge.ts");
+const { detectClis, getCatalogs, resetDetectCache } = await import("../desktop/src/main/model-registry.ts");
 
 const SETTINGS = '{"statusLine":{"type":"command","command":"bun statusline"}}';
 const TILE_SETTINGS = '{"tui":"default","env":{"CLAUDE_CODE_NO_FLICKER":"0","CLAUDE_CODE_NATIVE_CURSOR":"1"},"statusLine":{"type":"command","command":"bun statusline"}}';
@@ -115,6 +116,8 @@ function setup(
     shell?: string;
     interactiveShell?: boolean;
     scopeEnv?: Record<string, string>;
+    /** Keeps the service's own check, which reads `$CLODEX_HOME`. */
+    realClodexStale?: boolean;
   } = {}
 ) {
   const home = mkdtempSync(join(tmpdir(), "kory-status-wiring-"));
@@ -140,6 +143,7 @@ function setup(
     opts.runAnchorId
   );
   services.push(svc);
+  if (!opts.realClodexStale) svc.setClodexStaleCheck(() => null);
   svc.setStatusLineSettingsProvider(() => SETTINGS);
   svc.setTileSettingsFileProvider((settings) => {
     const file = join(home, `tile-${Math.random().toString(36).slice(2)}.json`);
@@ -3899,6 +3903,79 @@ test("a clodex tile on a host other than Windows never reads the clodex manifest
   const { svc, reads } = clodexWorld({ platform: "linux", shell: "/bin/sh" });
   svc.create({ command: "clodex-claude" });
   expect(reads).toEqual([]);
+});
+
+test("launching a clodex tile reports a stale proxy once per server, and no other tile asks about it", async () => {
+  const { svc, home } = clodexWorld({ platform: "linux", shell: "/bin/sh" });
+  let stale: string | null = "11:1";
+  let checks = 0;
+  svc.setClodexStaleCheck(() => (checks++, stale));
+  const kinds = (reports: string[]) => reports.filter((text) => text.startsWith("the clodex proxy started before"));
+
+  expect(kinds(reportsDuring(() => svc.create({})).reports)).toEqual([]);
+  expect(checks, "a plain claude tile does not go through the proxy").toBe(0);
+
+  const first = reportsDuring(() => {
+    svc.create({ command: "clodex-claude" });
+    svc.create({ command: "clodex-claude" });
+  });
+  expect(kinds(first.reports), "two launches against one server").toHaveLength(1);
+
+  stale = null;
+  expect(kinds(reportsDuring(() => svc.create({ command: "clodex-claude" })).reports)).toEqual([]);
+  stale = "12:2";
+  expect(kinds(reportsDuring(() => svc.create({ command: "clodex-claude" })).reports), "the next server").toHaveLength(1);
+
+  const tile = svc.list().at(-1)!;
+  const projects = join(home, ".claude", "projects", encodeProjectDir(tile.cwd));
+  mkdirSync(projects, { recursive: true });
+  writeFileSync(join(projects, `${tile.sessionId}.jsonl`), "{}\n", "utf-8");
+  spawned.at(-1)!.exit(1);
+  stale = "13:3";
+  const reports: string[] = [];
+  onDeckError((_scope, text) => reports.push(text));
+  try {
+    await svc.restart(tile.id);
+  } finally {
+    onDeckError(() => {});
+  }
+  expect(lastLine(), "the path under test is the resume").toContain("--resume");
+  expect(kinds(reports), "a resumed tile").toHaveLength(1);
+});
+
+test("the shared check carries what a catalog read saw over to the tile launch", async () => {
+  const clodexHome = mkdtempSync(join(tmpdir(), "kory-clodex-home-"));
+  tmpDirs.push(clodexHome);
+  const startedAt = new Date("2026-02-03T04:05:06.000Z");
+  const config = join(clodexHome, "config.json");
+  const write = (body: object, secondsAfterStart: number) => {
+    writeFileSync(config, JSON.stringify(body));
+    const at = new Date(startedAt.getTime() + secondsAfterStart * 1000);
+    utimesSync(config, at, at);
+  };
+  const record = { mode: "proxy", port: 17645, pid: process.pid, caPath: "ca.pem", startedAt: startedAt.toISOString() };
+  writeFileSync(join(clodexHome, "server-runtime.json"), JSON.stringify([record]));
+  const before = process.env.CLODEX_HOME;
+  process.env.CLODEX_HOME = clodexHome;
+  try {
+    write({ modelAliases: [], lastModel: "a" }, -10);
+    await detectClis("", { probe: async () => false });
+    await getCatalogs([], "", {
+      clodexProbe: async () => ({ state: { installed: true, serverUp: true, patch: "fresh" }, models: [] })
+    });
+
+    const { svc } = setup({ platform: "linux", shell: "/bin/sh", realClodexStale: true });
+    const launch = () =>
+      reportsDuring(() => svc.create({ command: "clodex-claude" })).reports.filter((text) => text.startsWith("the clodex proxy started before"));
+    write({ modelAliases: [], lastModel: "b" }, 10);
+    expect(launch(), "a rewrite that routes nothing new").toEqual([]);
+    write({ modelAliases: [{ name: "sol" }], lastModel: "b" }, 20);
+    expect(launch()).toHaveLength(1);
+  } finally {
+    resetDetectCache();
+    if (before === undefined) delete process.env.CLODEX_HOME;
+    else process.env.CLODEX_HOME = before;
+  }
 });
 
 test.skipIf(process.platform !== "win32")("a clodex manifest that names no usable claude.exe is reported once per episode and sets nothing (Windows only)", () => {

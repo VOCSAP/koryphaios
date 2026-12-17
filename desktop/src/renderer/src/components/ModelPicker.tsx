@@ -164,6 +164,7 @@ export function ModelPicker({
               {!idle && <span className={`mp-arrow${open[c.id] ? ' is-open' : ''}`}>›</span>}
             </div>
             {idle && <div className="mp-provider-hint">{t('models.bridgeServerDown')}</div>}
+            {c.bridge?.restartNeeded && <div className="mp-provider-hint">{t('models.bridgeRestart')}</div>}
             {!idle && open[c.id] && (
               <div className="mp-models">
                 {c.models.map((m) => row(c, m))}

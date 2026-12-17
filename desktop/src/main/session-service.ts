@@ -125,7 +125,7 @@ import { createTileTurnFeed, type TileTurnFeed } from './tile-turn-feed'
 import type { TileRef, TurnSignalServer } from './turn-signal-server'
 import { isToolNameList } from '../shared/tool-names'
 import { assertClodexContextInput, clodexContextEnv, isClodexContextTokens } from '../shared/clodex-context'
-import { readFileIfExists, readPatchedClaude, type ClodexDeps } from './clodex-bridge'
+import { readFileIfExists, readPatchedClaude, staleClodexProxy, type ClodexDeps, type ClodexStaleCheck } from './clodex-bridge'
 
 type WrapperRemovalSource = 'configured launch command' | 'tile command override' | 'bridged tile'
 
@@ -711,6 +711,20 @@ export class SessionService extends EventEmitter {
 
   setClodexManifest(deps: Pick<ClodexDeps, 'readFile' | 'env'>): void {
     this.clodexManifest = deps
+  }
+
+  private clodexStale: ClodexStaleCheck = staleClodexProxy
+  private reportedStaleProxy: string | null = null
+
+  setClodexStaleCheck(check: ClodexStaleCheck): void {
+    this.clodexStale = check
+  }
+
+  private reportStaleClodexProxy(): void {
+    const server = this.clodexStale()
+    if (server === null || server === this.reportedStaleProxy) return
+    this.reportedStaleProxy = server
+    reportError('clodex', 'the clodex proxy started before its model config changed; restart it, or an alias may resolve to the wrong model')
   }
 
   private patchedClaudePath(tileId: string): string | undefined {
@@ -2196,6 +2210,7 @@ export class SessionService extends EventEmitter {
       reportError('session', `Claude launch ${argsIssue.replace(/^contain/, 'contains')}; tile not launched`)
       return
     }
+    if (isClodexLaunch(base)) this.reportStaleClodexProxy()
 
     const effective: SpawnMode = mode === 'resume' && def.sessionId ? 'resume' : 'fresh'
 

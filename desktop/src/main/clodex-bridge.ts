@@ -8,11 +8,13 @@
 // `bun test` without electron and without spawning anything.
 
 import { execFile } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { parseRuntimeRecord, RUNTIME_FILE } from './clodex-process-io'
 import { reportError } from './log'
 import { buildDetectCommand } from './model-registry'
+import { createMissingDirTracker } from './session-command'
 import { CLODEX_WRAPPER_BIN } from './session-kind'
 import { buildShellInvocation } from './shell-command'
 import type { BridgeState, ModelEntry } from '../shared/models'
@@ -252,6 +254,123 @@ export function readFileIfExists(path: string): string | null {
     throw err
   }
 }
+
+/** What comparing the running proxy's age with its config reads. */
+export interface ClodexStaleDeps {
+  readFile: ClodexDeps['readFile']
+  /** Epoch milliseconds of the last write, or null when the file does not exist. */
+  mtimeMs(path: string): number | null
+  isPidAlive(pid: number): boolean
+  env: NodeJS.ProcessEnv
+  onError: ClodexDeps['onError']
+}
+
+/** The live server whose routes predate the current config, as `pid:startedAt`, or null. */
+export type ClodexStaleCheck = () => string | null
+
+/** The config.json fields a server turns into routes, once, when it starts. */
+const ROUTE_FIELDS = ['favoriteModels', 'modelAliases', 'modelContextModes'] as const
+
+function routeFingerprint(config: string): string {
+  const parsed = JSON.parse(config) as Record<string, unknown> | null
+  return JSON.stringify(ROUTE_FIELDS.map((field) => parsed?.[field] ?? null))
+}
+
+/** The server `clodex-claude` launches against: proxy before endpoint, newest first. */
+function preferredServer(runtime: string, isPidAlive: ClodexStaleDeps['isPidAlive']) {
+  const parsed: unknown = JSON.parse(runtime)
+  if (!Array.isArray(parsed)) throw new TypeError('the clodex server list is not a JSON array')
+  return parsed
+    .flatMap((item) => parseRuntimeRecord(item) ?? [])
+    .filter((server) => isPidAlive(server.pid))
+    .sort((a, b) => Number(b.mode === 'proxy') - Number(a.mode === 'proxy') || b.startedAt - a.startedAt)[0]
+}
+
+/**
+ * clodex also rewrites config.json for launches that change no route, so a
+ * newer mtime counts only when the routed fields differ from those this server
+ * was last seen with, or when it was never seen with any.
+ */
+export function createClodexStaleCheck(deps: ClodexStaleDeps): ClodexStaleCheck {
+  const seen = new Map<string, string>()
+  const runtimeReads = createMissingDirTracker()
+  const configReads = createMissingDirTracker()
+  return () => {
+    const home = clodexHome(deps.env)
+    let server: ReturnType<typeof preferredServer>
+    try {
+      const runtime = deps.readFile(join(home, RUNTIME_FILE))
+      server = runtime === null ? undefined : preferredServer(runtime, deps.isPidAlive)
+      runtimeReads.check(true)
+    } catch (err) {
+      if (runtimeReads.check(false)) deps.onError(SCOPE, 'the clodex server list could not be read', err)
+      return null
+    }
+    if (!server) return null
+    try {
+      const path = join(home, 'config.json')
+      // Content before mtime: a write in between then shows on the next call.
+      const config = deps.readFile(path)
+      const mtime = deps.mtimeMs(path)
+      const fingerprint = config === null ? null : routeFingerprint(config)
+      configReads.check(true)
+      if (fingerprint === null || mtime === null) return null
+      const key = `${server.pid}:${server.startedAt}`
+      if (mtime <= server.startedAt) {
+        seen.set(key, fingerprint)
+        return null
+      }
+      return seen.get(key) === fingerprint ? null : key
+    } catch (err) {
+      if (configReads.check(false)) deps.onError(SCOPE, 'the clodex config could not be checked', err)
+      return null
+    }
+  }
+}
+
+function mtimeIfExists(path: string): number | null {
+  try {
+    return statSync(path).mtimeMs
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw err
+  }
+}
+
+/** `kill(pid, 0)` as a liveness answer: only ESRCH says the process is gone. */
+export function createLivenessProbe(
+  kill: (pid: number, signal: 0) => unknown,
+  onError: ClodexDeps['onError']
+): ClodexStaleDeps['isPidAlive'] {
+  const undecided = new Set<number>()
+  return (pid) => {
+    try {
+      kill(pid, 0)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'ESRCH') {
+        undecided.delete(pid)
+        return false
+      }
+      if (code !== 'EPERM') {
+        if (!undecided.has(pid)) onError(SCOPE, 'the liveness of a clodex server could not be probed', err)
+        undecided.add(pid)
+        return true
+      }
+    }
+    undecided.delete(pid)
+    return true
+  }
+}
+
+/** One instance for every caller, so the fingerprint a catalog read recorded counts at tile launch. */
+export const staleClodexProxy: ClodexStaleCheck = createClodexStaleCheck({
+  readFile: readFileIfExists,
+  mtimeMs: mtimeIfExists,
+  isPidAlive: createLivenessProbe((pid, signal) => process.kill(pid, signal), reportError),
+  env: process.env,
+  onError: reportError
+})
 
 /**
  * Production IO: login-shell subprocesses, same PATH resolution as the

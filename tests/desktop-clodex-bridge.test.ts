@@ -11,6 +11,8 @@ import {
   MAX_CLODEX_MODELS,
   clodexHome,
   clodexManifestPath,
+  createClodexStaleCheck,
+  createLivenessProbe,
   defaultClodexDeps,
   parseClodexModels,
   patchStateFor,
@@ -187,6 +189,177 @@ test("clodexHome: CLODEX_HOME wins when non-blank, else ~/.clodex", () => {
   expect(clodexManifestPath({ CLODEX_HOME: "/opt/clodex" } as NodeJS.ProcessEnv)).toBe(
     join("/opt/clodex", "patch-state.json")
   );
+});
+
+const STARTED = Date.parse("2026-12-17T07:48:58.334Z");
+const RUNTIME = join(HOME, "server-runtime.json");
+const CONFIG = join(HOME, "config.json");
+
+const server = (pid: number, startedAt: number, mode = "proxy") => ({
+  mode,
+  port: 17645,
+  pid,
+  startedAt: new Date(startedAt).toISOString()
+});
+
+function staleWorld() {
+  const files = new Map<string, string>();
+  const world = {
+    mtime: STARTED - 1000 as number | null,
+    dead: new Set<number>(),
+    errors: [] as string[],
+    onRead: (_path: string): void => {},
+    servers: (...records: unknown[]) => files.set(RUNTIME, JSON.stringify(records)),
+    config: (body: Record<string, unknown>) => files.set(CONFIG, JSON.stringify(body)),
+    files,
+    check: createClodexStaleCheck({
+      readFile: (path): string | null => {
+        const body = files.get(path) ?? null;
+        world.onRead(path);
+        return body;
+      },
+      mtimeMs: (path): number | null => (path === CONFIG ? world.mtime : null),
+      isPidAlive: (pid) => !world.dead.has(pid),
+      env: { CLODEX_HOME: HOME } as NodeJS.ProcessEnv,
+      onError: (_scope, message) => world.errors.push(message)
+    })
+  };
+  world.servers(server(11, STARTED));
+  world.config({ modelAliases: [{ name: "sol", modelId: "gpt-6" }], favoriteModels: [], lastModel: "a" });
+  return world;
+}
+
+test("clodex stale check: a config written after the proxy started, never seen before, is stale", () => {
+  const world = staleWorld();
+  expect(world.check()).toBeNull();
+  const fresh = staleWorld();
+  fresh.mtime = STARTED + 1000;
+  expect(fresh.check()).toBe(`11:${STARTED}`);
+  const sameInstant = staleWorld();
+  sameInstant.mtime = STARTED;
+  expect(sameInstant.check(), "written at the start instant, not after it").toBeNull();
+});
+
+test("clodex stale check: a write landing while the config is read is seen by that same check", () => {
+  const world = staleWorld();
+  world.onRead = (path) => {
+    if (path !== CONFIG) return;
+    world.onRead = () => {};
+    world.mtime = STARTED + 1000;
+    world.config({ modelAliases: [{ name: "sol", modelId: "gpt-7" }], favoriteModels: [] });
+  };
+  expect(world.check()).toBe(`11:${STARTED}`);
+});
+
+test("clodex stale check: a later rewrite is stale only when a routed field differs from the one this proxy was seen with", () => {
+  const world = staleWorld();
+  expect(world.check()).toBeNull();
+  world.mtime = STARTED + 1000;
+  world.config({ modelAliases: [{ name: "sol", modelId: "gpt-6" }], favoriteModels: [], lastModel: "b" });
+  expect(world.check(), "lastModel routes nothing").toBeNull();
+
+  for (const [field, value] of [
+    ["favoriteModels", [{ modelId: "gpt-7" }]],
+    ["modelAliases", [{ name: "sol", modelId: "gpt-7" }]],
+    ["modelContextModes", { "openai-oauth:gpt-6": "max" }]
+  ] as const) {
+    world.config({ modelAliases: [{ name: "sol", modelId: "gpt-6" }], favoriteModels: [], [field]: value });
+    expect(world.check(), field).toBe(`11:${STARTED}`);
+  }
+});
+
+test("clodex stale check: the reference of one proxy does not cover the next one", () => {
+  const world = staleWorld();
+  expect(world.check()).toBeNull();
+  world.servers(server(12, STARTED + 2000));
+  world.mtime = STARTED + 3000;
+  expect(world.check()).toBe(`12:${STARTED + 2000}`);
+});
+
+test("clodex stale check: the server clodex-claude picks decides, live proxy first then newest", () => {
+  const world = staleWorld();
+  world.mtime = STARTED + 1500;
+  world.servers(
+    server(21, STARTED + 9000, "endpoint"),
+    server(22, STARTED),
+    server(23, STARTED + 1000),
+    server(24, STARTED + 2000)
+  );
+  world.dead.add(24);
+  expect(world.check()).toBe(`23:${STARTED + 1000}`);
+  world.dead.add(23).add(22);
+  expect(world.check(), "an endpoint server alone, started after the change").toBeNull();
+  world.dead.add(21);
+  expect(world.check(), "no live server").toBeNull();
+});
+
+test("clodex stale check: nothing to compare is silent, an unreadable file is traced and never thrown", () => {
+  const world = staleWorld();
+  world.mtime = null;
+  expect(world.check()).toBeNull();
+  world.files.clear();
+  expect(world.check()).toBeNull();
+  expect(world.errors).toEqual([]);
+
+  world.files.set(RUNTIME, "{ truncated");
+  expect(world.check()).toBeNull();
+  expect(world.errors).toEqual(["the clodex server list could not be read"]);
+});
+
+test("clodex stale check: a failure that persists is traced once, and again after a success", () => {
+  const world = staleWorld();
+  const twice = () => [world.check(), world.check()];
+
+  world.files.set(RUNTIME, "{ truncated");
+  expect(twice()).toEqual([null, null]);
+  expect(world.errors).toEqual(["the clodex server list could not be read"]);
+  world.servers(server(11, STARTED));
+  world.check();
+  world.files.set(RUNTIME, "{ truncated");
+  twice();
+  expect(world.errors).toHaveLength(2);
+
+  world.servers(server(11, STARTED));
+  world.files.set(CONFIG, "{ truncated");
+  twice();
+  expect(world.errors.slice(2)).toEqual(["the clodex config could not be checked"]);
+  world.config({});
+  world.check();
+  world.files.set(CONFIG, "{ truncated");
+  twice();
+  expect(world.errors.slice(3)).toEqual(["the clodex config could not be checked"]);
+});
+
+test("clodex liveness: dead and foreign-owned pids are answers, an inconclusive probe is traced once per episode", () => {
+  const codes = new Map<number, string>();
+  const errors: string[] = [];
+  const alive = createLivenessProbe(
+    (pid) => {
+      const code = codes.get(pid);
+      if (code) throw Object.assign(new Error(code), { code });
+    },
+    (_scope, message) => errors.push(message)
+  );
+  expect(alive(1)).toBe(true);
+  codes.set(1, "ESRCH");
+  expect(alive(1)).toBe(false);
+  codes.set(1, "EPERM");
+  expect(alive(1)).toBe(true);
+  expect(errors).toEqual([]);
+
+  codes.set(1, "EINVAL");
+  expect([alive(1), alive(2), alive(1)], "undecided counts as alive").toEqual([true, true, true]);
+  expect(errors, "another pid answering does not re-arm this one").toHaveLength(1);
+  codes.delete(1);
+  alive(1);
+  codes.set(1, "EINVAL");
+  alive(1);
+  expect(errors).toHaveLength(2);
+  codes.set(1, "ESRCH");
+  alive(1);
+  codes.set(1, "EINVAL");
+  alive(1);
+  expect(errors, "a pid seen gone starts a new episode").toHaveLength(3);
 });
 
 test("probeClodex: an absent wrapper short-circuits — nothing else is spawned", async () => {

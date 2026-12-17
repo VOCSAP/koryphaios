@@ -31,6 +31,8 @@ export interface BridgeState {
   installed: boolean
   /** The wrapper reports a reachable local proxy. */
   serverUp: boolean
+  /** The running proxy started before its model config changed, so it serves older routes. */
+  restartNeeded?: boolean
   /**
    * Whether the `claude` binary the wrapper patched still matches the
    * installed one: a stale/absent patch means model aliases are not honoured.

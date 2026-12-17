@@ -30,7 +30,7 @@ import { system32Dir } from "./windows-system-root";
 const SCOPE = "clodex";
 
 /** Manifest clodex writes for every server it runs. */
-const RUNTIME_FILE = "server-runtime.json";
+export const RUNTIME_FILE = "server-runtime.json";
 
 /** `startedAt` of a runtime record. */
 const RUNTIME_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?Z$/;
@@ -296,7 +296,7 @@ function parseRuntimeInstant(value: unknown): number | null {
   return Number.isSafeInteger(epoch) && epoch > 0 ? epoch : null;
 }
 
-function parseRuntimeRecord(value: unknown): RuntimeRecord | null {
+export function parseRuntimeRecord(value: unknown): RuntimeRecord | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   const entry = value as Record<string, unknown>;
   const pid = requirePositiveInteger(entry.pid);

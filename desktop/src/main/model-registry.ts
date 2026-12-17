@@ -12,7 +12,9 @@ import {
   absentBridge,
   defaultClodexDeps,
   probeClodex,
-  type ClodexProbeResult
+  staleClodexProxy,
+  type ClodexProbeResult,
+  type ClodexStaleCheck
 } from './clodex-bridge'
 import { reportError } from './log'
 import { buildShellInvocation } from './shell-command'
@@ -176,7 +178,7 @@ export async function discoverLocalModels(
 export async function getCatalogs(
   locals: LocalProviderConfig[],
   shell: string,
-  opts: { refresh?: boolean; fetchImpl?: typeof fetch; clodexProbe?: ClodexProbe } = {}
+  opts: { refresh?: boolean; fetchImpl?: typeof fetch; clodexProbe?: ClodexProbe; clodexStale?: ClodexStaleCheck } = {}
 ): Promise<ProviderCatalog[]> {
   const [detected, clodex, discovered] = await Promise.all([
     detectClis(shell, { refresh: opts.refresh }),
@@ -190,11 +192,13 @@ export async function getCatalogs(
         }))
     )
   ])
+  // Outside the probe cache: the config can change while the app runs.
+  const stale = clodex.state.serverUp && (opts.clodexStale ?? staleClodexProxy)() !== null
   return buildCatalogs(detected, discovered, [
     {
       id: CLODEX_PROVIDER_ID,
       name: CLODEX_PROVIDER_NAME,
-      state: clodex.state,
+      state: stale ? { ...clodex.state, restartNeeded: true } : clodex.state,
       models: clodex.models
     }
   ])
